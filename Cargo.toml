@@ -1,0 +1,25 @@
+[package]
+name = "kernel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+description = "kernel composition: init, scheduler and syscall dispatch"
+
+[dependencies]
+kernel-abi = { path = "../kernel-abi" }
+kernel-boot = { path = "../kernel-boot" }
+kernel-core = { path = "../kernel-core" }
+kernel-fs = { path = "../kernel-fs" }
+kernel-net = { path = "../kernel-net" }
+kernel-drivers = { path = "../kernel-drivers" }
+kernel-gfx = { path = "../kernel-gfx" }
+uefi = { version = "=0.42.0", default-features = false, optional = true }
+
+[features]
+uefi = ["dep:uefi"]
+
+[[bin]]
+name = "kernel-uefi"
+path = "src/bin/uefi.rs"
+required-features = ["uefi"]
