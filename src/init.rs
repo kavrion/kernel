@@ -5,6 +5,7 @@
 //! page-table switching arrive in F0.2/F1.
 
 use kernel_boot::{BootInfo, FramebufferInfo, PhysRange, PixelFormat};
+use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT};
 use kernel_core::console::Console;
 use kernel_core::cpu;
 use kernel_core::frame::BitmapFrameAllocator;
@@ -15,6 +16,7 @@ use kernel_core::sync::SpinLock;
 use kernel_drivers::acpi;
 
 static FRAME_ALLOCATOR: SpinLock<BitmapFrameAllocator> = SpinLock::new(BitmapFrameAllocator::new());
+static INITRAMFS: SpinLock<Option<&'static [u8]>> = SpinLock::new(None);
 
 const MAX_ACPI_TABLE: usize = 1 << 20;
 const PAGE_BYTES: u64 = PAGE_SIZE as u64;
@@ -31,6 +33,12 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
 
     kernel_core::arch::init();
     console.write_str("kernel: arch ok\n");
+
+    // Native `syscall`/`iretq` entry plus the registered dispatcher. Must run
+    // after the GDT/TSS and before any transition to ring 3.
+    kernel_core::arch::init_syscall();
+    kernel_core::arch::set_syscall_handler(crate::syscall::dispatch);
+    console.write_str("kernel: syscall ok\n");
 
     match boot.framebuffer {
         Some(fb) => {
@@ -68,37 +76,179 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
         Err(_) => console.write_str("kernel: memory error\n"),
     }
 
-    // Build and, if successful, activate our own page tables.
+    // The user virtual window is identity-mapped first, then replaced by
+    // user pages. Reserve its physical frames so page tables never land there.
+    allocator.reserve_range(USER_BASE, USER_LIMIT - USER_BASE);
+
+    match boot.initrd {
+        Some(range) => {
+            console.write_str("kernel: initrd len=");
+            console.write_u64(range.len);
+            console.write_str("\n");
+        }
+        None => console.write_str("kernel: initrd none\n"),
+    }
+
+    let initramfs = boot.initrd.and_then(|range| {
+        let len = usize::try_from(range.len).ok()?;
+        // SAFETY: the initrd range comes from the loader and is identity-mapped.
+        unsafe { phys_slice(range.start, len) }
+    });
+    if let Some(bytes) = initramfs {
+        // Keep the image reachable after boot: `execve` resolves programs from
+        // this same stable, identity-mapped copy.
+        *INITRAMFS.lock() = Some(bytes);
+    }
+
+    // Build page tables, load `init` from the initramfs and prepare user pages.
     let free_before = allocator.free_frames();
-    let paging_root = build_page_tables(boot, regions, &mut allocator, cpu::read_rsp());
-    if let Some(root) = paging_root {
+    let paging = build_page_tables(boot, regions, &mut allocator, cpu::read_rsp(), initramfs);
+    if let Some(setup) = paging {
         console.write_str("kernel: paging root=");
-        console.write_hex(root.start().get());
+        console.write_hex(setup.root.start().get());
         console.write_str(" pages=");
         console.write_u64(free_before.saturating_sub(allocator.free_frames()) as u64);
+        console.write_str(" user=");
+        console.write_u64(setup.user.is_some() as u64);
         console.write_str("\n");
     } else {
         console.write_str("kernel: paging skipped\n");
     }
     drop(allocator);
 
-    match boot.rsdp {
+    let apic_base = match boot.rsdp {
         Some(rsdp) => probe_acpi(rsdp),
-        None => console.write_str("kernel: acpi none\n"),
+        None => {
+            console.write_str("kernel: acpi none\n");
+            None
+        }
+    };
+
+    let mut timer_ok = false;
+    if let Some(base) = apic_base {
+        if kernel_core::arch::init_timer(base).is_ok() {
+            console.write_str("kernel: apic ok\n");
+            kernel_core::arch::wait_ticks(3);
+            console.write_str("kernel: timer ok\n");
+            timer_ok = true;
+        } else {
+            console.write_str("kernel: timer error\n");
+        }
+    } else {
+        console.write_str("kernel: timer none\n");
     }
 
-    if let Some(root) = paging_root {
+    // Mount the root tmpfs and its demo content before entering userland. A
+    // failure is logged but never blocks the boot path.
+    match crate::vfs::init() {
+        Ok(()) => console.write_str("kernel: vfs ok\n"),
+        Err(_) => console.write_str("kernel: vfs error\n"),
+    }
+
+    if let Some(setup) = paging {
         console.write_str("kernel: paging activating\n");
         // SAFETY: the root frame is a fully built 4-level table that maps the
         // current code, stack, framebuffer, ACPI memory and direct map. The
         // current stack and RIP are identity-mapped by `build_page_tables`.
         unsafe {
-            cpu::write_cr3(root.start().get());
+            cpu::write_cr3(setup.root.start().get());
         }
         console.write_str("kernel: paging active\n");
+        if timer_ok {
+            kernel_core::arch::wait_ticks(3);
+            console.write_str("kernel: timer post-cr3\n");
+        }
+        // Legacy virtio-blk: read-only probe and sector-0 self-test. A missing
+        // or unsupported device never blocks the boot path.
+        match crate::virtio_blk::init() {
+            Ok((_bus, _device, capacity)) => {
+                console.write_str("kernel: virtio-blk capacity=");
+                console.write_u64(capacity);
+                console.write_str("\n");
+            }
+            Err(kernel_core::KernelError::NotFound) => {
+                console.write_str("kernel: virtio-blk none\n");
+            }
+            Err(_) => console.write_str("kernel: virtio-blk error\n"),
+        }
+        // Read-only ext4 on the virtio-blk disk, mounted at /mnt. A missing
+        // disk or a non-ext4 image is logged and never blocks the boot path.
+        mount_ext4(console);
+        // Legacy virtio-rng: feeds getrandom when present. A missing or failed
+        // device is logged and getrandom falls back to the in-kernel PRNG.
+        match crate::virtio_rng::init() {
+            Ok(()) => console.write_str("kernel: virtio-rng ok\n"),
+            Err(kernel_core::KernelError::NotFound) => {
+                console.write_str("kernel: virtio-rng none\n");
+            }
+            Err(_) => console.write_str("kernel: virtio-rng error\n"),
+        }
+        if let Some(user) = setup.user {
+            match crate::process::init(setup.root, kernel_core::arch::syscall_stack_top(), user.brk)
+            {
+                Ok(()) => console.write_str("kernel: processes ok\n"),
+                Err(_) => console.write_str("kernel: processes error\n"),
+            }
+            console.write_str("kernel: entering userland\n");
+            // SAFETY: user pages, GDT selectors, TSS and the int 0x80 gate are
+            // installed; the root tables are active.
+            unsafe {
+                kernel_core::arch::x86_64::user::enter(user.entry, user.stack_top);
+            }
+        }
     }
 
     idle();
+}
+
+/// Run `f` with exclusive access to the global physical frame allocator.
+///
+/// The `FRAME_ALLOCATOR` spin lock is held for the whole call, so `f` must be
+/// short and must not call any function that locks it again (notably
+/// [`clone_address_space`], [`crate::exec::execve`] or the loader). This keeps
+/// page-table and frame allocation atomic without exposing the lock guard.
+pub(crate) fn with_frames<R>(f: impl FnOnce(&mut BitmapFrameAllocator) -> R) -> R {
+    let mut allocator = FRAME_ALLOCATOR.lock();
+    f(&mut allocator)
+}
+
+/// The boot initramfs image, once [`kernel_main`] has captured it.
+///
+/// The returned slice is the loader-owned, identity-mapped copy that stays
+/// valid for the whole kernel lifetime.
+pub(crate) fn initramfs() -> Option<&'static [u8]> {
+    *INITRAMFS.lock()
+}
+
+/// Clone both user regions of `parent_root` into a fresh address space.
+///
+/// The kernel mappings stay shared, supervisor leaves are shared and every user
+/// leaf is copied to a new frame. Used by `fork` and `execve`; the caller owns
+/// the returned root.
+pub(crate) fn clone_address_space(parent_root: Frame) -> kernel_core::KernelResult<Frame> {
+    with_frames(|allocator| {
+        let mut frames = &mut *allocator;
+        kernel_core::user_space::clone_user_space(&mut IdentityPageMemory, &mut frames, parent_root)
+    })
+}
+
+/// Release an address space that is no longer installed in CR3.
+///
+/// Frees the user leaves, the private user page tables and the root. Callers
+/// must switch away from `root` before calling this; the boot root and every
+/// cloned root follow the layout understood by
+/// [`kernel_core::user_space::destroy_user_space`].
+pub(crate) fn destroy_address_space(root: Frame) {
+    let _ = with_frames(|allocator| {
+        let mut frames = &mut *allocator;
+        kernel_core::user_space::destroy_user_space(&mut IdentityPageMemory, &mut frames, root)
+    });
+}
+
+#[derive(Clone, Copy)]
+struct PageSetup {
+    root: Frame,
+    user: Option<crate::user::LoadedUser>,
 }
 
 fn build_page_tables(
@@ -106,7 +256,8 @@ fn build_page_tables(
     regions: &[kernel_boot::MemoryRegion],
     allocator: &mut BitmapFrameAllocator,
     rsp: u64,
-) -> Option<Frame> {
+    initramfs: Option<&[u8]>,
+) -> Option<PageSetup> {
     let image = boot.kernel_image?;
 
     let header_len = image.len.min(64 * 1024) as usize;
@@ -138,17 +289,22 @@ fn build_page_tables(
     if let Some(fb) = framebuffer {
         max_phys = max_phys.max(fb.start.saturating_add(fb.len));
     }
-    let max_phys = max_phys.min(16 * 1024 * 1024 * 1024);
+    let max_phys = max_phys.clamp(0x1_0000_0000, 16 * 1024 * 1024 * 1024);
     let max_phys = (max_phys + HUGE_PAGE_SIZE - 1) & !(HUGE_PAGE_SIZE - 1);
 
     let mut builder = PageTableBuilder::new(IdentityPageMemory, allocator).ok()?;
+    let user_window = PhysRange {
+        start: USER_BASE,
+        len: USER_LIMIT - USER_BASE,
+    };
 
     // Identity map: huge pages except 2 MiB windows containing the image,
-    // stack or framebuffer, which are mapped with per-page permissions.
+    // stack, framebuffer or user window, which use per-page permissions.
     let mut phys = 0;
     while phys < max_phys {
         let special = overlaps(phys, HUGE_PAGE_SIZE, image)
             || overlaps(phys, HUGE_PAGE_SIZE, stack)
+            || overlaps(phys, HUGE_PAGE_SIZE, user_window)
             || framebuffer.is_some_and(|fb| overlaps(phys, HUGE_PAGE_SIZE, fb));
         if special {
             let mut page = phys;
@@ -186,7 +342,11 @@ fn build_page_tables(
         phys += HUGE_PAGE_SIZE;
     }
 
-    Some(builder.root())
+    let user = initramfs.and_then(|bytes| crate::user::load(&mut builder, bytes));
+    Some(PageSetup {
+        root: builder.root(),
+        user,
+    })
 }
 
 fn overlaps(start: u64, len: u64, range: PhysRange) -> bool {
@@ -202,6 +362,9 @@ fn page_flags(
     framebuffer: Option<PhysRange>,
 ) -> Option<PageFlags> {
     if stack.contains(page) {
+        return Some(PageFlags::READ.union(PageFlags::WRITE));
+    }
+    if (USER_BASE..USER_LIMIT).contains(&page) {
         return Some(PageFlags::READ.union(PageFlags::WRITE));
     }
     if let Some(fb) = framebuffer
@@ -232,6 +395,30 @@ fn page_flags(
         return Some(PageFlags::READ);
     }
     Some(PageFlags::READ.union(PageFlags::WRITE))
+}
+
+/// Try to mount the virtio-blk disk as ext4 at `/mnt`.
+///
+/// `kernel: ext4 none` covers both a missing device and a disk without a
+/// valid ext4 superblock. I/O, timeout and memory failures are reported as
+/// `kernel: ext4 error`; none of them stop the boot.
+fn mount_ext4(console: &impl Console) {
+    if crate::virtio_blk::capacity_sectors().is_err() {
+        console.write_str("kernel: ext4 none\n");
+        return;
+    }
+    let device: alloc::sync::Arc<dyn kernel_fs::block::BlockDevice> =
+        alloc::sync::Arc::new(crate::virtio_blk::VirtioBlockDevice);
+    match crate::vfs::mount_ext4(device) {
+        Ok(()) => {}
+        Err(
+            kernel_core::KernelError::Corrupted
+            | kernel_core::KernelError::NotSupported
+            | kernel_core::KernelError::NotFound
+            | kernel_core::KernelError::InvalidArgument,
+        ) => console.write_str("kernel: ext4 none\n"),
+        Err(_) => console.write_str("kernel: ext4 error\n"),
+    }
 }
 
 fn idle() -> ! {
@@ -278,24 +465,25 @@ fn draw_test_pattern(fb: &FramebufferInfo) {
     }
 }
 
-fn probe_acpi(rsdp_addr: u64) {
+fn probe_acpi(rsdp_addr: u64) -> Option<u32> {
     let console = &crate::console::EARLY_CONSOLE;
+    let mut apic_base = None;
 
     // SAFETY: the RSDP address comes from the UEFI configuration table and the
     // first 20 bytes are the ACPI 1.0 structure.
     let Some(first) = (unsafe { phys_slice(rsdp_addr, 20) }) else {
         console.write_str("kernel: acpi invalid\n");
-        return;
+        return None;
     };
     let length = if first[9] >= 2 { 36 } else { 20 };
     // SAFETY: same firmware-owned ACPI region; `length` is 20 or 36.
     let Some(bytes) = (unsafe { phys_slice(rsdp_addr, length) }) else {
         console.write_str("kernel: acpi invalid\n");
-        return;
+        return None;
     };
     let Ok(rsdp) = acpi::Rsdp::parse(bytes) else {
         console.write_str("kernel: acpi rsdp error\n");
-        return;
+        return None;
     };
 
     console.write_str("kernel: acpi rsdp=");
@@ -307,17 +495,17 @@ fn probe_acpi(rsdp_addr: u64) {
         (None, Some(rsdt)) => (rsdt as u64, 4),
         _ => {
             console.write_str("kernel: acpi no root table\n");
-            return;
+            return None;
         }
     };
 
     let Some((root, header)) = read_table(root_addr) else {
         console.write_str("kernel: acpi root error\n");
-        return;
+        return None;
     };
     if !header.has_signature(b"XSDT") && !header.has_signature(b"RSDT") {
         console.write_str("kernel: acpi root signature\n");
-        return;
+        return None;
     }
 
     let entries_len = header.length as usize - 36;
@@ -336,6 +524,7 @@ fn probe_acpi(rsdp_addr: u64) {
         match &table_header.signature {
             b"APIC" => match acpi::Madt::parse(table) {
                 Ok(madt) => {
+                    apic_base = Some(madt.local_apic_address());
                     console.write_str("kernel: acpi madt cpus=");
                     console.write_u64(madt.local_apic_count() as u64);
                     console.write_str(" entries=");
@@ -359,6 +548,7 @@ fn probe_acpi(rsdp_addr: u64) {
             _ => {}
         }
     }
+    apic_base
 }
 
 fn read_table(addr: u64) -> Option<(&'static [u8], acpi::TableHeader)> {

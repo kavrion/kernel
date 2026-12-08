@@ -1,0 +1,354 @@
+//! Completion of blocked syscalls against the live user context.
+//!
+//! The scheduler calls [`complete_pending`] after activating the target
+//! address space, so user-memory reads/writes happen in the right CR3. A
+//! spurious wake-up restores the pending entry and leaves the process
+//! `Blocked`; signals cancel the syscall with `-EINTR`.
+
+use alloc::sync::Arc;
+
+use kernel_abi::Errno;
+use kernel_core::KernelError;
+use kernel_core::arch::x86_64::exceptions::InterruptFrame;
+use kernel_core::arch::x86_64::syscall::set_frame_result;
+use kernel_core::arch::x86_64::timer;
+use kernel_core::mem::Frame;
+use kernel_core::task::TaskState;
+
+use crate::fd::EpollState;
+use crate::signals::SIGPIPE;
+
+use super::{Pending, PendingOutcome, set_pending, take_pending};
+use crate::process::signal::{pending_deliverable, send_signal_in};
+use crate::process::table::ProcessTable;
+
+/// Finish the pending operation of `slot` against the live user frame.
+///
+/// The caller must hold the process table and must already have activated the
+/// target address space (`activate_target`). On [`PendingOutcome::Blocked`] the
+/// same operation is restored so a later wake-up can retry it; the process
+/// state is left [`TaskState::Blocked`](kernel_core::task::TaskState::Blocked).
+pub(crate) fn complete_pending(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+) -> PendingOutcome {
+    let Some(pending) = take_pending(slot) else {
+        return PendingOutcome::Ready;
+    };
+    let outcome = match pending.clone() {
+        Pending::Wait {
+            status_ptr,
+            pid,
+            options,
+        } => crate::process::wait::complete_wait(table, slot, frame, status_ptr, pid, options),
+        Pending::Futex { .. } => complete_futex(table, slot, frame),
+        Pending::PipeRead { end, ptr, len } => {
+            complete_pipe_read(table, slot, frame, &end, ptr, len)
+        }
+        Pending::PipeWrite { end, ptr, len } => {
+            complete_pipe_write(table, slot, frame, &end, ptr, len)
+        }
+        Pending::Poll {
+            fds_ptr,
+            nfds,
+            deadline,
+        } => complete_poll(table, slot, frame, fds_ptr, nfds, deadline),
+        Pending::Epoll {
+            state,
+            events_ptr,
+            maxevents,
+            deadline,
+        } => complete_epoll(table, slot, frame, &state, events_ptr, maxevents, deadline),
+    };
+    if outcome == PendingOutcome::Blocked && !set_pending(slot, pending) {
+        // The slot vanished while blocked; nothing can wait for it anymore.
+        return PendingOutcome::Ready;
+    }
+    outcome
+}
+
+/// Finish a woken private futex wait.
+///
+/// A deliverable signal (`SIGKILL` included) cancels the call with `-EINTR`
+/// exactly like `wait4` and pipes; otherwise the syscall returns 0. The word is
+/// not re-read: a successful wake is authoritative, so userspace must loop.
+fn complete_futex(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+) -> PendingOutcome {
+    let result = if pending_deliverable(table, slot) {
+        Errno::EINTR.as_i64()
+    } else {
+        0
+    };
+    set_frame_result(frame, result);
+    set_slot_state(table, slot, TaskState::Running);
+    PendingOutcome::Ready
+}
+
+/// Retry a blocked pipe read in the target address space.
+fn complete_pipe_read(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    end: &crate::fd::PipeReadEnd,
+    ptr: u64,
+    len: u64,
+) -> PendingOutcome {
+    // A deliverable signal (SIGKILL included) cancels the syscall with EINTR
+    // before the scheduler hands control to the handler or terminates.
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let root = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(Frame::default(), |process| process.root);
+
+    let Ok(len) = usize::try_from(len) else {
+        set_frame_result(frame, Errno::EINVAL.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    if len == 0 {
+        set_frame_result(frame, 0);
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let Some(buffer) = crate::syscall::user_slice_mut_for(root, ptr, len) else {
+        set_frame_result(frame, Errno::EFAULT.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+
+    match end.read_without_wake(buffer) {
+        Ok(read) => {
+            if read > 0 {
+                super::wake_pipe_waiters_locked(
+                    table,
+                    end.pipe_arc(),
+                    crate::process::PipeWaiter::Write,
+                );
+            }
+            set_frame_result(frame, read as i64);
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+        Err(KernelError::WouldBlock) => {
+            if end.nonblock() {
+                set_frame_result(frame, Errno::EAGAIN.as_i64());
+                set_slot_state(table, slot, TaskState::Running);
+                PendingOutcome::Ready
+            } else {
+                set_slot_state(table, slot, TaskState::Blocked);
+                PendingOutcome::Blocked
+            }
+        }
+        Err(error) => {
+            set_frame_result(frame, error.as_errno().as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+    }
+}
+
+/// Retry a blocked pipe write in the target address space.
+fn complete_pipe_write(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    end: &crate::fd::PipeWriteEnd,
+    ptr: u64,
+    len: u64,
+) -> PendingOutcome {
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let root = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(Frame::default(), |process| process.root);
+
+    let Ok(len) = usize::try_from(len) else {
+        set_frame_result(frame, Errno::EINVAL.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    if len == 0 {
+        set_frame_result(frame, 0);
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let Some(bytes) = crate::syscall::user_slice_for(root, ptr, len) else {
+        set_frame_result(frame, Errno::EFAULT.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+
+    match end.write_without_wake(bytes) {
+        Ok(written) => {
+            if written > 0 {
+                super::wake_pipe_waiters_locked(
+                    table,
+                    end.pipe_arc(),
+                    crate::process::PipeWaiter::Read,
+                );
+            }
+            set_frame_result(frame, written as i64);
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+        Err(KernelError::Abi(Errno::EPIPE)) => {
+            raise_sigpipe(table, slot);
+            set_frame_result(frame, Errno::EPIPE.as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+        Err(KernelError::WouldBlock) => {
+            if end.nonblock() {
+                set_frame_result(frame, Errno::EAGAIN.as_i64());
+                set_slot_state(table, slot, TaskState::Running);
+                PendingOutcome::Ready
+            } else {
+                set_slot_state(table, slot, TaskState::Blocked);
+                PendingOutcome::Blocked
+            }
+        }
+        Err(error) => {
+            set_frame_result(frame, error.as_errno().as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+    }
+}
+
+/// Retry a blocked `poll` in the target address space.
+///
+/// Readiness wins over an expired deadline, matching Linux: data that arrived
+/// while the task was being scheduled is still reported. With no ready
+/// descriptor an expired deadline returns 0, otherwise the task blocks again.
+fn complete_poll(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    fds_ptr: u64,
+    nfds: u64,
+    deadline: Option<u64>,
+) -> PendingOutcome {
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let root = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(Frame::default(), |process| process.root);
+    let Ok(nfds) = usize::try_from(nfds) else {
+        set_frame_result(frame, Errno::EINVAL.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    match crate::syscall::poll_scan_for(root, slot, fds_ptr, nfds) {
+        Ok(ready) if ready > 0 => {
+            set_frame_result(frame, ready);
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+        Ok(_) if deadline_expired(deadline) => {
+            set_frame_result(frame, 0);
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+        Ok(_) => {
+            set_slot_state(table, slot, TaskState::Blocked);
+            PendingOutcome::Blocked
+        }
+        Err(errno) => {
+            set_frame_result(frame, errno.as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+    }
+}
+
+/// Retry a blocked `epoll_wait` in the target address space.
+fn complete_epoll(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    state: &Arc<EpollState>,
+    events_ptr: u64,
+    maxevents: u64,
+    deadline: Option<u64>,
+) -> PendingOutcome {
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let root = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(Frame::default(), |process| process.root);
+    let Ok(maxevents) = usize::try_from(maxevents) else {
+        set_frame_result(frame, Errno::EINVAL.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    let ready = crate::fd::epoll_collect(slot, state, maxevents);
+    if !ready.is_empty() {
+        match crate::syscall::write_epoll_events_for(root, events_ptr, maxevents, &ready) {
+            Ok(count) => {
+                set_frame_result(frame, count as i64);
+                set_slot_state(table, slot, TaskState::Running);
+                PendingOutcome::Ready
+            }
+            Err(errno) => {
+                set_frame_result(frame, errno.as_i64());
+                set_slot_state(table, slot, TaskState::Running);
+                PendingOutcome::Ready
+            }
+        }
+    } else if deadline_expired(deadline) {
+        set_frame_result(frame, 0);
+        set_slot_state(table, slot, TaskState::Running);
+        PendingOutcome::Ready
+    } else {
+        set_slot_state(table, slot, TaskState::Blocked);
+        PendingOutcome::Blocked
+    }
+}
+
+/// True when the tick deadline has been reached.
+fn deadline_expired(deadline: Option<u64>) -> bool {
+    deadline.is_some_and(|deadline| timer::ticks() >= deadline)
+}
+
+/// Queue `SIGPIPE` for the process that owns `slot`.
+fn raise_sigpipe(table: &mut ProcessTable, slot: usize) {
+    let pid = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(0, |process| process.pid);
+    if let Ok(pid) = i64::try_from(pid) {
+        let _ = send_signal_in(table, pid, SIGPIPE);
+    }
+}
+
+fn set_slot_state(table: &mut ProcessTable, slot: usize, state: TaskState) {
+    if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut()) {
+        process.state = state;
+    }
+}

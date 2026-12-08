@@ -1,13 +1,149 @@
-//! Early kernel console.
+//! Early kernel console and the shared terminal state.
+//!
+//! The serial line is the only terminal: every console descriptor and the
+//! devtmpfs `console`/`tty` nodes report the same [`Termios`] and [`WinSize`].
+//! Job control only needs the foreground process group, which `TIOCSPGRP` and
+//! `TIOCGPGRP` update and read.
 
+use kernel_abi::structs::{Termios, WinSize};
 use kernel_core::console::Console;
+use kernel_core::sync::SpinLock;
+
+/// `ICRNL`: map CR to NL on input.
+pub const ICRNL: u32 = 0x100;
+/// `OPOST`: post-process output.
+pub const OPOST: u32 = 0x1;
+/// `ISIG`: enable INTR/QUIT/SUSP/TSTP signals.
+pub const ISIG: u32 = 0x1;
+/// `ICANON`: canonical (line-oriented) input.
+pub const ICANON: u32 = 0x2;
+/// `ECHO`: echo input characters.
+pub const ECHO: u32 = 0x8;
+/// `ECHOE`: echo erase as backspace-space-backspace.
+pub const ECHOE: u32 = 0x10;
+/// `ECHOK`: echo KILL.
+pub const ECHOK: u32 = 0x20;
+/// `IEXTEN`: enable implementation-defined input processing.
+pub const IEXTEN: u32 = 0x8000;
+/// `B38400`: nominal line speed.
+pub const B38400: u32 = 0x0f;
+/// `c_cc` index of `VTIME` on Linux x86_64.
+pub const VTIME: usize = 5;
+/// `c_cc` index of `VMIN` on Linux x86_64.
+pub const VMIN: usize = 6;
+
+/// `VINTR` byte (`Ctrl-C`).
+pub const VINTR: u8 = 0x03;
+/// `VQUIT` byte (`Ctrl-\`).
+pub const VQUIT: u8 = 0x1c;
+/// `VSUSP` byte (`Ctrl-Z`).
+pub const VSUSP: u8 = 0x1a;
+
+/// Map one terminal input byte to the signal it generates.
+///
+/// `ISIG` in `c_lflag` enables the translation; the default serial terminal
+/// uses the traditional control bytes because its `c_cc` starts zeroed.
+/// `Ctrl-Z` yields `SIGTSTP`, which this kernel ignores (no stop/resume).
+pub fn isig_signal(termios: &Termios, byte: u8) -> Option<u64> {
+    if termios.c_lflag & ISIG == 0 {
+        return None;
+    }
+    match byte {
+        VINTR => Some(crate::signals::SIGINT),
+        VQUIT => Some(crate::signals::SIGQUIT),
+        VSUSP => Some(crate::signals::SIGTSTP),
+        _ => None,
+    }
+}
+
+/// Default terminal attributes of the serial console.
+pub const fn default_termios() -> Termios {
+    let mut termios = Termios {
+        c_iflag: ICRNL,
+        c_oflag: OPOST,
+        c_cflag: 0,
+        c_lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN,
+        c_line: 0,
+        c_cc: [0; 32],
+        c_ispeed: B38400,
+        c_ospeed: B38400,
+    };
+    termios.c_cc[VMIN] = 1;
+    termios.c_cc[VTIME] = 0;
+    termios
+}
+
+/// Default window size reported by `TIOCGWINSZ`.
+pub const DEFAULT_WINSIZE: WinSize = WinSize {
+    ws_row: 24,
+    ws_col: 80,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+};
+
+/// Foreground process group of PID 1's session at boot.
+pub const INITIAL_CONSOLE_PGRP: i32 = 1;
+
+struct ConsoleState {
+    termios: Termios,
+    winsize: WinSize,
+    pgrp: i32,
+}
+
+impl ConsoleState {
+    const fn new() -> Self {
+        Self {
+            termios: default_termios(),
+            winsize: DEFAULT_WINSIZE,
+            pgrp: INITIAL_CONSOLE_PGRP,
+        }
+    }
+}
+
+static CONSOLE_STATE: SpinLock<ConsoleState> = SpinLock::new(ConsoleState::new());
+
+/// Current terminal attributes of the console.
+pub fn console_termios() -> Termios {
+    CONSOLE_STATE.lock().termios
+}
+
+/// Replace the terminal attributes of the console.
+pub fn set_console_termios(termios: Termios) {
+    CONSOLE_STATE.lock().termios = termios;
+}
+
+/// Current window size of the console.
+pub fn console_winsize() -> WinSize {
+    CONSOLE_STATE.lock().winsize
+}
+
+/// Replace the window size of the console.
+pub fn set_console_winsize(winsize: WinSize) {
+    CONSOLE_STATE.lock().winsize = winsize;
+}
+
+/// Foreground process group of the console.
+pub fn console_pgrp() -> i32 {
+    CONSOLE_STATE.lock().pgrp
+}
+
+/// Replace the foreground process group of the console.
+pub fn set_console_pgrp(pgrp: i32) {
+    CONSOLE_STATE.lock().pgrp = pgrp;
+}
+
+/// Restore the boot terminal state. Used by host tests.
+#[cfg(test)]
+pub(crate) fn reset_console_state() {
+    *CONSOLE_STATE.lock() = ConsoleState::new();
+}
 
 /// Serial console (COM1) on x86_64 bare metal; no-op on the host.
 pub struct SerialConsole;
 
 impl Console for SerialConsole {
     fn write(&self, bytes: &[u8]) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(test)))]
         {
             for &byte in bytes {
                 // SAFETY: COM1 is reserved for the kernel console. The port is
@@ -22,7 +158,7 @@ impl Console for SerialConsole {
                 }
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(all(target_arch = "x86_64", not(test))))]
         {
             let _ = bytes;
         }
@@ -69,5 +205,69 @@ impl SerialConsole {
 
     pub fn write_hex(&self, value: u64) {
         write_hex(value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_state_starts_like_a_canonical_tty() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        reset_console_state();
+
+        let termios = console_termios();
+        assert_eq!(termios.c_iflag, ICRNL);
+        assert_eq!(termios.c_oflag, OPOST);
+        assert_eq!(
+            termios.c_lflag,
+            ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN
+        );
+        assert_eq!(termios.c_cc[VMIN], 1);
+        assert_eq!(termios.c_cc[VTIME], 0);
+        assert_eq!(termios.c_ispeed, B38400);
+        assert_eq!(console_winsize(), DEFAULT_WINSIZE);
+        assert_eq!(console_pgrp(), INITIAL_CONSOLE_PGRP);
+    }
+
+    #[test]
+    fn isig_maps_control_bytes_only_when_enabled() {
+        let mut termios = default_termios();
+        assert_eq!(isig_signal(&termios, VINTR), Some(crate::signals::SIGINT));
+        assert_eq!(isig_signal(&termios, VQUIT), Some(crate::signals::SIGQUIT));
+        assert_eq!(isig_signal(&termios, VSUSP), Some(crate::signals::SIGTSTP));
+        assert_eq!(isig_signal(&termios, b'a'), None);
+
+        termios.c_lflag &= !ISIG;
+        assert_eq!(isig_signal(&termios, VINTR), None);
+        assert_eq!((VINTR, VQUIT, VSUSP), (0x03, 0x1c, 0x1a));
+    }
+
+    #[test]
+    fn terminal_state_roundtrips() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        reset_console_state();
+
+        let mut termios = console_termios();
+        termios.c_lflag &= !ECHO;
+        set_console_termios(termios);
+        assert_eq!(console_termios().c_lflag & ECHO, 0);
+
+        let winsize = WinSize {
+            ws_row: 50,
+            ws_col: 132,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        set_console_winsize(winsize);
+        assert_eq!(console_winsize(), winsize);
+
+        set_console_pgrp(7);
+        assert_eq!(console_pgrp(), 7);
+
+        reset_console_state();
+        assert_eq!(console_termios(), default_termios());
+        assert_eq!(console_pgrp(), INITIAL_CONSOLE_PGRP);
     }
 }

@@ -8,9 +8,17 @@
 extern crate alloc;
 
 pub mod console;
+pub mod exec;
+pub mod fd;
 pub mod init;
+pub mod process;
 pub mod sched;
+pub mod signals;
 pub mod syscall;
+pub mod user;
+pub mod vfs;
+pub mod virtio_blk;
+pub mod virtio_rng;
 
 #[cfg(target_os = "none")]
 mod panic;

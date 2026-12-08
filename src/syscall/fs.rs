@@ -1,0 +1,460 @@
+//! Filesystem, path and metadata syscalls.
+
+use alloc::string::String;
+use core::mem::size_of;
+
+use kernel_abi::Errno;
+use kernel_abi::flags::{OpenFlags, StatxMask};
+use kernel_abi::structs::{Stat, Statx, StatxTimestamp, Timespec};
+use kernel_abi::types::{Mode, at};
+use kernel_core::{KernelError, KernelResult};
+use kernel_fs::path::{MAX_PATH_LEN, resolve_at};
+use kernel_fs::vfs::{S_IFDIR, S_IFMT};
+
+use crate::vfs::Metadata;
+
+use super::user::{user_cstr, user_slice_mut, write_user};
+
+/// Resolve a user path against the current working directory.
+pub(super) fn resolve_path(path: &str) -> KernelResult<String> {
+    let cwd = crate::process::current_cwd();
+    resolve_at(cwd.as_str(), path)
+}
+
+/// [`resolve_path`] with the syscall error mapping.
+pub(super) fn resolve_user_path(path: &str) -> Result<String, Errno> {
+    resolve_path(path).map_err(KernelError::as_errno)
+}
+
+/// `getcwd(buf, size)`: copy the absolute cwd plus a NUL into `buf`.
+pub(super) fn sys_getcwd(ptr: u64, size: u64) -> i64 {
+    let cwd = crate::process::current_cwd();
+    let bytes = cwd.as_str().as_bytes();
+    let needed = match bytes.len().checked_add(1) {
+        Some(needed) => needed,
+        None => return Errno::ERANGE.as_i64(),
+    };
+    let Ok(size) = usize::try_from(size) else {
+        return Errno::ERANGE.as_i64();
+    };
+    if size < needed {
+        return Errno::ERANGE.as_i64();
+    }
+    let Some(buffer) = user_slice_mut(ptr, needed) else {
+        return Errno::EFAULT.as_i64();
+    };
+    buffer[..bytes.len()].copy_from_slice(bytes);
+    buffer[bytes.len()] = 0;
+    ptr as i64
+}
+
+/// `chdir(path)`: resolve against the cwd, require a directory and store it.
+pub(super) fn sys_chdir(ptr: u64) -> i64 {
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_user_path(&path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::stat_path(&absolute) {
+        Ok(metadata) if metadata.mode & S_IFMT == S_IFDIR => {}
+        Ok(_) => return Errno::ENOTDIR.as_i64(),
+        Err(error) => return error.as_errno().as_i64(),
+    }
+    match crate::process::set_current_cwd(&absolute) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `mount(source, target, fstype, flags, data)`: attach a VFS driver.
+///
+/// A null `source` becomes an empty string and `data` is ignored. The strings
+/// are copied with [`user_cstr`]; [`crate::vfs::mount`] validates the target and
+/// selects the driver. Returns 0 or `-errno`.
+pub(super) fn sys_mount(source_ptr: u64, target_ptr: u64, fstype_ptr: u64, flags: u64) -> i64 {
+    let source = if source_ptr == 0 {
+        String::new()
+    } else {
+        match user_cstr(source_ptr, MAX_PATH_LEN) {
+            Ok(source) => source,
+            Err(errno) => return errno.as_i64(),
+        }
+    };
+    let target = match user_cstr(target_ptr, MAX_PATH_LEN) {
+        Ok(target) => target,
+        Err(errno) => return errno.as_i64(),
+    };
+    let fstype = match user_cstr(fstype_ptr, MAX_PATH_LEN) {
+        Ok(fstype) => fstype,
+        Err(errno) => return errno.as_i64(),
+    };
+    let Ok(flags) = u32::try_from(flags) else {
+        return Errno::EINVAL.as_i64();
+    };
+    match crate::vfs::mount(&target, &source, &fstype, flags) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `umount2(target, flags)`: detach the mount at `target`.
+///
+/// The flags are ignored; [`crate::vfs::umount`] requires an exact target and
+/// refuses to unmount `/`.
+pub(super) fn sys_umount2(target_ptr: u64, _flags: u64) -> i64 {
+    let target = match user_cstr(target_ptr, MAX_PATH_LEN) {
+        Ok(target) => target,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::umount(&target) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `unlink(path)`: remove a file, resolving relative paths against the cwd.
+///
+/// On the overlay demo a lower-only file becomes a whiteout in the upper
+/// layer, so subsequent lookups return `ENOENT`.
+pub(super) fn sys_unlink(ptr: u64) -> i64 {
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_user_path(&path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::unlink(&absolute) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `unlinkat(dirfd, path, flags)`: `AT_REMOVEDIR` selects `rmdir`.
+///
+/// Resolution matches `newfstatat`: `AT_FDCWD` accepts absolute and
+/// cwd-relative paths, while a real descriptor only accepts an absolute path.
+/// Any flag other than `AT_REMOVEDIR` returns `EINVAL`.
+pub(super) fn sys_unlinkat(dirfd: u64, ptr: u64, flags: u64) -> i64 {
+    let Ok(flags) = u32::try_from(flags) else {
+        return Errno::EINVAL.as_i64();
+    };
+    let removedir = at::REMOVEDIR as u32;
+    if flags & !removedir != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = if path.starts_with('/') || dirfd as i64 == i64::from(at::FDCWD) {
+        match resolve_user_path(&path) {
+            Ok(path) => path,
+            Err(errno) => return errno.as_i64(),
+        }
+    } else {
+        return Errno::EINVAL.as_i64();
+    };
+    let result = if flags & removedir != 0 {
+        crate::vfs::rmdir(&absolute)
+    } else {
+        crate::vfs::unlink(&absolute)
+    };
+    match result {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `openat(dirfd, path, flags, mode)`; only `AT_FDCWD`, with cwd resolution.
+pub(super) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
+    if dirfd != i64::from(at::FDCWD) {
+        return Errno::EINVAL.as_i64();
+    }
+    let Ok(flags) = u32::try_from(flags) else {
+        return Errno::EINVAL.as_i64();
+    };
+    let Ok(mode) = u32::try_from(mode) else {
+        return Errno::EINVAL.as_i64();
+    };
+    let flags = OpenFlags(flags);
+    if flags.bits() & 0o3 == 0o3 {
+        return Errno::EINVAL.as_i64();
+    }
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_user_path(&path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::open(&absolute, flags, Mode::new(mode & 0o7777)) {
+        Ok(fd) => i64::try_from(fd).unwrap_or(Errno::EOVERFLOW.as_i64()),
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `stat(path, buf)` and `lstat(path, buf)`: the VFS has no symlinks yet, so
+/// both perform the same lookup. Relative paths resolve against the cwd.
+pub(super) fn sys_stat(ptr: u64, buf: u64) -> i64 {
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_user_path(&path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let metadata = match crate::vfs::stat_path(&absolute) {
+        Ok(metadata) => metadata,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    write_user(buf, stat_to_abi(metadata))
+}
+
+/// `fstat(fd, buf)`.
+pub(super) fn sys_fstat(fd: u64, buf: u64) -> i64 {
+    let metadata = match crate::vfs::stat_fd(fd) {
+        Ok(metadata) => metadata,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    write_user(buf, stat_to_abi(metadata))
+}
+
+/// Resolve the path argument of a `*at` syscall against the cwd.
+///
+/// `AT_FDCWD` covers every path, resolving relative names against the current
+/// working directory, and an absolute path is accepted with any descriptor.
+/// Relative paths tied to a real directory descriptor are not supported yet
+/// and return `EINVAL`.
+pub(super) fn metadata_at(dirfd: i64, path: &str, flags: u32) -> KernelResult<Metadata> {
+    if path.is_empty() {
+        if flags & at::EMPTY_PATH as u32 == 0 {
+            return Err(KernelError::Abi(Errno::ENOENT));
+        }
+        return crate::vfs::stat_fd(dirfd as u64);
+    }
+    let absolute = if path.starts_with('/') {
+        kernel_fs::path::normalize(path)?
+    } else if dirfd == i64::from(at::FDCWD) {
+        resolve_path(path)?
+    } else {
+        return Err(KernelError::InvalidArgument);
+    };
+    crate::vfs::stat_path(&absolute)
+}
+
+/// `newfstatat(dirfd, path, buf, flags)`.
+pub(super) fn sys_newfstatat(dirfd: u64, ptr: u64, buf: u64, flags: u64) -> i64 {
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let metadata = match metadata_at(dirfd as i64, &path, flags as u32) {
+        Ok(metadata) => metadata,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    write_user(buf, stat_to_abi(metadata))
+}
+
+/// `statx(dirfd, path, flags, mask, buf)`.
+///
+/// Resolution is the same as [`metadata_at`]: `AT_FDCWD` accepts absolute and
+/// cwd-relative paths, a real directory descriptor only accepts absolute paths
+/// and an empty path with `AT_EMPTY_PATH` stats the descriptor itself.
+/// `AT_SYMLINK_NOFOLLOW` and the requested `mask` are ignored because the VFS
+/// has no symlinks and only basic attributes; the call always reports
+/// `STATX_BASIC_STATS` into the 256-byte `struct statx`.
+pub(super) fn sys_statx(dirfd: u64, ptr: u64, flags: u64, _mask: u64, buf: u64) -> i64 {
+    // Validate the output buffer before walking the path so a bad pointer is
+    // EFAULT even when the path is missing.
+    if user_slice_mut(buf, size_of::<Statx>()).is_none() {
+        return Errno::EFAULT.as_i64();
+    }
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let metadata = match metadata_at(dirfd as i64, &path, flags as u32) {
+        Ok(metadata) => metadata,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    write_user(buf, statx_to_abi(metadata))
+}
+
+/// `access(path, mode)`: existence only; there are no permission bits yet.
+pub(super) fn sys_access(ptr: u64) -> i64 {
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_user_path(&path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::access_path(&absolute) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `faccessat(dirfd, path, mode)`: same resolution as `newfstatat`, no buffer.
+///
+/// The plain syscall carries no flags, so empty paths are not resolved through
+/// `AT_EMPTY_PATH`; `faccessat2` will add that.
+pub(super) fn sys_faccessat(dirfd: u64, ptr: u64) -> i64 {
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match metadata_at(dirfd as i64, &path, 0) {
+        Ok(_) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// Build the Linux x86_64 `struct stat` from the portable VFS metadata.
+///
+/// The VFS does not track owners, devices or timestamps, so those fields are
+/// zero and `st_nlink` is always one. `st_blocks` uses 512-byte units.
+pub fn stat_to_abi(meta: Metadata) -> Stat {
+    let size = meta.size.min(i64::MAX as u64) as i64;
+    let blocks = meta.size.saturating_add(511) / 512;
+    let blocks = blocks.min(i64::MAX as u64) as i64;
+    Stat {
+        st_dev: 0,
+        st_ino: meta.ino,
+        st_nlink: 1,
+        st_mode: meta.mode,
+        st_uid: 0,
+        st_gid: 0,
+        __pad0: 0,
+        st_rdev: 0,
+        st_size: size,
+        st_blksize: 4096,
+        st_blocks: blocks,
+        st_atim: Timespec::ZERO,
+        st_mtim: Timespec::ZERO,
+        st_ctim: Timespec::ZERO,
+        __unused: [0; 3],
+    }
+}
+
+/// Build the Linux x86_64 `struct statx` from the portable VFS metadata.
+///
+/// Only basic attributes are tracked: `stx_mask` is `STATX_BASIC_STATS`,
+/// ownership is root, timestamps and device numbers are zero, `stx_nlink` is
+/// one and `stx_blocks` uses 512-byte units. The result is exactly the 256
+/// bytes userspace expects.
+pub fn statx_to_abi(meta: Metadata) -> Statx {
+    let zero = StatxTimestamp::default();
+    Statx {
+        stx_mask: StatxMask::BASIC_STATS.bits(),
+        stx_blksize: 4096,
+        stx_attributes: 0,
+        stx_nlink: 1,
+        stx_uid: 0,
+        stx_gid: 0,
+        stx_mode: (meta.mode & 0xffff) as u16,
+        __spare0: [0; 1],
+        stx_ino: meta.ino,
+        stx_size: meta.size,
+        stx_blocks: meta.size.saturating_add(511) / 512,
+        stx_attributes_mask: 0,
+        stx_atime: zero,
+        stx_btime: zero,
+        stx_ctime: zero,
+        stx_mtime: zero,
+        stx_rdev_major: 0,
+        stx_rdev_minor: 0,
+        stx_dev_major: 0,
+        stx_dev_minor: 0,
+        stx_mnt_id: 0,
+        __spare: [0; 13],
+    }
+}
+
+pub(super) fn sys_close(fd: u64) -> i64 {
+    match crate::vfs::close(fd) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `dup(old)`: lowest free descriptor sharing the same open file.
+pub(super) fn sys_dup(old: u64) -> i64 {
+    match crate::vfs::dup(old) {
+        Ok(fd) => match i64::try_from(fd) {
+            Ok(fd) => fd,
+            Err(_) => Errno::EOVERFLOW.as_i64(),
+        },
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `dup2(old, new)`: redirect `new` to `old`, closing the destination.
+pub(super) fn sys_dup2(old: u64, new: u64) -> i64 {
+    match crate::vfs::dup2(old, new) {
+        Ok(fd) => match i64::try_from(fd) {
+            Ok(fd) => fd,
+            Err(_) => Errno::EOVERFLOW.as_i64(),
+        },
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `dup3(old, new, flags)`: flags may only contain `O_CLOEXEC`.
+pub(super) fn sys_dup3(old: u64, new: u64, flags: u64) -> i64 {
+    if flags & !u64::from(OpenFlags::CLOEXEC.bits()) != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    if old == new {
+        return Errno::EINVAL.as_i64();
+    }
+    let cloexec = flags & u64::from(OpenFlags::CLOEXEC.bits()) != 0;
+    match crate::vfs::dup3(old, new, cloexec) {
+        Ok(fd) => match i64::try_from(fd) {
+            Ok(fd) => fd,
+            Err(_) => Errno::EOVERFLOW.as_i64(),
+        },
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+pub(super) fn sys_getdents64(fd: u64, ptr: u64, len: u64) -> i64 {
+    sys_getdents_common(fd, ptr, len, crate::vfs::getdents64)
+}
+
+/// `getdents(fd, buf, count)`: legacy `struct linux_dirent` records.
+pub(super) fn sys_getdents(fd: u64, ptr: u64, len: u64) -> i64 {
+    sys_getdents_common(fd, ptr, len, crate::vfs::getdents)
+}
+
+pub(super) fn sys_getdents_common(
+    fd: u64,
+    ptr: u64,
+    len: u64,
+    read: fn(u64, &mut [u8]) -> KernelResult<usize>,
+) -> i64 {
+    if !crate::vfs::is_open(fd) {
+        return Errno::EBADF.as_i64();
+    }
+    let Ok(len) = usize::try_from(len) else {
+        return Errno::EINVAL.as_i64();
+    };
+    if len == 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    let Some(buffer) = user_slice_mut(ptr, len) else {
+        return Errno::EFAULT.as_i64();
+    };
+    match read(fd, buffer) {
+        Ok(written) => written as i64,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}

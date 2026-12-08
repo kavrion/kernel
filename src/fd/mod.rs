@@ -1,0 +1,58 @@
+//! Per-process file descriptor tables and pipe objects.
+//!
+//! Each process slot owns a fixed table of [`FD_MAX`] descriptors. The table
+//! stores [`FdSlot`] entries whose object is shared through an `Arc` so `fork`
+//! and the `dup` family can reference the same open file (and therefore the
+//! same offset) or the same pipe end without copying it.
+//!
+//! Lock order is strict:
+//!
+//! 1. `PROCESSES` is taken only to answer [`crate::process::current_index`],
+//!    to finish a pending pipe operation or to wake waiters, and is released
+//!    before the descriptor table is touched (except for completion, which is
+//!    documented in `process::pending`).
+//! 2. `FD_TABLES` is taken to look up, clone, replace or remove a descriptor.
+//! 3. The per-object `SpinLock<FdObject>` is taken after the table guard is
+//!    released. Pipe operations clone the end `Arc`, release the object lock
+//!    and only then take the pipe state lock.
+//! 4. The pipe state lock is below the object lock; wake-ups run after it is
+//!    released because they take `PROCESSES -> PENDING`.
+//! 5. VFS and inode locks are only ever taken while a file operation runs.
+//!
+//! The table guard is never held while a blocking read or write runs: the
+//! object `Arc` is cloned and the guard dropped first. Console descriptors 0, 1
+//! and 2 start as read-only stdin and write-only stdout/stderr; they are
+//! ordinary descriptors and may be closed, duplicated or redirected.
+//!
+//! Removing a descriptor may drop the last `Arc` of a pipe end, whose `Drop`
+//! wakes blocked pipe, `poll` and `epoll` waiters through `PROCESSES`. Table removals therefore detach the
+//! removed slots and drop them after `FD_TABLES` is unlocked, preserving the
+//! lock order above.
+
+mod epoll;
+mod ops;
+mod pipe;
+mod poll;
+mod table;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use epoll::epoll_collect;
+pub use epoll::{
+    EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EpollEvent, EpollState, MAX_EPOLL_EVENTS,
+    fd_epoll_create, fd_epoll_ctl, fd_epoll_state,
+};
+#[cfg(test)]
+pub(crate) use ops::{DIRENT_ALIGN, DIRENT_HEADER, DIRENT64_ALIGN, DIRENT64_HEADER};
+pub use ops::{
+    access, close, dup, dup_min, dup2, dup3, fd_access, fd_close, fd_close_all, fd_close_cloexec,
+    fd_copy, fd_dup, fd_dup2, fd_dup3, fd_get_cloexec, fd_getdents, fd_getdents_classic, fd_init,
+    fd_is_console, fd_is_open, fd_is_tty, fd_lseek, fd_open, fd_pipe, fd_pipe_read, fd_pipe_write,
+    fd_read, fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags, fd_write, get_cloexec,
+    getdents, getdents64, is_console, is_open, is_tty, lseek, open, pipe, pipe_read_end,
+    pipe_write_end, read, set_cloexec, set_status_flags, stat_fd, status_flags, write,
+};
+pub use pipe::{PIPE_CAPACITY, Pipe, PipeReadEnd, PipeWriteEnd};
+pub use poll::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, fd_poll};
+pub use table::{FD_MAX, FdObject, FdSlot};

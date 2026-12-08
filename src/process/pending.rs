@@ -1,0 +1,412 @@
+//! Pending syscall state for blocked processes.
+//!
+//! A [`Process`](super::table::Process) is `Copy` and lives inline in the
+//! process table, so it cannot own an `Arc` or a dynamically sized wait queue.
+//! The operation that blocked a task is therefore stored in a per-slot side
+//! table: the scheduler keeps the saved user frame in the process and this
+//! module keeps the arguments needed to finish the syscall once the task is
+//! selected again with its address space active.
+//!
+//! Four families exist: `wait4` (a child exit wakes the parent), anonymous
+//! pipes (data or EOF wakes readers, free space or `EPIPE` wakes writers),
+//! `poll`/`ppoll` (pipe activity or a tick deadline wakes the caller) and
+//! `epoll_wait`/`epoll_pwait` (same wake-ups over a shared interest list).
+//! Private futexes use the same mechanism: a `FUTEX_WAIT` stores
+//! [`Pending::Futex`] and `FUTEX_WAKE` marks matching slots `Runnable`.
+//! Completion is dispatched by [`complete_pending`] after `activate_target`
+//! switched CR3, so user-memory reads/writes and wait-status writes run in the
+//! right address space.
+//!
+//! Lock order: `PROCESSES -> PENDING -> pipe state`. Wake-ups run from pipe
+//! state transitions only after the pipe lock is released. A pending pipe
+//! operation always keeps an `Arc` to its end alive; the descriptor table keeps
+//! another one for the blocked process, so clearing a pending entry does not
+//! normally run the end `Drop` under `PROCESSES`. A pending epoll operation
+//! keeps its shared [`EpollState`] alive even if every epoll descriptor is
+//! closed while the task sleeps.
+
+use alloc::sync::Arc;
+
+use kernel_core::arch::x86_64::timer;
+use kernel_core::sync::SpinLock;
+use kernel_core::task::TaskState;
+use kernel_core::{KernelError, KernelResult};
+
+use crate::fd::{EpollState, Pipe, PipeReadEnd, PipeWriteEnd};
+
+use super::MAX_PROCESSES;
+use super::futex::FutexKey;
+use super::table::{PROCESSES, ProcessTable};
+
+mod complete;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use complete::complete_pending;
+
+/// A syscall waiting for an external event before it can return.
+///
+/// Every variant must eventually either complete the syscall (set `rax` and
+/// drop the pending entry) or ask the scheduler to keep the process blocked.
+#[derive(Clone, Debug)]
+pub enum Pending {
+    /// `wait4` blocked because matching live children exist and no zombie was
+    /// ready. `status_ptr == 0` means the caller passed a null status buffer.
+    Wait {
+        status_ptr: u64,
+        pid: i64,
+        options: i32,
+    },
+    /// A private `FUTEX_WAIT` blocked on the 32-bit word at `key.uaddr`.
+    Futex { key: FutexKey },
+    /// A pipe read blocked because the buffer was empty and a writer existed.
+    PipeRead {
+        end: Arc<PipeReadEnd>,
+        ptr: u64,
+        len: u64,
+    },
+    /// A pipe write blocked because the buffer was full and a reader existed.
+    PipeWrite {
+        end: Arc<PipeWriteEnd>,
+        ptr: u64,
+        len: u64,
+    },
+    /// `poll`/`ppoll` blocked with a validated user `pollfd` array.
+    ///
+    /// `deadline` is an absolute LAPIC tick; `None` waits forever.
+    Poll {
+        fds_ptr: u64,
+        nfds: u64,
+        deadline: Option<u64>,
+    },
+    /// `epoll_wait`/`epoll_pwait` blocked on the shared interest list.
+    Epoll {
+        state: Arc<EpollState>,
+        events_ptr: u64,
+        maxevents: u64,
+        deadline: Option<u64>,
+    },
+}
+
+impl PartialEq for Pending {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Wait {
+                    status_ptr: left_ptr,
+                    pid: left_pid,
+                    options: left_options,
+                },
+                Self::Wait {
+                    status_ptr: right_ptr,
+                    pid: right_pid,
+                    options: right_options,
+                },
+            ) => left_ptr == right_ptr && left_pid == right_pid && left_options == right_options,
+            (Self::Futex { key: left }, Self::Futex { key: right }) => left == right,
+            (
+                Self::PipeRead {
+                    end: left_end,
+                    ptr: left_ptr,
+                    len: left_len,
+                },
+                Self::PipeRead {
+                    end: right_end,
+                    ptr: right_ptr,
+                    len: right_len,
+                },
+            ) => {
+                Arc::ptr_eq(left_end.pipe_arc(), right_end.pipe_arc())
+                    && left_ptr == right_ptr
+                    && left_len == right_len
+            }
+            (
+                Self::PipeWrite {
+                    end: left_end,
+                    ptr: left_ptr,
+                    len: left_len,
+                },
+                Self::PipeWrite {
+                    end: right_end,
+                    ptr: right_ptr,
+                    len: right_len,
+                },
+            ) => {
+                Arc::ptr_eq(left_end.pipe_arc(), right_end.pipe_arc())
+                    && left_ptr == right_ptr
+                    && left_len == right_len
+            }
+            (
+                Self::Poll {
+                    fds_ptr: left_ptr,
+                    nfds: left_nfds,
+                    deadline: left_deadline,
+                },
+                Self::Poll {
+                    fds_ptr: right_ptr,
+                    nfds: right_nfds,
+                    deadline: right_deadline,
+                },
+            ) => {
+                left_ptr == right_ptr && left_nfds == right_nfds && left_deadline == right_deadline
+            }
+            (
+                Self::Epoll {
+                    state: left_state,
+                    events_ptr: left_ptr,
+                    maxevents: left_maxevents,
+                    deadline: left_deadline,
+                },
+                Self::Epoll {
+                    state: right_state,
+                    events_ptr: right_ptr,
+                    maxevents: right_maxevents,
+                    deadline: right_deadline,
+                },
+            ) => {
+                Arc::ptr_eq(left_state, right_state)
+                    && left_ptr == right_ptr
+                    && left_maxevents == right_maxevents
+                    && left_deadline == right_deadline
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Pending {}
+
+/// Which pipe endpoint class a wake-up targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PipeWaiter {
+    /// Wake readers blocked in [`Pending::PipeRead`].
+    Read,
+    /// Wake writers blocked in [`Pending::PipeWrite`].
+    Write,
+}
+
+/// Per-slot pending operations. Indexed by process slot, like the descriptor
+/// tables and the signal actions.
+pub(super) static PENDING: SpinLock<[Option<Pending>; MAX_PROCESSES]> =
+    SpinLock::new([const { None }; MAX_PROCESSES]);
+
+/// Outcome of completing a pending syscall before returning to ring 3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PendingOutcome {
+    /// The syscall finished or was cancelled with `-EINTR`; the frame is ready
+    /// for signal delivery and `iretq`.
+    Ready,
+    /// The wake-up was spurious: the process is `Blocked` again and the
+    /// scheduler must select another task instead of returning its frame.
+    Blocked,
+}
+
+/// Store `pending` for `slot`.
+///
+/// Returns `false` for an out-of-range slot. A previous entry is replaced;
+/// callers only set a pending operation while the process is `Blocked`, so no
+/// second operation can be lost. Any replaced entry is dropped after the
+/// pending lock is released.
+pub fn set_pending(slot: usize, pending: Pending) -> bool {
+    let replaced = {
+        let mut table = PENDING.lock();
+        match table.get_mut(slot) {
+            Some(entry) => entry.replace(pending),
+            None => return false,
+        }
+    };
+    drop(replaced);
+    true
+}
+
+/// Remove and return the pending operation of `slot`.
+pub fn take_pending(slot: usize) -> Option<Pending> {
+    PENDING.lock().get_mut(slot).and_then(Option::take)
+}
+
+/// Whether `slot` currently has a pending operation.
+pub fn has_pending(slot: usize) -> bool {
+    PENDING.lock().get(slot).is_some_and(Option::is_some)
+}
+
+/// Copy the pending operation of `slot`, if any.
+pub fn pending(slot: usize) -> Option<Pending> {
+    PENDING.lock().get(slot).and_then(Option::as_ref).cloned()
+}
+
+/// Drop the pending operation of `slot`, if any.
+pub fn clear_pending(slot: usize) {
+    let removed = {
+        let mut table = PENDING.lock();
+        table.get_mut(slot).and_then(Option::take)
+    };
+    drop(removed);
+}
+
+/// Block the current process on a pipe read.
+///
+/// The syscall has already tried the read and got `WouldBlock`, so the caller
+/// only reaches this path with an empty buffer and at least one writer. The
+/// process becomes `Blocked` with [`Pending::PipeRead`]; the scheduler hook
+/// retries the read after CR3 activation.
+pub(crate) fn block_on_pipe_read(end: Arc<PipeReadEnd>, ptr: u64, len: u64) -> KernelResult<()> {
+    block_on_io(Pending::PipeRead { end, ptr, len })
+}
+
+/// Block the current process on a pipe write.
+pub(crate) fn block_on_pipe_write(end: Arc<PipeWriteEnd>, ptr: u64, len: u64) -> KernelResult<()> {
+    block_on_io(Pending::PipeWrite { end, ptr, len })
+}
+
+/// Block the current process on `poll`/`ppoll`.
+pub(crate) fn block_on_poll(fds_ptr: u64, nfds: u64, deadline: Option<u64>) -> KernelResult<()> {
+    block_on_io(Pending::Poll {
+        fds_ptr,
+        nfds,
+        deadline,
+    })
+}
+
+/// Block the current process on `epoll_wait`/`epoll_pwait`.
+pub(crate) fn block_on_epoll(
+    state: Arc<EpollState>,
+    events_ptr: u64,
+    maxevents: u64,
+    deadline: Option<u64>,
+) -> KernelResult<()> {
+    block_on_io(Pending::Epoll {
+        state,
+        events_ptr,
+        maxevents,
+        deadline,
+    })
+}
+
+fn block_on_io(pending: Pending) -> KernelResult<()> {
+    let mut table = PROCESSES.lock();
+    let slot = table.current;
+    if table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .is_none()
+    {
+        return Err(KernelError::WouldBlock);
+    }
+    if !set_pending(slot, pending) {
+        return Err(KernelError::WouldBlock);
+    }
+    let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut()) else {
+        return Err(KernelError::WouldBlock);
+    };
+    process.state = TaskState::Blocked;
+    Ok(())
+}
+
+/// Mark every `Blocked` process waiting on `pipe` for `waiter` as `Runnable`.
+///
+/// The pending entries stay in place: the scheduler will retry the operation
+/// with the target address space active. Matching uses `Arc::ptr_eq`, so
+/// duplicates and `fork` children of the same end wake together. Every
+/// `Pending::Poll`/`Pending::Epoll` waiter is also woken because a pipe event
+/// can satisfy any descriptor it watches; completion filters spurious wakes.
+pub(crate) fn wake_pipe_waiters(pipe: &Arc<Pipe>, waiter: PipeWaiter) {
+    let mut table = PROCESSES.lock();
+    wake_pipe_waiters_locked(&mut table, pipe, waiter);
+}
+
+/// [`wake_pipe_waiters`] for callers that already hold the process table.
+///
+/// Pending completion runs with `PROCESSES` locked; taking it again inside a
+/// pipe read/write would deadlock, so the completion path calls this variant.
+fn wake_pipe_waiters_locked(table: &mut ProcessTable, pipe: &Arc<Pipe>, waiter: PipeWaiter) {
+    let pending = PENDING.lock();
+    for (slot, entry) in pending.iter().enumerate() {
+        let matches = match (waiter, entry) {
+            (PipeWaiter::Read, Some(Pending::PipeRead { end, .. })) => {
+                Arc::ptr_eq(end.pipe_arc(), pipe)
+            }
+            (PipeWaiter::Write, Some(Pending::PipeWrite { end, .. })) => {
+                Arc::ptr_eq(end.pipe_arc(), pipe)
+            }
+            // Poll and epoll waiters can depend on any descriptor. Waking all
+            // of them is cheap at MAX_PROCESSES and their completion
+            // re-evaluates readiness before deciding to block again.
+            (_, Some(Pending::Poll { .. } | Pending::Epoll { .. })) => true,
+            _ => false,
+        };
+        if !matches {
+            continue;
+        }
+        if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
+            && process.state == TaskState::Blocked
+        {
+            process.state = TaskState::Runnable;
+        }
+    }
+}
+
+/// Earliest tick deadline among blocked `Poll`/`Epoll` waiters.
+///
+/// The syscall-exit hook uses this when no task is runnable: instead of
+/// halting forever it idles with interrupts enabled until the first timeout
+/// and then re-runs completion, so a lone process can still time out.
+pub(crate) fn next_io_deadline(table: &ProcessTable) -> Option<u64> {
+    let pending = PENDING.lock();
+    let mut earliest = None;
+    for (slot, entry) in pending.iter().enumerate() {
+        let deadline = match entry {
+            Some(Pending::Poll {
+                deadline: Some(deadline),
+                ..
+            })
+            | Some(Pending::Epoll {
+                deadline: Some(deadline),
+                ..
+            }) => *deadline,
+            _ => continue,
+        };
+        let blocked = table
+            .slots
+            .get(slot)
+            .and_then(|slot| slot.as_ref())
+            .is_some_and(|process| process.state == TaskState::Blocked);
+        if blocked {
+            earliest = Some(earliest.map_or(deadline, |current: u64| current.min(deadline)));
+        }
+    }
+    earliest
+}
+
+/// Wake `Poll`/`Epoll` waiters whose tick deadline has expired.
+///
+/// Called from the timer hook with `PROCESSES` held. Completion sees the same
+/// deadline and returns 0 if no descriptor became ready in the meantime.
+pub(crate) fn wake_expired_io(table: &mut ProcessTable) {
+    let now = timer::ticks();
+    let pending = PENDING.lock();
+    for (slot, entry) in pending.iter().enumerate() {
+        let expired = match entry {
+            Some(Pending::Poll {
+                deadline: Some(deadline),
+                ..
+            })
+            | Some(Pending::Epoll {
+                deadline: Some(deadline),
+                ..
+            }) => *deadline <= now,
+            _ => false,
+        };
+        if !expired {
+            continue;
+        }
+        if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
+            && process.state == TaskState::Blocked
+        {
+            process.state = TaskState::Runnable;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) static PENDING_TEST_LOCK: SpinLock<()> = SpinLock::new(());

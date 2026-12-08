@@ -1,0 +1,1510 @@
+//! Host tests for the syscall domain.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use kernel_abi::Errno;
+use kernel_abi::flags::{OpenFlags, StatxMask};
+use kernel_abi::signal::sig;
+use kernel_abi::structs::{Statx, StatxTimestamp, Timespec};
+use kernel_abi::syscall::nr;
+use kernel_abi::time::{
+    CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW,
+    CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
+};
+use kernel_abi::types::{Mode, at, seek};
+use kernel_core::KernelError;
+use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT};
+use kernel_core::arch::x86_64::timer;
+use kernel_fs::path::MAX_PATH_LEN;
+
+use crate::console::{B38400, ECHO, ECHOE, ECHOK, ICANON, ICRNL, IEXTEN, ISIG, OPOST, VMIN, VTIME};
+use crate::vfs::Metadata;
+
+use super::fs::{metadata_at, resolve_path, resolve_user_path};
+use super::process::clone_is_fork;
+use super::time::nominal_timespec;
+use super::user::{user_cstr, user_string_array};
+use super::*;
+
+fn setup_vfs() {
+    crate::vfs::init().unwrap();
+    crate::vfs::fd_init(0).unwrap();
+}
+
+#[test]
+fn known_syscalls() {
+    assert_eq!(dispatch(nr::GETPID, 0, 0, 0, 0, 0, 0), 1);
+    assert_eq!(dispatch(nr::GETTID, 0, 0, 0, 0, 0, 0), 1);
+    assert_eq!(dispatch(nr::GETPPID, 0, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::GETUID, 0, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::GETEUID, 0, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::GETGID, 0, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::GETEGID, 0, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::SCHED_YIELD, 0, 0, 0, 0, 0, 0), 0);
+}
+
+#[test]
+fn identity_stub_syscalls() {
+    assert_eq!(dispatch(nr::SET_TID_ADDRESS, 0, 0, 0, 0, 0, 0), 1);
+    // Host tests have no process table: the robust list is validated first and
+    // then needs a live slot.
+    assert_eq!(
+        dispatch(nr::SET_ROBUST_LIST, USER_BASE, 24, 0, 0, 0, 0),
+        Errno::EAGAIN.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SET_ROBUST_LIST, USER_BASE, 23, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+}
+
+#[test]
+fn brk_reports_the_initial_break_and_needs_a_process_table() {
+    assert_eq!(dispatch(nr::BRK, 0, 0, 0, 0, 0, 0), USER_BASE as i64);
+    assert_eq!(
+        dispatch(nr::BRK, USER_BASE + 0x1000, 0, 0, 0, 0, 0),
+        Errno::EAGAIN.as_i64()
+    );
+}
+
+#[test]
+fn mmap_validates_length_flags_and_the_process_table() {
+    let private_anon = MAP_PRIVATE | MAP_ANONYMOUS;
+    assert_eq!(
+        dispatch(nr::MMAP, 0, 0, 0o3, private_anon, u64::MAX, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(
+            nr::MMAP,
+            0,
+            0x1000,
+            0o3,
+            private_anon | MAP_FIXED,
+            u64::MAX,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::MMAP, 0, 0x1000, 0o3, MAP_SHARED | MAP_ANONYMOUS, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::MMAP, 0, 0x1000, 0o3, MAP_PRIVATE, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    // The address hint is not dereferenced: no process table yet.
+    assert_eq!(
+        dispatch(nr::MMAP, u64::MAX, 0x1000, 0o3, private_anon, 0, 0),
+        Errno::EAGAIN.as_i64()
+    );
+}
+
+#[test]
+fn munmap_and_mprotect_validate_ranges_without_a_process_table() {
+    assert_eq!(
+        dispatch(nr::MUNMAP, 0, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    // The low window keeps its successful no-op behavior.
+    assert_eq!(dispatch(nr::MUNMAP, USER_BASE, 0x1000, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(nr::MUNMAP, u64::MAX, 0x1000, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(dispatch(nr::MPROTECT, USER_BASE, 0x1000, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(nr::MPROTECT, u64::MAX, 0x1000, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+}
+
+#[test]
+fn prctl_accepts_only_the_noop_subset() {
+    assert_eq!(dispatch(nr::PRCTL, PR_SET_NAME, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::PRCTL, PR_SET_DUMPABLE, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::PRCTL, PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(nr::PRCTL, u64::MAX, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+}
+
+#[test]
+fn arch_prctl_validates_codes_and_get_fs_pointers() {
+    assert_eq!(
+        dispatch(nr::ARCH_PRCTL, 0xdead, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::ARCH_PRCTL, ARCH_SET_GS, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::ARCH_PRCTL, ARCH_GET_GS, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::ARCH_PRCTL, ARCH_GET_FS, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::ARCH_PRCTL, ARCH_GET_FS, USER_LIMIT, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::ARCH_PRCTL, ARCH_GET_FS, USER_LIMIT - 4, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    // No process table in host tests: setting FS fails before the MSR.
+    assert_eq!(
+        dispatch(nr::ARCH_PRCTL, ARCH_SET_FS, 0x7000, 0, 0, 0, 0),
+        Errno::EAGAIN.as_i64()
+    );
+}
+
+#[test]
+fn uname_and_getrandom_reject_invalid_pointers() {
+    assert_eq!(
+        dispatch(nr::UNAME, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::UNAME, USER_LIMIT, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::UNAME, USER_LIMIT - 100, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::UNAME, u64::MAX, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+
+    assert_eq!(dispatch(nr::GETRANDOM, 0, 0, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(nr::GETRANDOM, 0, 8, 1, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETRANDOM, 0, 8, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETRANDOM, USER_LIMIT, 8, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETRANDOM, USER_LIMIT - 4, 8, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETRANDOM, USER_BASE, u64::MAX, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn user_cstr_rejects_invalid_pointers() {
+    assert_eq!(user_cstr(0, MAX_PATH_LEN), Err(Errno::EFAULT));
+    assert_eq!(
+        user_cstr(USER_BASE.saturating_sub(1), MAX_PATH_LEN),
+        Err(Errno::EFAULT)
+    );
+    assert_eq!(user_cstr(USER_LIMIT, MAX_PATH_LEN), Err(Errno::EFAULT));
+    assert_eq!(user_cstr(u64::MAX, MAX_PATH_LEN), Err(Errno::EFAULT));
+}
+
+#[test]
+fn user_string_array_null_is_empty() {
+    assert_eq!(user_string_array(0, MAX_EXEC_ARGS), Ok(Vec::new()));
+}
+
+#[test]
+fn user_string_array_rejects_invalid_pointers() {
+    assert_eq!(
+        user_string_array(USER_BASE.saturating_sub(1), MAX_EXEC_ARGS),
+        Err(Errno::EFAULT)
+    );
+    assert_eq!(
+        user_string_array(USER_LIMIT, MAX_EXEC_ARGS),
+        Err(Errno::EFAULT)
+    );
+    // Fewer than eight bytes remain before the window end.
+    assert_eq!(
+        user_string_array(USER_LIMIT - 4, MAX_EXEC_ARGS),
+        Err(Errno::EFAULT)
+    );
+    assert_eq!(
+        user_string_array(u64::MAX, MAX_EXEC_ARGS),
+        Err(Errno::EFAULT)
+    );
+}
+
+#[test]
+fn execve_rejects_invalid_paths_before_touching_the_kernel() {
+    assert_eq!(
+        dispatch(nr::EXECVE, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::EXECVE, USER_LIMIT, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn unknown_is_enosys() {
+    assert_eq!(dispatch(9999, 0, 0, 0, 0, 0, 0), Errno::ENOSYS.as_i64());
+}
+
+#[test]
+fn wait4_without_children_is_echild() {
+    assert_eq!(
+        dispatch(nr::WAIT4, (-1i64) as u64, USER_BASE, 1, 0, 0, 0),
+        Errno::ECHILD.as_i64()
+    );
+}
+
+#[test]
+fn read_rejects_bad_fd() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    assert_eq!(
+        dispatch(nr::READ, 1, USER_BASE, 4, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::READ, 2, USER_BASE, 4, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+}
+
+#[test]
+fn pipe2_validates_flags_and_user_buffers() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    // Unknown flags are rejected before touching the user pointer.
+    for flags in [1u64, 0x1000, 0x8000_0000, 0x1_0000_0000] {
+        assert_eq!(
+            dispatch(nr::PIPE2, 0, flags, 0, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+    }
+    // Valid flags but a null, misaligned-window or overflowing buffer.
+    let flags = u64::from(OpenFlags::CLOEXEC.bits() | OpenFlags::NONBLOCK.bits());
+    for ptr in [0, 1, USER_LIMIT, u64::MAX] {
+        assert_eq!(
+            dispatch(nr::PIPE2, ptr, flags, 0, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+    }
+    assert_eq!(dispatch(nr::PIPE, 0, 0, 0, 0, 0, 0), Errno::EFAULT.as_i64());
+    assert_eq!(
+        dispatch(nr::PIPE, USER_LIMIT, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn read_zero_length_is_zero() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    assert_eq!(dispatch(nr::READ, 0, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::READ, 3, 0, 0, 0, 0, 0), Errno::EBADF.as_i64());
+}
+
+#[test]
+fn read_rejects_invalid_pointer() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    assert_eq!(dispatch(nr::READ, 0, 0, 4, 0, 0, 0), Errno::EFAULT.as_i64());
+    assert_eq!(
+        dispatch(nr::READ, 0, USER_LIMIT, 4, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(dispatch(nr::READ, 0, USER_BASE, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(nr::READ, 0, USER_LIMIT - 1, 2, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn write_rejects_bad_fd() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    assert_eq!(
+        dispatch(nr::WRITE, 0, USER_BASE, 4, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::WRITE, 3, USER_BASE, 4, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+}
+
+#[test]
+fn write_rejects_invalid_pointer_without_writing() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    assert_eq!(
+        dispatch(nr::WRITE, 1, 0, 4, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::WRITE, 2, USER_LIMIT, 4, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::WRITE, 1, USER_BASE.saturating_sub(1), 4, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::WRITE, 1, USER_LIMIT - 1, 2, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    // An overflowing pointer+len pair must not wrap into the window.
+    assert_eq!(
+        dispatch(nr::WRITE, 1, u64::MAX, 2, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn write_zero_length_is_zero() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    assert_eq!(dispatch(nr::WRITE, 1, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::WRITE, 2, USER_BASE, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::WRITE, 0, 0, 0, 0, 0, 0), Errno::EBADF.as_i64());
+}
+
+#[test]
+fn openat_only_accepts_fdcwd_and_absolute_paths() {
+    let at_fdcwd = at::FDCWD as i64 as u64;
+    assert_eq!(
+        dispatch(nr::OPENAT, (at::FDCWD as i64 - 1) as u64, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::OPENAT, 0, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    // Bad pointers fail before any user memory is touched.
+    assert_eq!(
+        dispatch(nr::OPENAT, at_fdcwd, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::OPENAT, at_fdcwd, USER_LIMIT, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    // An invalid access mode is rejected before the path is copied.
+    assert_eq!(
+        dispatch(nr::OPEN, USER_BASE, 0o3, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+}
+
+#[test]
+fn close_console_slots_and_lseek_reports_espipe() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    for fd in [0, 1, 2] {
+        assert_eq!(
+            dispatch(nr::LSEEK, fd, 0, seek::SET as u64, 0, 0, 0),
+            Errno::ESPIPE.as_i64()
+        );
+    }
+    assert_eq!(
+        dispatch(nr::LSEEK, 64, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    for fd in [0, 1, 2] {
+        assert_eq!(dispatch(nr::CLOSE, fd, 0, 0, 0, 0, 0), 0);
+    }
+    for fd in [0, 1, 2] {
+        assert_eq!(
+            dispatch(nr::CLOSE, fd, 0, 0, 0, 0, 0),
+            Errno::EBADF.as_i64()
+        );
+    }
+    assert_eq!(
+        dispatch(nr::CLOSE, 64, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    setup_vfs();
+}
+
+#[test]
+fn dup_redirection_shares_the_open_file() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let fd = crate::vfs::open("/hello.txt", OpenFlags::RDONLY, Mode::new(0)).unwrap();
+    assert_eq!(dispatch(nr::DUP, fd, 0, 0, 0, 0, 0), (fd + 1) as i64);
+    assert_eq!(dispatch(nr::DUP2, fd, 10, 0, 0, 0, 0), 10);
+    assert_eq!(dispatch(nr::DUP2, fd, fd, 0, 0, 0, 0), fd as i64);
+    assert_eq!(
+        dispatch(nr::DUP3, fd, fd, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::DUP3, fd, 11, OpenFlags::CLOEXEC.bits() as u64, 0, 0, 0),
+        11
+    );
+    assert_eq!(
+        dispatch(
+            nr::DUP3,
+            fd,
+            12,
+            OpenFlags::CLOEXEC.bits() as u64 | 1,
+            0,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    assert!(crate::vfs::get_cloexec(11).unwrap());
+    assert!(!crate::vfs::get_cloexec(10).unwrap());
+    assert_eq!(dispatch(nr::DUP, 63, 0, 0, 0, 0, 0), Errno::EBADF.as_i64());
+    assert_eq!(
+        dispatch(nr::DUP2, fd, 64, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    crate::vfs::close(fd).unwrap();
+    crate::vfs::close(10).unwrap();
+    crate::vfs::close(11).unwrap();
+    setup_vfs();
+}
+
+#[test]
+fn cloexec_closes_only_marked_descriptors_across_exec() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let fd = crate::vfs::open(
+        "/hello.txt",
+        OpenFlags::RDONLY | OpenFlags::CLOEXEC,
+        Mode::new(0),
+    )
+    .unwrap();
+    let keep = crate::vfs::open("/motd", OpenFlags::RDONLY, Mode::new(0)).unwrap();
+    crate::vfs::fd_close_cloexec(0);
+    assert!(crate::vfs::stat_fd(fd).is_err());
+    assert!(crate::vfs::stat_fd(keep).is_ok());
+    assert!(crate::vfs::stat_fd(0).is_ok());
+    crate::vfs::close(keep).unwrap();
+    setup_vfs();
+}
+
+#[test]
+fn dup2_redirects_stdout_to_a_file() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let saved = dispatch(nr::DUP, 1, 0, 0, 0, 0, 0);
+    assert!(saved >= 3);
+    let file = crate::vfs::open(
+        "/tmp/redir-test",
+        OpenFlags::CREAT | OpenFlags::RDWR | OpenFlags::TRUNC,
+        Mode::new(0o600),
+    )
+    .unwrap();
+    assert_eq!(dispatch(nr::DUP2, file, 1, 0, 0, 0, 0), 1);
+    assert_eq!(crate::vfs::write(1, b"redirected\n").unwrap(), 11);
+    assert_eq!(crate::vfs::lseek(file, 0, seek::SET).unwrap(), 0);
+    let mut buffer = [0u8; 16];
+    let read = crate::vfs::read(file, &mut buffer).unwrap();
+    assert_eq!(&buffer[..read], b"redirected\n");
+
+    // Restore the saved console descriptor over fd 1.
+    assert_eq!(dispatch(nr::DUP2, saved as u64, 1, 0, 0, 0, 0), 1);
+    assert_eq!(crate::vfs::fd_is_console(0, 1), Some(true));
+    crate::vfs::close(file).unwrap();
+    crate::vfs::close(saved as u64).unwrap();
+    setup_vfs();
+}
+
+#[test]
+fn getdents_rejects_bad_fds_and_pointers() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    for number in [nr::GETDENTS64, nr::GETDENTS] {
+        for fd in [0, 1, 2] {
+            assert_eq!(
+                dispatch(number, fd, USER_BASE, 128, 0, 0, 0),
+                Errno::ENOTDIR.as_i64()
+            );
+        }
+        for fd in [3, 64] {
+            assert_eq!(
+                dispatch(number, fd, USER_BASE, 128, 0, 0, 0),
+                Errno::EBADF.as_i64()
+            );
+        }
+        assert_eq!(dispatch(number, 64, 0, 128, 0, 0, 0), Errno::EBADF.as_i64());
+    }
+    let fd = crate::vfs::open(
+        "/",
+        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    for number in [nr::GETDENTS64, nr::GETDENTS] {
+        assert_eq!(
+            dispatch(number, fd, 0, 128, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(
+            dispatch(number, fd, USER_LIMIT, 128, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(
+            dispatch(number, fd, USER_BASE, 0, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+    }
+    crate::vfs::close(fd).unwrap();
+    assert_eq!(dispatch(nr::READ, 1, 0, 0, 0, 0, 0), Errno::EBADF.as_i64());
+}
+
+#[test]
+fn stat_to_abi_maps_metadata() {
+    let meta = Metadata {
+        ino: 42,
+        mode: 0o100644,
+        size: 513,
+    };
+    let stat = stat_to_abi(meta);
+    assert_eq!(stat.st_dev, 0);
+    assert_eq!(stat.st_ino, 42);
+    assert_eq!(stat.st_nlink, 1);
+    assert_eq!(stat.st_mode, 0o100644);
+    assert_eq!(stat.st_uid, 0);
+    assert_eq!(stat.st_gid, 0);
+    assert_eq!(stat.st_rdev, 0);
+    assert_eq!(stat.st_size, 513);
+    assert_eq!(stat.st_blksize, 4096);
+    assert_eq!(stat.st_blocks, 2);
+    assert_eq!(stat.st_atim, Timespec::ZERO);
+    assert_eq!(stat.st_mtim, Timespec::ZERO);
+    assert_eq!(stat.st_ctim, Timespec::ZERO);
+    assert_eq!(stat.__unused, [0; 3]);
+    assert_eq!(stat_to_abi(Metadata { size: 0, ..meta }).st_blocks, 0);
+    assert_eq!(stat_to_abi(Metadata { size: 512, ..meta }).st_blocks, 1);
+}
+
+#[test]
+fn statx_to_abi_maps_the_linux_basic_stats() {
+    let meta = Metadata {
+        ino: 42,
+        mode: 0o100644,
+        size: 513,
+    };
+    let statx = statx_to_abi(meta);
+    assert_eq!(statx.stx_mask, StatxMask::BASIC_STATS.bits());
+    assert_eq!(statx.stx_blksize, 4096);
+    assert_eq!(statx.stx_attributes, 0);
+    assert_eq!(statx.stx_nlink, 1);
+    assert_eq!(statx.stx_uid, 0);
+    assert_eq!(statx.stx_gid, 0);
+    assert_eq!(statx.stx_mode, 0o644 | 0o100000);
+    assert_eq!(statx.__spare0, [0]);
+    assert_eq!(statx.stx_ino, 42);
+    assert_eq!(statx.stx_size, 513);
+    assert_eq!(statx.stx_blocks, 2);
+    assert_eq!(statx.stx_attributes_mask, 0);
+    assert_eq!(statx.stx_atime, StatxTimestamp::default());
+    assert_eq!(statx.stx_btime, StatxTimestamp::default());
+    assert_eq!(statx.stx_ctime, StatxTimestamp::default());
+    assert_eq!(statx.stx_mtime, StatxTimestamp::default());
+    assert_eq!(statx.stx_rdev_major, 0);
+    assert_eq!(statx.stx_rdev_minor, 0);
+    assert_eq!(statx.stx_dev_major, 0);
+    assert_eq!(statx.stx_dev_minor, 0);
+    assert_eq!(statx.stx_mnt_id, 0);
+    assert_eq!(statx.__spare, [0; 13]);
+    assert_eq!(core::mem::size_of::<Statx>(), 256);
+    assert_eq!(statx_to_abi(Metadata { size: 0, ..meta }).stx_blocks, 0);
+    assert_eq!(statx_to_abi(Metadata { size: 512, ..meta }).stx_blocks, 1);
+}
+
+#[test]
+fn statx_reports_files_devices_and_flags() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let hello = statx_to_abi(crate::vfs::stat_path("/hello.txt").unwrap());
+    assert_eq!(hello.stx_mode, 0o100644);
+    assert_eq!(hello.stx_size, b"hello from tmpfs\n".len() as u64);
+    assert_eq!(
+        hello.stx_ino,
+        crate::vfs::stat_path("/hello.txt").unwrap().ino
+    );
+
+    let null = statx_to_abi(crate::vfs::stat_path("/dev/null").unwrap());
+    assert_eq!(null.stx_mode, 0o020666);
+    assert_eq!(null.stx_size, 0);
+    assert_eq!(null.stx_blocks, 0);
+
+    // AT_SYMLINK_NOFOLLOW is accepted and ignored; AT_EMPTY_PATH stats the
+    // descriptor itself through the same helper as newfstatat.
+    let metadata = metadata_at(
+        i64::from(at::FDCWD),
+        "/hello.txt",
+        at::SYMLINK_NOFOLLOW as u32,
+    )
+    .unwrap();
+    assert_eq!(statx_to_abi(metadata), hello);
+    let console = metadata_at(0, "", at::EMPTY_PATH as u32).unwrap();
+    let console_statx = statx_to_abi(console);
+    assert_eq!(console_statx.stx_mode, 0o020620);
+    assert_eq!(console_statx.stx_ino, 1);
+    assert_eq!(
+        metadata_at(123, "hello.txt", 0).unwrap_err(),
+        KernelError::InvalidArgument
+    );
+}
+
+#[test]
+fn statx_rejects_invalid_pointers_before_the_path() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    assert_eq!(
+        dispatch(nr::STATX, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::STATX, 0, 0, 0, 0, USER_LIMIT, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::STATX, 0, 0, 0, 0, USER_LIMIT - 255, 0),
+        Errno::EFAULT.as_i64()
+    );
+    // The path pointer is checked after the 256-byte output buffer.
+    assert_eq!(
+        dispatch(
+            nr::STATX,
+            i64::from(at::FDCWD) as u64,
+            0,
+            0,
+            0,
+            USER_BASE,
+            0
+        ),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn metadata_at_handles_fdcwd_absolute_and_empty_paths() {
+    use kernel_fs::vfs::S_IFCHR;
+
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let hello = crate::vfs::stat_path("/hello.txt").unwrap();
+    assert_eq!(
+        metadata_at(i64::from(at::FDCWD), "/hello.txt", 0).unwrap(),
+        hello
+    );
+    assert_eq!(metadata_at(123, "/hello.txt", 0).unwrap(), hello);
+    assert_eq!(
+        metadata_at(i64::from(at::FDCWD), "hello.txt", 0).unwrap(),
+        hello
+    );
+    assert_eq!(
+        metadata_at(123, "hello.txt", 0).unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    assert_eq!(
+        metadata_at(i64::from(at::FDCWD), "", 0).unwrap_err(),
+        KernelError::Abi(Errno::ENOENT)
+    );
+
+    let console = metadata_at(0, "", at::EMPTY_PATH as u32).unwrap();
+    assert_eq!(console.ino, 1);
+    assert_eq!(console.mode, S_IFCHR | 0o620);
+    assert_eq!(console.size, 0);
+    assert_eq!(metadata_at(0, "/", 0).unwrap().ino, 1);
+}
+
+#[test]
+fn metadata_syscalls_reject_invalid_user_pointers() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    assert_eq!(dispatch(nr::STAT, 0, 0, 0, 0, 0, 0), Errno::EFAULT.as_i64());
+    assert_eq!(
+        dispatch(nr::STAT, USER_LIMIT, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::LSTAT, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::ACCESS, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FSTAT, 999, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FSTAT, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FSTAT, 0, USER_LIMIT, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::NEWFSTATAT, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FACCESSAT, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn nominal_clock_values_are_plausible() {
+    for clockid in [
+        CLOCK_REALTIME,
+        CLOCK_MONOTONIC,
+        CLOCK_PROCESS_CPUTIME_ID,
+        CLOCK_THREAD_CPUTIME_ID,
+        CLOCK_MONOTONIC_RAW,
+        CLOCK_REALTIME_COARSE,
+        CLOCK_MONOTONIC_COARSE,
+        CLOCK_BOOTTIME,
+    ] {
+        let timespec = nominal_timespec(clockid).unwrap();
+        assert!((0..1_000_000_000).contains(&timespec.tv_nsec));
+    }
+    assert!(nominal_timespec(CLOCK_REALTIME).unwrap().tv_sec >= REALTIME_EPOCH);
+    let monotonic = nominal_timespec(CLOCK_MONOTONIC).unwrap();
+    let expected = i64::try_from(timer::ticks() / TIMER_TICKS_PER_SEC).unwrap();
+    assert_eq!(monotonic.tv_sec, expected);
+    assert_eq!(nominal_timespec(-1).unwrap_err(), Errno::EINVAL);
+}
+
+#[test]
+fn clock_syscalls_validate_clockid_and_pointers() {
+    assert_eq!(
+        dispatch(nr::CLOCK_GETTIME, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::CLOCK_GETTIME, 99, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::CLOCK_GETTIME, 0, USER_LIMIT, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::CLOCK_GETRES, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::CLOCK_GETRES, 99, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETTIMEOFDAY, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETTIMEOFDAY, USER_LIMIT, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    let now = dispatch(nr::TIME, 0, 0, 0, 0, 0, 0);
+    assert!(now >= REALTIME_EPOCH);
+    assert_eq!(
+        dispatch(nr::TIME, USER_LIMIT, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::NANOSLEEP, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::CLOCK_NANOSLEEP, 99, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::CLOCK_NANOSLEEP, 0, 2, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::CLOCK_NANOSLEEP, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn readv_and_writev_zero_count_return_zero() {
+    for fd in [0, 1, 3, 64] {
+        assert_eq!(dispatch(nr::WRITEV, fd, 0, 0, 0, 0, 0), 0);
+        assert_eq!(dispatch(nr::READV, fd, 0, 0, 0, 0, 0), 0);
+    }
+}
+
+#[test]
+fn readv_and_writev_reject_excessive_iovec_counts() {
+    for count in [MAX_IOV_COUNT + 1, u64::MAX] {
+        assert_eq!(
+            dispatch(nr::WRITEV, 1, 0, count, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::READV, 0, 0, count, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+    }
+}
+
+#[test]
+fn writev_validates_fd_and_iovec_pointers() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    assert_eq!(
+        dispatch(nr::WRITEV, 0, 0, 1, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::WRITEV, 3, 0, 1, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::WRITEV, 64, 0, 1, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::WRITEV, 1, 0, 1, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::WRITEV, 2, USER_LIMIT, 1, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::WRITEV, 1, USER_LIMIT - 4, 1, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::WRITEV, 1, u64::MAX, 1, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn readv_validates_fd_and_iovec_pointers() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    assert_eq!(dispatch(nr::READV, 1, 0, 1, 0, 0, 0), Errno::EBADF.as_i64());
+    assert_eq!(dispatch(nr::READV, 2, 0, 1, 0, 0, 0), Errno::EBADF.as_i64());
+    assert_eq!(dispatch(nr::READV, 3, 0, 1, 0, 0, 0), Errno::EBADF.as_i64());
+    assert_eq!(
+        dispatch(nr::READV, 0, 0, 1, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::READV, 0, USER_LIMIT, 1, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::READV, 0, USER_LIMIT - 4, 1, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::READV, 0, u64::MAX, 1, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn fcntl_models_descriptor_flags_and_duplication() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    assert_eq!(dispatch(nr::FCNTL, 0, F_GETFD, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::FCNTL, 0, F_SETFD, 1, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::FCNTL, 0, F_GETFD, 0, 0, 0, 0), 1);
+    assert_eq!(dispatch(nr::FCNTL, 0, F_SETFD, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::FCNTL, 0, F_GETFD, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::FCNTL, 1, F_GETFL, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::FCNTL, 1, F_SETFL, 0, 0, 0, 0), 0);
+
+    let dup = dispatch(nr::FCNTL, 0, F_DUPFD, 0, 0, 0, 0);
+    assert_eq!(dup, 3);
+    assert_eq!(dispatch(nr::FCNTL, 0, F_DUPFD_CLOEXEC, 0, 0, 0, 0), 4);
+    assert!(crate::vfs::get_cloexec(4).unwrap());
+    crate::vfs::close(3).unwrap();
+    crate::vfs::close(4).unwrap();
+
+    assert_eq!(
+        dispatch(nr::FCNTL, 999, F_GETFD, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FCNTL, 999, F_DUPFD, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FCNTL, 0, 99, USER_BASE, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    setup_vfs();
+}
+
+#[test]
+fn ioctl_console_requests_validate_fd_and_pointers() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    assert_eq!(
+        dispatch(nr::IOCTL, 3, TIOCGWINSZ, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::IOCTL, 64, TCGETS, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    for fd in 0..3 {
+        assert_eq!(
+            dispatch(nr::IOCTL, fd, 0xdead, 0, 0, 0, 0),
+            Errno::ENOTTY.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::IOCTL, fd, TIOCGWINSZ, 0, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::IOCTL, fd, TIOCGWINSZ, USER_LIMIT - 7, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::IOCTL, fd, TCGETS, USER_LIMIT, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::IOCTL, fd, TCGETS, USER_LIMIT - 59, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        for request in [TCSETS, TCSETSW, TCSETSF] {
+            assert_eq!(
+                dispatch(nr::IOCTL, fd, request, 0, 0, 0, 0),
+                Errno::EFAULT.as_i64()
+            );
+            assert_eq!(
+                dispatch(nr::IOCTL, fd, request, USER_LIMIT - 59, 0, 0, 0),
+                Errno::EFAULT.as_i64()
+            );
+        }
+        assert_eq!(
+            dispatch(nr::IOCTL, fd, TIOCGPGRP, 0, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::IOCTL, fd, TIOCGPGRP, USER_LIMIT - 3, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::IOCTL, fd, TIOCSPGRP, 0, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::IOCTL, fd, TIOCSPGRP, USER_LIMIT - 3, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(dispatch(nr::IOCTL, fd, TIOCNOTTY, 0, 0, 0, 0), 0);
+    }
+    assert_eq!(ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN, 0x803b);
+    assert_eq!(ICRNL, 0x100);
+    assert_eq!(OPOST, 0x1);
+    assert_eq!(B38400, 0x0f);
+    assert_eq!((VMIN, VTIME), (6, 5));
+}
+
+#[test]
+fn relative_paths_resolve_against_the_root_before_init() {
+    assert_eq!(
+        resolve_user_path("hello.txt"),
+        Ok(String::from("/hello.txt"))
+    );
+    assert_eq!(resolve_user_path("./a/../b"), Ok(String::from("/b")));
+    assert_eq!(resolve_user_path("../../etc"), Ok(String::from("/etc")));
+    assert_eq!(resolve_user_path("").unwrap_err(), Errno::EINVAL);
+    assert_eq!(resolve_path("/a/./b").unwrap(), "/a/b");
+}
+
+#[test]
+fn getcwd_checks_size_before_the_pointer() {
+    assert_eq!(
+        dispatch(nr::GETCWD, 0, 0, 0, 0, 0, 0),
+        Errno::ERANGE.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETCWD, 0, 1, 0, 0, 0, 0),
+        Errno::ERANGE.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETCWD, 0, 2, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETCWD, USER_LIMIT, 2, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETCWD, u64::MAX, 2, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn chdir_rejects_invalid_user_pointers() {
+    assert_eq!(
+        dispatch(nr::CHDIR, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::CHDIR, USER_LIMIT, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::CHDIR, u64::MAX, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn rt_sigaction_validates_sigset_and_pointers() {
+    assert_eq!(
+        dispatch(nr::RT_SIGACTION, 0, 0, 0, 8, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::RT_SIGACTION, 65, 0, 0, 8, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::RT_SIGACTION, 2, 0, 0, 7, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::RT_SIGACTION, 2, USER_LIMIT, 0, 8, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::RT_SIGACTION, 2, 0, USER_LIMIT, 8, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(dispatch(nr::RT_SIGACTION, 2, 0, 0, 8, 0, 0), 0);
+    assert_eq!(dispatch(nr::RT_SIGACTION, 64, 0, 0, 8, 0, 0), 0);
+}
+
+#[test]
+fn rt_sigaction_validates_sigchld_pointers() {
+    let sigchld = crate::signals::SIGCHLD;
+    assert_eq!(
+        dispatch(nr::RT_SIGACTION, sigchld, 0, 0, 7, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::RT_SIGACTION, sigchld, USER_LIMIT, 0, 8, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::RT_SIGACTION, sigchld, 0, USER_LIMIT, 8, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    // A valid action pointer needs real user memory, which host tests do
+    // not map; the store path is exercised by the QEMU diagnostic.
+}
+
+#[test]
+fn rt_sigprocmask_validates_how_sigset_and_pointers() {
+    assert_eq!(
+        dispatch(nr::RT_SIGPROCMASK, 0, 0, 0, 7, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::RT_SIGPROCMASK, 3, 0, 0, 8, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(
+            nr::RT_SIGPROCMASK,
+            sig::BLOCK as u64,
+            USER_LIMIT,
+            0,
+            8,
+            0,
+            0
+        ),
+        Errno::EFAULT.as_i64()
+    );
+    // Without a process table a non-null set cannot be stored; a null set
+    // is a pure query and succeeds.
+    for how in [sig::BLOCK, sig::UNBLOCK, sig::SETMASK] {
+        assert_eq!(dispatch(nr::RT_SIGPROCMASK, how as u64, 0, 0, 8, 0, 0), 0);
+    }
+}
+
+#[test]
+fn signal_mask_updates_follow_the_how_operation() {
+    assert_eq!(
+        crate::process::signal_mask_after(0b0011, 0b1100, 0),
+        Ok(0b1111)
+    );
+    assert_eq!(
+        crate::process::signal_mask_after(0b1111, 0b0101, 1),
+        Ok(0b1010)
+    );
+    assert_eq!(
+        crate::process::signal_mask_after(0b1111, 0b0101, 2),
+        Ok(0b0101)
+    );
+}
+
+#[test]
+fn rt_sigpending_writes_an_empty_mask() {
+    assert_eq!(
+        dispatch(nr::RT_SIGPENDING, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::RT_SIGPENDING, USER_LIMIT, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn rt_sigsuspend_validates_the_mask_and_blocks_outside_the_host() {
+    assert_eq!(
+        dispatch(nr::RT_SIGSUSPEND, 0, 7, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::RT_SIGSUSPEND, USER_LIMIT, 8, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::RT_SIGSUSPEND, u64::MAX, 8, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    // Host tests have no process table: the call is a no-op that reports
+    // success instead of blocking forever.
+    assert_eq!(dispatch(nr::RT_SIGSUSPEND, 0, 8, 0, 0, 0, 0), 0);
+}
+
+#[test]
+fn rt_sigreturn_requires_a_live_syscall_frame() {
+    assert_eq!(
+        dispatch(nr::RT_SIGRETURN, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn kill_checks_targets_and_queues_signals() {
+    assert_eq!(dispatch(nr::KILL, 1, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::KILL, 0, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::KILL, u64::MAX, 0, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(nr::KILL, (-2i64) as u64, 0, 0, 0, 0, 0),
+        Errno::ESRCH.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::KILL, 999, 0, 0, 0, 0, 0),
+        Errno::ESRCH.as_i64()
+    );
+    // Host tests have no process table, so live delivery is EAGAIN while
+    // the existence check above still succeeds.
+    assert_eq!(dispatch(nr::KILL, 1, 9, 0, 0, 0, 0), Errno::EAGAIN.as_i64());
+    assert_eq!(
+        dispatch(nr::KILL, 999, 9, 0, 0, 0, 0),
+        Errno::ESRCH.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::KILL, 1, 65, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::KILL, 1, u64::MAX, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+}
+
+#[test]
+fn tgkill_requires_one_thread_per_process() {
+    assert_eq!(dispatch(nr::TGKILL, 1, 1, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(nr::TGKILL, 1, 2, 0, 0, 0, 0),
+        Errno::ESRCH.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TGKILL, 2, 2, 0, 0, 0, 0),
+        Errno::ESRCH.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TGKILL, 1, 1, 65, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TGKILL, 1, 1, 9, 0, 0, 0),
+        Errno::EAGAIN.as_i64()
+    );
+}
+
+#[test]
+fn group_and_session_ids_before_init() {
+    assert_eq!(dispatch(nr::GETPGRP, 0, 0, 0, 0, 0, 0), 1);
+    assert_eq!(dispatch(nr::GETPGID, 0, 0, 0, 0, 0, 0), 1);
+    assert_eq!(dispatch(nr::GETPGID, 1, 0, 0, 0, 0, 0), 1);
+    assert_eq!(
+        dispatch(nr::GETPGID, 7, 0, 0, 0, 0, 0),
+        Errno::ESRCH.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SETPGID, 1, 2, 0, 0, 0, 0),
+        Errno::EAGAIN.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SETSID, 0, 0, 0, 0, 0, 0),
+        Errno::EAGAIN.as_i64()
+    );
+    assert_eq!(dispatch(nr::GETSID, 0, 0, 0, 0, 0, 0), 1);
+    assert_eq!(dispatch(nr::GETSID, 1, 0, 0, 0, 0, 0), 1);
+    assert_eq!(
+        dispatch(nr::GETSID, 7, 0, 0, 0, 0, 0),
+        Errno::ESRCH.as_i64()
+    );
+}
+
+#[test]
+fn clone_classifies_fork_like_flags() {
+    assert!(clone_is_fork(CLONE_VM));
+    assert!(clone_is_fork(CLONE_VFORK));
+    assert!(clone_is_fork(CLONE_VM | CLONE_VFORK));
+    assert!(!clone_is_fork(0));
+    assert!(!clone_is_fork(CLONE_VM | CLONE_THREAD));
+    assert!(!clone_is_fork(CLONE_THREAD));
+
+    // In host tests there is no syscall frame, so an accepted fork-like
+    // clone fails with EAGAIN before touching the process table.
+    assert_eq!(
+        dispatch(nr::CLONE, CLONE_VM, 0, 0, 0, 0, 0),
+        Errno::EAGAIN.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::CLONE, CLONE_VFORK, 0, 0, 0, 0, 0),
+        Errno::EAGAIN.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::CLONE, 0, 0, 0, 0, 0, 0),
+        Errno::ENOSYS.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::CLONE, CLONE_VM | CLONE_THREAD, 0, 0, 0, 0, 0),
+        Errno::ENOSYS.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::VFORK, 0, 0, 0, 0, 0, 0),
+        Errno::EAGAIN.as_i64()
+    );
+}
+
+#[test]
+fn umask_needs_the_process_table() {
+    assert_eq!(
+        dispatch(nr::UMASK, 0o077, 0, 0, 0, 0, 0),
+        Errno::EAGAIN.as_i64()
+    );
+}
+
+#[test]
+fn poll_and_ppoll_validate_the_user_buffers() {
+    // No process table is needed while the pointers are invalid.
+    assert_eq!(
+        dispatch(nr::PPOLL, 0, 0, 1, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PPOLL, 0, 0, USER_LIMIT, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    // A null timespec means "wait forever"; without a process table the call
+    // cannot block and reports EAGAIN instead of succeeding.
+    assert_eq!(
+        dispatch(nr::PPOLL, 0, 0, 0, 0, 0, 0),
+        Errno::EAGAIN.as_i64()
+    );
+}
+
+#[test]
+fn epoll_syscalls_validate_flags_operations_and_buffers() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    assert_eq!(
+        dispatch(nr::EPOLL_CREATE1, 1, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::EPOLL_CTL, 0, 9, 0, USER_BASE, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    // DEL with a non-epoll descriptor fails before the event pointer is read.
+    assert_eq!(
+        dispatch(nr::EPOLL_CTL, 0, 2, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    // ADD/MOD require a readable event pointer.
+    assert_eq!(
+        dispatch(nr::EPOLL_CTL, 0, 1, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::EPOLL_WAIT, 0, USER_BASE, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::EPOLL_WAIT, 0, 0, 1, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    // Descriptor 0 is the console, not an epoll instance.
+    assert_eq!(
+        dispatch(nr::EPOLL_WAIT, 0, USER_BASE, 1, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::EPOLL_PWAIT, 0, USER_BASE, 1, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+}
+
+#[test]
+fn poll_validates_count_and_pointer() {
+    assert_eq!(dispatch(nr::POLL, 0, 0, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(nr::POLL, 0, MAX_POLL_FDS + 1, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(dispatch(nr::POLL, 0, 1, 0, 0, 0, 0), Errno::EFAULT.as_i64());
+    assert_eq!(
+        dispatch(nr::POLL, USER_LIMIT, 1, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::POLL, u64::MAX, 1, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn sendfile_rejects_bad_descriptors() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    for in_fd in [1, 2, 3, 64] {
+        assert_eq!(
+            dispatch(nr::SENDFILE, 1, in_fd, 0, 4, 0, 0),
+            Errno::EBADF.as_i64()
+        );
+    }
+    let in_fd = crate::vfs::open("/hello.txt", OpenFlags::RDONLY, Mode::new(0)).unwrap();
+    for out_fd in [0, 64, u64::MAX] {
+        assert_eq!(
+            dispatch(nr::SENDFILE, out_fd, in_fd, 0, 4, 0, 0),
+            Errno::EBADF.as_i64()
+        );
+    }
+    crate::vfs::close(in_fd).unwrap();
+}
+
+#[test]
+fn sendfile_rejects_invalid_offset_pointers() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let in_fd = crate::vfs::open("/hello.txt", OpenFlags::RDONLY, Mode::new(0)).unwrap();
+    for ptr in [USER_LIMIT, USER_LIMIT - 4, u64::MAX] {
+        assert_eq!(
+            dispatch(nr::SENDFILE, 1, in_fd, ptr, 4, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+    }
+    crate::vfs::close(in_fd).unwrap();
+}
+
+#[test]
+fn sendfile_copies_between_files_and_stops_at_eof() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let in_fd = crate::vfs::open("/hello.txt", OpenFlags::RDONLY, Mode::new(0)).unwrap();
+    let out_fd = crate::vfs::open(
+        "/tmp/sendfile-out",
+        OpenFlags::CREAT | OpenFlags::RDWR | OpenFlags::TRUNC,
+        Mode::new(0o600),
+    )
+    .unwrap();
+    let copied = dispatch(nr::SENDFILE, out_fd, in_fd, 0, u64::MAX, 0, 0);
+    assert_eq!(copied, b"hello from tmpfs\n".len() as i64);
+
+    assert_eq!(crate::vfs::lseek(out_fd, 0, seek::SET).unwrap(), 0);
+    let mut buffer = [0u8; 32];
+    let read = crate::vfs::read(out_fd, &mut buffer).unwrap();
+    assert_eq!(&buffer[..read], b"hello from tmpfs\n");
+    assert_eq!(dispatch(nr::SENDFILE, out_fd, in_fd, 0, 4096, 0, 0), 0);
+
+    crate::vfs::close(in_fd).unwrap();
+    crate::vfs::close(out_fd).unwrap();
+}
+
+#[test]
+fn mount_syscalls_reject_invalid_pointers() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    crate::vfs::init().unwrap();
+
+    assert_eq!(
+        dispatch(nr::MOUNT, USER_LIMIT, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::MOUNT, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::MOUNT, 0, USER_LIMIT, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::MOUNT, 0, u64::MAX, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::UMOUNT2, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::UMOUNT2, USER_LIMIT, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::UMOUNT2, u64::MAX, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}

@@ -1,0 +1,752 @@
+//! Legacy virtio-blk 0.9 driver over the PCI I/O transport.
+//!
+//! The driver scans PCI bus 0 for the legacy virtio-blk device (`1AF4:1001`),
+//! enables I/O and bus-master access, negotiates an empty feature set and
+//! publishes one split virtqueue built in a four-page contiguous DMA buffer.
+//! Requests are synchronous: the driver fills one descriptor chain, notifies
+//! queue 0 and polls the used ring until the device completes it. There is no
+//! interrupt path, no block layer and no modern (virtio 1.0) transport.
+//!
+//! The DMA buffer is never released: `kernel-core` has no frame free path for
+//! `DmaBuffer` yet, so its four frames leak for the lifetime of the kernel.
+//!
+//! Every request uses 512-byte sectors and at most eight sectors (4 KiB), the
+//! data area reserved after the rings.
+
+use core::sync::atomic::{Ordering, fence};
+
+use kernel_core::console::Console;
+use kernel_core::dma::DmaBuffer;
+use kernel_core::mem::PAGE_SIZE;
+use kernel_core::sync::SpinLock;
+use kernel_core::{KernelError, KernelResult};
+use kernel_drivers::driver::X86PortIo;
+use kernel_drivers::pci::{LegacyPciConfig, MAX_DEVICE, PciAddress, PciConfig};
+use kernel_drivers::virtio::{
+    VIRTQ_AVAIL_ALIGN, VIRTQ_DESC_ALIGN, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtqDesc, blk,
+    status,
+};
+use kernel_drivers::virtio_pci::LegacyVirtioPci;
+use kernel_fs::block::BlockDevice;
+
+/// PCI command register offset.
+const PCI_COMMAND: u16 = 0x04;
+/// PCI command register: I/O space enable.
+const PCI_COMMAND_IO: u16 = 1 << 0;
+/// PCI command register: bus-master enable.
+const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
+/// BAR0 configuration offset.
+const PCI_BAR0: u16 = 0x10;
+/// `0xFFFF` is the "no device" vendor ID.
+const PCI_NO_VENDOR: u16 = 0xFFFF;
+/// The driver only scans bus 0 (q35 root bus).
+const PCI_BUS: u8 = 0;
+/// Highest legacy register byte is `DEVICE_CONFIG + 8 - 1` (`0x1B`).
+const LEGACY_WINDOW_BYTES: u32 = 0x1C;
+
+/// Virtqueue used by the block device.
+const QUEUE_INDEX: u16 = 0;
+/// Smallest queue size this driver accepts.
+const MIN_QUEUE_SIZE: u16 = 8;
+/// Largest queue size the four-page layout can hold.
+///
+/// Legacy virtio has no queue-size negotiation: the device derives the
+/// available and used ring offsets from its own Queue Size register (QEMU's
+/// legacy virtio-blk reports 256), so the layout must follow that value.
+const MAX_QUEUE_SIZE: u16 = 256;
+/// Contiguous DMA frames backing the rings and request buffers.
+const DMA_FRAMES: usize = 4;
+
+/// Legacy virtio-blk sector size.
+const SECTOR_SIZE: usize = 512;
+/// Maximum payload per request (eight sectors).
+const MAX_REQUEST_BYTES: usize = 8 * SECTOR_SIZE;
+/// Size of `virtio_blk_req` (`type`, `reserved`, `sector`).
+const REQUEST_HEADER_BYTES: u32 = 16;
+/// Polling budget for a single request.
+const MAX_POLL_ITERATIONS: u32 = 10_000_000;
+
+/// Available-ring `idx` offset from the start of the available ring.
+const AVAIL_IDX: usize = 2;
+/// Available-ring `ring[]` offset from the start of the available ring.
+const AVAIL_RING: usize = 4;
+/// Used-ring `idx` offset from the start of the used ring.
+const USED_IDX: usize = 2;
+
+/// Descriptor 0 (request header) is device-readable and chains to descriptor 1.
+const DESC_HEADER_FLAGS: u16 = VIRTQ_DESC_F_NEXT;
+/// Descriptor 2 (status byte) is device-writable and ends the chain.
+const DESC_STATUS_FLAGS: u16 = VIRTQ_DESC_F_WRITE;
+
+static VIRTIO_BLK: SpinLock<Option<VirtioBlk>> = SpinLock::new(None);
+
+/// A bound legacy virtio-blk device.
+struct VirtioBlk {
+    transport: LegacyVirtioPci<X86PortIo>,
+    dma: DmaBuffer,
+    layout: RingLayout,
+    capacity: u64,
+    bus: u8,
+    device: u8,
+    avail_idx: u16,
+    last_used: u16,
+}
+
+/// Byte offsets of the rings and request buffers inside the DMA window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RingLayout {
+    /// Queue size used for the descriptor chain and the avail-ring modulo.
+    size: u16,
+    /// Descriptor table offset (always zero).
+    descriptors: usize,
+    /// Available-ring offset.
+    available: usize,
+    /// Used-ring offset.
+    used: usize,
+    /// Request header offset.
+    header: usize,
+    /// Request data offset.
+    data: usize,
+    /// Request status offset.
+    status: usize,
+    /// One past the last reserved byte.
+    end: usize,
+}
+
+impl RingLayout {
+    /// Build the layout for `size` descriptors, or `None` when it does not fit.
+    fn for_size(size: u16) -> Option<Self> {
+        if !valid_queue_size(size) {
+            return None;
+        }
+        let count = usize::from(size);
+        let descriptors = 0;
+        let available = align_up(count * VIRTQ_DESC_ALIGN, VIRTQ_AVAIL_ALIGN);
+        let available_bytes = 6 + 2 * count;
+        let used = align_up(available + available_bytes, PAGE_SIZE);
+        let used_bytes = 6 + 8 * count;
+        let header = align_up(used + used_bytes, VIRTQ_DESC_ALIGN);
+        let data = align_up(header + REQUEST_HEADER_BYTES as usize, VIRTQ_DESC_ALIGN);
+        let status = data + MAX_REQUEST_BYTES;
+        let end = status + 1;
+        if end > DMA_FRAMES * PAGE_SIZE {
+            return None;
+        }
+        Some(Self {
+            size,
+            descriptors,
+            available,
+            used,
+            header,
+            data,
+            status,
+            end,
+        })
+    }
+}
+
+/// A queue size the device and the driver both accept.
+const fn valid_queue_size(size: u16) -> bool {
+    size >= MIN_QUEUE_SIZE && size <= MAX_QUEUE_SIZE && size.is_power_of_two()
+}
+
+/// Validate the device queue size.
+///
+/// The legacy transport has no queue-size negotiation: the device derives the
+/// avail/used offsets from this same value, so a non-power-of-two or oversized
+/// maximum cannot be rounded down without corrupting the ring geometry.
+const fn choose_queue_size(max_size: u16) -> Option<u16> {
+    if max_size < MIN_QUEUE_SIZE || max_size > MAX_QUEUE_SIZE || !max_size.is_power_of_two() {
+        return None;
+    }
+    Some(max_size)
+}
+
+/// Descriptor 1 flags: the device writes the payload only for read requests.
+const fn data_descriptor_flags(device_writes: bool) -> u16 {
+    if device_writes {
+        VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE
+    } else {
+        VIRTQ_DESC_F_NEXT
+    }
+}
+
+/// Slot in the available ring used by `index`.
+fn avail_slot(index: u16, size: u16) -> usize {
+    usize::from(index % size)
+}
+
+/// Next available-ring index, wrapping at 16 bits.
+const fn next_avail(index: u16) -> u16 {
+    index.wrapping_add(1)
+}
+
+/// Reject empty, oversized, unaligned or out-of-range requests.
+fn validate_request(capacity: u64, sector: u64, len: usize) -> KernelResult<()> {
+    if len == 0 || len > MAX_REQUEST_BYTES || !len.is_multiple_of(SECTOR_SIZE) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let sectors = (len / SECTOR_SIZE) as u64;
+    let end = sector
+        .checked_add(sectors)
+        .ok_or(KernelError::InvalidArgument)?;
+    if end > capacity {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(())
+}
+
+/// Translate the device status byte into a kernel result.
+const fn completion_result(status_byte: u8) -> KernelResult<()> {
+    match status_byte {
+        blk::STATUS_OK => Ok(()),
+        blk::STATUS_IOERR => Err(KernelError::Io),
+        blk::STATUS_UNSUPP => Err(KernelError::NotSupported),
+        _ => Err(KernelError::Corrupted),
+    }
+}
+
+const fn align_up(value: usize, alignment: usize) -> usize {
+    (value + alignment - 1) & !(alignment - 1)
+}
+
+/// Convert an optional DMA access into a corruption error.
+fn checked<T>(value: Option<T>) -> KernelResult<T> {
+    value.ok_or(KernelError::Corrupted)
+}
+
+fn log(message: &str) {
+    crate::console::EARLY_CONSOLE.write_str(message);
+}
+
+impl VirtioBlk {
+    fn write_descriptor(&mut self, index: usize, descriptor: VirtqDesc) -> KernelResult<()> {
+        let offset = self.layout.descriptors + index * VIRTQ_DESC_ALIGN;
+        checked(self.dma.write_u32(offset, descriptor.addr as u32))?;
+        checked(
+            self.dma
+                .write_u32(offset + 4, (descriptor.addr >> 32) as u32),
+        )?;
+        checked(self.dma.write_u32(offset + 8, descriptor.len))?;
+        checked(self.dma.write_u16(offset + 12, descriptor.flags))?;
+        checked(self.dma.write_u16(offset + 14, descriptor.next))?;
+        Ok(())
+    }
+
+    /// Publish one descriptor chain and notify queue 0.
+    fn submit(
+        &mut self,
+        sector: u64,
+        request_type: u32,
+        data: &[u8],
+        device_writes: bool,
+    ) -> KernelResult<()> {
+        validate_request(self.capacity, sector, data.len())?;
+
+        let base = self.dma.phys().get();
+        let header = self.layout.header;
+        let data_offset = self.layout.data;
+        let status_offset = self.layout.status;
+
+        self.write_descriptor(
+            0,
+            VirtqDesc::new(
+                base + header as u64,
+                REQUEST_HEADER_BYTES,
+                DESC_HEADER_FLAGS,
+                1,
+            ),
+        )?;
+        self.write_descriptor(
+            1,
+            VirtqDesc::new(
+                base + data_offset as u64,
+                data.len() as u32,
+                data_descriptor_flags(device_writes),
+                2,
+            ),
+        )?;
+        self.write_descriptor(
+            2,
+            VirtqDesc::new(base + status_offset as u64, 1, DESC_STATUS_FLAGS, 0),
+        )?;
+
+        checked(self.dma.write_u32(header, request_type))?;
+        checked(self.dma.write_u32(header + 4, 0))?;
+        checked(self.dma.write_u32(header + 8, sector as u32))?;
+        checked(self.dma.write_u32(header + 12, (sector >> 32) as u32))?;
+        checked(self.dma.copy_in(data_offset, data))?;
+        checked(self.dma.write_u8(status_offset, blk::STATUS_OK))?;
+
+        let slot = avail_slot(self.avail_idx, self.layout.size);
+        let ring = self.layout.available + AVAIL_RING + slot * 2;
+        checked(self.dma.write_u16(ring, 0))?;
+        self.avail_idx = next_avail(self.avail_idx);
+        checked(
+            self.dma
+                .write_u16(self.layout.available + AVAIL_IDX, self.avail_idx),
+        )?;
+        fence(Ordering::SeqCst);
+        self.transport.notify(QUEUE_INDEX);
+        Ok(())
+    }
+
+    /// Poll the used ring until the device completes the request.
+    fn wait(&mut self) -> KernelResult<()> {
+        let used_idx = self.layout.used + USED_IDX;
+        let mut spins = 0u32;
+        loop {
+            let used = checked(self.dma.read_u16(used_idx))?;
+            if used != self.last_used {
+                self.last_used = used;
+                fence(Ordering::SeqCst);
+                break;
+            }
+            spins += 1;
+            if spins >= MAX_POLL_ITERATIONS {
+                self.transport
+                    .set_status(status::ACKNOWLEDGE | status::DRIVER | status::FAILED);
+                return Err(KernelError::Timeout);
+            }
+            core::hint::spin_loop();
+        }
+
+        // The legacy ISR is read-to-clear; no IRQ is routed, but clearing it
+        // keeps the PCI interrupt line deasserted.
+        let _ = self.transport.read_isr();
+        let status_byte = checked(self.dma.read_u8(self.layout.status))?;
+        completion_result(status_byte)
+    }
+
+    fn read_sectors(&mut self, sector: u64, out: &mut [u8]) -> KernelResult<()> {
+        self.submit(sector, blk::REQ_IN, out, true)?;
+        self.wait()?;
+        checked(self.dma.copy_out(self.layout.data, out))
+    }
+
+    fn write_sectors(&mut self, sector: u64, data: &[u8]) -> KernelResult<()> {
+        self.submit(sector, blk::REQ_OUT, data, false)?;
+        self.wait()
+    }
+}
+
+/// Adapter from the global virtio-blk driver to the kernel block interface.
+///
+/// `read_blocks` translates whole blocks into sector reads and splits them
+/// into requests of at most [`MAX_REQUEST_BYTES`] (eight 512-byte sectors).
+pub struct VirtioBlockDevice;
+
+impl BlockDevice for VirtioBlockDevice {
+    fn block_size(&self) -> u32 {
+        SECTOR_SIZE as u32
+    }
+
+    fn read_blocks(&self, first: u64, buf: &mut [u8]) -> KernelResult<()> {
+        if buf.is_empty() || !buf.len().is_multiple_of(SECTOR_SIZE) {
+            return Err(KernelError::InvalidArgument);
+        }
+        first
+            .checked_mul(SECTOR_SIZE as u64)
+            .ok_or(KernelError::InvalidArgument)?;
+
+        let mut sector = first;
+        for chunk in buf.chunks_mut(MAX_REQUEST_BYTES) {
+            read_sectors(sector, chunk)?;
+            let sectors = chunk.len() / SECTOR_SIZE;
+            sector = sector
+                .checked_add(sectors as u64)
+                .ok_or(KernelError::InvalidArgument)?;
+        }
+        Ok(())
+    }
+}
+
+/// Locate the legacy virtio-blk function on bus 0.
+fn find_legacy_device(config: &LegacyPciConfig) -> KernelResult<PciAddress> {
+    for device in 0..=MAX_DEVICE {
+        let first = PciAddress::new(PCI_BUS, device, 0)?;
+        let vendor = config.vendor_id(first)?;
+        if vendor == PCI_NO_VENDOR {
+            continue;
+        }
+        let functions = if config.header_type(first)? & 0x80 != 0 {
+            8
+        } else {
+            1
+        };
+        for function in 0..functions {
+            let address = PciAddress::new(PCI_BUS, device, function)?;
+            if config.vendor_id(address)? != blk::PCI_VENDOR_ID {
+                continue;
+            }
+            match config.device_id(address)? {
+                blk::PCI_DEVICE_ID_LEGACY => return Ok(address),
+                blk::PCI_DEVICE_ID_MODERN => {
+                    log("kernel: virtio-blk modern not supported\n");
+                    return Err(KernelError::NotSupported);
+                }
+                _ => {}
+            }
+        }
+    }
+    Err(KernelError::NotFound)
+}
+
+/// Probe, initialize and self-test a legacy virtio-blk device.
+fn probe() -> KernelResult<VirtioBlk> {
+    let mut config = LegacyPciConfig;
+    let address = find_legacy_device(&config)?;
+
+    let bar = config.read32(address, PCI_BAR0)?;
+    if bar & 1 == 0 {
+        log("kernel: virtio-blk io bar required\n");
+        return Err(KernelError::NotSupported);
+    }
+    let base = bar & !3;
+    if base == 0 || base > 0x1_0000 - LEGACY_WINDOW_BYTES {
+        log("kernel: virtio-blk invalid bar\n");
+        return Err(KernelError::NotSupported);
+    }
+
+    let command = config.read16(address, PCI_COMMAND)?;
+    config.write16(
+        address,
+        PCI_COMMAND,
+        command | PCI_COMMAND_IO | PCI_COMMAND_BUS_MASTER,
+    )?;
+
+    // Allocate before touching the device so a failure leaves it reset.
+    let dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DMA_FRAMES))
+        .ok_or(KernelError::NoMemory)?;
+
+    let mut transport = LegacyVirtioPci::new(base as u16, X86PortIo);
+    transport.set_status(0);
+    transport.set_status(status::ACKNOWLEDGE | status::DRIVER);
+
+    // Legacy devices expose a single 32-bit feature page; negotiate none.
+    let _device_features = transport.device_features();
+    transport.set_driver_features(0);
+
+    let max_size = transport.queue_max_size(QUEUE_INDEX);
+    let size = match choose_queue_size(max_size) {
+        Some(size) => size,
+        None => {
+            transport.set_status(0);
+            return Err(KernelError::NotSupported);
+        }
+    };
+    let layout = match RingLayout::for_size(size) {
+        Some(layout) if layout.end <= dma.len() => layout,
+        _ => {
+            transport.set_status(0);
+            return Err(KernelError::NoMemory);
+        }
+    };
+
+    transport.set_queue_pfn(QUEUE_INDEX, (dma.phys().get() >> 12) as u32);
+    let capacity = transport.read_capacity_sectors();
+    if capacity == 0 {
+        transport.set_status(0);
+        return Err(KernelError::NotSupported);
+    }
+    transport.set_status(status::ACKNOWLEDGE | status::DRIVER | status::DRIVER_OK);
+
+    Ok(VirtioBlk {
+        transport,
+        dma,
+        layout,
+        capacity,
+        bus: address.bus(),
+        device: address.device(),
+        avail_idx: 0,
+        last_used: 0,
+    })
+}
+
+/// Read sector 0 and log its first dword. Read-only: boot never writes.
+fn self_test(device: &mut VirtioBlk) {
+    let mut sector = [0u8; SECTOR_SIZE];
+    match device.read_sectors(0, &mut sector) {
+        Ok(()) => {
+            let magic = u32::from_le_bytes([sector[0], sector[1], sector[2], sector[3]]);
+            log("kernel: virtio-blk sector0=");
+            crate::console::write_hex(u64::from(magic));
+            log("\n");
+        }
+        Err(_) => log("kernel: virtio-blk read error\n"),
+    }
+}
+
+/// Initialize the legacy virtio-blk driver once.
+///
+/// Returns `(bus, device, capacity_sectors)`. Repeated calls return the
+/// already initialized device without rescanning PCI or re-running the
+/// self-test. `NotFound` means no legacy device is present; `NotSupported`
+/// means a modern device was found or the legacy BAR is unusable.
+pub fn init() -> KernelResult<(u16, u16, u64)> {
+    let mut slot = VIRTIO_BLK.lock();
+    if let Some(device) = slot.as_ref() {
+        return Ok((
+            u16::from(device.bus),
+            u16::from(device.device),
+            device.capacity,
+        ));
+    }
+
+    let mut device = probe()?;
+    self_test(&mut device);
+    let result = (
+        u16::from(device.bus),
+        u16::from(device.device),
+        device.capacity,
+    );
+    *slot = Some(device);
+    Ok(result)
+}
+
+/// Read `out.len()` bytes starting at `sector`.
+pub fn read_sectors(sector: u64, out: &mut [u8]) -> KernelResult<()> {
+    let mut slot = VIRTIO_BLK.lock();
+    match slot.as_mut() {
+        Some(device) => device.read_sectors(sector, out),
+        None => Err(KernelError::NotFound),
+    }
+}
+
+/// Write `data` starting at `sector`.
+pub fn write_sectors(sector: u64, data: &[u8]) -> KernelResult<()> {
+    let mut slot = VIRTIO_BLK.lock();
+    match slot.as_mut() {
+        Some(device) => device.write_sectors(sector, data),
+        None => Err(KernelError::NotFound),
+    }
+}
+
+/// Device capacity in 512-byte sectors.
+pub fn capacity_sectors() -> KernelResult<u64> {
+    let slot = VIRTIO_BLK.lock();
+    match slot.as_ref() {
+        Some(device) => Ok(device.capacity),
+        None => Err(KernelError::NotFound),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kernel_drivers::driver::PortIo;
+    use kernel_drivers::virtio_pci::legacy;
+
+    #[test]
+    fn block_adapter_rejects_unaligned_and_overflowing_requests() {
+        let device = VirtioBlockDevice;
+        assert_eq!(
+            device.read_blocks(0, &mut []),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            device.read_blocks(0, &mut [0u8; 513]),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            device.read_blocks(u64::MAX, &mut [0u8; 512]),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(device.block_size(), kernel_fs::block::BLOCK_SIZE);
+    }
+
+    #[test]
+    fn ring_layout_is_aligned_and_never_overlaps() {
+        for size in [8u16, 16, 32, 64, 128, 256] {
+            let layout = RingLayout::for_size(size).unwrap();
+            let count = usize::from(size);
+
+            assert_eq!(layout.descriptors, 0);
+            assert_eq!(layout.available % VIRTQ_AVAIL_ALIGN, 0);
+            assert_eq!(layout.used % PAGE_SIZE, 0);
+            assert_eq!(layout.header % VIRTQ_DESC_ALIGN, 0);
+            assert_eq!(layout.data % VIRTQ_DESC_ALIGN, 0);
+
+            assert!(layout.available >= count * VIRTQ_DESC_ALIGN);
+            assert!(layout.used >= layout.available + 6 + 2 * count);
+            assert!(layout.header >= layout.used + 6 + 8 * count);
+            assert!(layout.data >= layout.header + REQUEST_HEADER_BYTES as usize);
+            assert!(layout.status >= layout.data + MAX_REQUEST_BYTES);
+            assert_eq!(layout.end, layout.status + 1);
+            assert!(layout.end <= DMA_FRAMES * PAGE_SIZE);
+        }
+    }
+
+    #[test]
+    fn ring_layout_matches_the_fixed_offsets() {
+        let small = RingLayout::for_size(8).unwrap();
+        assert_eq!(small.available, 128);
+        assert_eq!(small.used, 4096);
+        assert_eq!(small.header, 4176);
+        assert_eq!(small.data, 4192);
+        assert_eq!(small.status, 8288);
+        assert_eq!(small.end, 8289);
+
+        let medium = RingLayout::for_size(128).unwrap();
+        assert_eq!(medium.available, 2048);
+        assert_eq!(medium.used, 4096);
+        assert_eq!(medium.header, 5136);
+        assert_eq!(medium.data, 5152);
+        assert_eq!(medium.status, 9248);
+        assert_eq!(medium.end, 9249);
+
+        let large = RingLayout::for_size(256).unwrap();
+        assert_eq!(large.available, 4096);
+        assert_eq!(large.used, 8192);
+        assert_eq!(large.header, 10256);
+        assert_eq!(large.data, 10272);
+        assert_eq!(large.status, 14368);
+        assert_eq!(large.end, 14369);
+    }
+
+    #[test]
+    fn ring_layout_rejects_invalid_sizes() {
+        for size in [0u16, 1, 2, 4, 7, 9, 127, 512, 1024] {
+            assert!(RingLayout::for_size(size).is_none(), "size {size}");
+        }
+    }
+
+    #[test]
+    fn queue_size_selection_requires_a_supported_power_of_two() {
+        assert_eq!(choose_queue_size(0), None);
+        assert_eq!(choose_queue_size(7), None);
+        assert_eq!(choose_queue_size(8), Some(8));
+        assert_eq!(choose_queue_size(15), None);
+        assert_eq!(choose_queue_size(16), Some(16));
+        assert_eq!(choose_queue_size(100), None);
+        assert_eq!(choose_queue_size(127), None);
+        assert_eq!(choose_queue_size(128), Some(128));
+        assert_eq!(choose_queue_size(256), Some(256));
+        assert_eq!(choose_queue_size(512), None);
+        assert_eq!(choose_queue_size(32_768), None);
+    }
+
+    #[test]
+    fn descriptor_chain_flags_follow_the_request_direction() {
+        assert_eq!(DESC_HEADER_FLAGS, VIRTQ_DESC_F_NEXT);
+        assert_eq!(DESC_STATUS_FLAGS, VIRTQ_DESC_F_WRITE);
+        assert_eq!(
+            data_descriptor_flags(true),
+            VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE
+        );
+        assert_eq!(data_descriptor_flags(false), VIRTQ_DESC_F_NEXT);
+
+        let header = VirtqDesc::new(0x1000, REQUEST_HEADER_BYTES, DESC_HEADER_FLAGS, 1);
+        let data = VirtqDesc::new(0x2000, 512, data_descriptor_flags(true), 2);
+        let status = VirtqDesc::new(0x3000, 1, DESC_STATUS_FLAGS, 0);
+
+        assert!(header.has_next());
+        assert_eq!(header.next, 1);
+        assert!(data.has_next() && data.is_write());
+        assert_eq!(data.next, 2);
+        assert!(!status.has_next() && status.is_write());
+        assert_eq!(status.next, 0);
+    }
+
+    #[test]
+    fn avail_index_wraps_and_indexes_the_ring() {
+        assert_eq!(avail_slot(0, 8), 0);
+        assert_eq!(avail_slot(7, 8), 7);
+        assert_eq!(avail_slot(8, 8), 0);
+        assert_eq!(avail_slot(0xffff, 128), 127);
+        assert_eq!(avail_slot(0xffff, 256), 255);
+        assert_eq!(next_avail(0), 1);
+        assert_eq!(next_avail(41), 42);
+        assert_eq!(next_avail(0xffff), 0);
+    }
+
+    #[test]
+    fn request_size_and_range_are_validated() {
+        assert_eq!(validate_request(2048, 0, 512), Ok(()));
+        assert_eq!(validate_request(2048, 2047, 512), Ok(()));
+        assert_eq!(validate_request(2048, 0, 4096), Ok(()));
+        assert_eq!(
+            validate_request(2048, 0, 0),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            validate_request(2048, 0, 500),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            validate_request(2048, 0, 512 + 1),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            validate_request(2048, 0, MAX_REQUEST_BYTES + SECTOR_SIZE),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            validate_request(2048, 2048, 512),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            validate_request(2048, 2041, 4096),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            validate_request(2048, u64::MAX, 512),
+            Err(KernelError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn completion_status_maps_to_kernel_errors() {
+        assert_eq!(completion_result(blk::STATUS_OK), Ok(()));
+        assert_eq!(completion_result(blk::STATUS_IOERR), Err(KernelError::Io));
+        assert_eq!(
+            completion_result(blk::STATUS_UNSUPP),
+            Err(KernelError::NotSupported)
+        );
+        assert_eq!(completion_result(0xff), Err(KernelError::Corrupted));
+    }
+
+    /// Port backend that only serves the two capacity dwords.
+    struct CapacityPorts {
+        low: u32,
+        high: u32,
+    }
+
+    impl PortIo for CapacityPorts {
+        fn inb(&mut self, _port: u16) -> u8 {
+            0
+        }
+
+        fn inw(&mut self, _port: u16) -> u16 {
+            0
+        }
+
+        fn inl(&mut self, port: u16) -> u32 {
+            if port == 0x1000 + legacy::DEVICE_CONFIG {
+                self.low
+            } else if port == 0x1000 + legacy::DEVICE_CONFIG + 4 {
+                self.high
+            } else {
+                0
+            }
+        }
+
+        fn outb(&mut self, _port: u16, _value: u8) {}
+
+        fn outw(&mut self, _port: u16, _value: u16) {}
+
+        fn outl(&mut self, _port: u16, _value: u32) {}
+    }
+
+    #[test]
+    fn capacity_is_parsed_as_a_little_endian_u64() {
+        let ports = CapacityPorts {
+            low: 0x1234_5678,
+            high: 0x0000_0001,
+        };
+        let mut transport = LegacyVirtioPci::new(0x1000, ports);
+        let capacity = transport.read_capacity_sectors();
+        assert_eq!(capacity, 0x0000_0001_1234_5678);
+        assert_eq!(validate_request(capacity, capacity - 1, 512), Ok(()));
+    }
+}

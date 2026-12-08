@@ -1,0 +1,332 @@
+//! Minimal per-process VMA table for the high user region.
+//!
+//! The table is separate from `Process` so it stays out of the `Copy` scheduler
+//! payload. It is a fixed array of sorted, non-overlapping entries; the live
+//! count is recovered by scanning because removals can split one VMA into two.
+//! Adjacent entries are never merged: `munmap`/`mprotect` need the original
+//! boundaries until the page-table side is updated.
+//!
+//! The per-slot global table has its own spinlock. The lock order is
+//! `PROCESSES -> VMA_TABLES`: these helpers never take `PROCESSES`, and a
+//! caller that needs both must acquire `PROCESSES` first and must never take it
+//! while holding `VMA_TABLES`.
+
+use kernel_core::mem::PAGE_SIZE;
+use kernel_core::sync::SpinLock;
+use kernel_core::{KernelError, KernelResult};
+
+use super::MAX_PROCESSES;
+
+/// Maximum number of VMAs tracked per process.
+pub const MAX_VMAS: usize = 64;
+
+const PAGE: u64 = PAGE_SIZE as u64;
+const PROT_WRITE_BIT: u8 = 1 << 1;
+const PROT_EXEC_BIT: u8 = 1 << 2;
+const WX_BITS: u8 = PROT_WRITE_BIT | PROT_EXEC_BIT;
+
+/// Backing kind of a VMA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmaKind {
+    /// Anonymous private mapping.
+    Anon,
+}
+
+/// One user mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Vma {
+    /// Inclusive start, 4 KiB aligned.
+    pub start: u64,
+    /// Exclusive end, 4 KiB aligned.
+    pub end: u64,
+    /// Permission bits: bit 0 read, bit 1 write, bit 2 execute.
+    pub prot: u8,
+    /// Backing kind.
+    pub kind: VmaKind,
+}
+
+/// Fixed, sorted, non-overlapping VMA table.
+#[derive(Clone, Copy, Debug)]
+pub struct VmaTable {
+    slots: [Option<Vma>; MAX_VMAS],
+}
+
+struct Builder {
+    slots: [Option<Vma>; MAX_VMAS],
+    len: usize,
+}
+
+impl Builder {
+    const fn new() -> Self {
+        Self {
+            slots: [None; MAX_VMAS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, vma: Vma) -> bool {
+        if self.len == MAX_VMAS {
+            return false;
+        }
+        self.slots[self.len] = Some(vma);
+        self.len += 1;
+        true
+    }
+}
+
+impl VmaTable {
+    /// Create an empty table.
+    pub const fn new() -> Self {
+        Self {
+            slots: [None; MAX_VMAS],
+        }
+    }
+
+    /// Clear every entry.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Number of stored VMAs.
+    pub fn len(&self) -> usize {
+        self.slots.iter().take_while(|slot| slot.is_some()).count()
+    }
+
+    /// Whether the table is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// View the backing array; live entries are the leading `Some` values.
+    pub fn as_slice(&self) -> &[Option<Vma>] {
+        &self.slots
+    }
+
+    /// Entry at `index` in sorted order.
+    pub fn get(&self, index: usize) -> Option<Vma> {
+        self.slots.iter().flatten().nth(index).copied()
+    }
+
+    /// Whether `start..end` is fully covered by one or more adjacent VMAs.
+    ///
+    /// Empty, misaligned or reversed ranges are not covered.
+    pub fn contains(&self, start: u64, end: u64) -> bool {
+        if Self::validate_range(start, end).is_err() {
+            return false;
+        }
+        let mut cursor = start;
+        for slot in &self.slots {
+            let Some(vma) = *slot else {
+                break;
+            };
+            if vma.end <= cursor {
+                continue;
+            }
+            if vma.start > cursor {
+                return false;
+            }
+            cursor = vma.end;
+            if cursor >= end {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Insert a VMA, keeping the table sorted.
+    ///
+    /// Rejects empty, misaligned or reversed ranges, overlaps and a full table.
+    /// Adjacent ranges are allowed and are never merged.
+    pub fn insert(&mut self, vma: Vma) -> KernelResult<()> {
+        Self::validate_range(vma.start, vma.end)?;
+        let len = self.len();
+        let mut position = len;
+        for (index, slot) in self.slots.iter().take(len).enumerate() {
+            let Some(existing) = *slot else {
+                break;
+            };
+            if vma.start < existing.end && existing.start < vma.end {
+                return Err(KernelError::AlreadyExists);
+            }
+            if position == len && vma.start < existing.start {
+                position = index;
+            }
+        }
+        if len == MAX_VMAS {
+            return Err(KernelError::NoMemory);
+        }
+        if position < len {
+            self.slots.copy_within(position..len, position + 1);
+        }
+        self.slots[position] = Some(vma);
+        Ok(())
+    }
+
+    /// Remove `start..end`, trimming or splitting overlapping VMAs.
+    ///
+    /// A valid range that overlaps no VMA succeeds. A split needs a free slot;
+    /// when the table is full the operation fails unchanged with `NoMemory`.
+    pub fn remove_range(&mut self, start: u64, end: u64) -> KernelResult<()> {
+        Self::validate_range(start, end)?;
+        let mut out = Builder::new();
+        for slot in &self.slots {
+            let Some(vma) = *slot else {
+                break;
+            };
+            if vma.end <= start || vma.start >= end {
+                if !out.push(vma) {
+                    return Err(KernelError::NoMemory);
+                }
+                continue;
+            }
+            if vma.start < start && !out.push(Vma { end: start, ..vma }) {
+                return Err(KernelError::NoMemory);
+            }
+            if vma.end > end && !out.push(Vma { start: end, ..vma }) {
+                return Err(KernelError::NoMemory);
+            }
+        }
+        self.slots = out.slots;
+        Ok(())
+    }
+
+    /// Change the protection of `start..end`, splitting VMAs at the boundaries.
+    ///
+    /// The range must be fully covered by existing VMAs. `WRITE | EXEC` is
+    /// rejected with `InvalidArgument` because F2 enforces W^X.
+    pub fn protect_range(&mut self, start: u64, end: u64, prot: u8) -> KernelResult<()> {
+        Self::validate_range(start, end)?;
+        if prot & WX_BITS == WX_BITS {
+            return Err(KernelError::InvalidArgument);
+        }
+        if !self.contains(start, end) {
+            return Err(KernelError::NotFound);
+        }
+        let mut out = Builder::new();
+        for slot in &self.slots {
+            let Some(vma) = *slot else {
+                break;
+            };
+            if vma.end <= start || vma.start >= end {
+                if !out.push(vma) {
+                    return Err(KernelError::NoMemory);
+                }
+                continue;
+            }
+            if vma.start < start && !out.push(Vma { end: start, ..vma }) {
+                return Err(KernelError::NoMemory);
+            }
+            let covered_start = vma.start.max(start);
+            let covered_end = vma.end.min(end);
+            if !out.push(Vma {
+                start: covered_start,
+                end: covered_end,
+                prot,
+                kind: vma.kind,
+            }) {
+                return Err(KernelError::NoMemory);
+            }
+            if vma.end > end && !out.push(Vma { start: end, ..vma }) {
+                return Err(KernelError::NoMemory);
+            }
+        }
+        self.slots = out.slots;
+        Ok(())
+    }
+
+    /// Find the highest gap for a new mapping of `len` bytes.
+    ///
+    /// `len` is rounded up to 4 KiB. The returned start is page aligned and in
+    /// `[floor, ceiling - len]`; the mapping keeps `guard` bytes from every
+    /// stored VMA above and below and ends no higher than `ceiling`. Gaps are
+    /// examined from the top of the table downwards.
+    pub fn place_top_down(&self, ceiling: u64, floor: u64, len: u64, guard: u64) -> Option<u64> {
+        let len = len.checked_add(PAGE - 1).map(|value| value & !(PAGE - 1))?;
+        if len == 0 || floor > ceiling {
+            return None;
+        }
+        let mut upper = ceiling;
+        for index in (0..self.len()).rev() {
+            let Some(vma) = self.slots[index] else {
+                break;
+            };
+            // Gap immediately above this VMA: it starts after the guard and
+            // ends at the start of the VMA above (or at the ceiling).
+            let lower = floor.max(vma.end.saturating_add(guard));
+            if let Some(start) = highest_start(upper, lower, len) {
+                return Some(start);
+            }
+            // Continue with the gap below this VMA.
+            upper = upper.min(vma.start.saturating_sub(guard));
+        }
+        highest_start(upper, floor, len)
+    }
+
+    /// Replace this table with a copy of `other`.
+    pub fn copy_from(&mut self, other: &VmaTable) {
+        *self = *other;
+    }
+
+    fn validate_range(start: u64, end: u64) -> KernelResult<()> {
+        if start >= end {
+            return Err(KernelError::InvalidArgument);
+        }
+        if !start.is_multiple_of(PAGE) || !end.is_multiple_of(PAGE) {
+            return Err(KernelError::InvalidArgument);
+        }
+        Ok(())
+    }
+}
+
+impl Default for VmaTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn highest_start(upper: u64, lower: u64, len: u64) -> Option<u64> {
+    let end_limit = upper.checked_sub(len)?;
+    let start = end_limit & !(PAGE - 1);
+    (start >= lower).then_some(start)
+}
+
+/// Per-process VMA tables, indexed by process slot.
+///
+/// Lock order is `PROCESSES -> VMA_TABLES`; never acquire `PROCESSES` while
+/// holding this lock.
+pub(super) static VMA_TABLES: SpinLock<[VmaTable; MAX_PROCESSES]> =
+    SpinLock::new([VmaTable::new(); MAX_PROCESSES]);
+
+/// Clear the table of `slot`; out-of-range slots are ignored.
+pub fn reset_slot(slot: usize) {
+    let mut tables = VMA_TABLES.lock();
+    if let Some(table) = tables.get_mut(slot) {
+        table.reset();
+    }
+}
+
+/// Copy the parent table into the child slot for `fork`.
+///
+/// Out-of-range slots are ignored. The caller holds `PROCESSES`, so the order
+/// is `PROCESSES -> VMA_TABLES`.
+pub fn copy_slot(parent: usize, child: usize) {
+    let mut tables = VMA_TABLES.lock();
+    let Some(source) = tables.get(parent).copied() else {
+        return;
+    };
+    if let Some(destination) = tables.get_mut(child) {
+        *destination = source;
+    }
+}
+
+/// Run `f` on the table of `slot`, returning `None` for an invalid slot.
+///
+/// The callback runs while `VMA_TABLES` is held. The caller holds `PROCESSES`
+/// if both locks are needed, preserving `PROCESSES -> VMA_TABLES`.
+pub fn with_table<R>(slot: usize, f: impl FnOnce(&mut VmaTable) -> R) -> Option<R> {
+    let mut tables = VMA_TABLES.lock();
+    tables.get_mut(slot).map(f)
+}
+
+#[cfg(test)]
+mod tests;

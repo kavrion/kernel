@@ -1,0 +1,267 @@
+//! Basic epoll descriptors: interest list, control operations and readiness.
+//!
+//! An epoll descriptor is an ordinary [`FdObject::Epoll`] entry backed by a
+//! shared [`EpollState`]. `dup`, `dup2`, `dup3` and `fork` clone the `Arc`, so
+//! duplicates watch the same interest list, like any other open file.
+//!
+//! Lock order: the epoll interest lock is taken after the descriptor table and
+//! the epoll object lock are released, and above the descriptor table/pipe
+//! locks used by [`fd_poll`]. No path takes the interest lock while holding
+//! another per-object lock, so the order is acyclic.
+//!
+//! [`FdObject::Epoll`]: super::table::FdObject::Epoll
+//! [`fd_poll`]: super::poll::fd_poll
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use kernel_abi::Errno;
+use kernel_core::sync::SpinLock;
+use kernel_core::{KernelError, KernelResult};
+
+use super::ops::fd_is_open;
+use super::poll::{POLLNVAL, fd_poll};
+use super::table::{FdObject, fd_insert, fd_object};
+
+/// Maximum number of events returned by one `epoll_wait`.
+pub const MAX_EPOLL_EVENTS: usize = 1024;
+
+/// `epoll_ctl` operations (Linux x86_64).
+pub const EPOLL_CTL_ADD: u64 = 1;
+pub const EPOLL_CTL_DEL: u64 = 2;
+pub const EPOLL_CTL_MOD: u64 = 3;
+
+/// A user `struct epoll_event` (packed, 12 bytes on x86_64).
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EpollEvent {
+    pub events: u32,
+    pub data: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<EpollEvent>() == 12);
+
+/// Shared interest list of an epoll descriptor.
+pub struct EpollState {
+    /// `(fd, events, data)` entries registered with `epoll_ctl`.
+    interests: SpinLock<Vec<(u64, u32, u64)>>,
+}
+
+impl EpollState {
+    pub(crate) fn new() -> Self {
+        Self {
+            interests: SpinLock::new(Vec::new()),
+        }
+    }
+
+    /// Number of registered descriptors.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.interests.lock().len()
+    }
+}
+
+impl core::fmt::Debug for EpollState {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let interests = self.interests.lock().len();
+        formatter
+            .debug_struct("EpollState")
+            .field("interests", &interests)
+            .finish()
+    }
+}
+
+/// Install a new epoll descriptor in `slot`.
+///
+/// `cloexec` records `O_CLOEXEC`. The caller validates the `epoll_create1`
+/// flags before this point.
+pub fn fd_epoll_create(slot: usize, cloexec: bool) -> KernelResult<u64> {
+    fd_insert(slot, FdObject::Epoll(Arc::new(EpollState::new())), cloexec)
+}
+
+/// Clone the shared state behind `epfd`.
+///
+/// `EBADF` when the descriptor is closed and `EINVAL` when it is not an epoll
+/// descriptor.
+pub fn fd_epoll_state(slot: usize, epfd: u64) -> KernelResult<Arc<EpollState>> {
+    let object = fd_object(slot, epfd)?;
+    let entry = object.lock();
+    match &*entry {
+        FdObject::Epoll(state) => Ok(Arc::clone(state)),
+        _ => Err(KernelError::Abi(Errno::EINVAL)),
+    }
+}
+
+/// Apply an `epoll_ctl` operation.
+///
+/// `fd` must be open in `slot`; watching the epoll descriptor itself, an
+/// unknown operation, adding a duplicate and removing/modifying an unregistered
+/// descriptor return `EINVAL`, `EEXIST` and `ENOENT` respectively.
+pub fn fd_epoll_ctl(
+    slot: usize,
+    epfd: u64,
+    op: u64,
+    fd: u64,
+    events: u32,
+    data: u64,
+) -> KernelResult<()> {
+    let state = fd_epoll_state(slot, epfd)?;
+    if fd == epfd {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    if !fd_is_open(slot, fd) {
+        return Err(KernelError::Abi(Errno::EBADF));
+    }
+
+    let mut interests = state.interests.lock();
+    let index = interests.iter().position(|entry| entry.0 == fd);
+    match op {
+        EPOLL_CTL_ADD => {
+            if index.is_some() {
+                return Err(KernelError::Abi(Errno::EEXIST));
+            }
+            interests.push((fd, events, data));
+            Ok(())
+        }
+        EPOLL_CTL_DEL => match index {
+            Some(index) => {
+                interests.swap_remove(index);
+                Ok(())
+            }
+            None => Err(KernelError::Abi(Errno::ENOENT)),
+        },
+        EPOLL_CTL_MOD => match index {
+            Some(index) => {
+                interests[index] = (fd, events, data);
+                Ok(())
+            }
+            None => Err(KernelError::Abi(Errno::ENOENT)),
+        },
+        _ => Err(KernelError::Abi(Errno::EINVAL)),
+    }
+}
+
+/// Collect up to `maxevents` ready events from `state`.
+///
+/// The caller must run with the address space of `slot` active. Stale entries
+/// whose descriptor was closed are removed from the interest list; a closed
+/// descriptor is never reported to userspace (Linux also drops it).
+pub(crate) fn epoll_collect(slot: usize, state: &EpollState, maxevents: usize) -> Vec<(u32, u64)> {
+    let mut ready = Vec::new();
+    let mut interests = state.interests.lock();
+    let mut index = 0;
+    while index < interests.len() {
+        let (fd, events, data) = interests[index];
+        let revents = fd_poll(slot, fd, events as i16);
+        if revents & POLLNVAL != 0 {
+            interests.swap_remove(index);
+            continue;
+        }
+        if revents != 0 && ready.len() < maxevents {
+            ready.push((revents as u32, data));
+        }
+        index += 1;
+    }
+    ready
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fd::{
+        POLLIN, fd_close, fd_close_all, fd_init, fd_lseek, fd_pipe, fd_read, fd_write,
+    };
+    use kernel_abi::types::seek;
+
+    const SLOT: usize = 0;
+
+    fn setup() {
+        crate::vfs::init().unwrap();
+        fd_init(SLOT).unwrap();
+    }
+
+    #[test]
+    fn epoll_ctl_add_mod_del_and_errors() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+        let epfd = fd_epoll_create(SLOT, true).unwrap();
+        assert!(crate::fd::fd_get_cloexec(SLOT, epfd).unwrap());
+        assert_eq!(
+            fd_read(SLOT, epfd, &mut [0u8; 4]).unwrap_err(),
+            KernelError::Abi(Errno::EINVAL)
+        );
+        assert_eq!(
+            fd_write(SLOT, epfd, b"x").unwrap_err(),
+            KernelError::Abi(Errno::EINVAL)
+        );
+        assert_eq!(
+            fd_lseek(SLOT, epfd, 0, seek::SET).unwrap_err(),
+            KernelError::Abi(Errno::ESPIPE)
+        );
+        let (read_fd, write_fd) = fd_pipe(SLOT, false, false).unwrap();
+
+        fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, read_fd, POLLIN as u32, 0x11).unwrap();
+        assert_eq!(
+            fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, read_fd, POLLIN as u32, 0).unwrap_err(),
+            KernelError::Abi(Errno::EEXIST)
+        );
+        fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_MOD, read_fd, POLLIN as u32, 0x22).unwrap();
+        fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_DEL, read_fd, 0, 0).unwrap();
+        assert_eq!(
+            fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_DEL, read_fd, 0, 0).unwrap_err(),
+            KernelError::Abi(Errno::ENOENT)
+        );
+        assert_eq!(
+            fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_MOD, read_fd, 0, 0).unwrap_err(),
+            KernelError::Abi(Errno::ENOENT)
+        );
+        assert_eq!(
+            fd_epoll_ctl(SLOT, epfd, 9, read_fd, 0, 0).unwrap_err(),
+            KernelError::Abi(Errno::EINVAL)
+        );
+        assert_eq!(
+            fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, 63, 0, 0).unwrap_err(),
+            KernelError::Abi(Errno::EBADF)
+        );
+        assert_eq!(
+            fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, epfd, 0, 0).unwrap_err(),
+            KernelError::Abi(Errno::EINVAL)
+        );
+        assert_eq!(
+            fd_epoll_ctl(SLOT, read_fd, EPOLL_CTL_ADD, write_fd, 0, 0).unwrap_err(),
+            KernelError::Abi(Errno::EINVAL)
+        );
+
+        fd_close(SLOT, write_fd).unwrap();
+        fd_close(SLOT, epfd).unwrap();
+        fd_close_all(SLOT);
+        fd_init(SLOT).unwrap();
+    }
+
+    #[test]
+    fn epoll_collect_reports_pipe_readiness_and_data() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+        let epfd = fd_epoll_create(SLOT, false).unwrap();
+        let (read_fd, write_fd) = fd_pipe(SLOT, false, false).unwrap();
+        let state = fd_epoll_state(SLOT, epfd).unwrap();
+        fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, read_fd, POLLIN as u32, 0xabc).unwrap();
+
+        assert!(epoll_collect(SLOT, &state, 8).is_empty());
+        fd_write(SLOT, write_fd, b"x").unwrap();
+        let ready = epoll_collect(SLOT, &state, 8);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0 & POLLIN as u32, POLLIN as u32);
+        assert_eq!(ready[0].1, 0xabc);
+
+        // Closing the watched descriptor removes the stale interest.
+        fd_close(SLOT, read_fd).unwrap();
+        assert!(epoll_collect(SLOT, &state, 8).is_empty());
+        assert_eq!(state.len(), 0);
+
+        fd_close(SLOT, write_fd).unwrap();
+        fd_close(SLOT, epfd).unwrap();
+        fd_close_all(SLOT);
+        fd_init(SLOT).unwrap();
+    }
+}

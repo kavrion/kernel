@@ -1,0 +1,178 @@
+//! Process table and CFS-like fair scheduler.
+//!
+//! Two hooks drive scheduling: `on_syscall_exit` runs after every native
+//! syscall and `on_timer` runs on every LAPIC tick that interrupted ring 3.
+//! Both save the current context and pick the runnable process with the
+//! smallest virtual runtime, so a CPU-bound task without syscalls is preempted
+//! by the timer. The timer charges one tick to the interrupted process before
+//! selecting; syscall exit selects without charging. A process keeps a private
+//! user address space, a kernel stack and the canonical [`InterruptFrame`](kernel_core::arch::x86_64::exceptions::InterruptFrame) it
+//! must resume from.
+//!
+//! The frame is stored by value in the process table, not on a per-child
+//! frame stack: switching copies the target context into the live interrupt
+//! frame, which the syscall stub restores with `iretq`. PID 1 starts with a
+//! zeroed context and fills it on its first syscall. Children keep using the
+//! writable kernel stack pool in `kernel-core`, cloned from the parent user
+//! window, and are reaped by `wait4`.
+//!
+//! Syscalls that must sleep record their operation in a per-slot [`Pending`]
+//! table. The scheduling hooks finish it (or cancel it with `-EINTR`) after the
+//! target address space is active and before returning to ring 3. Besides
+//! `wait4`, anonymous pipes block readers/writers here: data, free space, EOF
+//! and `EPIPE` wake the matching slots. `poll`/`ppoll` and
+//! `epoll_wait`/`epoll_pwait` also sleep here; pipe activity or an expired tick
+//! deadline makes their slots runnable and completion re-evaluates readiness.
+
+mod fork;
+mod fpu;
+mod futex;
+mod mm;
+mod pending;
+mod robust;
+mod sched;
+mod session;
+mod signal;
+mod table;
+#[cfg(test)]
+mod tests;
+mod vma;
+mod wait;
+
+pub use fork::fork;
+pub use fpu::reset_fpu_for_exec;
+pub use futex::FutexKey;
+pub(crate) use futex::{block_on_futex, wake_futex};
+pub use mm::{brk, mmap, mprotect, munmap};
+#[cfg(test)]
+pub(crate) use pending::PENDING_TEST_LOCK;
+pub use pending::{Pending, clear_pending, has_pending, pending, set_pending, take_pending};
+pub(crate) use pending::{
+    PipeWaiter, block_on_epoll, block_on_pipe_read, block_on_pipe_write, block_on_poll,
+    wake_pipe_waiters,
+};
+pub use robust::{ROBUST_LIST_HEAD_SIZE, RobustList, current_robust_list, set_current_robust_list};
+pub use sched::{on_page_fault, on_syscall_exit, on_timer, preemptions, yield_current};
+pub use session::{current_pgid, current_sid, pgid_of, setpgid, setsid, sid_of};
+pub use signal::{
+    begin_sigsuspend, current_sig_blocked, current_sig_pending, pid_exists, reset_signals_for_exec,
+    send_console_signal, send_signal, set_current_sig_blocked, set_signal_action, signal_action,
+    signal_mask_after, tgkill,
+};
+pub use table::{
+    Cwd, current_brk, current_cwd, current_fs_base, current_index, current_mmap_base, current_pid,
+    current_ppid, current_root, current_umask, init, set_current_brk, set_current_cwd,
+    set_current_fs_base, set_current_mmap_base, set_current_root, set_current_umask,
+};
+pub use vma::{MAX_VMAS, Vma, VmaKind, VmaTable, copy_slot, reset_slot, with_table};
+pub use wait::{exit, wait4};
+
+/// Maximum number of processes, including PID 1.
+pub const MAX_PROCESSES: usize = 8;
+/// Size of each process kernel stack.
+///
+/// The stack lives on the kernel heap and is leaked for the process lifetime.
+/// 64 KiB keeps the address-space clone and exec paths of a busybox image well
+/// inside the guard; the older 16 KiB static pool overflowed during fork and
+/// clobbered the UEFI bootstrap heap and the adjacent GS area.
+pub const KERNEL_STACK_SIZE: usize = 64 * 1024;
+/// Capacity of the inline per-process working directory.
+pub const CWD_MAX: usize = 256;
+/// Default file-creation mask, matching a conventional root umask.
+pub const DEFAULT_UMASK: u32 = 0o022;
+
+/// Test-only helpers for syscalls that need a live global process table.
+///
+/// Production code never sees this module; it lets the futex tests install a
+/// fake current process, run the real pending/wake/completion paths and restore
+/// the table afterwards without a booted address space.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use kernel_core::arch::x86_64::exceptions::InterruptFrame;
+    use kernel_core::fpu;
+    use kernel_core::mem::Frame;
+    use kernel_core::sync::SpinLock;
+    use kernel_core::task::TaskState;
+
+    use crate::sched::NICE_0_LOAD;
+    use crate::user::USER_STACK_BOTTOM;
+
+    use super::DEFAULT_UMASK;
+    use super::pending::{PendingOutcome, complete_pending};
+    use super::robust::RobustList;
+    use super::signal::{DeliveryOutcome, deliver_pending};
+    use super::table::{Cwd, PROCESSES, Process, ProcessTable};
+
+    /// Serializes tests that temporarily mutate the global process table.
+    pub(crate) static TABLE_TEST_LOCK: SpinLock<()> = SpinLock::new(());
+
+    pub(in crate::process) fn fake_process(pid: u64, state: TaskState) -> Process {
+        Process {
+            pid,
+            ppid: 0,
+            pgid: pid,
+            sid: pid,
+            state,
+            root: Frame::from_number(0x100 + pid),
+            kstack_top: 0x8000,
+            user: InterruptFrame::zeroed(),
+            fs_base: 0,
+            fpu: fpu::default_state(),
+            vruntime: 0,
+            weight: NICE_0_LOAD,
+            brk: 0x0060_0000,
+            mmap_base: USER_STACK_BOTTOM,
+            cwd: Cwd::root(),
+            sig_blocked: 0,
+            sig_pending: 0,
+            in_sigsuspend: false,
+            sigsuspend_old_mask: 0,
+            umask: DEFAULT_UMASK,
+            robust_list: RobustList::EMPTY,
+            exit_status: 0,
+        }
+    }
+
+    /// Reset the global table to its pre-init shape.
+    pub(crate) fn clear() {
+        let mut table = PROCESSES.lock();
+        *table = ProcessTable::new();
+    }
+
+    /// Install a fake process in `slot`.
+    pub(crate) fn install(slot: usize, pid: u64, state: TaskState) {
+        let mut table = PROCESSES.lock();
+        table.slots[slot] = Some(fake_process(pid, state));
+    }
+
+    /// Make `slot` the running slot.
+    pub(crate) fn set_current(slot: usize) {
+        PROCESSES.lock().current = slot;
+    }
+
+    /// Current state of `slot`.
+    pub(crate) fn state(slot: usize) -> Option<TaskState> {
+        PROCESSES.lock().slots[slot]
+            .as_ref()
+            .map(|process| process.state)
+    }
+
+    /// Replace the pending signal mask of `slot`.
+    pub(crate) fn set_sig_pending(slot: usize, mask: u64) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.sig_pending = mask;
+        }
+    }
+
+    /// Run the real completion path for `slot`.
+    pub(crate) fn complete(slot: usize, frame: *mut InterruptFrame) -> bool {
+        let mut table = PROCESSES.lock();
+        complete_pending(&mut table, slot, frame) == PendingOutcome::Ready
+    }
+
+    /// Run the real signal delivery path for `slot`; returns whether it died.
+    pub(crate) fn deliver(slot: usize, frame: *mut InterruptFrame) -> bool {
+        let mut table = PROCESSES.lock();
+        deliver_pending(&mut table, slot, frame) == DeliveryOutcome::Died
+    }
+}

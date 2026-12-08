@@ -1,0 +1,561 @@
+//! Host tests for descriptor tables, file operations and pipes.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use kernel_abi::Errno;
+use kernel_abi::flags::OpenFlags;
+use kernel_abi::types::{Mode, seek};
+use kernel_core::KernelError;
+use kernel_fs::vfs::{DirEntry, FileType, S_IFCHR, S_IFIFO};
+
+use crate::process::MAX_PROCESSES;
+
+use super::ops::{dirent_record_len, dirent_type, dirent64_record_len, pack_dirent, pack_dirent64};
+use super::*;
+
+const HELLO: &[u8] = b"hello from tmpfs\n";
+const PARENT: usize = 0;
+const CHILD: usize = 1;
+
+fn setup(parent: usize) {
+    crate::vfs::init().unwrap();
+    fd_init(parent).unwrap();
+    fd_close_all(CHILD);
+}
+
+fn open_hello(slot: usize) -> u64 {
+    fd_open(slot, "/hello.txt", OpenFlags::RDONLY, Mode::new(0o644)).unwrap()
+}
+
+#[test]
+fn init_installs_console_descriptors() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    fd_init(PARENT).unwrap();
+
+    for fd in 0..3u64 {
+        let metadata = fd_stat(PARENT, fd).unwrap();
+        assert_eq!(metadata.ino, fd + 1);
+        assert_eq!(metadata.mode, S_IFCHR | 0o620);
+        assert_eq!(metadata.size, 0);
+    }
+
+    let mut buffer = [0xaa; 8];
+    assert_eq!(fd_read(PARENT, 0, &mut buffer).unwrap(), 0);
+    assert_eq!(
+        fd_read(PARENT, 1, &mut buffer).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    assert_eq!(fd_write(PARENT, 1, b"ignored").unwrap(), 7);
+    assert_eq!(fd_write(PARENT, 2, b"ignored").unwrap(), 7);
+    assert_eq!(
+        fd_write(PARENT, 0, b"ignored").unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    assert_eq!(
+        fd_lseek(PARENT, 0, 0, seek::SET).unwrap_err(),
+        KernelError::Abi(Errno::ESPIPE)
+    );
+    assert_eq!(fd_is_console(PARENT, 0), Some(true));
+    assert_eq!(fd_access(PARENT, 0), Some((true, false)));
+    assert_eq!(fd_access(PARENT, 1), Some((false, true)));
+}
+
+#[test]
+fn close_reuses_the_lowest_descriptor_including_console() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    fd_close(PARENT, 1).unwrap();
+    assert_eq!(
+        fd_open(PARENT, "/dev/null", OpenFlags::WRONLY, Mode::new(0)).unwrap(),
+        1
+    );
+    assert_eq!(fd_is_console(PARENT, 1), Some(false));
+    fd_close(PARENT, 1).unwrap();
+    assert_eq!(
+        fd_close(PARENT, 1).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn copy_clones_arcs_and_cloexec_but_keeps_child_empty() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let fd = fd_open(
+        PARENT,
+        "/hello.txt",
+        OpenFlags::RDONLY | OpenFlags::CLOEXEC,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    fd_copy(PARENT, CHILD).unwrap();
+
+    assert_eq!(fd_stat(CHILD, fd).unwrap(), fd_stat(PARENT, fd).unwrap());
+    assert!(fd_get_cloexec(CHILD, fd).unwrap());
+    assert_eq!(fd_copy(PARENT, CHILD).unwrap_err(), KernelError::Busy);
+
+    fd_close_cloexec(CHILD);
+    assert!(fd_stat(CHILD, fd).is_err());
+    assert!(fd_stat(CHILD, 0).is_ok());
+    assert!(fd_stat(CHILD, 1).is_ok());
+    assert!(fd_stat(CHILD, 2).is_ok());
+    assert!(fd_get_cloexec(PARENT, fd).unwrap());
+
+    fd_close_all(PARENT);
+    fd_close_all(CHILD);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn dup_dup2_and_dup3_follow_linux_rules() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let fd = open_hello(PARENT);
+    assert_eq!(fd, 3);
+    let duplicate = fd_dup(PARENT, fd, 0).unwrap();
+    assert_eq!(duplicate, 4);
+    assert_eq!(fd_dup(PARENT, fd, 10).unwrap(), 10);
+
+    assert_eq!(fd_dup2(PARENT, fd, fd).unwrap(), fd);
+    assert_eq!(fd_dup2(PARENT, fd, 20).unwrap(), 20);
+    assert_eq!(fd_stat(PARENT, 20).unwrap(), fd_stat(PARENT, fd).unwrap());
+    assert_eq!(
+        fd_dup3(PARENT, fd, fd, false).unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    assert_eq!(fd_dup3(PARENT, fd, 21, false).unwrap(), 21);
+    assert_eq!(fd_dup3(PARENT, fd, 22, true).unwrap(), 22);
+    assert!(fd_get_cloexec(PARENT, 22).unwrap());
+    assert!(!fd_get_cloexec(PARENT, 21).unwrap());
+
+    assert_eq!(
+        fd_dup(PARENT, 63, 0).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    assert_eq!(
+        fd_dup(PARENT, fd, FD_MAX as u64).unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    assert_eq!(
+        fd_dup2(PARENT, fd, FD_MAX as u64).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    assert_eq!(
+        fd_dup3(PARENT, 63, 10, false).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+
+    // Closing the destination makes dup2 install the source there.
+    fd_close(PARENT, 20).unwrap();
+    assert_eq!(fd_dup2(PARENT, fd, 20).unwrap(), 20);
+    assert_eq!(
+        fd_stat(PARENT, 20).unwrap().ino,
+        fd_stat(PARENT, fd).unwrap().ino
+    );
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn dup_after_closing_console_uses_descriptor_zero() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let fd = open_hello(PARENT);
+    fd_close(PARENT, 0).unwrap();
+    assert_eq!(fd_dup(PARENT, fd, 0).unwrap(), 0);
+    assert!(fd_stat(PARENT, 0).is_ok());
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn open_read_seek_getdents_and_close() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let fd = open_hello(PARENT);
+    let mut buffer = [0u8; 32];
+    let read = fd_read(PARENT, fd, &mut buffer).unwrap();
+    assert_eq!(&buffer[..read], HELLO);
+    assert_eq!(fd_lseek(PARENT, fd, 0, seek::SET).unwrap(), 0);
+    let mut again = [0u8; 32];
+    let read = fd_read(PARENT, fd, &mut again).unwrap();
+    assert_eq!(&again[..read], HELLO);
+    assert_eq!(fd_stat(PARENT, fd).unwrap().size, HELLO.len() as u64);
+    assert_eq!(
+        fd_getdents(PARENT, fd, &mut buffer).unwrap_err(),
+        KernelError::Abi(Errno::ENOTDIR)
+    );
+    fd_close(PARENT, fd).unwrap();
+    assert_eq!(
+        fd_read(PARENT, fd, &mut buffer).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn getdents_packs_records_and_advances_the_offset() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let fd = fd_open(
+        PARENT,
+        "/",
+        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    let mut buffer = [0u8; 1024];
+    let written = fd_getdents(PARENT, fd, &mut buffer).unwrap();
+    assert!(written > 0);
+    assert!(
+        buffer[..written]
+            .windows(9)
+            .any(|window| window == b"hello.txt")
+    );
+    assert_eq!(fd_getdents(PARENT, fd, &mut buffer).unwrap(), 0);
+    assert_eq!(
+        fd_getdents(PARENT, 0, &mut buffer).unwrap_err(),
+        KernelError::Abi(Errno::ENOTDIR)
+    );
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn table_full_returns_emfile() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let fd = open_hello(PARENT);
+    while fd_dup(PARENT, fd, 0).is_ok() {}
+    assert_eq!(
+        fd_dup(PARENT, fd, 0).unwrap_err(),
+        KernelError::Abi(Errno::EMFILE)
+    );
+    assert_eq!(
+        fd_open(PARENT, "/dev/null", OpenFlags::RDONLY, Mode::new(0)).unwrap_err(),
+        KernelError::Abi(Errno::EMFILE)
+    );
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn close_on_exec_and_access_flags() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let fd = open_hello(PARENT);
+    assert!(!fd_get_cloexec(PARENT, fd).unwrap());
+    fd_set_cloexec(PARENT, fd, true).unwrap();
+    assert!(fd_get_cloexec(PARENT, fd).unwrap());
+    fd_set_cloexec(PARENT, fd, false).unwrap();
+    assert!(!fd_get_cloexec(PARENT, fd).unwrap());
+    assert_eq!(fd_access(PARENT, fd), Some((true, true)));
+    assert_eq!(
+        fd_get_cloexec(PARENT, 63).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    assert_eq!(fd_access(PARENT, 63), None);
+    assert_eq!(fd_is_console(PARENT, 63), None);
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn invalid_slots_and_descriptors_are_rejected() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    assert_eq!(
+        fd_init(MAX_PROCESSES).unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    assert_eq!(
+        fd_open(MAX_PROCESSES, "/hello.txt", OpenFlags::RDONLY, Mode::new(0)).unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    setup(PARENT);
+    assert_eq!(
+        fd_close(PARENT, FD_MAX as u64).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    assert_eq!(
+        fd_read(PARENT, FD_MAX as u64, &mut []).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn dirent_record_layout_is_aligned() {
+    assert_eq!(dirent64_record_len(1), 24);
+    assert_eq!(dirent64_record_len(8), 32);
+    assert_eq!(dirent_record_len(1), 24);
+    assert_eq!(dirent_record_len(8), 32);
+    assert_eq!(dirent_type(FileType::Dir), 4);
+    assert_eq!(dirent_type(FileType::File), 8);
+    let entry = DirEntry {
+        name: String::from("x"),
+        ino: kernel_abi::types::Ino::new(7),
+        file_type: FileType::File,
+    };
+    let mut record = [0u8; 24];
+    pack_dirent64(&mut record, &entry, 3).unwrap();
+    assert_eq!(u64::from_le_bytes(record[0..8].try_into().unwrap()), 7);
+    assert_eq!(i64::from_le_bytes(record[8..16].try_into().unwrap()), 3);
+    assert_eq!(u16::from_le_bytes(record[16..18].try_into().unwrap()), 24);
+    assert_eq!(record[18], 8);
+    assert_eq!(&record[19..20], b"x");
+
+    let mut classic = [0u8; 24];
+    pack_dirent(&mut classic, &entry, 3).unwrap();
+    assert_eq!(u64::from_le_bytes(classic[0..8].try_into().unwrap()), 7);
+    assert_eq!(u64::from_le_bytes(classic[8..16].try_into().unwrap()), 3);
+    assert_eq!(u16::from_le_bytes(classic[16..18].try_into().unwrap()), 24);
+    assert_eq!(&classic[18..19], b"x");
+    assert_eq!(&classic[19..24], &[0u8; 5]);
+    let _: Vec<u8> = Vec::new();
+}
+
+#[test]
+fn classic_getdents_packs_the_same_entries() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let fd = fd_open(
+        PARENT,
+        "/",
+        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    let mut buffer = [0u8; 1024];
+    let written = fd_getdents_classic(PARENT, fd, &mut buffer).unwrap();
+    assert!(written > 0);
+    let mut offset = 0;
+    let mut names = Vec::new();
+    while offset < written {
+        let ino = u64::from_le_bytes(buffer[offset..offset + 8].try_into().unwrap());
+        let next = u64::from_le_bytes(buffer[offset + 8..offset + 16].try_into().unwrap());
+        let reclen =
+            u16::from_le_bytes(buffer[offset + 16..offset + 18].try_into().unwrap()) as usize;
+        assert_eq!(reclen % DIRENT_ALIGN, 0);
+        assert!(reclen > DIRENT_HEADER);
+        let name_start = offset + DIRENT_HEADER;
+        let name_end = buffer[name_start..offset + reclen]
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap()
+            + name_start;
+        let name = core::str::from_utf8(&buffer[name_start..name_end]).unwrap();
+        assert!(ino > 0);
+        assert!(next > 0);
+        names.push(String::from(name));
+        offset += reclen;
+    }
+    assert_eq!(offset, written);
+    assert!(names.iter().any(|name| name == "hello.txt"));
+    assert_eq!(fd_getdents_classic(PARENT, fd, &mut buffer).unwrap(), 0);
+    assert_eq!(
+        fd_getdents_classic(PARENT, 0, &mut buffer).unwrap_err(),
+        KernelError::Abi(Errno::ENOTDIR)
+    );
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn devtmpfs_tty_is_a_tty_but_regular_files_are_not() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let tty = fd_open(PARENT, "/dev/tty", OpenFlags::RDWR, Mode::new(0)).unwrap();
+    let console = fd_open(PARENT, "/dev/console", OpenFlags::RDWR, Mode::new(0)).unwrap();
+    let hello = open_hello(PARENT);
+    assert_eq!(fd_is_tty(PARENT, 0), Some(true));
+    assert_eq!(fd_is_tty(PARENT, tty), Some(true));
+    assert_eq!(fd_is_tty(PARENT, console), Some(true));
+    assert_eq!(fd_is_tty(PARENT, hello), Some(false));
+    assert_eq!(fd_is_tty(PARENT, 63), None);
+    assert_eq!(fd_is_console(PARENT, tty), Some(false));
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn pipe_read_write_eof_and_metadata() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let (read_fd, write_fd) = fd_pipe(PARENT, false, false).unwrap();
+    assert_eq!((read_fd, write_fd), (3, 4));
+    assert_eq!(fd_access(PARENT, read_fd), Some((true, false)));
+    assert_eq!(fd_access(PARENT, write_fd), Some((false, true)));
+    assert_eq!(fd_stat(PARENT, read_fd).unwrap().mode, S_IFIFO | 0o600);
+    assert_eq!(fd_stat(PARENT, read_fd).unwrap().ino, read_fd + 1);
+    assert_eq!(fd_is_console(PARENT, read_fd), Some(false));
+    assert_eq!(fd_is_tty(PARENT, read_fd), Some(false));
+    assert_eq!(
+        fd_lseek(PARENT, read_fd, 0, seek::SET).unwrap_err(),
+        KernelError::Abi(Errno::ESPIPE)
+    );
+    assert_eq!(
+        fd_getdents(PARENT, read_fd, &mut [0u8; 64]).unwrap_err(),
+        KernelError::Abi(Errno::ENOTDIR)
+    );
+    assert_eq!(
+        fd_write(PARENT, read_fd, b"x").unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+
+    assert_eq!(fd_write(PARENT, write_fd, b"abc").unwrap(), 3);
+    assert_eq!(pipe_read_end(read_fd).unwrap().pipe_arc().buffered(), 3);
+    let mut buffer = [0u8; 8];
+    assert_eq!(fd_read(PARENT, read_fd, &mut buffer).unwrap(), 3);
+    assert_eq!(&buffer[..3], b"abc");
+    assert_eq!(
+        fd_read(PARENT, read_fd, &mut buffer).unwrap_err(),
+        KernelError::WouldBlock
+    );
+    fd_close(PARENT, write_fd).unwrap();
+    assert_eq!(fd_read(PARENT, read_fd, &mut buffer).unwrap(), 0);
+    assert_eq!(
+        fd_read(PARENT, write_fd, &mut buffer).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn pipe_dup_tracks_end_counts_and_epipe() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let (read_fd, write_fd) = fd_pipe(PARENT, false, false).unwrap();
+    let read_dup = fd_dup(PARENT, read_fd, 0).unwrap();
+    let write_dup = fd_dup(PARENT, write_fd, 0).unwrap();
+    fd_close(PARENT, read_fd).unwrap();
+    fd_close(PARENT, write_fd).unwrap();
+
+    // Both ends remain open through their duplicates.
+    assert_eq!(fd_write(PARENT, write_dup, b"z").unwrap(), 1);
+    let mut buffer = [0u8; 1];
+    assert_eq!(fd_read(PARENT, read_dup, &mut buffer).unwrap(), 1);
+    assert_eq!(&buffer, b"z");
+
+    // The last read end closes: the writer now sees EPIPE.
+    fd_close(PARENT, read_dup).unwrap();
+    assert_eq!(
+        fd_write(PARENT, write_dup, b"q").unwrap_err(),
+        KernelError::Abi(Errno::EPIPE)
+    );
+
+    fd_close(PARENT, write_dup).unwrap();
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn pipe_buffer_is_bounded_and_partial_writes_make_progress() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let (read_fd, write_fd) = fd_pipe(PARENT, true, false).unwrap();
+    let read_end = pipe_read_end(read_fd).unwrap();
+    let write_end = pipe_write_end(write_fd).unwrap();
+    assert!(read_end.nonblock());
+    assert!(write_end.nonblock());
+    assert_eq!(
+        fd_status_flags(PARENT, read_fd).unwrap() & OpenFlags::NONBLOCK.bits(),
+        OpenFlags::NONBLOCK.bits()
+    );
+
+    // F_SETFL can clear O_NONBLOCK on the shared open end.
+    fd_set_status_flags(PARENT, write_fd, 0).unwrap();
+    assert!(!write_end.nonblock());
+
+    let full = [0x5a; PIPE_CAPACITY];
+    assert_eq!(fd_write(PARENT, write_fd, &full).unwrap(), PIPE_CAPACITY);
+    assert_eq!(
+        fd_write(PARENT, write_fd, b"x").unwrap_err(),
+        KernelError::WouldBlock
+    );
+    let mut buffer = [0u8; PIPE_CAPACITY];
+    assert_eq!(
+        fd_read(PARENT, read_fd, &mut buffer).unwrap(),
+        PIPE_CAPACITY
+    );
+    assert_eq!(fd_write(PARENT, write_fd, b"x").unwrap(), 1);
+
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn pipe_end_drop_counts_match_the_arc_lifetime() {
+    let (read, write) = Pipe::create(false);
+    let pipe = Arc::clone(read.pipe_arc());
+    assert_eq!(pipe.readers(), 1);
+    assert_eq!(pipe.writers(), 1);
+    assert!(!pipe.is_closed());
+
+    let read_clone = Arc::clone(&read);
+    drop(read);
+    assert_eq!(pipe.readers(), 1);
+    drop(read_clone);
+    assert_eq!(pipe.readers(), 0);
+    assert!(!pipe.is_closed());
+
+    drop(write);
+    assert_eq!(pipe.writers(), 0);
+    assert!(pipe.is_closed());
+}
+
+#[test]
+fn pipe_cloexec_closes_both_ends() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let (read_fd, write_fd) = fd_pipe(PARENT, false, true).unwrap();
+    assert!(fd_get_cloexec(PARENT, read_fd).unwrap());
+    assert!(fd_get_cloexec(PARENT, write_fd).unwrap());
+    fd_close_cloexec(PARENT);
+    assert!(!fd_is_open(PARENT, read_fd));
+    assert!(!fd_is_open(PARENT, write_fd));
+
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn pipe_rolls_back_when_only_one_descriptor_fits() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let hello = open_hello(PARENT);
+    for _ in 0..59 {
+        let _ = fd_dup(PARENT, hello, 0).unwrap();
+    }
+    assert!(!fd_is_open(PARENT, 63));
+    assert_eq!(
+        fd_pipe(PARENT, false, false).unwrap_err(),
+        KernelError::Abi(Errno::EMFILE)
+    );
+    // The read end installed in the last free slot was rolled back.
+    assert!(!fd_is_open(PARENT, 63));
+
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}

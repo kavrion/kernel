@@ -6,17 +6,24 @@
 
 #![no_std]
 #![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
+use free_list_alloc::FreeListAllocator;
 use kernel_boot::{
     BOOT_MAGIC, BOOT_VERSION, BootInfo, ByteSlice, FramebufferInfo, MemoryKind, MemoryMap,
     MemoryRegion, PixelFormat,
 };
+use uefi::cstr16;
+use uefi::fs::FileSystem;
 use uefi::mem::memory_map::{MemoryMap as _, MemoryType};
 use uefi::prelude::*;
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat as UefiPixelFormat};
@@ -25,52 +32,117 @@ use uefi::table::cfg::ConfigTableEntry;
 
 /// Maximum UEFI descriptors copied into the kernel boot info.
 const MAX_REGIONS: usize = 256;
-/// Bootstrap heap for F0. A real physical allocator replaces it in F1.
-const HEAP_SIZE: usize = 1 << 20;
+/// Bootstrap heap used by the firmware side and by the kernel after the
+/// handoff. The initramfs is read into it before `ExitBootServices` (the
+/// busybox fixture pushes the cpio past 1 MiB) and the kernel later allocates
+/// VFS/process structures and 8 x 64 KiB kernel stacks. Unlike the old bump
+/// allocator, freed blocks are reused. 64 MiB leaves room for the fixture and
+/// for fragmentation without stealing a large slice of physical memory
+/// (QEMU/OVMF runs with 2 GiB).
+const HEAP_SIZE: usize = 64 * 1024 * 1024;
 
-struct Heap(UnsafeCell<[u8; HEAP_SIZE]>);
+#[repr(align(16))]
+struct HeapArena(UnsafeCell<[u8; HEAP_SIZE]>);
 
-// SAFETY: the bump allocator serializes access through `NEXT`.
-unsafe impl Sync for Heap {}
+// SAFETY: `ALLOCATOR` serializes every access to the arena and hands it to the
+// free-list allocator exactly once.
+unsafe impl Sync for HeapArena {}
 
-static HEAP: Heap = Heap(UnsafeCell::new([0; HEAP_SIZE]));
-static NEXT: AtomicUsize = AtomicUsize::new(0);
+static HEAP: HeapArena = HeapArena(UnsafeCell::new([0; HEAP_SIZE]));
 
-struct Bump;
+struct LockedHeap {
+    locked: AtomicBool,
+    initialized: UnsafeCell<bool>,
+    allocator: UnsafeCell<FreeListAllocator>,
+}
 
-unsafe impl GlobalAlloc for Bump {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let mut current = NEXT.load(Ordering::Relaxed);
-        loop {
-            let align = layout.align();
-            let aligned = match current.checked_add(align - 1) {
-                Some(v) => v & !(align - 1),
-                None => return null_mut(),
-            };
-            let end = match aligned.checked_add(layout.size()) {
-                Some(v) => v,
-                None => return null_mut(),
-            };
-            if end > HEAP_SIZE {
-                return null_mut();
-            }
-            match NEXT.compare_exchange_weak(current, end, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => {
-                    // SAFETY: `aligned..end` is inside the static heap.
-                    return unsafe { HEAP.0.get().cast::<u8>().add(aligned) };
-                }
-                Err(actual) => current = actual,
-            }
+// SAFETY: all access to the `UnsafeCell` fields happens while `locked` is held.
+// UEFI runs a single thread here; the spin lock only guards reentrancy from
+// allocator calls made before `main`. The lock does not disable interrupts, so
+// kernel interrupt handlers must never allocate while a thread holds it.
+unsafe impl Sync for LockedHeap {}
+
+impl LockedHeap {
+    const fn new() -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            initialized: UnsafeCell::new(false),
+            allocator: UnsafeCell::new(FreeListAllocator::empty()),
         }
     }
 
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {
-        // Bump allocator: no-op for F0.
+    fn lock(&self) -> HeapGuard<'_> {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        HeapGuard { heap: self }
+    }
+
+    /// Initialize the static arena on first use. The `uefi` crate may allocate
+    /// before `main`, so lazy initialization is required.
+    ///
+    /// # Safety
+    /// The caller must hold [`Self::lock`].
+    unsafe fn ensure_init(&self) {
+        // SAFETY: the lock is held, so this is the only access to the flag.
+        if unsafe { *self.initialized.get() } {
+            return;
+        }
+        let base = HEAP.0.get().cast::<u8>();
+        // SAFETY: `HEAP` is a static, 16-aligned, zeroed arena that is never
+        // used through another reference. The lock serializes initialization.
+        let arena = unsafe { core::slice::from_raw_parts_mut(base, HEAP_SIZE) };
+        // SAFETY: the arena is static and becomes exclusively owned by the
+        // allocator for the rest of the boot.
+        if unsafe { (*self.allocator.get()).init(arena) }.is_ok() {
+            // SAFETY: the lock is held.
+            unsafe { *self.initialized.get() = true };
+        } else {
+            serial_write(b"kernel-uefi: heap init error\n");
+        }
+    }
+}
+
+struct HeapGuard<'a> {
+    heap: &'a LockedHeap,
+}
+
+impl Drop for HeapGuard<'_> {
+    fn drop(&mut self) {
+        self.heap.locked.store(false, Ordering::Release);
+    }
+}
+
+unsafe impl GlobalAlloc for LockedHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _guard = self.lock();
+        // SAFETY: the lock is held; initialization only touches statics.
+        unsafe { self.ensure_init() };
+        // SAFETY: the lock is held and `ensure_init` has run.
+        if unsafe { !*self.initialized.get() } {
+            return null_mut();
+        }
+        // SAFETY: the lock is held and the allocator is initialized.
+        let allocator = unsafe { &mut *self.allocator.get() };
+        match allocator.alloc(layout.size(), layout.align()) {
+            Some(ptr) => ptr.as_ptr(),
+            None => null_mut(),
+        }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+        let _guard = self.lock();
+        // SAFETY: the lock is held; an uninitialized allocator ignores `ptr`.
+        unsafe { (*self.allocator.get()).dealloc(ptr) };
     }
 }
 
 #[global_allocator]
-static ALLOCATOR: Bump = Bump;
+static ALLOCATOR: LockedHeap = LockedHeap::new();
 
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
@@ -88,6 +160,7 @@ fn main() -> Status {
     let framebuffer = probe_framebuffer();
     let rsdp = probe_rsdp();
     let kernel_image = probe_image();
+    let initrd = probe_initrd();
 
     // SAFETY: after this call we never touch UEFI boot services again. The
     // stub only uses raw serial I/O, the framebuffer and the memory map.
@@ -136,7 +209,10 @@ fn main() -> Status {
         framebuffer,
         rsdp,
         kernel_image,
-        initrd: None,
+        initrd: initrd.as_ref().map(|bytes| kernel_boot::PhysRange {
+            start: bytes.as_ptr() as u64,
+            len: bytes.len() as u64,
+        }),
         cmdline: ByteSlice::empty(),
         efi_runtime: None,
         tpm_event_log: None,
@@ -194,6 +270,24 @@ fn probe_rsdp() -> Option<u64> {
             })
             .map(|entry| entry.address as u64)
     })
+}
+
+fn probe_initrd() -> Option<Vec<u8>> {
+    let fs = match uefi::boot::get_image_file_system(uefi::boot::image_handle()) {
+        Ok(fs) => fs,
+        Err(_) => {
+            serial_write(b"initrd: no fs\n");
+            return None;
+        }
+    };
+    let mut fs = FileSystem::new(fs);
+    match fs.read(cstr16!("EFI\\BOOT\\initramfs.cpio")) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => {
+            serial_write(b"initrd: read error\n");
+            None
+        }
+    }
 }
 
 fn probe_image() -> Option<kernel_boot::PhysRange> {

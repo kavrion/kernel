@@ -1,0 +1,186 @@
+//! Signal-related syscalls.
+
+use kernel_abi::Errno;
+use kernel_abi::signal::{SIGRTMAX, sig};
+
+use super::decode_pid;
+use super::user::{read_user_u64, user_slice_mut, write_user, write_user_u64};
+use super::{KERNEL_SIGSET_SIZE, SIGACTION_SIZE};
+
+/// Read the kernel `struct sigaction` at `ptr` (32 bytes).
+///
+/// Layout: handler at 0, flags at 8, restorer at 16 and mask at 24. Every field
+/// is read with [`read_user_u64`], so a null or out-of-window pointer (or one
+/// that crosses the window end) yields `EFAULT`.
+fn read_sigaction(ptr: u64) -> Result<crate::signals::SigAction, Errno> {
+    let flags = ptr.checked_add(8).ok_or(Errno::EFAULT)?;
+    let restorer = ptr.checked_add(16).ok_or(Errno::EFAULT)?;
+    let mask = ptr.checked_add(24).ok_or(Errno::EFAULT)?;
+    Ok(crate::signals::SigAction {
+        handler: read_user_u64(ptr)?,
+        flags: read_user_u64(flags)?,
+        restorer: read_user_u64(restorer)?,
+        mask: read_user_u64(mask)?,
+    })
+}
+
+/// `rt_sigaction(sig, act, oldact, sigsetsize)`.
+///
+/// Every signal in `1..=64` stores the 32-byte kernel `struct sigaction`
+/// (`handler`@0, `flags`@8, `restorer`@16, `mask`@24) and writes the previous
+/// action to `oldact`. `SIGKILL` and `SIGSTOP` cannot be captured: a handler
+/// above `SIG_IGN` is `EINVAL`. A wrong `sigsetsize` is `EINVAL`, bad pointers
+/// are `EFAULT` and a missing process table is `EAGAIN`.
+pub(super) fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> i64 {
+    if sig == 0 || sig > SIGRTMAX as u64 || sigsetsize != KERNEL_SIGSET_SIZE {
+        return Errno::EINVAL.as_i64();
+    }
+    let new_action = if act != 0 {
+        match read_sigaction(act) {
+            Ok(action) => Some(action),
+            Err(errno) => return errno.as_i64(),
+        }
+    } else {
+        None
+    };
+    if let Some(action) = new_action
+        && matches!(sig, crate::signals::SIGKILL | crate::signals::SIGSTOP)
+        && action.handler > crate::signals::SIG_IGN
+    {
+        return Errno::EINVAL.as_i64();
+    }
+    if oldact != 0 && user_slice_mut(oldact, SIGACTION_SIZE).is_none() {
+        return Errno::EFAULT.as_i64();
+    }
+    let previous = crate::process::signal_action(sig);
+    if let Some(action) = new_action
+        && let Err(error) = crate::process::set_signal_action(sig, action)
+    {
+        return error.as_errno().as_i64();
+    }
+    if oldact != 0 {
+        return write_user(oldact, previous);
+    }
+    0
+}
+
+/// `rt_sigprocmask(how, set, oldset, sigsetsize)`: update the blocked mask.
+///
+/// `how` is 0 (block), 1 (unblock) or 2 (set). `set` and `oldset` are 8-byte
+/// `sigset_t` values. `SIGKILL` can never be blocked: its bit is cleared before
+/// the mask is stored.
+pub(super) fn sys_rt_sigprocmask(how: u64, set_ptr: u64, oldset: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != KERNEL_SIGSET_SIZE {
+        return Errno::EINVAL.as_i64();
+    }
+    let how = match how {
+        value
+            if value == sig::BLOCK as u64
+                || value == sig::UNBLOCK as u64
+                || value == sig::SETMASK as u64 =>
+        {
+            value as u32
+        }
+        _ => return Errno::EINVAL.as_i64(),
+    };
+
+    let old = crate::process::current_sig_blocked();
+    if set_ptr != 0 {
+        let set = match read_user_u64(set_ptr) {
+            Ok(set) => set,
+            Err(errno) => return errno.as_i64(),
+        };
+        let mask = match crate::process::signal_mask_after(old, set, how) {
+            Ok(mask) => mask,
+            Err(error) => return error.as_errno().as_i64(),
+        };
+        if let Err(error) = crate::process::set_current_sig_blocked(mask) {
+            return error.as_errno().as_i64();
+        }
+    }
+    if oldset != 0 {
+        return write_user_u64(oldset, old);
+    }
+    0
+}
+
+/// `rt_sigpending(set)`: report the pending-and-unblocked signal mask.
+pub(super) fn sys_rt_sigpending(ptr: u64) -> i64 {
+    write_user_u64(ptr, crate::process::current_sig_pending())
+}
+
+/// `rt_sigsuspend(mask, sigsetsize)`: block until a signal is delivered.
+///
+/// The mask atomically replaces the blocked set and the old set is remembered
+/// for `rt_sigreturn`. If a deliverable signal is already pending the call
+/// returns 0 without blocking and the syscall exit hook builds the signal
+/// frame; otherwise the process becomes `Blocked` and the hook saves its frame
+/// until `kill`/`tgkill` or a child exit wakes it. The result is always 0.
+pub(super) fn sys_rt_sigsuspend(mask: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != KERNEL_SIGSET_SIZE {
+        return Errno::EINVAL.as_i64();
+    }
+    let new_mask = if mask == 0 {
+        0
+    } else {
+        match read_user_u64(mask) {
+            Ok(value) => value,
+            Err(errno) => return errno.as_i64(),
+        }
+    };
+    match crate::process::begin_sigsuspend(new_mask) {
+        Ok(_) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `rt_sigreturn()`: restore the context saved by [`crate::signals::deliver`].
+///
+/// The current frame is rebuilt from the user stack and the saved mask is
+/// restored on the process. Returns the interrupted syscall result (`rax`) so
+/// the dispatcher stores it in the rebuilt frame; a missing frame or a bad
+/// magic is `EFAULT`.
+pub(super) fn sys_rt_sigreturn() -> i64 {
+    let Some(frame) = kernel_core::arch::x86_64::syscall::current_frame() else {
+        return Errno::EFAULT.as_i64();
+    };
+    match crate::signals::sigreturn(frame) {
+        Some((result, mask)) => {
+            let _ = crate::process::set_current_sig_blocked(mask);
+            result
+        }
+        None => Errno::EFAULT.as_i64(),
+    }
+}
+
+/// `kill(pid, sig)`: queue `sig` for a PID or process group.
+///
+/// `sig == 0` only checks existence. `pid > 0` names a process, `pid == 0` the
+/// caller's process group and `pid < 0` the group `-pid`; no match is `ESRCH`.
+/// Signals in `1..=64` become pending, and a blocked destination that does not
+/// block the signal becomes runnable.
+pub(super) fn sys_kill(pid: u64, signal: u64) -> i64 {
+    let signal = match i32::try_from(signal) {
+        Ok(signal) if (0..=SIGRTMAX).contains(&signal) => signal as u64,
+        _ => return Errno::EINVAL.as_i64(),
+    };
+    match crate::process::send_signal(decode_pid(pid), signal) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `tgkill(tgid, tid, sig)`: deliver to one thread of a thread group.
+///
+/// There are no real threads, so `tgid` and `tid` must be the same existing
+/// PID; otherwise the call is `ESRCH`.
+pub(super) fn sys_tgkill(tgid: u64, tid: u64, signal: u64) -> i64 {
+    let signal = match i32::try_from(signal) {
+        Ok(signal) if (0..=SIGRTMAX).contains(&signal) => signal as u64,
+        _ => return Errno::EINVAL.as_i64(),
+    };
+    match crate::process::tgkill(decode_pid(tgid), decode_pid(tid), signal) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}

@@ -1,0 +1,288 @@
+//! Syscall dispatcher.
+//!
+//! The native `syscall`/`iretq` entry and the legacy `int 0x80` bridge live in
+//! `kernel-core`; both call [`dispatch`] with the raw register values. The ABI
+//! is the Linux x86_64 one: number in `rax`, arguments in `rdi`, `rsi`, `rdx`,
+//! `r10`, `r8` and `r9`, result in `rax` and `-errno` on failure.
+//!
+//! `fork`, `wait4` and `exit` maintain the process table; the syscall exit
+//! hook and the timer hook switch tasks around this dispatcher.
+
+mod fs;
+mod futex;
+mod io;
+mod misc;
+mod mm;
+mod poll;
+mod process;
+mod signal;
+mod time;
+mod user;
+
+#[cfg(test)]
+mod tests;
+
+pub use fs::{stat_to_abi, statx_to_abi};
+pub(crate) use io::console_read;
+pub(crate) use poll::{poll_scan_for, write_epoll_events_for};
+pub(crate) use user::{user_slice, user_slice_for, user_slice_mut, user_slice_mut_for};
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use kernel_abi::Errno;
+use kernel_abi::syscall::nr;
+use kernel_abi::types::at;
+#[cfg(not(test))]
+use kernel_core::console::Console;
+
+use fs::{
+    sys_access, sys_chdir, sys_close, sys_dup, sys_dup2, sys_dup3, sys_faccessat, sys_fstat,
+    sys_getcwd, sys_getdents, sys_getdents64, sys_mount, sys_newfstatat, sys_openat, sys_stat,
+    sys_statx, sys_umount2, sys_unlink, sys_unlinkat,
+};
+use futex::{sys_futex, sys_get_robust_list, sys_set_robust_list};
+use io::{
+    sys_fcntl, sys_ioctl, sys_lseek, sys_pipe, sys_pipe2, sys_read, sys_readv, sys_sendfile,
+    sys_write, sys_writev,
+};
+use misc::{sys_arch_prctl, sys_getrandom, sys_prctl, sys_uname};
+use mm::{sys_brk, sys_mmap, sys_mprotect, sys_munmap};
+use poll::{
+    sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait, sys_epoll_wait, sys_poll, sys_ppoll,
+};
+use process::{sys_clone, sys_execve, sys_fork, sys_umask, sys_wait4};
+use signal::{
+    sys_kill, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigreturn,
+    sys_rt_sigsuspend, sys_tgkill,
+};
+use time::{
+    sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_gettimeofday, sys_nanosleep,
+    sys_time,
+};
+
+/// Maximum number of `argv`/`envp` entries accepted by `execve`.
+const MAX_EXEC_ARGS: usize = 32;
+/// Maximum length of one `argv`/`envp` string (excluding the NUL).
+const MAX_EXEC_STRING: usize = 4096;
+/// Syscall numbers covered by the one-shot `ENOSYS` log (8 * 64 = 512).
+const ENOSYS_SLOTS: usize = 8;
+
+/// `arch_prctl` operation codes (Linux x86_64).
+const ARCH_SET_GS: u64 = 0x1001;
+const ARCH_SET_FS: u64 = 0x1002;
+const ARCH_GET_FS: u64 = 0x1003;
+const ARCH_GET_GS: u64 = 0x1004;
+
+/// `prctl` options answered with a success no-op.
+const PR_SET_DUMPABLE: u64 = 4;
+const PR_SET_NAME: u64 = 15;
+const PR_SET_NO_NEW_PRIVS: u64 = 38;
+
+/// Maximum number of entries accepted by `readv`/`writev` (Linux `UIO_MAXIOV`).
+const MAX_IOV_COUNT: u64 = 1024;
+/// Maximum number of bytes copied by one `sendfile` call (1 MiB).
+const SENDFILE_MAX: u64 = 1024 * 1024;
+/// Kernel staging buffer size used by `sendfile`.
+const SENDFILE_CHUNK: usize = 4096;
+/// Size of `struct iovec` on x86_64.
+const IOVEC_SIZE: u64 = 16;
+/// Size of `struct sigaction` on x86_64.
+const SIGACTION_SIZE: usize = 32;
+/// `sigset_t` size accepted by the `rt_sig*` calls (kernel x86_64 ABI).
+const KERNEL_SIGSET_SIZE: u64 = 8;
+/// `clone` flag bits used to classify a call as a plain fork.
+const CLONE_VM: u64 = 0x0000_0100;
+const CLONE_VFORK: u64 = 0x0000_4000;
+const CLONE_THREAD: u64 = 0x0001_0000;
+
+/// Limits of the `poll` family (Linux x86_64).
+const MAX_POLL_FDS: u64 = 1024;
+/// Size of `struct pollfd` on x86_64.
+const POLLFD_SIZE: usize = 8;
+
+/// `fcntl` commands with a modelled answer.
+const F_DUPFD: u64 = 0;
+const F_GETFD: u64 = 1;
+const F_SETFD: u64 = 2;
+const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
+const F_DUPFD_CLOEXEC: u64 = 1030;
+
+/// Console `ioctl` requests.
+const TCGETS: u64 = 0x5401;
+const TCSETS: u64 = 0x5402;
+const TCSETSW: u64 = 0x5403;
+const TCSETSF: u64 = 0x5404;
+const TIOCGPGRP: u64 = 0x540f;
+const TIOCSPGRP: u64 = 0x5410;
+const TIOCGWINSZ: u64 = 0x5413;
+const TIOCNOTTY: u64 = 0x5422;
+
+/// Nominal frequency of the LAPIC tick counter used by the clock syscalls.
+///
+/// The timer is not calibrated, so this value only produces plausible,
+/// ever-increasing timestamps. It must not be used for realtime deadlines.
+pub const TIMER_TICKS_PER_SEC: u64 = 100;
+/// Fixed realtime epoch: 2026-01-01T00:00:00Z.
+pub const REALTIME_EPOCH: i64 = 1_767_225_600;
+/// Nominal `clock_getres` resolution: one millisecond.
+const CLOCK_RESOLUTION_NS: i64 = 1_000_000;
+/// `TIMER_ABSTIME` flag accepted by `clock_nanosleep`.
+const TIMER_ABSTIME: u64 = 1;
+
+/// `mmap` flag bits (Linux x86_64).
+#[cfg(test)]
+const MAP_SHARED: u64 = 0x01;
+#[cfg(test)]
+const MAP_PRIVATE: u64 = 0x02;
+#[cfg(test)]
+const MAP_FIXED: u64 = 0x10;
+#[cfg(test)]
+const MAP_ANONYMOUS: u64 = 0x20;
+
+/// One bit per syscall number already reported as unimplemented.
+static ENOSYS_SEEN: [AtomicU64; ENOSYS_SLOTS] = [const { AtomicU64::new(0) }; ENOSYS_SLOTS];
+
+/// xorshift64* state, seeded lazily from TSC, PID and the output pointer.
+static RANDOM_STATE: AtomicU64 = AtomicU64::new(0);
+const RANDOM_FALLBACK_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+const XORSHIFT_MULTIPLIER: u64 = 0x2545_f491_4f6c_dd1d;
+
+/// Dispatch a syscall by number.
+///
+/// Arguments arrive raw and each implementation decodes the ones it needs.
+pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
+    match number {
+        nr::READ => sys_read(a1, a2, a3),
+        nr::WRITE => sys_write(a1, a2, a3),
+        nr::POLL => sys_poll(a1, a2, a3),
+        nr::PPOLL => sys_ppoll(a1, a2, a3, a4),
+        nr::EPOLL_CREATE1 => sys_epoll_create1(a1),
+        nr::EPOLL_CTL => sys_epoll_ctl(a1, a2, a3, a4),
+        nr::EPOLL_WAIT => sys_epoll_wait(a1, a2, a3, a4),
+        nr::EPOLL_PWAIT => sys_epoll_pwait(a1, a2, a3, a4, a5, a6),
+        nr::READV => sys_readv(a1, a2, a3),
+        nr::WRITEV => sys_writev(a1, a2, a3),
+        nr::OPEN => sys_openat(at::FDCWD as i64, a1, a2, a3),
+        nr::OPENAT => sys_openat(a1 as i64, a2, a3, a4),
+        nr::CLOSE => sys_close(a1),
+        nr::DUP => sys_dup(a1),
+        nr::DUP2 => sys_dup2(a1, a2),
+        nr::DUP3 => sys_dup3(a1, a2, a3),
+        nr::STAT | nr::LSTAT => sys_stat(a1, a2),
+        nr::FSTAT => sys_fstat(a1, a2),
+        nr::ACCESS => sys_access(a1),
+        nr::LSEEK => sys_lseek(a1, a2, a3),
+        nr::NANOSLEEP => sys_nanosleep(a1),
+        nr::GETTIMEOFDAY => sys_gettimeofday(a1),
+        nr::TIME => sys_time(a1),
+        nr::CLOCK_GETTIME => sys_clock_gettime(a1, a2),
+        nr::CLOCK_GETRES => sys_clock_getres(a1, a2),
+        nr::CLOCK_NANOSLEEP => sys_clock_nanosleep(a1, a2, a3),
+        nr::NEWFSTATAT => sys_newfstatat(a1, a2, a3, a4),
+        nr::STATX => sys_statx(a1, a2, a3, a4, a5),
+        nr::FACCESSAT => sys_faccessat(a1, a2),
+        nr::MMAP => sys_mmap(a1, a2, a3, a4, a5, a6),
+        nr::MPROTECT => sys_mprotect(a1, a2, a3),
+        nr::MUNMAP => sys_munmap(a1, a2),
+        nr::BRK => sys_brk(a1),
+        nr::GETDENTS => sys_getdents(a1, a2, a3),
+        nr::GETDENTS64 => sys_getdents64(a1, a2, a3),
+        nr::IOCTL => sys_ioctl(a1, a2, a3),
+        nr::FCNTL => sys_fcntl(a1, a2, a3),
+        nr::GETPID | nr::GETTID => crate::process::current_pid() as i64,
+        nr::GETPPID => crate::process::current_ppid() as i64,
+        nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0,
+        nr::SENDFILE => sys_sendfile(a1, a2, a3, a4),
+        nr::MOUNT => sys_mount(a1, a2, a3, a4),
+        nr::UMOUNT2 => sys_umount2(a1, a2),
+        nr::UNLINK => sys_unlink(a1),
+        nr::UNLINKAT => sys_unlinkat(a1, a2, a3),
+        nr::UNAME => sys_uname(a1),
+        nr::PRCTL => sys_prctl(a1),
+        nr::ARCH_PRCTL => sys_arch_prctl(a1, a2),
+        nr::SET_TID_ADDRESS => crate::process::current_pid() as i64,
+        nr::SET_ROBUST_LIST => sys_set_robust_list(a1, a2),
+        nr::GET_ROBUST_LIST => sys_get_robust_list(a1, a2, a3),
+        nr::FUTEX => sys_futex(a1, a2, a3, a4, a5, a6),
+        nr::GETRANDOM => sys_getrandom(a1, a2, a3),
+        nr::GETCWD => sys_getcwd(a1, a2),
+        nr::CHDIR => sys_chdir(a1),
+        nr::UMASK => sys_umask(a1),
+        nr::RT_SIGACTION => sys_rt_sigaction(a1, a2, a3, a4),
+        nr::RT_SIGPROCMASK => sys_rt_sigprocmask(a1, a2, a3, a4),
+        nr::RT_SIGPENDING => sys_rt_sigpending(a1),
+        nr::RT_SIGSUSPEND => sys_rt_sigsuspend(a1, a2),
+        nr::RT_SIGRETURN => sys_rt_sigreturn(),
+        nr::KILL => sys_kill(a1, a2),
+        nr::TGKILL => sys_tgkill(a1, a2, a3),
+        nr::GETPGRP => crate::process::current_pgid() as i64,
+        nr::GETPGID => match crate::process::pgid_of(decode_pid(a1)) {
+            Ok(pgid) => pgid as i64,
+            Err(error) => error.as_errno().as_i64(),
+        },
+        nr::SETPGID => match crate::process::setpgid(decode_pid(a1), decode_pid(a2)) {
+            Ok(()) => 0,
+            Err(error) => error.as_errno().as_i64(),
+        },
+        nr::SETSID => match crate::process::setsid() {
+            Ok(sid) => sid as i64,
+            Err(error) => error.as_errno().as_i64(),
+        },
+        nr::GETSID => match crate::process::sid_of(decode_pid(a1)) {
+            Ok(sid) => sid as i64,
+            Err(error) => error.as_errno().as_i64(),
+        },
+        nr::FORK | nr::VFORK => sys_fork(),
+        nr::CLONE => sys_clone(a1),
+        nr::PIPE => sys_pipe(a1),
+        nr::PIPE2 => sys_pipe2(a1, a2),
+        nr::EXECVE => sys_execve(a1, a2, a3),
+        nr::WAIT4 => sys_wait4(a1, a2, a3),
+        nr::SCHED_YIELD => crate::process::yield_current(),
+        nr::EXIT | nr::EXIT_GROUP => {
+            crate::process::exit(a1 as i32);
+            0
+        }
+        _ => {
+            log_enosys(number);
+            Errno::ENOSYS.as_i64()
+        }
+    }
+}
+
+/// Decode a `pid_t`/`pgid_t` syscall argument (32-bit, sign-extended).
+fn decode_pid(value: u64) -> i64 {
+    i64::from(value as u32 as i32)
+}
+
+/// Report an unimplemented syscall once per number.
+///
+/// Numbers below 512 use the static bitmap; higher numbers are rare enough to
+/// log on every call. The `ENOSYS` result itself is unchanged.
+fn log_enosys(number: u64) {
+    let index = (number / 64) as usize;
+    if index < ENOSYS_SLOTS {
+        let bit = 1u64 << (number % 64);
+        if ENOSYS_SEEN[index].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            write_enosys(number);
+        }
+    } else {
+        write_enosys(number);
+    }
+}
+
+fn write_enosys(number: u64) {
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    {
+        let console = &crate::console::EARLY_CONSOLE;
+        console.write_str("kernel: enosys ");
+        console.write_u64(number);
+        console.write_str("\n");
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    {
+        // Host builds have no COM1; tests never touch the port.
+        let _ = number;
+    }
+}
