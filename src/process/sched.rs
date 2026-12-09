@@ -180,10 +180,41 @@ fn activate_target(
     true
 }
 
-/// Close the descriptor tables of every slot marked in `dead`.
+/// Close the descriptor tables of dead groups, never of live threads.
+///
+/// Threads share the leader descriptor table, so a thread death must not close
+/// it. A leader killed while its threads are alive keeps the table until the
+/// last thread exits; the scan also catches a group whose last thread was
+/// freed by the signal path, because its zombie leader is still present.
 fn close_slot_fds(dead: u8) {
+    let close = {
+        let table = PROCESSES.lock();
+        let mut close = 0u8;
+        for slot in 0..MAX_PROCESSES {
+            let Some(process) = table.slots.get(slot).and_then(|slot| slot.as_ref()) else {
+                continue;
+            };
+            if process.is_thread {
+                continue;
+            }
+            let tgid = process.tgid;
+            let live_group = table.slots.iter().enumerate().any(|(other, entry)| {
+                other != slot
+                    && entry.as_ref().is_some_and(|process| {
+                        process.tgid == tgid && process.state != TaskState::Zombie
+                    })
+            });
+            if live_group {
+                continue;
+            }
+            if dead & (1 << slot) != 0 || process.state == TaskState::Zombie {
+                close |= 1 << slot;
+            }
+        }
+        close
+    };
     for slot in 0..MAX_PROCESSES {
-        if dead & (1 << slot) != 0 {
+        if close & (1 << slot) != 0 {
             crate::vfs::fd_close_all(slot);
         }
     }
@@ -544,6 +575,9 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
                 }
                 drop(table);
                 close_slot_fds(dead);
+                // The previous slot may have queued its root in exit_group;
+                // it is safe to free only after `activate_target` switched CR3.
+                super::exit::drain_deferred_active_reap();
                 return frame;
             }
             DeliveryOutcome::Died => dead |= 1 << next,

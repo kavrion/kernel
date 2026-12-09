@@ -5,18 +5,63 @@ use core::sync::atomic::Ordering;
 use kernel_abi::Errno;
 use kernel_core::arch::x86_64::exceptions::InterruptFrame;
 use kernel_core::mem::Frame;
+use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::signals::{self, Disposition, SIG_IGN, SIGKILL, SIGNAL_COUNT, SIGSTOP, SigAction};
 
 use super::MAX_PROCESSES;
-use super::pending::clear_pending;
+use super::exit::terminate_slot;
 use super::table::{
     INIT_OK, PROCESSES, Process, ProcessTable, SIG_ACTIONS, current_index, current_pid,
     current_process, current_process_mut,
 };
-use super::wait::note_child_exit;
+
+/// Slot that owns the signal actions of each physical slot.
+///
+/// Threads share the action table of their group leader, so every action
+/// lookup or update is redirected through this small map. The map lets
+/// `action_for_slot` stay callable while `PROCESSES` is already held (the
+/// scheduler and signal completion do that); it is updated whenever a slot is
+/// created or freed. Lock order is `PROCESSES -> ACTION_LEADERS -> SIG_ACTIONS`.
+static ACTION_LEADERS: SpinLock<[usize; MAX_PROCESSES]> = SpinLock::new(identity_leaders());
+
+const fn identity_leaders() -> [usize; MAX_PROCESSES] {
+    let mut leaders = [0usize; MAX_PROCESSES];
+    let mut index = 0;
+    while index < MAX_PROCESSES {
+        leaders[index] = index;
+        index += 1;
+    }
+    leaders
+}
+
+fn action_leader(slot: usize) -> usize {
+    ACTION_LEADERS.lock().get(slot).copied().unwrap_or(slot)
+}
+
+/// Point `slot` at the leader whose signal actions it shares.
+pub(super) fn set_action_leader(slot: usize, leader: usize) {
+    if slot >= MAX_PROCESSES {
+        return;
+    }
+    let leader = if leader < MAX_PROCESSES { leader } else { slot };
+    if let Some(entry) = ACTION_LEADERS.lock().get_mut(slot) {
+        *entry = leader;
+    }
+}
+
+/// Return `slot` to its own identity mapping.
+pub(super) fn reset_action_leader(slot: usize) {
+    set_action_leader(slot, slot);
+}
+
+/// Restore the identity mapping; used when the test table is reset.
+#[cfg(test)]
+pub(super) fn reset_action_leaders() {
+    *ACTION_LEADERS.lock() = identity_leaders();
+}
 
 /// Mask of blocked signals for the running process, or 0 before init.
 pub fn current_sig_blocked() -> u64 {
@@ -150,7 +195,9 @@ impl SignalTarget {
     fn matches(self, process: &Process) -> bool {
         match self {
             Self::Pid(pid) => process.pid == pid,
-            Self::Pgrp(pgid) => process.pgid == pgid,
+            // A process-group signal belongs to the group, not to every
+            // thread: queue it on the leader and let its threads share it.
+            Self::Pgrp(pgid) => process.pgid == pgid && !process.is_thread,
         }
     }
 }
@@ -244,18 +291,44 @@ pub(super) fn send_signal_in(table: &mut ProcessTable, pid: i64, signal: u64) ->
     }
 }
 
-/// `tgkill(tgid, tid, signal)`: one thread group, no real threads.
+/// `tgkill(tgid, tid, signal)`: queue a signal on one thread.
 ///
-/// This kernel has one thread per process, so `tgid` and `tid` must name the
-/// same existing PID. Anything else is `ESRCH`; signal 0 only checks existence.
+/// The target is the slot whose `pid` is `tid` inside the group `tgid`, which
+/// is what glibc uses for `pthread_kill`. Signal 0 only checks existence.
+/// Without a process table the old single-thread fallback is kept for the
+/// pre-init tests and early boot.
 pub fn tgkill(tgid: i64, tid: i64, signal: u64) -> KernelResult<()> {
     if signal != 0 && !signals::valid_signal(signal) {
         return Err(KernelError::InvalidArgument);
     }
-    if tgid <= 0 || tid <= 0 || tgid != tid {
+    if tgid <= 0 || tid <= 0 {
         return Err(KernelError::Abi(Errno::ESRCH));
     }
-    send_signal(tgid, signal)
+    if !INIT_OK.load(Ordering::Acquire) {
+        if tgid != tid {
+            return Err(KernelError::Abi(Errno::ESRCH));
+        }
+        return send_signal(tgid, signal);
+    }
+    let mut table = PROCESSES.lock();
+    let Some(index) = table.slots.iter().position(|slot| {
+        slot.as_ref()
+            .is_some_and(|process| process.pid == tid as u64 && process.tgid == tgid as u64)
+    }) else {
+        return Err(KernelError::Abi(Errno::ESRCH));
+    };
+    if signal == 0 {
+        return Ok(());
+    }
+    let bit = signals::signal_bit(signal);
+    let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) else {
+        return Err(KernelError::Abi(Errno::ESRCH));
+    };
+    process.sig_pending |= bit;
+    if process.state == TaskState::Blocked && process.sig_blocked & bit == 0 {
+        process.state = TaskState::Runnable;
+    }
+    Ok(())
 }
 
 /// Queue `signal` for the console foreground process group.
@@ -296,6 +369,7 @@ pub(super) fn action_for_slot(slot: usize, signal: u64) -> SigAction {
     let Some(index) = signal_index(signal) else {
         return SigAction::default();
     };
+    let slot = action_leader(slot);
     let actions = SIG_ACTIONS.lock();
     actions
         .get(slot)
@@ -308,6 +382,7 @@ pub(super) fn set_action_for_slot(slot: usize, signal: u64, action: SigAction) {
     let Some(index) = signal_index(signal) else {
         return;
     };
+    let slot = action_leader(slot);
     let mut actions = SIG_ACTIONS.lock();
     if let Some(entry) = actions
         .get_mut(slot)
@@ -317,18 +392,23 @@ pub(super) fn set_action_for_slot(slot: usize, signal: u64, action: SigAction) {
     }
 }
 
-/// Copy every action from `parent` into `child`.
+/// Copy every action from the leader of `parent` into the leader of `child`.
 pub(super) fn copy_actions_for_slot(parent: usize, child: usize) {
     if parent >= MAX_PROCESSES || child >= MAX_PROCESSES {
         return;
     }
+    let parent = action_leader(parent);
+    let child = action_leader(child);
     let mut actions = SIG_ACTIONS.lock();
     for signal in 0..SIGNAL_COUNT {
         actions[child][signal] = actions[parent][signal];
     }
 }
 
-/// Drop every action of `slot`, returning it to `SIG_DFL`.
+/// Drop every action of the physical `slot`, returning it to `SIG_DFL`.
+///
+/// This deliberately does not follow the leader map: freeing a thread must not
+/// erase the shared actions of the group.
 pub(super) fn clear_actions_for_slot(slot: usize) {
     let mut actions = SIG_ACTIONS.lock();
     if let Some(actions) = actions.get_mut(slot) {
@@ -338,6 +418,7 @@ pub(super) fn clear_actions_for_slot(slot: usize) {
 
 /// Reset captured handlers to `SIG_DFL` while preserving `SIG_IGN`.
 pub(super) fn reset_actions_for_exec(slot: usize) {
+    let slot = action_leader(slot);
     let mut actions = SIG_ACTIONS.lock();
     let Some(actions) = actions.get_mut(slot) else {
         return;
@@ -391,36 +472,6 @@ pub(super) enum DeliveryOutcome {
     Keep,
     /// A default-terminate action or `SIGKILL` turned it into a zombie.
     Died,
-}
-
-/// Mark `index` as a signal zombie and notify its parent.
-///
-/// The wait status is the POSIX raw value (`signal`, plus `0x80` when the
-/// default action dumps core). Actions and pending bits are cleared; the caller
-/// closes the descriptor table after dropping the process lock.
-fn terminate_slot(table: &mut ProcessTable, index: usize, signal: u64, core: bool) {
-    let mut parent = None;
-    let mut child = None;
-    if let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut())
-        && process.state != TaskState::Zombie
-    {
-        process.state = TaskState::Zombie;
-        process.exit_status = signals::signal_exit_status(signal, core);
-        process.sig_pending = 0;
-        process.sig_blocked = 0;
-        process.in_sigsuspend = false;
-        if process.ppid != 0 {
-            parent = Some(process.ppid);
-            child = Some((process.pid, process.pgid));
-        }
-    }
-    clear_actions_for_slot(index);
-    clear_pending(index);
-    if let Some(parent) = parent
-        && let Some((child_pid, child_pgid)) = child
-    {
-        note_child_exit(table, parent, child_pid, child_pgid);
-    }
 }
 
 /// Deliver the pending signals of slot `index` into `frame`.

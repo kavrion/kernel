@@ -1,0 +1,432 @@
+//! Process and thread-group exit paths.
+//!
+//! `exit` terminates one scheduling slot: a thread frees only its slot, while
+//! a process leader becomes a zombie for `wait4`. `exit_group` terminates every
+//! slot of the group, leaves the leader as a zombie and releases the shared
+//! root only after the scheduler switched away from it.
+
+use kernel_core::console::Console;
+use kernel_core::mem::Frame;
+use kernel_core::sync::SpinLock;
+use kernel_core::task::TaskState;
+
+use crate::signals;
+
+use super::MAX_PROCESSES;
+use super::pending::clear_pending;
+use super::signal::{clear_actions_for_slot, reset_action_leader, set_action_leader};
+use super::table::{PROCESSES, ProcessTable};
+use super::wait::note_child_exit;
+
+/// Roots queued by `exit_group` while the caller is still using them.
+///
+/// The exiting thread runs on its old CR3 until the syscall exit hook selects
+/// another task. Destroying the root under `PROCESSES` would free the active
+/// page tables, so the root is queued and released after `activate_target`
+/// switched away. Overflow leaks instead of freeing an active root.
+static DEFERRED_ACTIVE_REAP: SpinLock<[Option<Frame>; MAX_PROCESSES]> =
+    SpinLock::new([None; MAX_PROCESSES]);
+
+/// Notification produced when the last thread of a group finalises the leader.
+struct GroupExit {
+    parent: Option<(u64, u64, u64)>,
+    report: bool,
+}
+
+/// Mark the calling slot as a zombie or free it as a thread.
+///
+/// A thread (`is_thread`) releases only its own slot: shared descriptors,
+/// address space and signal actions stay with the group leader, and no
+/// `SIGCHLD` is sent. When the last thread of a group exits, the leader is
+/// marked zombie and its parent is notified, so `wait4` can reap the process.
+/// A group leader that exits while other threads are still alive stays as a
+/// zombie (the Linux slot-leader model) and finalisation happens when the last
+/// thread exits.
+///
+/// The stored status is the POSIX encoding `(status & 0xff) << 8`, so `wait4`
+/// can return it verbatim. PID 1 reports its user status on the console
+/// exactly once. The syscall exit hook performs the actual switch.
+pub fn exit(status: i32) -> i32 {
+    let mut table = PROCESSES.lock();
+    let index = table.current;
+    let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
+        return 0;
+    };
+    if process.state == TaskState::Zombie {
+        return 0;
+    }
+    let tgid = process.tgid;
+    let is_thread = process.is_thread;
+    let clear_tid = process.clear_child_tid;
+    let root = process.root;
+    let leader_index = if table
+        .slots
+        .get(process.group_leader)
+        .and_then(|slot| slot.as_ref())
+        .is_some_and(|leader| leader.tgid == tgid)
+    {
+        process.group_leader
+    } else {
+        index
+    };
+    let live_others = table.slots.iter().enumerate().any(|(other, slot)| {
+        other != index
+            && slot
+                .as_ref()
+                .is_some_and(|process| process.tgid == tgid && process.state != TaskState::Zombie)
+    });
+
+    let mut report = false;
+    let mut child = None;
+    let mut close_slot = None;
+
+    if is_thread || live_others {
+        if is_thread {
+            // Free the calling slot; the leader still owns every shared
+            // resource. Clearing its action slot cannot erase the group's
+            // actions because clear_actions_for_slot is deliberately physical.
+            table.slots[index] = None;
+            clear_pending(index);
+            clear_actions_for_slot(index);
+            super::signal::reset_action_leader(index);
+            super::vma::reset_slot(index);
+        } else {
+            // The leader exits while threads remain. Keep the slot (and its
+            // root, descriptors and actions) so the group can finish later.
+            if let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) {
+                process.state = TaskState::Zombie;
+                process.exit_status = signals::exit_status_from_code(status);
+                process.sig_pending = 0;
+                process.sig_blocked = 0;
+                process.in_sigsuspend = false;
+            }
+            clear_pending(index);
+        }
+        if is_thread && !live_others {
+            if let Some(group) = finalize_group(&mut table, leader_index, status) {
+                child = group.parent;
+                report = group.report;
+            }
+            close_slot = Some(leader_index);
+        }
+    } else {
+        // Last (or only) slot of the group: the ordinary process exit path.
+        if let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) {
+            report = process.pid == 1;
+            process.state = TaskState::Zombie;
+            process.exit_status = signals::exit_status_from_code(status);
+            process.sig_pending = 0;
+            process.sig_blocked = 0;
+            process.in_sigsuspend = false;
+            if process.ppid != 0 {
+                child = Some((process.ppid, process.pid, process.pgid));
+            }
+        }
+        clear_pending(index);
+        clear_actions_for_slot(index);
+        super::signal::reset_action_leader(index);
+        close_slot = Some(index);
+    }
+
+    if let Some((parent, child_pid, child_pgid)) = child {
+        note_child_exit(&mut table, parent, child_pid, child_pgid);
+    }
+    drop(table);
+
+    // Threads never own descriptors; the last slot of a group closes them once.
+    if let Some(slot) = close_slot {
+        crate::vfs::fd_close_all(slot);
+    }
+    clear_child_tid(root, tgid, clear_tid);
+    if report {
+        write_exit_status(status);
+    }
+    0
+}
+
+/// Terminate every slot of the calling thread group.
+///
+/// The leader is left as a zombie for `wait4`; every other slot is freed after
+/// clearing its pending operation and private signal storage. Descriptors are
+/// closed once and each stored `clear_child_tid` is zeroed and woken. The root
+/// page table is detached from the zombie leader and released exactly once by
+/// the scheduler after it switches to another address space; freeing it while
+/// the caller still executes on it would corrupt the kernel.
+pub fn exit_group(status: i32) -> i32 {
+    let mut table = PROCESSES.lock();
+    let index = table.current;
+    let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
+        return 0;
+    };
+    if process.state == TaskState::Zombie {
+        return 0;
+    }
+    let tgid = process.tgid;
+    let leader_index = if table
+        .slots
+        .get(process.group_leader)
+        .and_then(|slot| slot.as_ref())
+        .is_some_and(|leader| leader.tgid == tgid)
+    {
+        process.group_leader
+    } else {
+        index
+    };
+    let root = table
+        .slots
+        .get(leader_index)
+        .and_then(|slot| slot.as_ref())
+        .map_or(Frame::default(), |process| process.root);
+    let mut cleared = [0u64; MAX_PROCESSES];
+
+    for (slot_index, slot) in table.slots.iter_mut().enumerate() {
+        let Some(group_member) = slot.as_mut() else {
+            continue;
+        };
+        if group_member.tgid != tgid {
+            continue;
+        }
+        if group_member.clear_child_tid != 0 {
+            cleared[slot_index] = group_member.clear_child_tid;
+        }
+        if slot_index == leader_index {
+            group_member.is_thread = false;
+            group_member.group_leader = leader_index;
+            // The root is released after the scheduler leaves this address
+            // space; `wait4` sees a zero root and does not free it again.
+            group_member.root = Frame::default();
+            group_member.state = TaskState::Zombie;
+            group_member.exit_status = signals::exit_status_from_code(status);
+            group_member.sig_pending = 0;
+            group_member.sig_blocked = 0;
+            group_member.in_sigsuspend = false;
+        } else {
+            *slot = None;
+            clear_pending(slot_index);
+            clear_actions_for_slot(slot_index);
+            super::signal::reset_action_leader(slot_index);
+            super::vma::reset_slot(slot_index);
+        }
+    }
+
+    let mut report = false;
+    let mut child = None;
+    if let Some(leader) = table.slots.get(leader_index).and_then(|slot| slot.as_ref()) {
+        report = leader.pid == 1;
+        if leader.ppid != 0 {
+            child = Some((leader.ppid, leader.pid, leader.pgid));
+        }
+    }
+    clear_pending(leader_index);
+    clear_actions_for_slot(leader_index);
+    set_action_leader(leader_index, leader_index);
+    if let Some((parent, child_pid, child_pgid)) = child {
+        note_child_exit(&mut table, parent, child_pid, child_pgid);
+    }
+    drop(table);
+
+    for address in cleared.into_iter().filter(|address| *address != 0) {
+        clear_child_tid(root, tgid, address);
+    }
+    if root.start().get() != 0 {
+        defer_active_reaped(root);
+    }
+    crate::vfs::fd_close_all(leader_index);
+    if report {
+        write_exit_status(status);
+    }
+    0
+}
+
+/// Mark the group leader zombie and report the parent notification.
+///
+/// The leader may already have exited while its threads were running; in that
+/// case its own exit status is preserved. The parent tuple is
+/// `(ppid, pid, pgid)`.
+fn finalize_group(table: &mut ProcessTable, leader_index: usize, status: i32) -> Option<GroupExit> {
+    let leader = table
+        .slots
+        .get_mut(leader_index)
+        .and_then(|slot| slot.as_mut())?;
+    leader.is_thread = false;
+    leader.group_leader = leader_index;
+    if leader.state != TaskState::Zombie {
+        leader.state = TaskState::Zombie;
+        leader.exit_status = signals::exit_status_from_code(status);
+        leader.sig_pending = 0;
+        leader.sig_blocked = 0;
+        leader.in_sigsuspend = false;
+    }
+    let report = leader.pid == 1;
+    let parent = (leader.ppid != 0).then_some((leader.ppid, leader.pid, leader.pgid));
+    clear_pending(leader_index);
+    clear_actions_for_slot(leader_index);
+    super::signal::reset_action_leader(leader_index);
+    Some(GroupExit { parent, report })
+}
+
+/// Zero the user `clear_child_tid` cell and wake its futex.
+///
+/// The address is per thread and the write happens with the leader root, which
+/// is the active address space of every thread in the group. A failed write is
+/// ignored: exit must never fail.
+fn clear_child_tid(root: Frame, tgid: u64, address: u64) {
+    if address == 0 {
+        return;
+    }
+    let zero = 0u32.to_le_bytes();
+    if kernel_core::user_space::write_user_bytes(
+        &kernel_core::paging::IdentityPageMemory,
+        root,
+        address,
+        &zero,
+    )
+    .is_ok()
+    {
+        super::futex::wake_futex_in_tgid(tgid, address, 1);
+    }
+}
+
+fn write_exit_status(status: i32) {
+    let console = &crate::console::EARLY_CONSOLE;
+    console.write_str("kernel: userland exit status=");
+    let status = status as i64;
+    if status < 0 {
+        console.write_str("-");
+        crate::console::write_u64(status.unsigned_abs());
+    } else {
+        crate::console::write_u64(status as u64);
+    }
+    console.write_str("\n");
+}
+
+/// Mark `index` as a signal zombie and notify its parent.
+///
+/// The wait status is the POSIX raw value (`signal`, plus `0x80` when the
+/// default action dumps core). Actions and pending bits are cleared; the caller
+/// closes the descriptor table after dropping the process lock.
+pub(super) fn terminate_slot(table: &mut ProcessTable, index: usize, signal: u64, core: bool) {
+    let mut parent = None;
+    let mut child = None;
+    let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
+        return;
+    };
+    if process.state == TaskState::Zombie {
+        return;
+    }
+    let is_thread = process.is_thread;
+    let tgid = process.tgid;
+    let leader_index = if table
+        .slots
+        .get(process.group_leader)
+        .and_then(|slot| slot.as_ref())
+        .is_some_and(|leader| leader.tgid == tgid)
+    {
+        process.group_leader
+    } else {
+        index
+    };
+    let live_others = table.slots.iter().enumerate().any(|(other, slot)| {
+        other != index
+            && slot
+                .as_ref()
+                .is_some_and(|process| process.tgid == tgid && process.state != TaskState::Zombie)
+    });
+
+    let mut free_thread = false;
+    let mut keep_shared = false;
+    if is_thread {
+        // A thread never owns the shared descriptors or address space: free
+        // only its slot and leave the leader untouched.
+        table.slots[index] = None;
+        free_thread = true;
+    } else if live_others {
+        // The leader died while threads remain. Keep the slot as a zombie so
+        // the group can share its root and descriptors until the last thread
+        // exits; final notification happens then.
+        if let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) {
+            process.state = TaskState::Zombie;
+            process.exit_status = signals::signal_exit_status(signal, core);
+            process.sig_pending = 0;
+            process.sig_blocked = 0;
+            process.in_sigsuspend = false;
+        }
+        keep_shared = true;
+    } else if let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) {
+        process.state = TaskState::Zombie;
+        process.exit_status = signals::signal_exit_status(signal, core);
+        process.sig_pending = 0;
+        process.sig_blocked = 0;
+        process.in_sigsuspend = false;
+        if process.ppid != 0 {
+            parent = Some(process.ppid);
+            child = Some((process.pid, process.pgid));
+        }
+    }
+
+    if free_thread && !live_others {
+        // Last thread killed by a signal: the group becomes a zombie and its
+        // parent must be notified now. Descriptors are closed by the scheduler
+        // after this lock is released.
+        if let Some(leader) = table
+            .slots
+            .get_mut(leader_index)
+            .and_then(|slot| slot.as_mut())
+        {
+            leader.is_thread = false;
+            leader.group_leader = leader_index;
+            if leader.state != TaskState::Zombie {
+                leader.state = TaskState::Zombie;
+                leader.exit_status = signals::signal_exit_status(signal, core);
+                leader.sig_pending = 0;
+                leader.sig_blocked = 0;
+                leader.in_sigsuspend = false;
+            }
+            if leader.ppid != 0 {
+                parent = Some(leader.ppid);
+                child = Some((leader.pid, leader.pgid));
+            }
+        }
+        clear_pending(leader_index);
+        clear_actions_for_slot(leader_index);
+        reset_action_leader(leader_index);
+    }
+
+    if free_thread {
+        reset_action_leader(index);
+        super::vma::reset_slot(index);
+    }
+    if !keep_shared {
+        clear_actions_for_slot(index);
+    }
+    clear_pending(index);
+    if let Some(parent) = parent
+        && let Some((child_pid, child_pgid)) = child
+    {
+        note_child_exit(table, parent, child_pid, child_pgid);
+    }
+}
+
+/// Queue a root whose page tables are still active until the next switch.
+fn defer_active_reaped(root: Frame) {
+    let mut queue = DEFERRED_ACTIVE_REAP.lock();
+    if let Some(slot) = queue.iter_mut().find(|slot| slot.is_none()) {
+        *slot = Some(root);
+    }
+    // A full queue leaks the root instead of freeing the active address space.
+}
+
+/// Destroy roots queued by [`defer_active_reaped`].
+///
+/// Must only run after `activate_target` switched away from the exiting
+/// address space; the scheduler calls it just before returning to ring 3.
+pub(super) fn drain_deferred_active_reap() {
+    let mut pending = [None; MAX_PROCESSES];
+    {
+        let mut queue = DEFERRED_ACTIVE_REAP.lock();
+        core::mem::swap(&mut *queue, &mut pending);
+    }
+    for root in pending.into_iter().flatten() {
+        crate::init::destroy_address_space(root);
+    }
+}

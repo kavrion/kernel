@@ -18,7 +18,7 @@ use kernel_fs::vfs::FileType;
 
 use crate::user::{USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP, USER_STACK_BOTTOM, page_align_up};
 
-use super::table::{INIT_OK, PROCESSES};
+use super::table::{INIT_OK, PROCESSES, resource_index};
 use super::vma::{Vma, VmaKind, VmaTable, with_table};
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -64,7 +64,7 @@ pub fn brk(new: u64) -> KernelResult<u64> {
     }
 
     let mut table = PROCESSES.lock();
-    let index = table.current;
+    let index = resource_index(&table).ok_or(KernelError::WouldBlock)?;
     let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) else {
         return Err(KernelError::WouldBlock);
     };
@@ -143,7 +143,7 @@ pub fn mmap(
             return Err(KernelError::Abi(Errno::EINVAL));
         }
     }
-    let slot = crate::process::current_index().ok_or(KernelError::WouldBlock)?;
+    let slot = crate::process::current_resource_slot().ok_or(KernelError::WouldBlock)?;
 
     // Resolve the file before taking the process lock where possible. The
     // returned inode stays alive through the mapping operation.
@@ -165,7 +165,7 @@ pub fn mmap(
     };
 
     let table = PROCESSES.lock();
-    let index = table.current;
+    let index = resource_index(&table).ok_or(KernelError::WouldBlock)?;
     let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
         return Err(KernelError::WouldBlock);
     };
@@ -297,7 +297,7 @@ pub fn munmap(address: u64, length: u64) -> KernelResult<()> {
     }
 
     let table = PROCESSES.lock();
-    let index = table.current;
+    let index = resource_index(&table).ok_or(KernelError::WouldBlock)?;
     let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
         return Err(KernelError::WouldBlock);
     };
@@ -347,7 +347,7 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> KernelResult<()> 
     }
 
     let table = PROCESSES.lock();
-    let index = table.current;
+    let index = resource_index(&table).ok_or(KernelError::WouldBlock)?;
     let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
         return Err(KernelError::WouldBlock);
     };

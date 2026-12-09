@@ -24,6 +24,7 @@
 //! `epoll_wait`/`epoll_pwait` also sleep here; pipe activity or an expired tick
 //! deadline makes their slots runnable and completion re-evaluates readiness.
 
+mod exit;
 mod fork;
 mod fpu;
 mod futex;
@@ -39,7 +40,8 @@ mod tests;
 mod vma;
 mod wait;
 
-pub use fork::fork;
+pub use exit::{exit, exit_group};
+pub use fork::{clone_thread, fork};
 pub use fpu::reset_fpu_for_exec;
 pub use futex::FutexKey;
 pub(crate) use futex::{block_on_futex, wake_futex};
@@ -61,12 +63,13 @@ pub use signal::{
 };
 pub use table::{
     Cwd, ProcessInfo, current_brk, current_cwd, current_fs_base, current_index, current_mmap_base,
-    current_pid, current_ppid, current_root, current_umask, init, process_info, process_snapshot,
-    set_current_brk, set_current_cwd, set_current_fs_base, set_current_mmap_base, set_current_root,
+    current_pid, current_ppid, current_resource_slot, current_root, current_tgid, current_umask,
+    init, process_info, process_snapshot, set_current_brk, set_current_clear_child_tid,
+    set_current_cwd, set_current_fs_base, set_current_mmap_base, set_current_root,
     set_current_umask,
 };
 pub use vma::{MAX_VMAS, Vma, VmaKind, VmaTable, copy_slot, reset_slot, with_table};
-pub use wait::{exit, wait4};
+pub use wait::wait4;
 
 /// Maximum number of processes, including PID 1.
 pub const MAX_PROCESSES: usize = 8;
@@ -99,9 +102,12 @@ pub(crate) mod test_support {
     use crate::user::USER_STACK_BOTTOM;
 
     use super::DEFAULT_UMASK;
+    use super::MAX_PROCESSES;
     use super::pending::{PendingOutcome, complete_pending};
     use super::robust::RobustList;
-    use super::signal::{DeliveryOutcome, deliver_pending};
+    use super::signal::{
+        DeliveryOutcome, deliver_pending, reset_action_leaders, set_action_leader,
+    };
     use super::table::{Cwd, PROCESSES, Process, ProcessTable};
 
     /// Serializes tests that temporarily mutate the global process table.
@@ -113,6 +119,10 @@ pub(crate) mod test_support {
             ppid: 0,
             pgid: pid,
             sid: pid,
+            tgid: pid,
+            group_leader: fake_leader(pid),
+            is_thread: false,
+            clear_child_tid: 0,
             state,
             root: Frame::from_number(0x100 + pid),
             kstack_top: 0x8000,
@@ -134,16 +144,45 @@ pub(crate) mod test_support {
         }
     }
 
+    fn fake_leader(pid: u64) -> usize {
+        let slot = usize::try_from(pid.saturating_sub(1)).unwrap_or(MAX_PROCESSES - 1);
+        slot.min(MAX_PROCESSES - 1)
+    }
+
     /// Reset the global table to its pre-init shape.
     pub(crate) fn clear() {
         let mut table = PROCESSES.lock();
         *table = ProcessTable::new();
+        drop(table);
+        reset_action_leaders();
     }
 
     /// Install a fake process in `slot`.
     pub(crate) fn install(slot: usize, pid: u64, state: TaskState) {
+        let mut process = fake_process(pid, state);
+        process.group_leader = slot;
         let mut table = PROCESSES.lock();
-        table.slots[slot] = Some(fake_process(pid, state));
+        table.slots[slot] = Some(process);
+        drop(table);
+        set_action_leader(slot, slot);
+    }
+
+    /// Install a fake thread `slot` that shares the resources of `leader`.
+    pub(crate) fn install_thread(
+        slot: usize,
+        pid: u64,
+        tgid: u64,
+        leader: usize,
+        state: TaskState,
+    ) {
+        let mut process = fake_process(pid, state);
+        process.tgid = tgid;
+        process.group_leader = leader;
+        process.is_thread = true;
+        let mut table = PROCESSES.lock();
+        table.slots[slot] = Some(process);
+        drop(table);
+        set_action_leader(slot, leader);
     }
 
     /// Make `slot` the running slot.

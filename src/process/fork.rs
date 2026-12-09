@@ -2,16 +2,22 @@
 
 use core::sync::atomic::Ordering;
 
+use kernel_abi::Errno;
 use kernel_core::arch::x86_64::exceptions::InterruptFrame;
-use kernel_core::arch::x86_64::syscall::{current_frame, read_frame};
+use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT, current_frame, read_frame};
 use kernel_core::fpu;
+use kernel_core::mem::Frame;
+use kernel_core::paging::IdentityPageMemory;
 use kernel_core::task::TaskState;
+use kernel_core::user_space::{self, USER_HIGH_BASE, USER_HIGH_LIMIT, UserAccess};
 use kernel_core::{KernelError, KernelResult};
 
 use super::pending::clear_pending;
 use super::robust::RobustList;
-use super::signal::copy_actions_for_slot;
-use super::table::{INIT_OK, PROCESSES, Process, current_process, free_slot, kernel_stack_top};
+use super::signal::{clear_actions_for_slot, copy_actions_for_slot, set_action_leader};
+use super::table::{
+    INIT_OK, PROCESSES, Process, current_process, free_slot, kernel_stack_top, resource_index,
+};
 use super::vma::copy_slot;
 
 /// Copy a parent context for the child, returning zero from the syscall.
@@ -44,9 +50,9 @@ pub fn fork() -> KernelResult<u64> {
     // Copy only the small fields needed to build the child. Copying the whole
     // `Process` would put an extra 512-byte FPU image on a 64 KiB kernel stack.
     let (
-        parent_pid,
         parent_pgid,
         parent_sid,
+        parent_ppid,
         parent_root,
         parent_fs_base,
         parent_brk,
@@ -64,22 +70,31 @@ pub fn fork() -> KernelResult<u64> {
             return Err(KernelError::WouldBlock);
         }
         let parent = current_process(&table).ok_or(KernelError::WouldBlock)?;
+        // A fork from a thread must copy the leader address space and its
+        // shared resources, while inheriting the calling thread's TLS and
+        // scheduling state.
+        let parent_slot = resource_index(&table).ok_or(KernelError::WouldBlock)?;
+        let leader = table
+            .slots
+            .get(parent_slot)
+            .and_then(|slot| slot.as_ref())
+            .ok_or(KernelError::WouldBlock)?;
         let slot = free_slot(&table.slots).ok_or(KernelError::WouldBlock)?;
         let (child_vruntime, child_weight) = child_scheduling(parent);
         (
-            parent.pid,
-            parent.pgid,
-            parent.sid,
-            parent.root,
+            leader.pgid,
+            leader.sid,
+            parent.tgid,
+            leader.root,
             parent.fs_base,
-            parent.brk,
-            parent.mmap_base,
-            parent.cwd,
+            leader.brk,
+            leader.mmap_base,
+            leader.cwd,
             parent.sig_blocked,
-            parent.umask,
+            leader.umask,
             child_vruntime,
             child_weight,
-            table.current,
+            parent_slot,
             slot,
         )
     };
@@ -92,9 +107,20 @@ pub fn fork() -> KernelResult<u64> {
     // Children inherit a private copy of the parent's descriptors sharing the
     // same open-file objects. A failure leaves no partial descriptor table.
     if let Err(error) = crate::vfs::fd_copy(parent_slot, slot) {
-        crate::vfs::fd_close_all(slot);
-        crate::init::destroy_address_space(root);
-        return Err(error);
+        // A freed slot must not retain descriptors. Clear stale state and retry
+        // once; a live descriptor table would have made the slot non-free.
+        if matches!(error, KernelError::Busy) {
+            crate::vfs::fd_close_all(slot);
+            if let Err(retry) = crate::vfs::fd_copy(parent_slot, slot) {
+                crate::vfs::fd_close_all(slot);
+                crate::init::destroy_address_space(root);
+                return Err(retry);
+            }
+        } else {
+            crate::vfs::fd_close_all(slot);
+            crate::init::destroy_address_space(root);
+            return Err(error);
+        }
     }
     let mut table = PROCESSES.lock();
     match table.slots.get(slot) {
@@ -110,9 +136,13 @@ pub fn fork() -> KernelResult<u64> {
     table.next_pid = table.next_pid.wrapping_add(1);
     table.slots[slot] = Some(Process {
         pid,
-        ppid: parent_pid,
+        ppid: parent_ppid,
         pgid: parent_pgid,
         sid: parent_sid,
+        tgid: pid,
+        group_leader: slot,
+        is_thread: false,
+        clear_child_tid: 0,
         state: TaskState::Runnable,
         root,
         kstack_top: stack_top,
@@ -134,8 +164,10 @@ pub fn fork() -> KernelResult<u64> {
         robust_list: RobustList::EMPTY,
         exit_status: 0,
     });
-    // The child owns a copy of the high-region VMA table; its address space
-    // was cloned eagerly above, so the table describes the same mappings.
+    // The child is a new group leader and owns a copy of the leader VMA table;
+    // its address space was cloned eagerly above, so the table describes the
+    // same mappings.
+    set_action_leader(slot, slot);
     copy_slot(parent_slot, slot);
     // Signal dispositions are inherited across fork; pending signals are not.
     copy_actions_for_slot(parent_slot, slot);
@@ -148,4 +180,153 @@ pub fn fork() -> KernelResult<u64> {
         fpu::save_scratch_to(&mut child.fpu);
     }
     Ok(pid)
+}
+
+/// Create a `CLONE_THREAD` sibling that shares the leader address space.
+///
+/// The new slot has its own PID, kernel stack, user stack (`child_stack`) and
+/// TLS (`tls` when `CLONE_SETTLS` was passed); root, VMAs, descriptors, signal
+/// actions, cwd, umask and the break are owned by the group leader. `ptid`
+/// receives the child PID when `CLONE_PARENT_SETTID` was requested, `ctid`
+/// receives it when `CLONE_CHILD_SETTID` was requested and is remembered for
+/// `CLONE_CHILD_CLEARTID`. User pointers are validated against the leader root
+/// before anything is published.
+pub fn clone_thread(
+    child_stack: u64,
+    tls: Option<u64>,
+    parent_tid: Option<u64>,
+    child_tid: Option<u64>,
+    clear_child_tid: Option<u64>,
+) -> KernelResult<u64> {
+    let frame = current_frame().ok_or(KernelError::WouldBlock)?;
+    let parent_frame = read_frame(frame).ok_or(KernelError::WouldBlock)?;
+    let low_stack = (USER_BASE..=USER_LIMIT).contains(&child_stack);
+    let high_stack = (USER_HIGH_BASE..=USER_HIGH_LIMIT).contains(&child_stack);
+    if !low_stack && !high_stack {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    let mut child_user = child_context(&parent_frame);
+    child_user.rsp = child_stack;
+
+    let (
+        leader_index,
+        tgid,
+        ppid,
+        pgid,
+        sid,
+        root,
+        leader_brk,
+        leader_mmap_base,
+        leader_cwd,
+        leader_sig_blocked,
+        leader_umask,
+        parent_fs_base,
+        child_vruntime,
+        child_weight,
+        slot,
+    ) = {
+        let table = PROCESSES.lock();
+        if !INIT_OK.load(Ordering::Acquire) {
+            return Err(KernelError::WouldBlock);
+        }
+        let parent = current_process(&table).ok_or(KernelError::WouldBlock)?;
+        let leader_index = resource_index(&table).ok_or(KernelError::WouldBlock)?;
+        let leader = table
+            .slots
+            .get(leader_index)
+            .and_then(|slot| slot.as_ref())
+            .ok_or(KernelError::WouldBlock)?;
+        let slot = free_slot(&table.slots).ok_or(KernelError::WouldBlock)?;
+        let (child_vruntime, child_weight) = child_scheduling(parent);
+        (
+            leader_index,
+            leader.tgid,
+            leader.ppid,
+            leader.pgid,
+            leader.sid,
+            leader.root,
+            leader.brk,
+            leader.mmap_base,
+            leader.cwd,
+            parent.sig_blocked,
+            leader.umask,
+            parent.fs_base,
+            child_vruntime,
+            child_weight,
+            slot,
+        )
+    };
+
+    for address in [parent_tid, child_tid, clear_child_tid]
+        .into_iter()
+        .flatten()
+    {
+        if !writable_user_cell(root, address) {
+            return Err(KernelError::Abi(Errno::EFAULT));
+        }
+    }
+
+    let Some(stack_top) = kernel_stack_top(slot) else {
+        return Err(KernelError::NoMemory);
+    };
+    let mut table = PROCESSES.lock();
+    match table.slots.get(slot) {
+        Some(None) => {}
+        _ => return Err(KernelError::Busy),
+    }
+    let pid = table.next_pid;
+    if let Some(address) = parent_tid {
+        write_tid(root, address, pid)?;
+    }
+    if let Some(address) = child_tid {
+        write_tid(root, address, pid)?;
+    }
+    table.next_pid = table.next_pid.wrapping_add(1);
+    table.slots[slot] = Some(Process {
+        pid,
+        ppid,
+        pgid,
+        sid,
+        tgid,
+        group_leader: leader_index,
+        is_thread: true,
+        clear_child_tid: clear_child_tid.unwrap_or(0),
+        state: TaskState::Runnable,
+        root,
+        kstack_top: stack_top,
+        user: child_user,
+        fs_base: tls.unwrap_or(parent_fs_base),
+        fpu: fpu::default_state(),
+        vruntime: child_vruntime,
+        weight: child_weight,
+        brk: leader_brk,
+        mmap_base: leader_mmap_base,
+        cwd: leader_cwd,
+        sig_blocked: leader_sig_blocked,
+        sig_pending: 0,
+        in_sigsuspend: false,
+        sigsuspend_old_mask: 0,
+        umask: leader_umask,
+        robust_list: RobustList::EMPTY,
+        exit_status: 0,
+    });
+    // Threads do not own actions, VMAs or descriptors: they are resolved
+    // through the leader. Clear stale per-slot data from a previous occupant.
+    set_action_leader(slot, leader_index);
+    clear_actions_for_slot(slot);
+    clear_pending(slot);
+    super::vma::reset_slot(slot);
+    Ok(pid)
+}
+
+fn writable_user_cell(root: Frame, address: u64) -> bool {
+    address != 0
+        && user_space::validate_user_range(&IdentityPageMemory, root, address, 4, UserAccess::Write)
+            .is_ok()
+}
+
+fn write_tid(root: Frame, address: u64, pid: u64) -> KernelResult<()> {
+    let bytes = (pid as u32).to_le_bytes();
+    user_space::write_user_bytes(&IdentityPageMemory, root, address, &bytes)
+        .map_err(|_| KernelError::Abi(Errno::EFAULT))
 }

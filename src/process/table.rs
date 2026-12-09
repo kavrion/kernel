@@ -79,6 +79,18 @@ pub(super) struct Process {
     pub(super) pgid: u64,
     /// Session ID; a new session starts with `pgid == sid == pid`.
     pub(super) sid: u64,
+    /// Thread group ID. It equals `pid` for a process leader and the leader's
+    /// PID for every thread created with `CLONE_THREAD`.
+    pub(super) tgid: u64,
+    /// Slot index of the group leader that owns the root, VMAs, descriptors,
+    /// signal actions, cwd and umask. A process leader points at its own slot.
+    pub(super) group_leader: usize,
+    /// True for slots created with `CLONE_THREAD`; they are not waitable.
+    pub(super) is_thread: bool,
+    /// User `int *` stored by `set_tid_address`/`CLONE_CHILD_CLEARTID`.
+    ///
+    /// On thread exit the kernel writes zero and wakes futex waiters.
+    pub(super) clear_child_tid: u64,
     pub(super) state: TaskState,
     pub(super) root: Frame,
     pub(super) kstack_top: u64,
@@ -188,6 +200,10 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
                 ppid: 0,
                 pgid: 1,
                 sid: 1,
+                tgid: 1,
+                group_leader: 0,
+                is_thread: false,
+                clear_child_tid: 0,
                 state: TaskState::Running,
                 root,
                 kstack_top: stack_top,
@@ -252,14 +268,40 @@ pub fn current_index() -> Option<usize> {
         .map(|_| table.current)
 }
 
-/// PID of the running process, or 1 before the table is initialized.
+/// PID (thread ID) of the running slot, or 1 before initialization.
 pub fn current_pid() -> u64 {
     current_ids().0
+}
+
+/// Thread-group ID of the running slot, or 1 before initialization.
+///
+/// Every thread of a process returns the leader's PID here, so userspace can
+/// distinguish `getpid` from `gettid`.
+pub fn current_tgid() -> u64 {
+    if !INIT_OK.load(Ordering::Acquire) {
+        return 1;
+    }
+    let table = PROCESSES.lock();
+    process_tgid(&table)
 }
 
 /// Parent PID of the running process, or 0 before initialization.
 pub fn current_ppid() -> u64 {
     current_ids().1
+}
+
+/// Leader slot that owns the shared resources of the running slot.
+///
+/// Threads created with `CLONE_THREAD` point at the slot that owns the root,
+/// VMA table, descriptors, signal actions, cwd and umask. The result is
+/// validated against the live process table; a corrupted or stale leader falls
+/// back to the running slot so the kernel never indexes outside the table.
+pub fn current_resource_slot() -> Option<usize> {
+    if !INIT_OK.load(Ordering::Acquire) {
+        return None;
+    }
+    let table = PROCESSES.lock();
+    resource_index(&table)
 }
 
 /// Root page-table frame of the running process.
@@ -311,6 +353,25 @@ pub fn set_current_fs_base(base: u64) -> KernelResult<()> {
     }
     kernel_core::cpu::write_fs_base(base);
     Ok(())
+}
+
+/// Store the user `clear_child_tid` pointer of the running thread.
+///
+/// The pointer is per thread and is written on exit; `set_tid_address` returns
+/// the calling thread's PID. Returns `EAGAIN` before the process table exists.
+pub fn set_current_clear_child_tid(address: u64) -> KernelResult<u64> {
+    if !INIT_OK.load(Ordering::Acquire) {
+        return Err(KernelError::WouldBlock);
+    }
+    let mut table = PROCESSES.lock();
+    let index = table.current;
+    let process = table
+        .slots
+        .get_mut(index)
+        .and_then(|slot| slot.as_mut())
+        .ok_or(KernelError::WouldBlock)?;
+    process.clear_child_tid = address;
+    Ok(process.pid)
 }
 
 /// Program break of the running process, or [`USER_BASE`] before init.
@@ -406,17 +467,42 @@ fn current_ids() -> (u64, u64) {
     process_ids(&table)
 }
 
+/// Slot that owns the shared resources of the running slot.
+///
+/// The group leader is accepted only while its slot is occupied. A stale
+/// leader falls back to the running slot so a malformed table cannot make the
+/// kernel index another process by accident.
+pub(super) fn resource_index(table: &ProcessTable) -> Option<usize> {
+    let process = current_process(table)?;
+    let leader = process.group_leader;
+    if table
+        .slots
+        .get(leader)
+        .and_then(|slot| slot.as_ref())
+        .is_some_and(|leader| leader.tgid == process.tgid)
+    {
+        Some(leader)
+    } else {
+        Some(table.current)
+    }
+}
+
+pub(super) fn resource_process(table: &ProcessTable) -> Option<&Process> {
+    let index = resource_index(table)?;
+    table.slots.get(index).and_then(|slot| slot.as_ref())
+}
+
+fn resource_process_mut(table: &mut ProcessTable) -> Option<&mut Process> {
+    let index = resource_index(table)?;
+    table.slots.get_mut(index).and_then(|slot| slot.as_mut())
+}
+
 pub(super) fn set_root(table: &mut ProcessTable, root: Frame) -> KernelResult<()> {
     let value = root.start().get();
     if value == 0 || !value.is_multiple_of(PAGE_SIZE as u64) {
         return Err(KernelError::InvalidArgument);
     }
-    let index = table.current;
-    let process = table
-        .slots
-        .get_mut(index)
-        .and_then(|slot| slot.as_mut())
-        .ok_or(KernelError::WouldBlock)?;
+    let process = resource_process_mut(table).ok_or(KernelError::WouldBlock)?;
     process.root = root;
     Ok(())
 }
@@ -437,70 +523,50 @@ pub(super) fn set_fs_base(table: &mut ProcessTable, base: u64) -> KernelResult<(
 }
 
 pub(super) fn process_root(table: &ProcessTable) -> Option<Frame> {
-    current_process(table).map(|process| process.root)
+    resource_process(table).map(|process| process.root)
 }
 
 pub(super) fn process_brk(table: &ProcessTable) -> u64 {
-    current_process(table).map_or(USER_BASE, |process| process.brk)
+    resource_process(table).map_or(USER_BASE, |process| process.brk)
 }
 
 pub(super) fn set_brk(table: &mut ProcessTable, brk: u64) -> KernelResult<()> {
     if !(USER_BASE..=USER_STACK_BOTTOM).contains(&brk) {
         return Err(KernelError::InvalidArgument);
     }
-    let index = table.current;
-    let process = table
-        .slots
-        .get_mut(index)
-        .and_then(|slot| slot.as_mut())
-        .ok_or(KernelError::WouldBlock)?;
+    let process = resource_process_mut(table).ok_or(KernelError::WouldBlock)?;
     process.brk = brk;
     Ok(())
 }
 
 pub(super) fn process_mmap_base(table: &ProcessTable) -> u64 {
-    current_process(table).map_or(USER_STACK_BOTTOM, |process| process.mmap_base)
+    resource_process(table).map_or(USER_STACK_BOTTOM, |process| process.mmap_base)
 }
 
 pub(super) fn set_mmap_base(table: &mut ProcessTable, base: u64) -> KernelResult<()> {
     if !base.is_multiple_of(PAGE_SIZE as u64) || !(USER_BASE..=USER_STACK_BOTTOM).contains(&base) {
         return Err(KernelError::InvalidArgument);
     }
-    let index = table.current;
-    let process = table
-        .slots
-        .get_mut(index)
-        .and_then(|slot| slot.as_mut())
-        .ok_or(KernelError::WouldBlock)?;
+    let process = resource_process_mut(table).ok_or(KernelError::WouldBlock)?;
     process.mmap_base = base;
     Ok(())
 }
 
 pub(super) fn process_cwd(table: &ProcessTable) -> Cwd {
-    current_process(table).map_or(Cwd::root(), |process| process.cwd)
+    resource_process(table).map_or(Cwd::root(), |process| process.cwd)
 }
 
 pub(super) fn set_cwd(table: &mut ProcessTable, path: &str) -> KernelResult<()> {
-    let index = table.current;
-    let process = table
-        .slots
-        .get_mut(index)
-        .and_then(|slot| slot.as_mut())
-        .ok_or(KernelError::WouldBlock)?;
+    let process = resource_process_mut(table).ok_or(KernelError::WouldBlock)?;
     process.cwd.set(path)
 }
 
 pub(super) fn process_umask(table: &ProcessTable) -> u32 {
-    current_process(table).map_or(DEFAULT_UMASK, |process| process.umask)
+    resource_process(table).map_or(DEFAULT_UMASK, |process| process.umask)
 }
 
 pub(super) fn update_umask(table: &mut ProcessTable, mask: u32) -> KernelResult<u32> {
-    let index = table.current;
-    let process = table
-        .slots
-        .get_mut(index)
-        .and_then(|slot| slot.as_mut())
-        .ok_or(KernelError::WouldBlock)?;
+    let process = resource_process_mut(table).ok_or(KernelError::WouldBlock)?;
     let previous = process.umask;
     process.umask = mask;
     Ok(previous)
@@ -508,6 +574,10 @@ pub(super) fn update_umask(table: &mut ProcessTable, mask: u32) -> KernelResult<
 
 pub(super) fn process_ids(table: &ProcessTable) -> (u64, u64) {
     current_process(table).map_or((1, 0), |process| (process.pid, process.ppid))
+}
+
+pub(super) fn process_tgid(table: &ProcessTable) -> u64 {
+    current_process(table).map_or(1, |process| process.tgid)
 }
 
 /// Copy the live process table into a fixed snapshot.

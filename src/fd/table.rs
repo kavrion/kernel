@@ -75,11 +75,15 @@ pub(super) static FD_TABLES: SpinLock<[FdTable; MAX_PROCESSES]> =
 
 /// Slot used by the slot-less wrappers when no process table exists.
 ///
-/// The host tests exercise the wrappers after [`crate::vfs::init`] without
-/// creating PID 1, and early console users run before `process::init`. Real
-/// syscalls always happen with a live process, so `current_index` wins.
+/// Threads share the descriptor table of their group leader, so this resolves
+/// through [`crate::process::current_resource_slot`] first. The host tests
+/// exercise the wrappers after [`crate::vfs::init`] without creating PID 1, and
+/// early console users run before `process::init`; those fall back to the
+/// running slot and finally to slot 0.
 pub(super) fn active_slot() -> usize {
-    crate::process::current_index().unwrap_or(0)
+    crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0)
 }
 
 pub(super) fn table_mut(

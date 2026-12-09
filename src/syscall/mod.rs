@@ -53,7 +53,7 @@ use poll::{
 };
 use process::{
     sys_clone, sys_execve, sys_fork, sys_getrlimit, sys_prlimit64, sys_sched_getaffinity,
-    sys_umask, sys_wait4,
+    sys_set_tid_address, sys_umask, sys_wait4,
 };
 use select::{sys_pselect6, sys_select};
 use signal::{
@@ -95,8 +95,7 @@ const IOVEC_SIZE: u64 = 16;
 const SIGACTION_SIZE: usize = 32;
 /// `sigset_t` size accepted by the `rt_sig*` calls (kernel x86_64 ABI).
 const KERNEL_SIGSET_SIZE: u64 = 8;
-/// `clone` flag bits used to classify a call as a plain fork.
-#[cfg(test)]
+/// `clone` flag bits used to classify a call as a plain fork or a thread.
 const CLONE_VM: u64 = 0x0000_0100;
 #[cfg(test)]
 const CLONE_VFORK: u64 = 0x0000_4000;
@@ -207,7 +206,8 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::GETDENTS64 => sys_getdents64(a1, a2, a3),
         nr::IOCTL => sys_ioctl(a1, a2, a3),
         nr::FCNTL => sys_fcntl(a1, a2, a3),
-        nr::GETPID | nr::GETTID => crate::process::current_pid() as i64,
+        nr::GETPID => crate::process::current_tgid() as i64,
+        nr::GETTID => crate::process::current_pid() as i64,
         nr::GETPPID => crate::process::current_ppid() as i64,
         nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0,
         nr::SENDFILE => sys_sendfile(a1, a2, a3, a4),
@@ -218,7 +218,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::UNAME => sys_uname(a1),
         nr::PRCTL => sys_prctl(a1),
         nr::ARCH_PRCTL => sys_arch_prctl(a1, a2),
-        nr::SET_TID_ADDRESS => crate::process::current_pid() as i64,
+        nr::SET_TID_ADDRESS => sys_set_tid_address(a1),
         nr::SET_ROBUST_LIST => sys_set_robust_list(a1, a2),
         nr::GET_ROBUST_LIST => sys_get_robust_list(a1, a2, a3),
         nr::FUTEX => sys_futex(a1, a2, a3, a4, a5, a6),
@@ -253,15 +253,19 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
             Err(error) => error.as_errno().as_i64(),
         },
         nr::FORK | nr::VFORK => sys_fork(),
-        nr::CLONE => sys_clone(a1),
+        nr::CLONE => sys_clone(a1, a2, a3, a4, a5),
         nr::PIPE => sys_pipe(a1),
         nr::PIPE2 => sys_pipe2(a1, a2),
         nr::EXECVE => sys_execve(a1, a2, a3),
         nr::WAIT4 => sys_wait4(a1, a2, a3),
         nr::SCHED_YIELD => crate::process::yield_current(),
         nr::SCHED_GETAFFINITY => sys_sched_getaffinity(a1, a2, a3),
-        nr::EXIT | nr::EXIT_GROUP => {
+        nr::EXIT => {
             crate::process::exit(a1 as i32);
+            0
+        }
+        nr::EXIT_GROUP => {
+            crate::process::exit_group(a1 as i32);
             0
         }
         _ => {

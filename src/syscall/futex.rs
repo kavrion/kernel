@@ -1,10 +1,10 @@
 //! Private futex and robust-list syscalls.
 //!
 //! Scope: only the private `FUTEX_WAIT`/`FUTEX_WAKE` pair is modelled. A waiter
-//! is keyed by `(process slot, uaddr)`, so it belongs to one address space;
-//! `fork` copies the pages into a new slot and parent/child continue as
-//! independent futex domains. Shared futexes (`MAP_SHARED`, one physical page in
-//! two address spaces), `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`, `FUTEX_WAKE_OP`,
+//! is keyed by `(tgid, uaddr)`, so all threads of a process share the futex
+//! domain; `fork` gives the child a new tgid and a copy of the pages, so
+//! parent/child continue as independent domains. Shared futexes (`MAP_SHARED`,
+//! one physical page in two address spaces), `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`, `FUTEX_WAKE_OP`,
 //! `FUTEX_FD`, `FUTEX_WAIT_BITSET`, `FUTEX_WAKE_BITSET`, priority inheritance
 //! and timeouts are `ENOSYS`. `a5`/`a6` (`uaddr2`/`val3`) are ignored and a
 //! non-zero timeout is rejected because there are no hrtimers yet.
@@ -22,10 +22,16 @@ use crate::process::ROBUST_LIST_HEAD_SIZE;
 const FUTEX_WAIT: u64 = 0;
 /// `FUTEX_WAKE`: mark matching waiters runnable.
 const FUTEX_WAKE: u64 = 1;
+/// `FUTEX_WAIT_BITSET`: wait with a bitset (glibc condvars).
+const FUTEX_WAIT_BITSET: u64 = 9;
+/// `FUTEX_WAKE_BITSET`: wake with a bitset (glibc condvars).
+const FUTEX_WAKE_BITSET: u64 = 10;
 /// Mask of the operation field; the remaining bits are flags.
 const FUTEX_CMD_MASK: u64 = 0x7f;
 /// `FUTEX_PRIVATE_FLAG`: the caller's own address space, the only mode here.
 const FUTEX_PRIVATE_FLAG: u64 = 0x80;
+/// `FUTEX_CLOCK_REALTIME`: accepted and ignored for `WAIT_BITSET`.
+const FUTEX_CLOCK_REALTIME: u64 = 0x100;
 
 /// Outcome of the pure `WAIT` value comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +67,7 @@ pub(super) fn sys_futex(
     _uaddr2: u64,
     _val3: u64,
 ) -> i64 {
-    if op & !(FUTEX_CMD_MASK | FUTEX_PRIVATE_FLAG) != 0 {
+    if op & !(FUTEX_CMD_MASK | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME) != 0 {
         return Errno::ENOSYS.as_i64();
     }
     match op & FUTEX_CMD_MASK {
@@ -81,7 +87,24 @@ pub(super) fn sys_futex(
                 Err(error) => error.as_errno().as_i64(),
             }
         }
-        FUTEX_WAKE => i64::from(crate::process::wake_futex(uaddr, val as u32)),
+        FUTEX_WAKE | FUTEX_WAKE_BITSET => i64::from(crate::process::wake_futex(uaddr, val as u32)),
+        FUTEX_WAIT_BITSET => {
+            if _val3 == 0 {
+                return Errno::EINVAL.as_i64();
+            }
+            // No hrtimer yet: accept NULL/zero timeouts and ignore a deadline.
+            let value = match read_user::<u32>(uaddr) {
+                Ok(value) => value,
+                Err(errno) => return errno.as_i64(),
+            };
+            if futex_wait_on(value, val as u32) == WaitDecision::Again {
+                return Errno::EAGAIN.as_i64();
+            }
+            match crate::process::block_on_futex(uaddr) {
+                Ok(()) => 0,
+                Err(error) => error.as_errno().as_i64(),
+            }
+        }
         _ => Errno::ENOSYS.as_i64(),
     }
 }
@@ -189,7 +212,7 @@ mod tests {
         assert_eq!(
             pending(0),
             Some(Pending::Futex {
-                key: FutexKey::new(0, 0x1000)
+                key: FutexKey::new(1, 0x1000)
             })
         );
         reset_table();
@@ -212,7 +235,7 @@ mod tests {
         reset_table();
         test_support::install(0, 1, TaskState::Running);
         test_support::set_current(0);
-        install_waiter(1, 2, FutexKey::new(0, 0x1000));
+        install_waiter(1, 2, FutexKey::new(1, 0x1000));
 
         assert_eq!(crate::process::wake_futex(0x1000, 0), 0);
         assert_eq!(test_support::state(1), Some(TaskState::Blocked));
@@ -225,9 +248,9 @@ mod tests {
         reset_table();
         test_support::install(0, 1, TaskState::Running);
         test_support::set_current(0);
-        install_waiter(1, 2, FutexKey::new(0, 0x1000));
-        install_waiter(2, 3, FutexKey::new(0, 0x1000));
-        install_waiter(3, 4, FutexKey::new(0, 0x1000));
+        install_waiter(1, 2, FutexKey::new(1, 0x1000));
+        install_waiter(2, 3, FutexKey::new(1, 0x1000));
+        install_waiter(3, 4, FutexKey::new(1, 0x1000));
 
         assert_eq!(crate::process::wake_futex(0x1000, 1), 1);
         assert_eq!(test_support::state(1), Some(TaskState::Runnable));
@@ -251,14 +274,37 @@ mod tests {
         reset_table();
         test_support::install(0, 1, TaskState::Running);
         test_support::set_current(0);
-        install_waiter(1, 2, FutexKey::new(0, 0x1000));
+        install_waiter(1, 2, FutexKey::new(1, 0x1000));
 
         assert_eq!(crate::process::wake_futex(0x2000, 1), 0);
         // A waiter owned by another slot is a different address space.
-        install_waiter(2, 3, FutexKey::new(1, 0x1000));
+        install_waiter(2, 3, FutexKey::new(2, 0x1000));
         assert_eq!(crate::process::wake_futex(0x1000, 1), 1);
         assert_eq!(test_support::state(1), Some(TaskState::Runnable));
         assert_eq!(test_support::state(2), Some(TaskState::Blocked));
+        reset_table();
+    }
+
+    #[test]
+    fn futex_key_is_shared_by_threads_of_the_same_group() {
+        let _guards = lock_tests();
+        reset_table();
+        test_support::install(0, 10, TaskState::Running);
+        test_support::install_thread(1, 11, 10, 0, TaskState::Blocked);
+        test_support::set_current(1);
+
+        assert_eq!(crate::process::block_on_futex(0x2000), Ok(()));
+        assert_eq!(
+            pending(1),
+            Some(Pending::Futex {
+                key: FutexKey::new(10, 0x2000)
+            })
+        );
+
+        // The leader and the thread share the tgid key and the address space.
+        test_support::set_current(0);
+        assert_eq!(crate::process::wake_futex(0x2000, 1), 1);
+        assert_eq!(test_support::state(1), Some(TaskState::Runnable));
         reset_table();
     }
 
@@ -268,7 +314,7 @@ mod tests {
         reset_table();
         test_support::install(0, 1, TaskState::Blocked);
         test_support::set_current(0);
-        install_waiter(0, 1, FutexKey::new(0, 0x1000));
+        install_waiter(0, 1, FutexKey::new(1, 0x1000));
         let mut frame = InterruptFrame::zeroed();
 
         assert!(test_support::complete(0, &mut frame));
@@ -284,7 +330,7 @@ mod tests {
         reset_table();
         test_support::install(0, 1, TaskState::Blocked);
         test_support::set_current(0);
-        install_waiter(0, 1, FutexKey::new(0, 0x1000));
+        install_waiter(0, 1, FutexKey::new(1, 0x1000));
         test_support::set_sig_pending(0, signal_bit(SIGTERM));
         let mut frame = InterruptFrame::zeroed();
 
@@ -301,7 +347,7 @@ mod tests {
         reset_table();
         test_support::install(0, 1, TaskState::Blocked);
         test_support::set_current(0);
-        install_waiter(0, 1, FutexKey::new(0, 0x1000));
+        install_waiter(0, 1, FutexKey::new(1, 0x1000));
         test_support::set_sig_pending(0, SIGKILL_BIT);
         let mut frame = InterruptFrame::zeroed();
 
@@ -379,13 +425,21 @@ mod tests {
             dispatch(nr::FUTEX, USER_BASE, FUTEX_WAIT, 0, 1, 0, 0),
             Errno::ENOSYS.as_i64()
         );
-        for op in [2u64, 3, 4, 5, 6, 7, 8, 9, 10, 42, 0x100] {
+        for op in [2u64, 3, 4, 5, 6, 7, 8, 42] {
             assert_eq!(
                 dispatch(nr::FUTEX, USER_BASE, op, 0, 0, 0, 0),
                 Errno::ENOSYS.as_i64(),
                 "op {op} must be ENOSYS"
             );
         }
+        assert_eq!(
+            dispatch(nr::FUTEX, USER_BASE, FUTEX_WAIT_BITSET, 0, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::FUTEX, USER_BASE, FUTEX_WAKE_BITSET, 0, 0, 0, 0),
+            0
+        );
         // The private flag selects the same private implementation.
         assert_eq!(
             dispatch(

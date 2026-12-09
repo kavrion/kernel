@@ -2,12 +2,13 @@
 
 use kernel_abi::Errno;
 use kernel_abi::structs::Rlimit;
+use kernel_core::KernelError;
 use kernel_fs::path::MAX_PATH_LEN;
 
 use super::decode_pid;
 use super::fs::resolve_user_path;
 use super::user::{read_user, user_cstr, user_slice_mut, user_string_array, write_user};
-use super::{CLONE_THREAD, MAX_EXEC_ARGS};
+use super::{CLONE_THREAD, CLONE_VM, MAX_EXEC_ARGS};
 
 /// Linux `RLIMIT_*` resource numbers (x86_64).
 const RLIMIT_CPU: u64 = 0;
@@ -38,6 +39,44 @@ pub(super) const CPU_AFFINITY_MASK: u64 = 1;
 /// Size of the affinity mask in bytes.
 const CPU_AFFINITY_BYTES: usize = 8;
 
+/// `CLONE_FS`: share cwd and umask (thread flag).
+const CLONE_FS: u64 = 0x0000_0200;
+/// `CLONE_FILES`: share the descriptor table (thread flag).
+const CLONE_FILES: u64 = 0x0000_0400;
+/// `CLONE_SIGHAND`: share signal actions (thread flag).
+const CLONE_SIGHAND: u64 = 0x0000_0800;
+/// `CLONE_SYSVSEM`: share SysV semaphore undo state (thread flag).
+const CLONE_SYSVSEM: u64 = 0x0004_0000;
+/// `CLONE_SETTLS`: install `tls` as the child FS base.
+const CLONE_SETTLS: u64 = 0x0008_0000;
+/// `CLONE_PARENT_SETTID`: store the child PID in `ptid`.
+const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+/// `CLONE_CHILD_CLEARTID`: clear and wake `ctid` when the child exits.
+const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+/// `CLONE_CHILD_SETTID`: store the child PID in `ctid`.
+const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+/// Flags that create a new kernel namespace; none are supported in F2.
+const CLONE_NAMESPACE_FLAGS: u64 = 0x0000_0080
+    | 0x0002_0000
+    | 0x0200_0000
+    | 0x0400_0000
+    | 0x0800_0000
+    | 0x1000_0000
+    | 0x2000_0000
+    | 0x4000_0000;
+/// Thread flags understood by this kernel. glibc's pthread_create uses this
+/// set; anything else is rejected instead of silently ignored.
+const CLONE_THREAD_SUPPORTED: u64 = CLONE_VM
+    | CLONE_FS
+    | CLONE_FILES
+    | CLONE_SIGHAND
+    | CLONE_THREAD
+    | CLONE_SYSVSEM
+    | CLONE_SETTLS
+    | CLONE_PARENT_SETTID
+    | CLONE_CHILD_SETTID
+    | CLONE_CHILD_CLEARTID;
+
 /// `fork`, `vfork` and the `clone` subset that behaves like a process fork.
 pub(super) fn sys_fork() -> i64 {
     match crate::process::fork() {
@@ -50,21 +89,49 @@ pub(super) fn sys_fork() -> i64 {
 ///
 /// glibc's `fork` uses `clone(SIGCHLD, ...)` without `CLONE_VM`; vfork uses
 /// `CLONE_VM|CLONE_VFORK`. Both are served by the regular fork in this kernel.
-/// Threads (`CLONE_THREAD`) stay `ENOSYS` until real shared address spaces
-/// exist.
+/// `CLONE_THREAD` is served by [`crate::process::clone_thread`].
 pub(super) fn clone_is_fork(flags: u64) -> bool {
     flags & CLONE_THREAD == 0
 }
 
-/// `clone(flags, child_stack, ptid, ctid, tls)`: only the fork-like subset.
+/// `clone(flags, child_stack, ptid, ctid, tls)`.
 ///
-/// `child_stack`, `ptid`, `ctid` and `tls` are ignored. Anything that needs a
-/// shared address space or a thread group returns `ENOSYS`.
-pub(super) fn sys_clone(flags: u64) -> i64 {
-    if !clone_is_fork(flags) {
-        return Errno::ENOSYS.as_i64();
+/// `CLONE_THREAD` requires `CLONE_VM` and the flag set used by glibc; it
+/// creates a sibling slot that shares the leader address space, descriptors,
+/// VMAs, cwd, umask and signal actions. `CLONE_SETTLS` sets the child FS base,
+/// `CLONE_PARENT_SETTID`/`CLONE_CHILD_SETTID` write the new PID to `ptid`/`ctid`
+/// and `CLONE_CHILD_CLEARTID` remembers `ctid` for exit. Namespace flags are
+/// `EINVAL`; the call without `CLONE_THREAD` keeps the fork-like behavior.
+pub(super) fn sys_clone(flags: u64, child_stack: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
+    if flags & CLONE_NAMESPACE_FLAGS != 0 {
+        return Errno::EINVAL.as_i64();
     }
-    sys_fork()
+    if clone_is_fork(flags) {
+        return sys_fork();
+    }
+    if flags & CLONE_VM == 0 || flags & !CLONE_THREAD_SUPPORTED != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    let parent_tid = (flags & CLONE_PARENT_SETTID != 0).then_some(ptid);
+    let child_tid = (flags & CLONE_CHILD_SETTID != 0).then_some(ctid);
+    let clear_child_tid = (flags & CLONE_CHILD_CLEARTID != 0).then_some(ctid);
+    let tls = (flags & CLONE_SETTLS != 0).then_some(tls);
+    match crate::process::clone_thread(child_stack, tls, parent_tid, child_tid, clear_child_tid) {
+        Ok(pid) => pid as i64,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `set_tid_address(tidptr)`: remember the per-thread clear-on-exit word.
+///
+/// The syscall returns the calling thread's PID. Before the process table
+/// exists the historical PID 1 answer is kept for early boot and host tests.
+pub(super) fn sys_set_tid_address(address: u64) -> i64 {
+    match crate::process::set_current_clear_child_tid(address) {
+        Ok(tid) => tid as i64,
+        Err(KernelError::WouldBlock) => crate::process::current_pid() as i64,
+        Err(error) => error.as_errno().as_i64(),
+    }
 }
 
 /// `umask(mask)`: store the mask and return the previous one.

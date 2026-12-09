@@ -13,9 +13,9 @@ use super::signal::{
     set_action_for_slot, set_sig_blocked, target_exists,
 };
 use super::table::{
-    INIT, Process, ProcessTable, free_slot, kernel_stack_top, process_brk, process_cwd,
-    process_fs_base, process_ids, process_mmap_base, process_root, process_umask, set_brk, set_cwd,
-    set_fs_base, set_mmap_base, set_root, update_umask,
+    INIT, PROCESSES, Process, ProcessTable, free_slot, kernel_stack_top, process_brk, process_cwd,
+    process_fs_base, process_ids, process_mmap_base, process_root, process_tgid, process_umask,
+    resource_index, set_brk, set_cwd, set_fs_base, set_mmap_base, set_root, update_umask,
 };
 use super::wait::{note_child_exit, wait_child, wake_for_sigchld};
 use super::*;
@@ -37,12 +37,26 @@ use kernel_core::task::TaskState;
 /// Serializes tests that touch the global signal action table.
 static SIGNAL_TEST_LOCK: SpinLock<()> = SpinLock::new(());
 
+fn thread_process(pid: u64, tgid: u64, leader: usize, state: TaskState) -> Process {
+    let mut process = fake_process(pid, tgid, state, 0);
+    process.tgid = tgid;
+    process.group_leader = leader;
+    process.is_thread = true;
+    process
+}
+
 fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: i32) -> Process {
     Process {
         pid,
         ppid,
         pgid: pid,
         sid: pid,
+        tgid: pid,
+        group_leader: usize::try_from(pid.saturating_sub(1))
+            .unwrap_or(MAX_PROCESSES - 1)
+            .min(MAX_PROCESSES - 1),
+        is_thread: false,
+        clear_child_tid: 0,
         state,
         root: Frame::from_number(0x100 + pid),
         kstack_top: 0x8000,
@@ -1148,4 +1162,137 @@ fn setsid_starts_a_session_and_rejects_leaders() {
     assert_eq!(table.slots[1].as_ref().map(|process| process.sid), Some(2));
     assert_eq!(setsid_in(&mut table), Err(KernelError::Abi(Errno::EPERM)));
     assert_eq!(pgid_from_table(&table, 0, |process| process.sid), Ok(2));
+}
+
+#[test]
+fn threads_share_leader_resources_and_keep_their_tid() {
+    let mut table = ProcessTable::new();
+    table.slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
+    table.slots[1] = Some(thread_process(2, 1, 0, TaskState::Runnable));
+    table.current = 1;
+
+    assert_eq!(resource_index(&table), Some(0));
+    assert_eq!(process_tgid(&table), 1);
+    assert_eq!(process_ids(&table), (2, 1));
+    // TLS stays per thread even though every other resource follows the leader.
+    assert_eq!(process_fs_base(&table), 0x2000);
+
+    assert_eq!(set_brk(&mut table, USER_BASE + 0x3000), Ok(()));
+    assert_eq!(process_brk(&table), USER_BASE + 0x3000);
+    assert_eq!(
+        table.slots[0].map(|process| process.brk),
+        Some(USER_BASE + 0x3000)
+    );
+    assert_eq!(table.slots[1].map(|process| process.brk), Some(0x0060_0000));
+
+    assert_eq!(set_cwd(&mut table, "/tmp"), Ok(()));
+    assert_eq!(process_cwd(&table).as_str(), "/tmp");
+    assert_eq!(table.slots[1].map(|process| process.cwd), Some(Cwd::root()));
+
+    reset_slot(0);
+    reset_slot(1);
+    assert_eq!(
+        with_table(0, |vmas| vmas.insert(Vma::anon(
+            0x1000_0000,
+            0x1000_1000,
+            3
+        ))),
+        Some(Ok(()))
+    );
+    assert_eq!(with_table(0, |vmas| vmas.len()), Some(1));
+    assert_eq!(with_table(1, |vmas| vmas.len()), Some(0));
+    reset_slot(0);
+}
+
+#[test]
+fn wait_ignores_thread_slots_and_reaps_the_group_leader() {
+    let mut slots = [None; MAX_PROCESSES];
+    slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
+    slots[1] = Some(fake_process(2, 1, TaskState::Running, 0));
+    slots[2] = Some(thread_process(3, 2, 1, TaskState::Zombie));
+    if let Some(thread) = slots[2].as_mut() {
+        thread.ppid = 1;
+    }
+
+    // The thread zombie is not a child of PID 1 and the leader is alive.
+    assert_eq!(wait_child(&mut slots, 1, -1), Ok(None));
+    assert!(slots[2].is_some());
+
+    if let Some(leader) = slots[1].as_mut() {
+        leader.state = TaskState::Zombie;
+        leader.exit_status = 5 << 8;
+    }
+    assert_eq!(wait_child(&mut slots, 1, -1), Ok(Some((2, 5 << 8))));
+    assert!(slots[1].is_none());
+}
+
+#[test]
+fn wait_cannot_reap_a_zombie_leader_with_live_threads() {
+    let mut slots = [None; MAX_PROCESSES];
+    slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
+    slots[1] = Some(fake_process(2, 1, TaskState::Zombie, 4 << 8));
+    slots[2] = Some(thread_process(3, 2, 1, TaskState::Runnable));
+    if let Some(thread) = slots[2].as_mut() {
+        thread.ppid = 1;
+    }
+
+    assert_eq!(wait_child(&mut slots, 1, 2), Ok(None));
+    assert!(slots[1].is_some());
+
+    slots[2] = None;
+    assert_eq!(wait_child(&mut slots, 1, 2), Ok(Some((2, 4 << 8))));
+}
+
+#[test]
+fn thread_exit_frees_only_its_slot() {
+    let _guard = super::test_support::TABLE_TEST_LOCK.lock();
+    super::test_support::clear();
+    super::test_support::install(0, 10, TaskState::Running);
+    super::test_support::install_thread(1, 11, 10, 0, TaskState::Running);
+    super::test_support::set_current(1);
+
+    assert_eq!(exit(3), 0);
+    assert_eq!(super::test_support::state(0), Some(TaskState::Running));
+    assert_eq!(super::test_support::state(1), None);
+    let leader_sig = {
+        let table = PROCESSES.lock();
+        table.slots[0].as_ref().map(|process| process.sig_pending)
+    };
+    assert_eq!(leader_sig, Some(0));
+    super::test_support::clear();
+}
+
+#[test]
+fn exit_group_leaves_a_zombie_leader_and_frees_threads() {
+    let _guard = super::test_support::TABLE_TEST_LOCK.lock();
+    let _vfs_guard = crate::vfs::TEST_LOCK.lock();
+    super::test_support::clear();
+    super::test_support::install(0, 10, TaskState::Running);
+    super::test_support::install_thread(1, 11, 10, 0, TaskState::Runnable);
+    super::test_support::install_thread(2, 12, 10, 0, TaskState::Runnable);
+    super::test_support::set_current(1);
+    // Host tests have no real page tables; keep the queued-root path inert.
+    if let Some(leader) = PROCESSES.lock().slots[0].as_mut() {
+        leader.root = Frame::default();
+    }
+
+    assert_eq!(exit_group(7), 0);
+    assert_eq!(super::test_support::state(0), Some(TaskState::Zombie));
+    assert_eq!(super::test_support::state(1), None);
+    assert_eq!(super::test_support::state(2), None);
+    let (status, is_thread, tgid, root) = {
+        let table = PROCESSES.lock();
+        let leader = table.slots[0].as_ref().expect("zombie leader");
+        (
+            leader.exit_status,
+            leader.is_thread,
+            leader.tgid,
+            leader.root,
+        )
+    };
+    assert_eq!(status, signals::exit_status_from_code(7));
+    assert!(!is_thread);
+    assert_eq!(tgid, 10);
+    assert_eq!(root, Frame::default());
+    super::test_support::clear();
 }

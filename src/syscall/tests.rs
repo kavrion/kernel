@@ -1318,9 +1318,27 @@ fn clone_classifies_fork_like_flags() {
         dispatch(nr::CLONE, 0, 0, 0, 0, 0, 0),
         Errno::EAGAIN.as_i64()
     );
+    // A thread clone needs a live syscall frame; `CLONE_THREAD` alone is
+    // rejected before reaching the process table.
     assert_eq!(
         dispatch(nr::CLONE, CLONE_VM | CLONE_THREAD, 0, 0, 0, 0, 0),
-        Errno::ENOSYS.as_i64()
+        Errno::EAGAIN.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::CLONE, CLONE_THREAD, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(
+            nr::CLONE,
+            CLONE_VM | CLONE_THREAD | 0x2000_0000,
+            0,
+            0,
+            0,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
     );
     assert_eq!(
         dispatch(nr::VFORK, 0, 0, 0, 0, 0, 0),

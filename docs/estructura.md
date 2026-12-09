@@ -55,7 +55,8 @@ kernel/
     │   ├── mod.rs          # declaraciones, re-exports y constantes
     │   ├── table.rs        # Process, ProcessTable, pilas y getters/setters
     │   ├── sched.rs        # hooks de timer, salida de syscall y page fault
-    │   ├── fork.rs         # clonado de contexto, address space, VMAs y estado
+    │   ├── fork.rs         # fork y CLONE_THREAD (slot lider, TLS, tid/ctid)
+    │   ├── exit.rs         # exit de hilo, exit_group y liberacion diferida
     │   ├── vma.rs          # tabla de VMAs Anon/File de la región alta
     │   ├── vma/tests.rs    # tests host de place/insert/remove/protect
     │   ├── wait.rs         # exit, wait4, reaping, liberación de roots y SIGCHLD
@@ -118,7 +119,8 @@ kernel/
 | `src/process/mod.rs` | Declara los submódulos, re-exporta la API pública y define `MAX_PROCESSES = 8`, `KERNEL_STACK_SIZE = 64 KiB`, `CWD_MAX = 256` y `DEFAULT_UMASK`. | Solo declaraciones/re-exports; no debe crecer con lógica. |
 | `src/process/table.rs` | `Process`, `ProcessTable`, `Cwd`, tabla global `PROCESSES`, pool de pilas `STACK_TOPS`, `init`, helpers de slot y getters/setters del proceso actual (`root`, `fs_base`, `brk`, `mmap_base`, `cwd`, `umask`). | Estado por slot; el frame de usuario se guarda por valor. Mantiene el contrato de `process::init` idempotente. |
 | `src/process/sched.rs` | Hooks de planificación: `on_syscall_exit`, `on_timer` y `on_page_fault`; selección del siguiente `Runnable`, cambio de CR3/TSS/FS/GS, restauración de FPU y entrega de señales. | Aquí vive la política efectiva; `src/sched.rs` solo aporta fórmulas puras. Preempción y SIGSEGV solo desde ring 3. |
-| `src/process/fork.rs` | `fork`: copia el contexto del padre, busca slot y pila, clona ambas regiones de usuario, copia la tabla de VMAs, hereda estado pequeño y publica el hijo `Runnable`. | Los recursos se reservan antes de ocupar el slot; cualquier fallo libera el root clonado y los fds. |
+| `src/process/fork.rs` | `fork` y `clone_thread`: hilos con slot lider, pila/TLS propios, `tgid` compartido y `ptid`/`ctid`; fork copia ambas regiones y VMAs. | Los hilos no copian fds/VMA/root; comparten los del lider. Un slot libre con fds obsoletos se limpia y reintenta una vez. |
+| `src/process/exit.rs` | Salida de hilo, `exit_group`, finalizacion del grupo, `clear_child_tid` y cola de roots activos. | Un hilo libera solo su slot; el lider zombie se cosecha con `wait4` cuando no quedan hilos. |
 | `src/process/vma.rs` | Tabla fija de 64 VMAs por slot (`Vma`, `VmaTable`), `insert`, `remove_range`, `protect_range`, `place_top_down`, `copy_from` y helpers por slot. | Orden `PROCESSES -> VMA_TABLES`; no fusiona entradas adyacentes para permitir splits. |
 | `src/process/wait.rs` | `exit`, `wait4` (filtros POSIX, zombie, `WNOHANG`, bloqueo con `Pending::Wait`), reaping, liberación diferida del root, `note_child_exit`, `SIGCHLD` y finalización de esperas. | La escritura del wait status ocurre con el CR3 del padre activo y root explícito; el root del zombie se destruye al cosecharlo. |
 | `src/process/signal.rs` | Estado de señales por slot: acciones, `sig_blocked`, `sig_pending`, `rt_sigsuspend`, entrega (`deliver_pending`), `kill`/`tgkill`, `pid_exists` y `send_console_signal`. | `SIGKILL` no se puede capturar ni bloquear; `SIGSTOP`/`SIGTSTP` se ignoran. `deliver_pending` pasa el root del slot a `signals::deliver`. |
@@ -127,7 +129,7 @@ kernel/
 | `src/process/pending/tests.rs` | Tests de host de la tabla `Pending`, wake de pipes y deadlines de poll/epoll. | No mapea memoria real; usa `PENDING_TEST_LOCK`. |
 | `src/process/fpu.rs` | `reset_fpu_for_exec`: instala el `FpuState` por defecto y resetea el scratch tras `execve`. | El guardado/restauración real está en los hooks y en `kernel-core::fpu`. |
 | `src/process/mm.rs` | `brk` bajo, `mmap` anónimo y file-backed de seis argumentos en la región alta, `MAP_FIXED`, `munmap`/`mprotect` reales sobre VMAs y materialización desde page cache. | Filtra permisos, rechaza W^X y `MAP_SHARED` escribible, libera frames y hace `invlpg`; los rangos bajos de `munmap`/`mprotect` siguen siendo no-op. |
-| `src/process/futex.rs` | `FutexKey` por `(slot, uaddr)`, `block_on_futex` y `wake_futex` para `WAIT`/`WAKE` privados. | No hay futex compartido, `REQUEUE`, bitsets ni timeouts. |
+| `src/process/futex.rs` | `FutexKey` por `(tgid, uaddr)`, `block_on_futex` y `wake_futex`; los hilos del mismo tgid comparten dominio. | `WAIT`/`WAKE` y bitsets basicos; sin `REQUEUE`, PI ni timeouts. |
 | `src/process/robust.rs` | Guarda `head`/`len` de la robust list por proceso y la expone a `get_robust_list`. | No se recorre en `exit`; los robust mutexes no se liberan al morir. |
 | `src/process/session.rs` | `pgid`/`sid` por proceso: `getpgrp`, `getpgid`, `setpgid`, `setsid`, `getsid`. | Reglas simplificadas: no comprueba `execve` del hijo ni terminal de control por sesión. |
 | `src/process/tests.rs` | Tests de host del dominio: tabla, scheduling, fork, wait, señales, cwd, umask, brk/mmap y robust list. | No ejecuta CR3 ni mapea memoria real; usa la tabla fake de `test_support`. |
@@ -155,7 +157,7 @@ kernel/
 | `src/syscall/io.rs` | `read`/`write`, `readv`/`writev`, `pipe`/`pipe2`, `dup`/`dup2`/`dup3`, `fcntl`, `ioctl`, `lseek` y `sendfile`. | Los pipes bloquean con `Pending`; `readv`/`writev` sobre pipes no duermen. |
 | `src/syscall/poll.rs` | `poll`/`ppoll`, `epoll_create1`, `epoll_ctl`, `epoll_wait`/`epoll_pwait`; validación de `pollfd`/`epoll_event`, deadlines y bloqueo. | Usa `fd_poll`/`epoll_collect` y `Pending::Poll`/`Epoll`; el timeout se mide en ticks sin calibrar. |
 | `src/syscall/mm.rs` | `brk`, `mmap` de seis argumentos, `munmap` y `mprotect`. | `mmap` decodifica la ABI completa y delega en `process`; `mprotect` traduce rango no cubierto a `ENOMEM`. |
-| `src/syscall/process.rs` | `fork`, `vfork`, `clone` fork-like, `execve`, `wait4` y `umask`. | `clone` con `CLONE_THREAD` o sin `CLONE_VM`/`CLONE_VFORK` devuelve `-ENOSYS`. |
+| `src/syscall/process.rs` | `fork`, `vfork`, `clone` fork-like y `CLONE_THREAD`, `execve`, `wait4`, rlimits, afinidad y `umask`. | Los hilos comparten tgid/recursos del líder; flags de namespace `EINVAL`, `clone3` `ENOSYS`. |
 | `src/syscall/signal.rs` | `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`, `rt_sigreturn`, `kill` y `tgkill`. | Valida `sigset_t` de 8 bytes y el `struct sigaction` de 32 bytes. |
 | `src/syscall/time.rs` | `clock_gettime`, `clock_getres`, `gettimeofday`, `time`, `nanosleep` y `clock_nanosleep`. | Relojes nominales con `TIMER_TICKS_PER_SEC = 100` y epoch fijo; los sleeps no duermen. |
 | `src/syscall/misc.rs` | `uname`, `prctl`, `arch_prctl` y `getrandom`. | `getrandom` usa virtio-rng si existe y cae a xorshift64*; no es CSPRNG. |

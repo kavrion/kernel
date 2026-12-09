@@ -10,7 +10,7 @@ stub UEFI.
 | `init` | `kernel_main(BootInfo)`: valida el handoff, construye page tables, crea PID 1 y entra en ring 3; guarda el initramfs y presta el frame allocator |
 | `exec` | `execve`: resuelve el programa y sus symlinks en el initramfs, clona el address space, carga el ELF y activa el nuevo root |
 | `user` | loader de ELF/cpio, stack inicial SysV y mapeo de la ventana de usuario |
-| `process` | tabla de procesos, `fork`/`exit`/`wait4` bloqueante, tabla global de operaciones pendientes por slot (`Pending` en `pending.rs`, con `pending/complete.rs` y `pending/tests.rs`) para syscalls dormidas (`wait4`, pipes, futex privado, `poll`/`ppoll` y `epoll_wait`/`epoll_pwait` con deadline por tick), robust list guardada en `Process`, `current_root`/`set_current_root`, FS base y estado FPU/SSE (`FpuState`) por proceso, memoria de usuario (`brk` bajo, `mmap` anónimo y file-backed alto con tabla de VMAs y `munmap`/`mprotect`), tabla global de acciones por slot, `sig_pending`/`sig_blocked`, `kill`/`tgkill`/pgrp, hooks de salida de syscall, timer y page fault, y scheduler fair por `vruntime` con preempción |
+| `process` | tabla de procesos con hilos (`tgid`/`group_leader`/`clear_child_tid`), `fork`/`clone(CLONE_THREAD)`/`exit`/`exit_group`/`wait4` bloqueante, tabla global de operaciones pendientes por slot (`Pending` en `pending.rs`, con `pending/complete.rs` y `pending/tests.rs`) para syscalls dormidas (`wait4`, pipes, futex privado, `poll`/`ppoll` y `epoll_wait`/`epoll_pwait` con deadline por tick), robust list guardada en `Process`, `current_root`/`set_current_root`, FS base y estado FPU/SSE (`FpuState`) por proceso, memoria de usuario (`brk` bajo, `mmap` anónimo y file-backed alto con tabla de VMAs y `munmap`/`mprotect`), tabla global de acciones por slot, `sig_pending`/`sig_blocked`, `kill`/`tgkill`/pgrp, hooks de salida de syscall, timer y page fault, y scheduler fair por `vruntime` con preempción |
 | `sched` | helpers CFS-like puros: `NICE_0_LOAD`, `weight_for_nice` (tabla Linux `prio_to_weight`), `vruntime_delta`, `advance` y `pick_next`; sin deadline/EEVDF todavía |
 | `signals` | subconjunto POSIX: `SigAction`, clasificación `SIG_DFL`/`SIG_IGN`/handler, máscaras de 64 bits, frame de 200 bytes (contexto de 22 u64) en la pila de usuario, restorer de musl y `sigreturn`; helpers puros de bits, disposición y wait status |
 | `syscall` | `dispatch(nr, args) -> i64` Linux x86_64; I/O, VFS, procesos, memoria, señales, futex privado, `poll`/`ppoll` y familia `epoll` básica, relojes e identidad; `-ENOSYS` por defecto con log único `kernel: enosys <nr>` |
@@ -194,20 +194,20 @@ cambia el valor de retorno.
 | `rt_sigsuspend` | 130 | `sigsetsize == 8`; lee `mask` (o 0 si es nulo), guarda la máscara anterior, instala la nueva y marca `in_sigsuspend`; si hay cualquier señal entregable pendiente devuelve 0 sin dormir; si no, marca el proceso `Blocked` y devuelve 0 (el hook guarda el frame y cambia); `-EINVAL`/`-EFAULT` |
 | `rt_sigreturn` | 15 | restaura el frame y la máscara guardados por `signals::deliver` (cualquier señal); valida el magic en `user_rsp+176`; devuelve el `rax` guardado o `-EFAULT` si el frame o el magic no son válidos |
 | `kill` | 62 | `sig == 0`: comprueba existencia (`pid > 0`, `pid == 0` = pgrp actual, `pid < 0` = pgrp `-pid`); `1..=64`: pending en todos los destinos, despierta un `Blocked` que no bloquee la señal; `-ESRCH`/`-EINVAL` |
-| `tgkill` | 234 | `tgid`/`tid` deben ser el mismo PID existente (sin hilos reales); `sig == 0` comprueba existencia; `1..=64` encola como `kill`; `-ESRCH`/`-EINVAL` |
+| `tgkill` | 234 | `tgid` debe existir y `tid` puede ser cualquier hilo del grupo; `sig == 0` comprueba existencia; `1..=64` encola solo en ese hilo; `-ESRCH`/`-EINVAL` |
 | `getpgrp` | 111 | `pgid` del proceso actual |
 | `getpgid` | 121 | `pgid` de `pid` (0 = actual); PID desconocido `-ESRCH` |
 | `setpgid` | 109 | mueve el actual o un hijo directo a un grupo de la misma sesión; `pgid == 0` usa el PID objetivo; líder de sesión/grupo inexistente `-EPERM`; PID desconocido `-ESRCH` (simplificación: un hijo que hizo `execve` aún puede moverse) |
 | `setsid` | 112 | crea sesión con `pgid = sid = pid`; si ya es líder (`pgid == pid`) `-EPERM` |
 | `getsid` | 124 | `sid` de `pid` (0 = actual); PID desconocido `-ESRCH` |
 | `vfork` | 58 | igual que `fork`; el hijo ejecuta enseguida |
-| `clone` | 56 | con `CLONE_VM`/`CLONE_VFORK` y sin `CLONE_THREAD` se sirve con `fork`; el resto `-ENOSYS`; ignora `child_stack`/`ptid`/`ctid`/`tls` |
+| `clone` | 56 | sin `CLONE_THREAD` se sirve con `fork`; `CLONE_THREAD|CLONE_VM` crea un hilo con slot líder, pila/TLS propios y `ptid`/`ctid`; flags de namespace `-EINVAL`; `clone3` sigue `-ENOSYS` |
 | `fork` | 57 | clona el address space; 0 en el hijo, PID en el padre |
 | `execve` | 59 | busca el programa en el initramfs, clona/carga el address space y reinicia el frame; errores: `-ENOENT`, `-EACCES`, `-ENOEXEC`, `-E2BIG`, `-EFAULT` |
-| `futex` | 202 | solo `FUTEX_WAIT` (0) y `FUTEX_WAKE` (1), también con `FUTEX_PRIVATE_FLAG` (0x80): `WAIT` lee el `u32` de `uaddr` (`-EFAULT`), si difiere de `val` devuelve `-EAGAIN` y si coincide bloquea con `Pending::Futex` (`Blocked`) y devuelve 0 al despertar; `WAKE` no lee `uaddr`, despierta hasta `val` waiters de la misma clave `(slot, uaddr)` (`val == 0` no despierta) y devuelve cuántos despertó; `timeout != 0`, `REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/`FD`/`WAIT_BITSET`/`WAKE_BITSET` y el resto son `-ENOSYS`; `uaddr2`/`val3` se ignoran; sin futex compartido entre procesos |
+| `futex` | 202 | `FUTEX_WAIT`/`WAIT_BITSET`/`WAKE`/`WAKE_BITSET` con o sin `FUTEX_PRIVATE_FLAG`; el dominio es `(tgid, uaddr)`, compartido por los hilos del proceso. `WAIT` compara el `u32`, devuelve `-EAGAIN` si cambió y bloquea con `Pending::Futex`; `WAKE` despierta hasta `val`. Timeouts, `REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/`FD`/PI siguen `-ENOSYS`; sin futex compartido entre procesos distintos |
 | `wait4` | 61 | `pid > 0` exacto, `pid == -1` cualquiera, `pid == 0` el pgrp del llamador y `pid < -1` el grupo `-pid`; cosecha un zombie y escribe el wait status POSIX ya codificado (`(exit & 0xff) << 8` o señal + `0x80` core); con hijos vivos y `WNOHANG` devuelve 0; sin `WNOHANG` marca el proceso `Blocked` con `Pending::Wait` y devuelve 0 (el hook completa con el PID cuando el hijo sale); `-ECHILD` sin hijos, `-EFAULT` si el puntero de estado no es escribible; `rusage` se ignora |
 | `sched_yield` | 24 | avanza el `vruntime` del actual un quantum (`advance(vruntime, 1, weight)`) y devuelve 0; el hook de salida elige al mínimo |
-| `exit`/`exit_group` | 60/231 | marca el proceso zombie; PID 1 reporta el estado una vez |
+| `exit`/`exit_group` | 60/231 | `exit` de un hilo libera su slot; `exit` de proceso/`exit_group` deja el líder zombie, cierra fds una vez y libera el root; PID 1 reporta el estado una vez |
 | resto | | `-ENOSYS`; log único `kernel: enosys <nr>` para 0..=511 |
 
 ### Metadatos, cwd y relojes
@@ -423,8 +423,7 @@ Acciones por defecto:
 comprueba existencia y devuelve `-ESRCH` si no hay ningún destino. Con
 `1..=64` escribe el bit de pending en todos los destinos y pasa a `Runnable`
 cualquier destino `Blocked` que no bloquee esa señal. `tgkill(tgid, tid, sig)`
-exige `tgid == tid` y un PID existente, porque no hay hilos reales; en caso
-contrario devuelve `-ESRCH`.
+localiza el hilo `tid` dentro del grupo `tgid` y encola la señal solo en él.
 
 La entrega se hace al volver a ring 3, después de activar CR3/TSS/FS/GS del
 destino, en `on_syscall_exit` y `on_timer`, y también cuando el destino sigue
@@ -505,15 +504,15 @@ contiene `Wait`, `PipeRead`, `PipeWrite` y `Futex`; se vacía al reapear, en
 `exit`/muerte por señal y al reutilizar un slot en `fork`, para que un slot
 reutilizado no herede una espera.
 
-`futex(uaddr, op, val, timeout, uaddr2, val3)` implementa solo el par privado
-`FUTEX_WAIT`/`FUTEX_WAKE` (con o sin `FUTEX_PRIVATE_FLAG`). El waiter se indexa
-por la clave `(slot del proceso, uaddr)`: `fork` copia las páginas y da al hijo
-otro slot, así que padre e hijo no comparten futex; no hay futex compartido ni
-hilos reales todavía. `WAIT` lee el `u32` de `uaddr` (`-EFAULT`), devuelve
-`-EAGAIN` si ya no vale `val` y, si coincide, duerme con `Pending::Futex`; al
-despertar `complete_pending` pone `rax = 0`, salvo una señal entregable, que
-cancela con `-EINTR` como `wait4`/pipes. `WAKE` no lee el puntero, despierta
-hasta `val` waiters `Blocked` de la misma clave (`val == 0` no despierta a
+`futex(uaddr, op, val, timeout, uaddr2, val3)` implementa `WAIT`/`WAKE` y sus
+variantes `WAIT_BITSET`/`WAKE_BITSET` (con o sin `FUTEX_PRIVATE_FLAG`). El
+waiter se indexa por `(tgid, uaddr)`: los hilos del mismo proceso comparten el
+dominio; `fork` crea otro tgid y páginas privadas. `WAIT` lee el `u32` de
+`uaddr` (`-EFAULT`), devuelve `-EAGAIN` si ya no vale `val` y, si coincide,
+duerme con `Pending::Futex`; al despertar `complete_pending` pone `rax = 0`,
+salvo una señal entregable, que cancela con `-EINTR` como `wait4`/pipes. `WAKE`
+no lee el puntero, despierta hasta `val` waiters `Blocked` de la misma clave
+(`val == 0` no despierta a
 nadie), los marca `Runnable` y devuelve cuántos despertó. No hay
 timeouts/hrtimers (`timeout != 0` es `-ENOSYS`), `REQUEUE`, `WAKE_OP`,
 `WAIT_BITSET`, `WAKE_BITSET` ni prioridad heredada. `set_robust_list` guarda
@@ -752,12 +751,12 @@ Limitaciones actuales:
   CPU (1 tick = 1 unidad), el quantum es fijo y SMP/runqueues por CPU siguen
   pendientes; `wait4`, los pipes y el futex privado usan `Pending` y el hook de
   salida. La inanición está acotada por `vruntime`, no por una cota de latencia.
-- `futex` solo cubre `WAIT`/`WAKE` privados: sin `FUTEX_SHARED`, `REQUEUE`,
-  `WAKE_OP`, bitsets, prioridad heredada ni timeouts (no hay hrtimers). La
-  robust list se guarda pero no se procesa en `exit`; los robust mutexes no se
-  liberan todavía. Sin hilos reales no hay dos tareas que compartan un futex.
+- `futex` cubre `WAIT`/`WAKE` y bitsets dentro del mismo tgid; sin futex
+  compartido entre procesos, `REQUEUE`, `WAKE_OP`, prioridad heredada ni
+  timeouts (no hay hrtimers). La robust list se guarda pero no se procesa en
+  `exit`; los robust mutexes no se liberan todavía.
 - `vfork`/`clone` se sirven como `fork`: no comparten address space ni
-  suspenden al padre; los hilos reales (`CLONE_THREAD`) no existen.
+  suspenden al padre; los hilos usan `clone(CLONE_THREAD|CLONE_VM)`.
 - Las señales 1..=64 tienen acciones, pending y entrega real, pero el modelo
   es un subconjunto: no hay `siginfo`, `sigaltstack`, señales síncronas de
   hardware, `SA_RESTART` ni stop/reanudación (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/
@@ -940,18 +939,20 @@ F2 ya cubre `poll`/`ppoll`, la familia `epoll` básica, región alta, VMAs,
 `mmap`/`munmap`/`mprotect`, page cache, `CpioFs` en `/usr`/`/lib`/`/lib64`,
 `mmap` file-backed con copias privadas, loader dinámico (`PT_INTERP`,
 `AT_PHDR`/`AT_BASE`, pila alta de 8 MiB), bash/coreutils dinámicos, `/proc`
-dinámico y PTY/`/dev/pts` con bloqueo de E/S. Quedan la compartición de page
-cache/refcounts, job control completo de PTY (`SIGSTOP`/`SIGCONT`), `epoll`
-avanzado, hilos reales y `rseq`/`pselect` completos.
-Higher-half, SMP e hilos reales siguen pendientes; el heap tiene
-`alloc`/`free` reales y el reaping/exec liberan address spaces.
+dinámico, PTY/`/dev/pts` con bloqueo de E/S y pthreads básicos. Quedan la
+compartición de page cache/refcounts, job control completo de PTY
+(`SIGSTOP`/`SIGCONT`), `epoll` avanzado y `rseq`/`pselect` completos; límites
+de hilos: máximo 8 slots, exec solo desde el líder, robust list sin procesar.
+Higher-half y SMP siguen pendientes; el heap tiene `alloc`/`free` reales y el
+reaping/exec liberan address spaces. Los hilos están limitados a 8 slots, exec
+solo desde el líder y robust list sin procesar.
 
 ## Build y test
 
 ```bash
 source scripts/env.sh
 
-# Host (lib + tests, 328 tests de host)
+# Host (lib + tests, 334 tests de host)
 cargo test -p kernel
 
 # Kernel bare-metal (librería)
@@ -972,7 +973,8 @@ en `python3 ../kernel-tests/qemu/poll-smoke.py ../../esp`, el de overlay en
 `python3 ../kernel-tests/qemu/overlay-smoke.py ../../esp` y el de región alta
 en `python3 ../kernel-tests/qemu/high-smoke.py ../../esp`, el de ficheros
 mapeados en `python3 ../kernel-tests/qemu/filemap-smoke.py ../../esp`, el
-dinámico en `dyn-smoke.py`, bash en `bash-smoke.py` y PTY en `pty-smoke.py`.
+dinámico en `dyn-smoke.py`, bash en `bash-smoke.py`, PTY en `pty-smoke.py` y
+pthread en `pthread-smoke.py`.
 
 ## Documentación
 
