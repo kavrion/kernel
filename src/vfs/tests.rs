@@ -2,6 +2,7 @@ use super::*;
 use alloc::string::String;
 use alloc::vec::Vec;
 use kernel_abi::types::seek;
+use kernel_fs::vfs::S_IFLNK;
 
 const HELLO: &[u8] = b"hello from tmpfs\n";
 
@@ -449,4 +450,61 @@ fn overlay_demo_serves_lower_and_writes_upper() {
         stat_path("/overlay/hello.txt").unwrap_err(),
         KernelError::NotFound
     );
+}
+
+#[test]
+fn symlink_link_rename_and_metadata_operations() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+
+    for path in ["/t-file", "/t-link", "/t-hard", "/t-renamed"] {
+        let _ = unlink(path);
+    }
+    let fd = open(
+        "/t-file",
+        OpenFlags::WRONLY | OpenFlags::CREAT,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    write(fd, b"payload").unwrap();
+    close(fd).unwrap();
+
+    symlink("/t-file", "/t-link").unwrap();
+    assert_eq!(readlink("/t-link").unwrap(), b"/t-file");
+    let link_meta = stat_path("/t-link").unwrap();
+    assert_eq!(link_meta.mode & S_IFMT, S_IFLNK);
+    assert_eq!(link_meta.size, 7);
+
+    rename("/t-file", "/t-renamed").unwrap();
+    assert_eq!(stat_path("/t-file").unwrap_err(), KernelError::NotFound);
+    assert_eq!(stat_path("/t-renamed").unwrap().size, 7);
+    rename("/t-renamed", "/t-file").unwrap();
+    assert_eq!(stat_path("/t-file").unwrap().size, 7);
+
+    link("/t-file", "/t-hard").unwrap();
+    assert_eq!(stat_path("/t-hard").unwrap().nlink, 2);
+    assert_eq!(stat_path("/t-file").unwrap().nlink, 2);
+    unlink("/t-hard").unwrap();
+    assert_eq!(stat_path("/t-file").unwrap().nlink, 1);
+
+    chmod("/t-file", Mode::new(0o600)).unwrap();
+    let meta = stat_path("/t-file").unwrap();
+    assert_eq!(meta.mode, S_IFREG | 0o600);
+    chown("/t-file", 1000, 1000).unwrap();
+    let meta = stat_path("/t-file").unwrap();
+    assert_eq!((meta.uid, meta.gid), (1000, 1000));
+    let atime = Timespec {
+        tv_sec: 10,
+        tv_nsec: 11,
+    };
+    let mtime = Timespec {
+        tv_sec: 20,
+        tv_nsec: 21,
+    };
+    set_times("/t-file", Some(atime), Some(mtime)).unwrap();
+    let meta = stat_path("/t-file").unwrap();
+    assert_eq!((meta.atime, meta.mtime), (atime, mtime));
+
+    unlink("/t-file").unwrap();
+    unlink("/t-link").unwrap();
 }

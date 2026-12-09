@@ -297,14 +297,22 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
                 && complete_pending(&mut table, current, frame) == PendingOutcome::Blocked
             {
                 None
-            } else if deliver_pending(&mut table, current, frame) == DeliveryOutcome::Keep {
-                if let Some(process) = table.slots.get(current).and_then(|slot| slot.as_ref()) {
-                    fpu::restore(&process.fpu);
-                }
-                return frame;
             } else {
-                dead |= 1 << current;
-                None
+                match deliver_pending(&mut table, current, frame) {
+                    DeliveryOutcome::Keep => {
+                        if let Some(process) =
+                            table.slots.get(current).and_then(|slot| slot.as_ref())
+                        {
+                            fpu::restore(&process.fpu);
+                        }
+                        return frame;
+                    }
+                    DeliveryOutcome::Died => {
+                        dead |= 1 << current;
+                        None
+                    }
+                    DeliveryOutcome::Stopped => None,
+                }
             }
         }
         TimerDecision::Switch { to, .. } => Some(to),
@@ -350,6 +358,7 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
                 return frame;
             }
             DeliveryOutcome::Died => dead |= 1 << next,
+            DeliveryOutcome::Stopped => {}
         }
     }
 }
@@ -407,6 +416,10 @@ pub fn on_page_fault(frame: *mut InterruptFrame) -> *mut InterruptFrame {
             }
             drop(table);
             frame
+        }
+        DeliveryOutcome::Stopped => {
+            drop(table);
+            halt_forever();
         }
         DeliveryOutcome::Died => {
             let dead = 1 << current;
@@ -550,6 +563,7 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
                     dead |= 1 << current;
                     continue;
                 }
+                DeliveryOutcome::Stopped => continue,
             }
         }
 
@@ -581,6 +595,7 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
                 return frame;
             }
             DeliveryOutcome::Died => dead |= 1 << next,
+            DeliveryOutcome::Stopped => {}
         }
     }
 }

@@ -92,6 +92,12 @@ pub(super) struct Process {
     /// On thread exit the kernel writes zero and wakes futex waiters.
     pub(super) clear_child_tid: u64,
     pub(super) state: TaskState,
+    /// Stop signal that parked the thread group, or 0 when not stopped.
+    pub(super) stop_signal: u64,
+    /// The parent has already consumed the `WUNTRACED` status for this stop.
+    pub(super) stop_reported: bool,
+    /// A `SIGCONT` event has not been consumed by a `WCONTINUED` wait yet.
+    pub(super) continue_pending: bool,
     pub(super) root: Frame,
     pub(super) kstack_top: u64,
     /// Saved user context, restored when this process is scheduled again.
@@ -205,6 +211,9 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
                 is_thread: false,
                 clear_child_tid: 0,
                 state: TaskState::Running,
+                stop_signal: 0,
+                stop_reported: false,
+                continue_pending: false,
                 root,
                 kstack_top: stack_top,
                 user: InterruptFrame::zeroed(),

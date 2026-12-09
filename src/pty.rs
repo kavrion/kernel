@@ -19,13 +19,14 @@
 //! pair exists and is unlocked. `TIOCGPTN`/`TIOCSPTLCK` live in the syscall
 //! layer; this module exposes the state they need.
 //!
-//! Limits: there is no PTY blocking wait queue in `process::pending`, so reads
-//! and writes report [`KernelError::WouldBlock`] when a queue is empty or full.
-//! The syscall layer currently maps that to `EAGAIN`; interactive `bash` needs a
-//! `PTYRead`/`PTYWrite` pending operation before blocking reads can work. The
-//! controlling terminal is only recorded on the pair; `/dev/tty` still opens
-//! the serial console node. Writes to a closed peer use `EIO` (Linux PTY
-//! semantics); `EPIPE` is reserved for anonymous pipes.
+//! Empty and full queues report [`KernelError::WouldBlock`]; the syscall layer
+//! maps that to a blocking `Pending::PtyRead`/`PtyWrite` operation or `EAGAIN`
+//! for non-blocking descriptors. The controlling terminal is stored per
+//! session in `process::tty`, so `/dev/tty` resolves to this slave while the
+//! pair is attached. The slave enforces background `SIGTTIN`/`SIGTTOU` rules
+//! and `TIOCSWINSZ` raises `SIGWINCH` for the foreground group. Writes to a
+//! closed peer use `EIO` (Linux PTY semantics); `EPIPE` is reserved for
+//! anonymous pipes.
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -38,7 +39,8 @@ use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::console::{
-    DEFAULT_WINSIZE, ECHO, ECHOE, ECHOK, ICANON, ICRNL, ISIG, OPOST, VMIN, VTIME, default_termios,
+    DEFAULT_WINSIZE, ECHO, ECHOE, ECHOK, ICANON, ICRNL, ISIG, OPOST, TOSTOP, VMIN, VTIME,
+    default_termios,
 };
 
 /// Capacity of each PTY queue and of the canonical edit buffer.
@@ -214,8 +216,15 @@ impl PtyPair {
         self.state.lock().winsize
     }
 
-    pub fn set_winsize(&self, winsize: WinSize) {
-        self.state.lock().winsize = winsize;
+    /// Update the window size and report whether it changed.
+    pub fn set_winsize(&self, winsize: WinSize) -> bool {
+        let mut state = self.state.lock();
+        let changed = state.winsize.ws_row != winsize.ws_row
+            || state.winsize.ws_col != winsize.ws_col
+            || state.winsize.ws_xpixel != winsize.ws_xpixel
+            || state.winsize.ws_ypixel != winsize.ws_ypixel;
+        state.winsize = winsize;
+        changed
     }
 
     pub fn pgrp(&self) -> i32 {
@@ -507,6 +516,7 @@ impl PtyEnd {
         if !self.readable {
             return Err(KernelError::Abi(Errno::EBADF));
         }
+        self.job_control(false)?;
         match self.side {
             PtySide::Master => self.pair.read_master(buffer),
             PtySide::Slave => self.pair.read_slave(buffer),
@@ -517,10 +527,51 @@ impl PtyEnd {
         if !self.writable {
             return Err(KernelError::Abi(Errno::EBADF));
         }
+        self.job_control(true)?;
         match self.side {
             PtySide::Master => self.pair.write_master(data),
             PtySide::Slave => self.pair.write_slave(data),
         }
+    }
+
+    /// Enforce background-process read/write rules on the slave side.
+    ///
+    /// SIGTTIN is queued for a background reader; SIGTTOU only when `TOSTOP`
+    /// is set. A blocked or ignored signal turns a read into `EIO` and lets a
+    /// write proceed, matching Linux's liveness rule.
+    fn job_control(&self, write: bool) -> KernelResult<()> {
+        if self.side != PtySide::Slave {
+            return Ok(());
+        }
+        let (pgrp, sid, tostop) = {
+            let state = self.pair.state.lock();
+            (state.pgrp, state.sid, state.termios.c_lflag & TOSTOP != 0)
+        };
+        if pgrp <= 0 || sid <= 0 {
+            return Ok(());
+        }
+        let current_pgid = i32::try_from(crate::process::current_pgid()).unwrap_or(-1);
+        let current_sid = i32::try_from(crate::process::current_sid()).unwrap_or(-1);
+        if current_sid != sid || current_pgid == pgrp {
+            return Ok(());
+        }
+        if write && !tostop {
+            return Ok(());
+        }
+        let signal = if write {
+            crate::signals::SIGTTOU
+        } else {
+            crate::signals::SIGTTIN
+        };
+        if crate::process::signal_blocked_or_ignored(signal) {
+            return if write {
+                Ok(())
+            } else {
+                Err(KernelError::Abi(Errno::EIO))
+            };
+        }
+        let _ = crate::process::send_signal(-i64::from(pgrp), signal);
+        Err(KernelError::Abi(Errno::EINTR))
     }
 
     pub fn ready(&self) -> PtyReady {

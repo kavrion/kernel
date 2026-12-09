@@ -8,6 +8,7 @@
 //! `fork`, `wait4` and `exit` maintain the process table; the syscall exit
 //! hook and the timer hook switch tasks around this dispatcher.
 
+mod flock;
 mod fs;
 mod futex;
 mod io;
@@ -19,6 +20,7 @@ mod select;
 mod signal;
 mod time;
 mod user;
+mod xattr;
 
 #[cfg(test)]
 mod tests;
@@ -36,10 +38,14 @@ use kernel_abi::types::at;
 #[cfg(not(test))]
 use kernel_core::console::Console;
 
+use flock::sys_flock;
 use fs::{
-    sys_access, sys_chdir, sys_close, sys_dup, sys_dup2, sys_dup3, sys_faccessat, sys_fstat,
-    sys_getcwd, sys_getdents, sys_getdents64, sys_mount, sys_newfstatat, sys_openat, sys_readlink,
-    sys_readlinkat, sys_stat, sys_statx, sys_umount2, sys_unlink, sys_unlinkat,
+    sys_access, sys_chdir, sys_chmod, sys_chown, sys_close, sys_dup, sys_dup2, sys_dup3,
+    sys_faccessat, sys_fchmod, sys_fchmodat, sys_fchown, sys_fchownat, sys_fstat, sys_getcwd,
+    sys_getdents, sys_getdents64, sys_linkat, sys_mkdir, sys_mkdirat, sys_mknod, sys_mknodat,
+    sys_mount, sys_newfstatat, sys_openat, sys_readlink, sys_readlinkat, sys_rename, sys_renameat,
+    sys_rmdir, sys_stat, sys_statx, sys_symlinkat, sys_umount2, sys_unlink, sys_unlinkat,
+    sys_utimensat,
 };
 use futex::{sys_futex, sys_get_robust_list, sys_set_robust_list};
 use io::{
@@ -63,6 +69,10 @@ use signal::{
 use time::{
     sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_gettimeofday, sys_nanosleep,
     sys_time,
+};
+use xattr::{
+    sys_fgetxattr, sys_flistxattr, sys_fremovexattr, sys_fsetxattr, sys_getxattr, sys_lgetxattr,
+    sys_listxattr, sys_llistxattr, sys_lremovexattr, sys_lsetxattr, sys_removexattr, sys_setxattr,
 };
 
 /// Maximum number of `argv`/`envp` entries accepted by `execve`.
@@ -116,6 +126,10 @@ const F_DUPFD_CLOEXEC: u64 = 1030;
 
 /// Console `ioctl` requests.
 const TCGETS: u64 = 0x5401;
+const TCGETS2: u64 = 0x802c_542a;
+const TCSETS2: u64 = 0x402c_542b;
+const TCSETSW2: u64 = 0x402c_542c;
+const TCSETSF2: u64 = 0x402c_542d;
 const TCSETS: u64 = 0x5402;
 const TCSETSW: u64 = 0x5403;
 const TCSETSF: u64 = 0x5404;
@@ -215,12 +229,43 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::UMOUNT2 => sys_umount2(a1, a2),
         nr::UNLINK => sys_unlink(a1),
         nr::UNLINKAT => sys_unlinkat(a1, a2, a3),
+        nr::MKDIR => sys_mkdir(a1, a2),
+        nr::MKDIRAT => sys_mkdirat(a1, a2, a3),
+        nr::MKNOD => sys_mknod(a1, a2, a3),
+        nr::MKNODAT => sys_mknodat(a1, a2, a3, a4),
+        nr::RMDIR => sys_rmdir(a1),
+        nr::SYMLINK => sys_symlinkat(a1, at::FDCWD as i64 as u64, a2),
+        nr::SYMLINKAT => sys_symlinkat(a1, a2, a3),
+        nr::LINK => sys_linkat(at::FDCWD as i64 as u64, a1, at::FDCWD as i64 as u64, a2, 0),
+        nr::LINKAT => sys_linkat(a1, a2, a3, a4, a5),
+        nr::RENAME => sys_rename(a1, a2),
+        nr::RENAMEAT => sys_renameat(a1, a2, a3, a4),
+        nr::CHMOD => sys_chmod(a1, a2),
+        nr::FCHMOD => sys_fchmod(a1, a2),
+        nr::FCHMODAT => sys_fchmodat(a1, a2, a3),
+        nr::CHOWN | nr::LCHOWN => sys_chown(a1, a2, a3),
+        nr::FCHOWN => sys_fchown(a1, a2, a3),
+        nr::FCHOWNAT => sys_fchownat(a1, a2, a3, a4, a5),
+        nr::UTIMENSAT => sys_utimensat(a1, a2, a3, a4),
+        nr::SETXATTR => sys_setxattr(a1, a2, a3, a4, a5),
+        nr::LSETXATTR => sys_lsetxattr(a1, a2, a3, a4, a5),
+        nr::FSETXATTR => sys_fsetxattr(a1, a2, a3, a4, a5),
+        nr::GETXATTR => sys_getxattr(a1, a2, a3, a4),
+        nr::LGETXATTR => sys_lgetxattr(a1, a2, a3, a4),
+        nr::FGETXATTR => sys_fgetxattr(a1, a2, a3, a4),
+        nr::LISTXATTR => sys_listxattr(a1, a2, a3),
+        nr::LLISTXATTR => sys_llistxattr(a1, a2, a3),
+        nr::FLISTXATTR => sys_flistxattr(a1, a2, a3),
+        nr::REMOVEXATTR => sys_removexattr(a1, a2),
+        nr::LREMOVEXATTR => sys_lremovexattr(a1, a2),
+        nr::FREMOVEXATTR => sys_fremovexattr(a1, a2),
         nr::UNAME => sys_uname(a1),
         nr::PRCTL => sys_prctl(a1),
         nr::ARCH_PRCTL => sys_arch_prctl(a1, a2),
         nr::SET_TID_ADDRESS => sys_set_tid_address(a1),
         nr::SET_ROBUST_LIST => sys_set_robust_list(a1, a2),
         nr::GET_ROBUST_LIST => sys_get_robust_list(a1, a2, a3),
+        nr::FLOCK => sys_flock(a1, a2),
         nr::FUTEX => sys_futex(a1, a2, a3, a4, a5, a6),
         nr::GETRANDOM => sys_getrandom(a1, a2, a3),
         nr::GETCWD => sys_getcwd(a1, a2),

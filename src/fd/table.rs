@@ -5,7 +5,9 @@
 //! the same open file or pipe end without copying it.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
+use core::ops::{Deref, DerefMut};
 
 use kernel_abi::Errno;
 use kernel_core::sync::SpinLock;
@@ -21,12 +23,74 @@ use super::pipe::{PipeReadEnd, PipeWriteEnd};
 /// Maximum number of descriptors per process.
 pub const FD_MAX: usize = 64;
 
+/// An open file plus the path it was opened through.
+///
+/// The descriptor table wraps every VFS file so `*at` syscalls can resolve a
+/// relative path against the directory a descriptor names. Duplicates share
+/// the same [`FileObject`] through their `Arc`, so they also share the path and
+/// the offset. The path is `None` only for files created by internal tests
+/// without going through [`super::ops::fd_open`].
+pub struct FileObject {
+    pub(super) file: Box<dyn File>,
+    pub(super) path: Option<String>,
+    /// Owner token reserved for the pending advisory-lock (`flock`) support.
+    pub(super) flock_owner: Option<u64>,
+}
+
+impl FileObject {
+    /// Wrap an open file; `path` must be absolute and normalized.
+    pub(super) fn new(file: Box<dyn File>, path: Option<String>) -> Self {
+        Self {
+            file,
+            path,
+            flock_owner: None,
+        }
+    }
+
+    /// Absolute path this descriptor was opened through, when known.
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+
+    /// Current advisory-lock owner token, or `None` when unlocked.
+    pub fn flock_owner(&self) -> Option<u64> {
+        self.flock_owner
+    }
+
+    /// Record the advisory-lock owner token for the pending `flock` support.
+    pub fn set_flock_owner(&mut self, owner: Option<u64>) {
+        self.flock_owner = owner;
+    }
+}
+
+impl Drop for FileObject {
+    fn drop(&mut self) {
+        if let Some(owner) = self.flock_owner {
+            super::flock::release_owner(owner);
+        }
+    }
+}
+
+impl Deref for FileObject {
+    type Target = dyn File;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.file
+    }
+}
+
+impl DerefMut for FileObject {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.file
+    }
+}
+
 /// Object behind an open descriptor.
 pub enum FdObject {
     /// The serial console, with the directions this descriptor may use.
     Console { read: bool, write: bool },
     /// An open VFS file (or character device) with its own offset.
-    File(Box<dyn File>),
+    File(FileObject),
     /// Read end of an anonymous pipe.
     PipeRead(Arc<PipeReadEnd>),
     /// Write end of an anonymous pipe.

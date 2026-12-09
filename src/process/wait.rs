@@ -18,6 +18,10 @@ use super::table::{PROCESSES, Process, ProcessTable, current_process};
 
 /// `WNOHANG`: report immediately instead of blocking when children are alive.
 pub const WNOHANG: i32 = 1;
+/// `WUNTRACED`: report stopped children without reaping them.
+pub const WUNTRACED: i32 = 2;
+/// `WCONTINUED`: report a continued child with status `0xffff`.
+pub const WCONTINUED: i32 = 8;
 
 /// Roots reaped by the scheduling completion path.
 ///
@@ -32,6 +36,8 @@ static DEFERRED_REAP: SpinLock<[Option<Frame>; MAX_PROCESSES]> =
 pub(super) enum WaitOutcome {
     /// A matching zombie was reaped; `status` is the raw POSIX wait status.
     Reaped { pid: u64, status: i32 },
+    /// A stop/continue event was reported; the child is not reaped.
+    Reported { pid: u64, status: i32 },
     /// Live matching children exist and `WNOHANG` was requested.
     Running,
     /// The process is now `Blocked` with a [`Pending::Wait`] entry.
@@ -68,6 +74,31 @@ pub(super) fn note_child_exit(
     child_pid: u64,
     child_pgid: u64,
 ) {
+    notify_parent(table, ppid, child_pid, child_pgid);
+}
+
+/// Notify the parent that a child stopped (default stop action or job control).
+pub(super) fn note_child_stop(
+    table: &mut ProcessTable,
+    ppid: u64,
+    child_pid: u64,
+    child_pgid: u64,
+) {
+    notify_parent(table, ppid, child_pid, child_pgid);
+}
+
+/// Notify the parent that a stopped child continued.
+pub(super) fn note_child_continue(
+    table: &mut ProcessTable,
+    ppid: u64,
+    child_pid: u64,
+    child_pgid: u64,
+) {
+    notify_parent(table, ppid, child_pid, child_pgid);
+}
+
+/// Queue `SIGCHLD` on the parent and wake matching `wait4` callers.
+fn notify_parent(table: &mut ProcessTable, ppid: u64, child_pid: u64, child_pgid: u64) {
     let mut signal_slot = None;
     for (index, slot) in table.slots.iter().enumerate() {
         let Some(process) = slot.as_ref() else {
@@ -153,7 +184,7 @@ pub fn wait4(pid: i64, status_ptr: u64, options: i32) -> KernelResult<i64> {
     let outcome = wait_in(&mut table, pid, status_ptr, options, &mut reaped);
     drop(table);
     let result = match outcome {
-        Ok(WaitOutcome::Reaped { pid, status }) => {
+        Ok(WaitOutcome::Reaped { pid, status } | WaitOutcome::Reported { pid, status }) => {
             // The process lock is released, so the generic helper can resolve
             // the current root and validate the status buffer again.
             if write_wait_status(status_ptr, status) {
@@ -220,9 +251,15 @@ pub(super) fn wait_in(
 ) -> KernelResult<WaitOutcome> {
     let slot = table.current;
     let parent = current_process(table).map_or(0, |process| process.tgid);
+    let parent_pgid = current_process(table).map_or(parent, |process| process.pgid);
 
     if let Some((child, status)) = wait_child_root(&mut table.slots, parent, pid, reaped)? {
         return Ok(WaitOutcome::Reaped { pid: child, status });
+    }
+    if let Some((child, status)) =
+        wait_child_event(&mut table.slots, parent, parent_pgid, pid, options)
+    {
+        return Ok(WaitOutcome::Reported { pid: child, status });
     }
     if options & WNOHANG != 0 {
         return Ok(WaitOutcome::Running);
@@ -259,15 +296,28 @@ pub(super) fn complete_wait(
     frame: *mut InterruptFrame,
     status_ptr: u64,
     pid: i64,
-    _options: i32,
+    options: i32,
 ) -> PendingOutcome {
     let Some(process) = table.slots.get(slot).and_then(|slot| slot.as_ref()) else {
         return PendingOutcome::Ready;
     };
     let parent = process.tgid;
+    let parent_pgid = process.pgid;
     let root = process.root;
     if !status_writable_for(root, status_ptr) {
         set_frame_result(frame, Errno::EFAULT.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+
+    if let Some((child, status)) =
+        wait_child_event(&mut table.slots, parent, parent_pgid, pid, options)
+    {
+        if write_wait_status_for(root, status_ptr, status) {
+            set_frame_result(frame, child as i64);
+        } else {
+            set_frame_result(frame, Errno::EFAULT.as_i64());
+        }
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     }
@@ -373,6 +423,41 @@ fn write_wait_status(status_ptr: u64, status: i32) -> bool {
     true
 }
 
+/// Report a pending stop or continue event without reaping the child.
+///
+/// A stop event is reported once per stop (`stop_reported`); a continue event
+/// once per resume (`continue_pending`). `WUNTRACED` gates stop events and
+/// `WCONTINUED` gates continue events.
+pub(super) fn wait_child_event(
+    slots: &mut [Option<Process>; MAX_PROCESSES],
+    parent: u64,
+    parent_pgid: u64,
+    pid: i64,
+    options: i32,
+) -> Option<(u64, i32)> {
+    for process in slots.iter_mut().flatten() {
+        if process.is_thread
+            || process.ppid != parent
+            || !wait_pid_matches(pid, parent_pgid, process.pid, process.pgid)
+        {
+            continue;
+        }
+        if options & WUNTRACED != 0 && process.state == TaskState::Stopped && !process.stop_reported
+        {
+            process.stop_reported = true;
+            return Some((
+                process.pid,
+                crate::signals::stop_exit_status(process.stop_signal),
+            ));
+        }
+        if options & WCONTINUED != 0 && process.continue_pending {
+            process.continue_pending = false;
+            return Some((process.pid, crate::signals::continued_status()));
+        }
+    }
+    None
+}
+
 /// Reap a child of the current process.
 ///
 /// `pid == -1` matches any child, a positive `pid` matches that child, `0`
@@ -441,6 +526,7 @@ pub(super) fn wait_child_with_pgid(
                 continue;
             }
             let reaped = (process.pid, process.exit_status);
+            let session_leader = process.pid == process.sid;
             // `exit_group` detaches and queues the root for destruction after
             // the scheduler switches away; a zero root means it is already
             // owned by that queue.
@@ -448,6 +534,9 @@ pub(super) fn wait_child_with_pgid(
                 *reaped_root = Some(process.root);
             }
             slots[index] = None;
+            if session_leader {
+                super::tty::clear_slot(index);
+            }
             // A reaped slot starts with no pending operation or high-region
             // VMAs; a zombie cannot have one, but the slot may be reused as
             // soon as the caller returns.

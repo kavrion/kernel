@@ -249,7 +249,7 @@ fn remove_split_preserves_file_metadata() {
 
     assert_eq!(table.len(), 2);
     assert_eq!(table.get(0), Some(file(0x1000, 0x2000, READ, 0x3000)));
-    assert_eq!(table.get(1), Some(file(0x3000, 0x5000, READ, 0x3000)));
+    assert_eq!(table.get(1), Some(file(0x3000, 0x5000, READ, 0x5000)));
 }
 
 #[test]
@@ -257,7 +257,7 @@ fn remove_trim_preserves_file_metadata() {
     let mut left = VmaTable::new();
     assert_eq!(left.insert(file(0x1000, 0x5000, WRITE, 0x2000)), Ok(()));
     assert_eq!(left.remove_range(0x1000, 0x3000), Ok(()));
-    assert_eq!(left.get(0), Some(file(0x3000, 0x5000, WRITE, 0x2000)));
+    assert_eq!(left.get(0), Some(file(0x3000, 0x5000, WRITE, 0x4000)));
 
     let mut right = VmaTable::new();
     assert_eq!(right.insert(file(0x1000, 0x5000, WRITE, 0x2000)), Ok(()));
@@ -365,10 +365,10 @@ fn protect_split_preserves_file_metadata() {
         table.get(0),
         Some(file(0x1000, 0x2000, READ | WRITE, 0x2000))
     );
-    assert_eq!(table.get(1), Some(file(0x2000, 0x4000, READ, 0x2000)));
+    assert_eq!(table.get(1), Some(file(0x2000, 0x4000, READ, 0x3000)));
     assert_eq!(
         table.get(2),
-        Some(file(0x4000, 0x5000, READ | WRITE, 0x2000))
+        Some(file(0x4000, 0x5000, READ | WRITE, 0x5000))
     );
 }
 
@@ -722,4 +722,82 @@ fn slot_copy_from_an_empty_parent_clears_the_child() {
 
     copy_slot(0, 1);
     assert_eq!(with_table(1, |table| table.len()), Some(0));
+}
+
+#[test]
+fn pinned_defaults_to_false_and_with_pinned_sets_it() {
+    assert!(!anon(0x1000, 0x2000, READ).pinned);
+    assert!(!file(0x1000, 0x2000, READ, 0).pinned);
+    assert!(file(0x1000, 0x2000, READ, 0).with_pinned(true).pinned);
+}
+
+#[test]
+fn remove_range_reporting_returns_trimmed_file_ranges() {
+    let mut table = VmaTable::new();
+    assert_eq!(table.insert(file(0x1000, 0x5000, READ, 0x2000)), Ok(()));
+
+    let removed = table.remove_range_reporting(0x2000, 0x4000).unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!((removed[0].start, removed[0].end), (0x2000, 0x4000));
+    assert_eq!(removed[0].file_offset, 0x3000);
+    assert_eq!(removed[0].file, Some(FILE_ID));
+
+    assert_eq!(table.len(), 2);
+    assert_eq!(table.get(0), Some(file(0x1000, 0x2000, READ, 0x2000)));
+    assert_eq!(table.get(1), Some(file(0x4000, 0x5000, READ, 0x5000)));
+}
+
+#[test]
+fn remove_range_reporting_is_idempotent() {
+    let mut table = VmaTable::new();
+    assert_eq!(table.insert(file(0x1000, 0x2000, READ, 0)), Ok(()));
+
+    let removed = table.remove_range_reporting(0x1000, 0x2000).unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!((removed[0].start, removed[0].end), (0x1000, 0x2000));
+    assert!(table.is_empty());
+    assert!(
+        table
+            .remove_range_reporting(0x1000, 0x2000)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn protect_range_with_pinned_updates_only_the_covered_pieces() {
+    let mut table = VmaTable::new();
+    assert_eq!(
+        table.insert(file(0x1000, 0x5000, READ, 0).with_pinned(true)),
+        Ok(())
+    );
+
+    assert_eq!(
+        table.protect_range_with_pinned(0x2000, 0x4000, WRITE, false),
+        Ok(())
+    );
+    assert!(table.get(0).unwrap().pinned);
+    assert_eq!(table.get(1).unwrap().prot, WRITE);
+    assert!(!table.get(1).unwrap().pinned);
+    assert!(table.get(2).unwrap().pinned);
+}
+
+#[test]
+fn copy_slot_preserves_the_pin_ledger() {
+    let _guard = VMA_TEST_LOCK.lock();
+    reset_slot(0);
+    reset_slot(1);
+    assert_eq!(
+        with_table(0, |table| table
+            .insert(file(0x1000, 0x3000, READ, 0).with_pinned(true))),
+        Some(Ok(()))
+    );
+
+    copy_slot(0, 1);
+    assert_eq!(
+        with_table(1, |table| table.get(0)),
+        Some(Some(file(0x1000, 0x3000, READ, 0).with_pinned(true)))
+    );
+    reset_slot(0);
+    reset_slot(1);
 }

@@ -93,6 +93,9 @@ pub fn setpgid(pid: i64, pgid: i64) -> KernelResult<()> {
 
 pub(super) fn setpgid_in(table: &mut ProcessTable, pid: i64, pgid: i64) -> KernelResult<()> {
     let current = current_process(table).ok_or(KernelError::WouldBlock)?;
+    if current.is_thread {
+        return Err(KernelError::Abi(Errno::EPERM));
+    }
     let current_pid = current.pid;
     let current_sid = current.sid;
     let target_pid = if pid == 0 {
@@ -116,10 +119,13 @@ pub(super) fn setpgid_in(table: &mut ProcessTable, pid: i64, pgid: i64) -> Kerne
     let target = table.slots[target_index]
         .as_ref()
         .ok_or(KernelError::Abi(Errno::ESRCH))?;
+    if target.is_thread {
+        return Err(KernelError::Abi(Errno::EPERM));
+    }
     if target_pid != current_pid && target.ppid != current_pid {
         return Err(KernelError::Abi(Errno::EPERM));
     }
-    if target.sid != current_sid || target.pgid == target.pid {
+    if target.sid != current_sid || target.pid == target.sid {
         return Err(KernelError::Abi(Errno::EPERM));
     }
     let new_pgid = if pgid == 0 { target_pid } else { pgid as u64 };
@@ -151,11 +157,15 @@ pub fn setsid() -> KernelResult<u64> {
 }
 
 pub(super) fn setsid_in(table: &mut ProcessTable) -> KernelResult<u64> {
+    let slot = table.current;
     let process = current_process_mut(table).ok_or(KernelError::WouldBlock)?;
-    if process.pgid == process.pid {
+    if process.is_thread || process.pgid == process.pid {
         return Err(KernelError::Abi(Errno::EPERM));
     }
     process.pgid = process.pid;
     process.sid = process.pid;
-    Ok(process.pid)
+    let pid = process.pid;
+    // A new session starts without a controlling terminal.
+    super::tty::clear_slot(slot);
+    Ok(pid)
 }

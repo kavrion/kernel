@@ -437,6 +437,91 @@ fn devtmpfs_tty_is_a_tty_but_regular_files_are_not() {
 }
 
 #[test]
+fn fifo_opens_share_one_pipe_and_close_produces_eof() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let path = "/tmp/fifo-open-test";
+    let _ = crate::vfs::unlink(path);
+    crate::vfs::mknod(path, Mode::new(S_IFIFO | 0o600), 0).unwrap();
+
+    // Un FIFO abierto en sólo lectura no bloquea y aún no tiene escritores.
+    let read_fd = fd_open(
+        PARENT,
+        path,
+        OpenFlags::RDONLY | OpenFlags::NONBLOCK,
+        Mode::new(0),
+    )
+    .unwrap();
+    assert_eq!(
+        fd_status_flags(PARENT, read_fd).unwrap(),
+        OpenFlags::NONBLOCK.bits()
+    );
+    assert_eq!(fd_stat(PARENT, read_fd).unwrap().mode, S_IFIFO | 0o600);
+
+    let write_fd = fd_open(
+        PARENT,
+        path,
+        OpenFlags::WRONLY | OpenFlags::NONBLOCK,
+        Mode::new(0),
+    )
+    .unwrap();
+    assert_eq!(
+        fd_status_flags(PARENT, write_fd).unwrap(),
+        OpenFlags::NONBLOCK.bits()
+    );
+    let read_end = pipe_read_end(read_fd).unwrap();
+    let write_end = pipe_write_end(write_fd).unwrap();
+    assert!(Arc::ptr_eq(read_end.pipe_arc(), write_end.pipe_arc()));
+    // Las copias locales no deben mantener vivos los extremos al cerrar sus fd.
+    drop(write_end);
+    drop(read_end);
+
+    assert_eq!(fd_write(PARENT, write_fd, b"f").unwrap(), 1);
+    let mut buffer = [0u8; 1];
+    assert_eq!(fd_read(PARENT, read_fd, &mut buffer).unwrap(), 1);
+    assert_eq!(&buffer, b"f");
+
+    // Cerrar el último escritor deja el pipe sin escritores: EOF inmediato.
+    fd_close(PARENT, write_fd).unwrap();
+    assert_eq!(fd_read(PARENT, read_fd, &mut buffer).unwrap(), 0);
+    fd_close(PARENT, read_fd).unwrap();
+
+    // Sin extremos vivos, una apertura nueva no reutiliza el pipe viejo.
+    let read_fd = fd_open(
+        PARENT,
+        path,
+        OpenFlags::RDONLY | OpenFlags::NONBLOCK,
+        Mode::new(0),
+    )
+    .unwrap();
+    assert_eq!(fd_read(PARENT, read_fd, &mut buffer).unwrap(), 0);
+    fd_close(PARENT, read_fd).unwrap();
+
+    crate::vfs::unlink(path).unwrap();
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn fifo_rejects_read_write_open() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let path = "/tmp/fifo-rdwr-test";
+    let _ = crate::vfs::unlink(path);
+    crate::vfs::mknod(path, Mode::new(S_IFIFO | 0o600), 0).unwrap();
+    assert_eq!(
+        fd_open(PARENT, path, OpenFlags::RDWR, Mode::new(0)).unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    crate::vfs::unlink(path).unwrap();
+
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
 fn pipe_read_write_eof_and_metadata() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     setup(PARENT);
@@ -512,6 +597,59 @@ fn pipe_dup_tracks_end_counts_and_epipe() {
 }
 
 #[test]
+fn fd_dir_path_reports_only_directories_and_their_absolute_path() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let dir = fd_open(
+        PARENT,
+        "/tmp",
+        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    assert_eq!(
+        fd_dir_path(PARENT, dir).unwrap(),
+        Some(String::from("/tmp"))
+    );
+
+    let file = open_hello(PARENT);
+    assert_eq!(
+        fd_dir_path(PARENT, file).unwrap_err(),
+        KernelError::Abi(Errno::ENOTDIR)
+    );
+    let (read_fd, write_fd) = fd_pipe(PARENT, false, false).unwrap();
+    assert_eq!(
+        fd_dir_path(PARENT, read_fd).unwrap_err(),
+        KernelError::Abi(Errno::ENOTDIR)
+    );
+    fd_close(PARENT, file).unwrap();
+    assert_eq!(
+        fd_dir_path(PARENT, file).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+
+    // A directory file created without going through `fd_open` has no path.
+    let pathless_file = crate::vfs::open_file(
+        "/tmp",
+        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    let pathless = super::table::fd_insert(
+        PARENT,
+        FdObject::File(FileObject::new(alloc::boxed::Box::new(pathless_file), None)),
+        false,
+    )
+    .unwrap();
+    assert_eq!(fd_dir_path(PARENT, pathless).unwrap(), None);
+
+    fd_close(PARENT, write_fd).unwrap();
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
 fn pipe_buffer_is_bounded_and_partial_writes_make_progress() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     setup(PARENT);
@@ -545,6 +683,28 @@ fn pipe_buffer_is_bounded_and_partial_writes_make_progress() {
 
     fd_close_all(PARENT);
     fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn pipe_attach_helpers_increment_counts_and_keep_flags() {
+    let (read, write) = Pipe::create(false);
+    let pipe = Arc::clone(read.pipe_arc());
+    assert_eq!((pipe.readers(), pipe.writers()), (1, 1));
+
+    let extra_read = Pipe::attach_read(Arc::clone(&pipe), true);
+    let extra_write = Pipe::attach_write(Arc::clone(&pipe), true);
+    assert_eq!((pipe.readers(), pipe.writers()), (2, 2));
+    assert!(extra_read.nonblock());
+    assert!(extra_write.nonblock());
+    assert!(!read.nonblock());
+    assert!(!write.nonblock());
+
+    drop(extra_read);
+    drop(extra_write);
+    assert_eq!((pipe.readers(), pipe.writers()), (1, 1));
+    drop(read);
+    drop(write);
+    assert!(pipe.is_closed());
 }
 
 #[test]

@@ -57,6 +57,7 @@ pub fn exit(status: i32) -> i32 {
     }
     let tgid = process.tgid;
     let is_thread = process.is_thread;
+    let session_leader = process.pid == process.sid;
     let clear_tid = process.clear_child_tid;
     let root = process.root;
     let leader_index = if table
@@ -128,6 +129,9 @@ pub fn exit(status: i32) -> i32 {
         close_slot = Some(index);
     }
 
+    if session_leader {
+        super::tty::clear_slot(index);
+    }
     if let Some((parent, child_pid, child_pgid)) = child {
         note_child_exit(&mut table, parent, child_pid, child_pgid);
     }
@@ -162,6 +166,7 @@ pub fn exit_group(status: i32) -> i32 {
         return 0;
     }
     let tgid = process.tgid;
+    let session_leader = process.pid == process.sid;
     let leader_index = if table
         .slots
         .get(process.group_leader)
@@ -220,6 +225,9 @@ pub fn exit_group(status: i32) -> i32 {
     clear_pending(leader_index);
     clear_actions_for_slot(leader_index);
     set_action_leader(leader_index, leader_index);
+    if session_leader {
+        super::tty::clear_slot(leader_index);
+    }
     if let Some((parent, child_pid, child_pgid)) = child {
         note_child_exit(&mut table, parent, child_pid, child_pgid);
     }
@@ -316,6 +324,7 @@ pub(super) fn terminate_slot(table: &mut ProcessTable, index: usize, signal: u64
     }
     let is_thread = process.is_thread;
     let tgid = process.tgid;
+    let session_leader = process.pid == process.sid;
     let leader_index = if table
         .slots
         .get(process.group_leader)
@@ -400,6 +409,9 @@ pub(super) fn terminate_slot(table: &mut ProcessTable, index: usize, signal: u64
         clear_actions_for_slot(index);
     }
     clear_pending(index);
+    if session_leader {
+        super::tty::clear_slot(index);
+    }
     if let Some(parent) = parent
         && let Some((child_pid, child_pgid)) = child
     {

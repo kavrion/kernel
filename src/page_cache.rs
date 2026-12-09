@@ -1,19 +1,26 @@
 //! Read-through page cache for file-backed mappings.
 //!
-//! Pages are keyed by `(fs_id, ino, page_index)` and stored as immutable
-//! 4 KiB heap buffers. In F2 every `mmap` materializes a private copy, so the
-//! cache does not share PTEs and may evict any page at any time. Mapping
-//! refcounts, dirty pages and writeback belong to the later shared-PTE design;
-//! there is also no `Loading` state or wait queue yet because F2 runs on a
-//! single CPU and a miss cannot race with another fill.
+//! Pages are keyed by `(fs_id, ino, page_index)` and stored in immutable,
+//! page-aligned 4 KiB buffers. Read-only mappings share the buffer physical
+//! page through a user PTE marked [`kernel_core::mem::PageFlags::SHARED`] and
+//! pin the cache entry for as long as that PTE exists. Pinned entries are
+//! never evicted or invalidated; writable mappings keep using private copies
+//! and do not pin.
+//!
+//! Dirty pages and writeback are still out of scope: only immutable
+//! filesystems advertise sharable inodes. There is no `Loading` state or wait
+//! queue yet because the kernel runs on a single CPU and a miss cannot race
+//! with another fill.
 //!
 //! Lock order is `PAGE_CACHE -> inode/FS -> block device`. The global lock is
-//! taken only to probe and to insert. Fills call [`crate::fs::Inode::read`]
+//! taken only to probe, pin and insert. Fills call [`crate::fs::Inode::read`]
 //! with the lock released, because the filesystem may take its own locks or
 //! poll virtio-blk.
 
+use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use core::ops::Deref;
 
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
@@ -26,6 +33,68 @@ pub const PAGE: usize = 4096;
 /// Stable filesystem-wide inode identity: `(fs_id, ino)`.
 pub type CacheId = (u64, u64);
 
+#[repr(C, align(4096))]
+struct PageData([u8; PAGE]);
+
+/// One page-aligned, page-exclusive page-cache buffer.
+///
+/// The payload is a separate allocation so its address is 4 KiB aligned even
+/// though the surrounding `Arc` header is not. The kernel identity map turns
+/// that address into the physical page mapped into user page tables; the
+/// cache keeps the buffer alive while a pin exists.
+pub struct PageBuf {
+    data: alloc::boxed::Box<PageData>,
+}
+
+impl PageBuf {
+    fn new_zeroed() -> Option<Self> {
+        let layout = Layout::new::<PageData>();
+        // SAFETY: `PageData` has a non-zero size and a power-of-two alignment,
+        // so the layout is valid. `alloc_zeroed` returns either null or a
+        // valid pointer owned by the global allocator.
+        let pointer = unsafe { alloc_zeroed(layout) }.cast::<PageData>();
+        if pointer.is_null() {
+            return None;
+        }
+        // SAFETY: `pointer` came from the global allocator with exactly this
+        // layout and is now owned exclusively by the box.
+        Some(Self {
+            data: unsafe { alloc::boxed::Box::from_raw(pointer) },
+        })
+    }
+
+    /// Immutable page bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data.0
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.data.0
+    }
+
+    /// Physical address of the page under the identity map.
+    pub fn physical_address(&self) -> u64 {
+        self.data.0.as_ptr() as u64
+    }
+}
+
+impl Deref for PageBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl core::fmt::Debug for PageBuf {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("PageBuf")
+            .field("physical_address", &self.physical_address())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Default number of cached pages (8 MiB at [`PAGE`] bytes per page).
 const DEFAULT_CAPACITY: usize = 2048;
 
@@ -35,10 +104,20 @@ const DEFAULT_CAPACITY: usize = 2048;
 pub struct CacheStats {
     pub pages: usize,
     pub bytes: usize,
+    /// Entries with at least one live user PTE.
+    pub pinned_pages: usize,
+    /// Total live user PTEs across all entries.
+    pub refs: usize,
     pub hits: u64,
     pub misses: u64,
     pub fills: u64,
     pub evictions: u64,
+    pub pin_events: u64,
+    pub unpin_events: u64,
+    /// Invalidations or evictions that skipped a pinned entry.
+    pub pinned_skips: u64,
+    /// Unpins observed with a zero pin count.
+    pub pin_underflows: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,7 +127,9 @@ struct Key {
 }
 
 struct Entry {
-    page: Arc<[u8]>,
+    page: Arc<PageBuf>,
+    /// Number of live user PTEs that map [`Entry::page`].
+    pins: u32,
     last_used: u64,
 }
 
@@ -84,10 +165,16 @@ impl PageCache {
             stats: CacheStats {
                 pages: 0,
                 bytes: 0,
+                pinned_pages: 0,
+                refs: 0,
                 hits: 0,
                 misses: 0,
                 fills: 0,
                 evictions: 0,
+                pin_events: 0,
+                unpin_events: 0,
+                pinned_skips: 0,
+                pin_underflows: 0,
             },
         }
     }
@@ -102,7 +189,7 @@ impl PageCache {
         id: CacheId,
         inode: &InodeRef,
         page_index: u64,
-    ) -> KernelResult<Arc<[u8]>> {
+    ) -> KernelResult<Arc<PageBuf>> {
         let key = Key {
             id,
             page: page_index,
@@ -112,7 +199,81 @@ impl PageCache {
             return Ok(page);
         }
         let page = fill_page(inode, page_index)?;
-        Ok(self.insert_filled(key, page))
+        Ok(self.insert_filled(key, page, 0))
+    }
+
+    /// Return the page at `page_index` and pin it for one shared user PTE.
+    ///
+    /// A miss fills the page and inserts it already pinned. The returned
+    /// buffer stays resident and addressable until the matching [`Self::unpin`]
+    /// call.
+    pub fn pin_page(
+        &mut self,
+        id: CacheId,
+        inode: &InodeRef,
+        page_index: u64,
+    ) -> KernelResult<Arc<PageBuf>> {
+        let key = Key {
+            id,
+            page: page_index,
+        };
+        self.inodes.entry(id).or_insert_with(|| Arc::clone(inode));
+        if let Some(page) = self.probe_shared(key) {
+            return Ok(page);
+        }
+        let page = fill_page(inode, page_index)?;
+        Ok(self.insert_filled(key, page, 1))
+    }
+
+    /// Pin an already cached page without filling it (used by `fork`).
+    ///
+    /// Returns [`KernelError::NotFound`] when the key is absent: a pinned VMA
+    /// always has its page resident, so a miss signals a broken invariant
+    /// rather than a reason to read the filesystem.
+    pub fn pin_existing(&mut self, id: CacheId, page_index: u64) -> KernelResult<Arc<PageBuf>> {
+        let key = Key {
+            id,
+            page: page_index,
+        };
+        let stamp = self.next_clock();
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return Err(KernelError::NotFound);
+        };
+        entry.last_used = stamp;
+        entry.pins = entry.pins.checked_add(1).ok_or(KernelError::NoMemory)?;
+        self.stats.pin_events += 1;
+        Ok(Arc::clone(&entry.page))
+    }
+
+    /// Drop one pin. Returns `false` for a missing or unpinned entry and counts
+    /// the event as an underflow.
+    pub fn unpin(&mut self, id: CacheId, page_index: u64) -> bool {
+        let key = Key {
+            id,
+            page: page_index,
+        };
+        let underflow = match self.entries.get_mut(&key) {
+            Some(entry) if entry.pins > 0 => {
+                entry.pins -= 1;
+                self.stats.unpin_events += 1;
+                false
+            }
+            _ => true,
+        };
+        if underflow {
+            self.stats.pin_underflows += 1;
+        }
+        !underflow
+    }
+
+    /// Drop `count` consecutive pins starting at `first_page`.
+    pub fn unpin_range(&mut self, id: CacheId, first_page: u64, count: u64) {
+        for offset in 0..count {
+            let Some(page_index) = first_page.checked_add(offset) else {
+                break;
+            };
+            self.unpin(id, page_index);
+        }
     }
 
     /// Remember `inode` for later `mprotect` materialization.
@@ -125,33 +286,70 @@ impl PageCache {
         self.inodes.get(&id).cloned()
     }
 
-    /// Drop every cached page of one inode.
+    /// Drop every unpinned cached page of one inode.
+    ///
+    /// Pinned pages stay resident because live user PTEs still reference them;
+    /// the mutation hook that calls this only runs for filesystems that do not
+    /// advertise sharable inodes.
     pub fn invalidate(&mut self, id: CacheId) {
-        self.entries.retain(|key, _| key.id != id);
+        let mut skipped = 0usize;
+        self.entries.retain(|key, entry| {
+            if key.id != id {
+                return true;
+            }
+            if entry.pins > 0 {
+                skipped += 1;
+                return true;
+            }
+            false
+        });
+        self.stats.pinned_skips += skipped as u64;
     }
 
-    /// Drop every cached page.
+    /// Drop every unpinned cached page.
     pub fn invalidate_all(&mut self) {
-        self.entries.clear();
+        let mut skipped = 0usize;
+        self.entries.retain(|_, entry| {
+            if entry.pins > 0 {
+                skipped += 1;
+                return true;
+            }
+            false
+        });
+        self.stats.pinned_skips += skipped as u64;
     }
 
-    /// Snapshot the counters. `pages` and `bytes` are derived from the map so
-    /// they cannot drift from the live entries.
+    /// Snapshot the counters. `pages`, `bytes`, `pinned_pages` and `refs` are
+    /// derived from the map so they cannot drift from the live entries.
     pub fn stats(&self) -> CacheStats {
         let pages = self.entries.len();
+        let mut pinned_pages = 0usize;
+        let mut refs = 0usize;
+        for entry in self.entries.values() {
+            if entry.pins > 0 {
+                pinned_pages += 1;
+                refs = refs.saturating_add(entry.pins as usize);
+            }
+        }
         CacheStats {
             pages,
             bytes: pages.saturating_mul(PAGE),
+            pinned_pages,
+            refs,
             hits: self.stats.hits,
             misses: self.stats.misses,
             fills: self.stats.fills,
             evictions: self.stats.evictions,
+            pin_events: self.stats.pin_events,
+            unpin_events: self.stats.unpin_events,
+            pinned_skips: self.stats.pinned_skips,
+            pin_underflows: self.stats.pin_underflows,
         }
     }
 
     /// Look up a key and stamp it as most recently used. Records a hit or a
     /// miss so callers can fill outside the cache lock.
-    fn probe(&mut self, key: Key) -> Option<Arc<[u8]>> {
+    fn probe(&mut self, key: Key) -> Option<Arc<PageBuf>> {
         let stamp = self.next_clock();
         let Some(entry) = self.entries.get_mut(&key) else {
             self.stats.misses += 1;
@@ -162,39 +360,87 @@ impl PageCache {
         Some(Arc::clone(&entry.page))
     }
 
-    /// Insert a freshly filled page, evicting the least recently used entries
-    /// until there is room. The new entry is stamped after eviction and is
-    /// never a candidate.
-    fn insert_filled(&mut self, key: Key, page: Arc<[u8]>) -> Arc<[u8]> {
+    /// Look up a key, stamp it and add one pin. Records a hit or miss like
+    /// [`Self::probe`].
+    fn probe_shared(&mut self, key: Key) -> Option<Arc<PageBuf>> {
+        let stamp = self.next_clock();
+        let Some(entry) = self.entries.get_mut(&key) else {
+            self.stats.misses += 1;
+            return None;
+        };
+        entry.last_used = stamp;
+        entry.pins = entry.pins.saturating_add(1);
+        self.stats.hits += 1;
+        self.stats.pin_events += 1;
+        Some(Arc::clone(&entry.page))
+    }
+
+    /// Insert a freshly filled page, evicting least recently used unpinned
+    /// entries until the evictable part fits the capacity.
+    ///
+    /// Pinned entries are exempt from eviction; the map may therefore grow
+    /// above `capacity` while many pages are mapped. A live key is never
+    /// replaced under a pinned entry.
+    fn insert_filled(&mut self, key: Key, page: Arc<PageBuf>, pins: u32) -> Arc<PageBuf> {
         let stamp = self.next_clock();
         if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.pins > 0 {
+                self.stats.pinned_skips += 1;
+                return Arc::clone(&entry.page);
+            }
             entry.page = Arc::clone(&page);
+            entry.pins = pins;
             entry.last_used = stamp;
             self.stats.fills += 1;
+            if pins > 0 {
+                self.stats.pin_events += 1;
+            }
             return page;
         }
-        while self.entries.len() >= self.capacity {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| *key);
-            let Some(oldest) = oldest else {
+        while self.evictable_count() >= self.capacity {
+            if !self.evict_one_unpinned() {
                 break;
-            };
-            if self.entries.remove(&oldest).is_some() {
-                self.stats.evictions += 1;
             }
         }
         self.entries.insert(
             key,
             Entry {
                 page: Arc::clone(&page),
+                pins,
                 last_used: stamp,
             },
         );
         self.stats.fills += 1;
+        if pins > 0 {
+            self.stats.pin_events += 1;
+        }
         page
+    }
+
+    fn evictable_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.pins == 0)
+            .count()
+    }
+
+    fn evict_one_unpinned(&mut self) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.pins == 0)
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| *key);
+        let Some(oldest) = oldest else {
+            self.stats.pinned_skips += 1;
+            return false;
+        };
+        if self.entries.remove(&oldest).is_some() {
+            self.stats.evictions += 1;
+            true
+        } else {
+            false
+        }
     }
 
     fn next_clock(&mut self) -> u64 {
@@ -214,17 +460,17 @@ impl Default for PageCache {
 /// The buffer starts zeroed, so a page beyond EOF, a short read or `Ok(0)`
 /// naturally pads the tail with zeros. `page_index * PAGE` is checked so a
 /// bogus index cannot wrap into a valid file offset.
-fn fill_page(inode: &InodeRef, page_index: u64) -> KernelResult<Arc<[u8]>> {
+fn fill_page(inode: &InodeRef, page_index: u64) -> KernelResult<Arc<PageBuf>> {
     let offset = page_index
         .checked_mul(PAGE as u64)
         .ok_or(KernelError::InvalidArgument)?;
     let size = inode.size();
-    let mut buffer = [0u8; PAGE];
+    let mut buffer = PageBuf::new_zeroed().ok_or(KernelError::NoMemory)?;
     if offset < size {
         let want = core::cmp::min(PAGE as u64, size - offset) as usize;
-        inode.read(offset, &mut buffer[..want])?;
+        inode.read(offset, &mut buffer.as_mut_slice()[..want])?;
     }
-    Ok(Arc::from(buffer))
+    Ok(Arc::new(buffer))
 }
 
 static PAGE_CACHE: SpinLock<PageCache> = SpinLock::new(PageCache::new());
@@ -234,7 +480,7 @@ static PAGE_CACHE: SpinLock<PageCache> = SpinLock::new(PageCache::new());
 /// The lock is released while [`crate::fs::Inode::read`] runs; a concurrent
 /// fill of the same key is impossible in F2, and SMP will need a `Loading`
 /// state plus a wait queue here.
-pub fn read_page(id: CacheId, inode: &InodeRef, page_index: u64) -> KernelResult<Arc<[u8]>> {
+pub fn read_page(id: CacheId, inode: &InodeRef, page_index: u64) -> KernelResult<Arc<PageBuf>> {
     let key = Key {
         id,
         page: page_index,
@@ -247,7 +493,40 @@ pub fn read_page(id: CacheId, inode: &InodeRef, page_index: u64) -> KernelResult
         }
     }
     let page = fill_page(inode, page_index)?;
-    Ok(PAGE_CACHE.lock().insert_filled(key, page))
+    Ok(PAGE_CACHE.lock().insert_filled(key, page, 0))
+}
+
+/// Global shared-page entry point: fill if needed and pin one user PTE.
+pub fn pin_page(id: CacheId, inode: &InodeRef, page_index: u64) -> KernelResult<Arc<PageBuf>> {
+    let key = Key {
+        id,
+        page: page_index,
+    };
+    {
+        let mut cache = PAGE_CACHE.lock();
+        cache.register_inode(id, inode);
+        if let Some(page) = cache.probe_shared(key) {
+            return Ok(page);
+        }
+    }
+    let page = fill_page(inode, page_index)?;
+    Ok(PAGE_CACHE.lock().insert_filled(key, page, 1))
+}
+
+/// Pin a page that must already be resident (used when duplicating pinned
+/// VMAs in `fork`).
+pub fn pin_existing(id: CacheId, page_index: u64) -> KernelResult<Arc<PageBuf>> {
+    PAGE_CACHE.lock().pin_existing(id, page_index)
+}
+
+/// Drop one global pin.
+pub fn unpin(id: CacheId, page_index: u64) -> bool {
+    PAGE_CACHE.lock().unpin(id, page_index)
+}
+
+/// Drop `count` consecutive global pins starting at `first_page`.
+pub fn unpin_range(id: CacheId, first_page: u64, count: u64) {
+    PAGE_CACHE.lock().unpin_range(id, first_page, count);
 }
 
 /// Register an inode that has no cached page yet (for example a PROT_NONE
@@ -358,8 +637,29 @@ mod tests {
         Arc::clone(mock) as InodeRef
     }
 
-    fn page(cache: &mut PageCache, inode: &Arc<MockInode>, index: u64) -> KernelResult<Arc<[u8]>> {
+    fn page(
+        cache: &mut PageCache,
+        inode: &Arc<MockInode>,
+        index: u64,
+    ) -> KernelResult<Arc<PageBuf>> {
         cache.read_page(ID, &as_ref(inode), index)
+    }
+
+    fn pin(
+        cache: &mut PageCache,
+        inode: &Arc<MockInode>,
+        index: u64,
+    ) -> KernelResult<Arc<PageBuf>> {
+        pin_id(cache, ID, inode, index)
+    }
+
+    fn pin_id(
+        cache: &mut PageCache,
+        id: CacheId,
+        inode: &Arc<MockInode>,
+        index: u64,
+    ) -> KernelResult<Arc<PageBuf>> {
+        cache.pin_page(id, &as_ref(inode), index)
     }
 
     #[test]
@@ -625,5 +925,158 @@ mod tests {
         );
         assert_eq!(inode.reads(), 0);
         assert_eq!(cache.stats().pages, 0);
+    }
+
+    #[test]
+    fn page_buffers_are_page_aligned_and_exactly_one_page() {
+        let inode = MockInode::new(42, PAGE, 1);
+        let mut cache = PageCache::with_capacity(1);
+
+        let cached = page(&mut cache, &inode, 0).unwrap();
+        assert_eq!(cached.len(), PAGE);
+        assert_eq!(cached.as_slice().as_ptr() as usize % PAGE, 0);
+        assert_eq!(cached.physical_address() as usize % PAGE, 0);
+    }
+
+    #[test]
+    fn pinned_entries_are_never_evicted() {
+        let a = MockInode::new(1, PAGE, 1);
+        let b = MockInode::new(2, PAGE, 2);
+        let c = MockInode::new(3, PAGE, 3);
+        let mut cache = PageCache::with_capacity(1);
+
+        let pinned = pin(&mut cache, &a, 0).unwrap();
+        let _ = cache.read_page((1, 2), &as_ref(&b), 0).unwrap();
+        let _ = cache.read_page((1, 3), &as_ref(&c), 0).unwrap();
+
+        let again = page(&mut cache, &a, 0).unwrap();
+        assert!(Arc::ptr_eq(&pinned, &again));
+        assert_eq!(a.reads(), 1);
+        assert_eq!(cache.stats().pinned_pages, 1);
+        assert_eq!(cache.stats().refs, 1);
+    }
+
+    #[test]
+    fn pinned_entries_may_exceed_capacity() {
+        let a = MockInode::new(1, PAGE, 1);
+        let b = MockInode::new(2, PAGE, 2);
+        let mut cache = PageCache::with_capacity(1);
+
+        let _ = pin(&mut cache, &a, 0).unwrap();
+        let _ = pin_id(&mut cache, (1, 2), &b, 0).unwrap();
+
+        let stats = cache.stats();
+        assert_eq!((stats.pages, stats.pinned_pages, stats.refs), (2, 2, 2));
+        assert_eq!(stats.evictions, 0);
+        assert_eq!(stats.pin_events, 2);
+    }
+
+    #[test]
+    fn unpin_allows_eviction() {
+        let a = MockInode::new(1, PAGE, 1);
+        let b = MockInode::new(2, PAGE, 2);
+        let mut cache = PageCache::with_capacity(1);
+
+        let _ = pin(&mut cache, &a, 0).unwrap();
+        assert!(cache.unpin(ID, 0));
+        let _ = cache.read_page((1, 2), &as_ref(&b), 0).unwrap();
+
+        let _ = page(&mut cache, &a, 0).unwrap();
+        assert_eq!(a.reads(), 2);
+        assert_eq!(cache.stats().unpin_events, 1);
+    }
+
+    #[test]
+    fn invalidate_skips_pinned_entries() {
+        let a = MockInode::new(1, PAGE, 1);
+        let mut cache = PageCache::with_capacity(2);
+
+        let pinned = pin(&mut cache, &a, 0).unwrap();
+        cache.invalidate(ID);
+        assert_eq!(cache.stats().pages, 1);
+        assert_eq!(cache.stats().pinned_skips, 1);
+
+        let hit = page(&mut cache, &a, 0).unwrap();
+        assert!(Arc::ptr_eq(&pinned, &hit));
+        assert_eq!(a.reads(), 1);
+
+        assert!(cache.unpin(ID, 0));
+        cache.invalidate(ID);
+        assert_eq!(cache.stats().pages, 0);
+        let _ = page(&mut cache, &a, 0).unwrap();
+        assert_eq!(a.reads(), 2);
+    }
+
+    #[test]
+    fn double_unpin_counts_underflow_without_changing_the_page() {
+        let a = MockInode::new(1, PAGE, 1);
+        let mut cache = PageCache::with_capacity(1);
+
+        let _ = pin(&mut cache, &a, 0).unwrap();
+        assert!(cache.unpin(ID, 0));
+        assert!(!cache.unpin(ID, 0));
+        assert!(!cache.unpin(ID, 9));
+        let stats = cache.stats();
+        assert_eq!(stats.pin_underflows, 2);
+        assert_eq!(stats.pinned_pages, 0);
+        assert_eq!(stats.refs, 0);
+    }
+
+    #[test]
+    fn pin_existing_requires_a_resident_page() {
+        let a = MockInode::new(1, PAGE, 1);
+        let mut cache = PageCache::with_capacity(1);
+
+        assert_eq!(
+            cache.pin_existing(ID, 0).unwrap_err(),
+            KernelError::NotFound
+        );
+        let _ = page(&mut cache, &a, 0).unwrap();
+        let _ = cache.pin_existing(ID, 0).unwrap();
+        assert_eq!(cache.stats().refs, 1);
+        assert_eq!(a.reads(), 1);
+    }
+
+    #[test]
+    fn fork_style_pins_are_counted_per_pte() {
+        let a = MockInode::new(1, PAGE, 1);
+        let mut cache = PageCache::with_capacity(1);
+
+        let parent = pin(&mut cache, &a, 0).unwrap();
+        let child = cache.pin_existing(ID, 0).unwrap();
+        assert!(Arc::ptr_eq(&parent, &child));
+        assert_eq!(cache.stats().refs, 2);
+
+        assert!(cache.unpin(ID, 0));
+        assert_eq!(cache.stats().pinned_pages, 1);
+        assert!(cache.unpin(ID, 0));
+        assert_eq!(cache.stats().pinned_pages, 0);
+        assert_eq!(a.reads(), 1);
+    }
+
+    #[test]
+    fn pin_and_unpin_range_cover_multiple_pages() {
+        let a = MockInode::new(1, PAGE * 3, 1);
+        let mut cache = PageCache::with_capacity(4);
+
+        for index in 0..3 {
+            let _ = pin(&mut cache, &a, index).unwrap();
+        }
+        assert_eq!(cache.stats().refs, 3);
+        cache.unpin_range(ID, 0, 3);
+        assert_eq!(cache.stats().refs, 0);
+        assert_eq!(cache.stats().pin_underflows, 0);
+    }
+
+    #[test]
+    fn fill_error_does_not_insert_or_pin() {
+        let a = MockInode::new(1, PAGE, 1);
+        a.set_failing(true);
+        let mut cache = PageCache::with_capacity(2);
+
+        assert_eq!(pin(&mut cache, &a, 0).unwrap_err(), KernelError::Io);
+        let stats = cache.stats();
+        assert_eq!((stats.pages, stats.pinned_pages, stats.refs), (0, 0, 0));
+        assert_eq!(stats.pin_events, 0);
     }
 }

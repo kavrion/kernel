@@ -21,7 +21,7 @@ use kernel_fs::path::MAX_PATH_LEN;
 use crate::console::{B38400, ECHO, ECHOE, ECHOK, ICANON, ICRNL, IEXTEN, ISIG, OPOST, VMIN, VTIME};
 use crate::vfs::Metadata;
 
-use super::fs::{metadata_at, readlink_at, resolve_path, resolve_user_path};
+use super::fs::{metadata_at, readlink_at, resolve_dirfd, resolve_path, resolve_user_path};
 use super::process::{CPU_AFFINITY_MASK, RLIMIT_NOFILE, RLIMIT_STACK, clone_is_fork, rlimit_for};
 use super::time::nominal_timespec;
 use super::user::{user_cstr, user_string_array};
@@ -263,6 +263,64 @@ fn unknown_is_enosys() {
 }
 
 #[test]
+fn xattr_syscalls_are_dispatched() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    // Every number reaches its implementation: a null name or path yields the
+    // corresponding errno instead of `ENOSYS`.
+    for number in [
+        nr::SETXATTR,
+        nr::LSETXATTR,
+        nr::GETXATTR,
+        nr::LGETXATTR,
+        nr::REMOVEXATTR,
+        nr::LREMOVEXATTR,
+    ] {
+        assert_eq!(
+            dispatch(number, 0, 0, 0, 0, 0, 0),
+            Errno::EFAULT.as_i64(),
+            "syscall {number}"
+        );
+    }
+    // The f* variants read the name first and then need a real file
+    // descriptor; the scanned console slots are not files.
+    assert_eq!(
+        dispatch(nr::FSETXATTR, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FGETXATTR, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FREMOVEXATTR, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FLISTXATTR, 0, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+
+    // Listing rejects an oversized requested buffer before resolution, and a
+    // null path is validated afterwards.
+    for number in [nr::LISTXATTR, nr::LLISTXATTR, nr::FLISTXATTR] {
+        assert_eq!(
+            dispatch(number, 0, 0, 65537, 0, 0, 0),
+            Errno::E2BIG.as_i64(),
+            "syscall {number}"
+        );
+    }
+    for number in [nr::LISTXATTR, nr::LLISTXATTR] {
+        assert_eq!(
+            dispatch(number, 0, 0, 0, 0, 0, 0),
+            Errno::EFAULT.as_i64(),
+            "syscall {number}"
+        );
+    }
+}
+
+#[test]
 fn wait4_without_children_is_echild() {
     assert_eq!(
         dispatch(nr::WAIT4, (-1i64) as u64, USER_BASE, 1, 0, 0, 0),
@@ -386,15 +444,16 @@ fn write_zero_length_is_zero() {
 }
 
 #[test]
-fn openat_only_accepts_fdcwd_and_absolute_paths() {
+fn openat_validates_flags_and_paths_before_resolving_dirfd() {
     let at_fdcwd = at::FDCWD as i64 as u64;
+    // Invalid or missing paths fail before the descriptor is inspected.
     assert_eq!(
         dispatch(nr::OPENAT, (at::FDCWD as i64 - 1) as u64, 0, 0, 0, 0, 0),
-        Errno::EINVAL.as_i64()
+        Errno::EFAULT.as_i64()
     );
     assert_eq!(
         dispatch(nr::OPENAT, 0, 0, 0, 0, 0, 0),
-        Errno::EINVAL.as_i64()
+        Errno::EFAULT.as_i64()
     );
     // Bad pointers fail before any user memory is touched.
     assert_eq!(
@@ -582,6 +641,7 @@ fn stat_to_abi_maps_metadata() {
         ino: 42,
         mode: 0o100644,
         size: 513,
+        ..Metadata::default()
     };
     let stat = stat_to_abi(meta);
     assert_eq!(stat.st_dev, 0);
@@ -608,6 +668,7 @@ fn statx_to_abi_maps_the_linux_basic_stats() {
         ino: 42,
         mode: 0o100644,
         size: 513,
+        ..Metadata::default()
     };
     let statx = statx_to_abi(meta);
     assert_eq!(statx.stx_mask, StatxMask::BASIC_STATS.bits());
@@ -670,7 +731,7 @@ fn statx_reports_files_devices_and_flags() {
     assert_eq!(console_statx.stx_ino, 1);
     assert_eq!(
         metadata_at(123, "hello.txt", 0).unwrap_err(),
-        KernelError::InvalidArgument
+        KernelError::Abi(Errno::EBADF)
     );
 }
 
@@ -725,7 +786,7 @@ fn metadata_at_handles_fdcwd_absolute_and_empty_paths() {
     );
     assert_eq!(
         metadata_at(123, "hello.txt", 0).unwrap_err(),
-        KernelError::InvalidArgument
+        KernelError::Abi(Errno::EBADF)
     );
     assert_eq!(
         metadata_at(i64::from(at::FDCWD), "", 0).unwrap_err(),
@@ -737,6 +798,47 @@ fn metadata_at_handles_fdcwd_absolute_and_empty_paths() {
     assert_eq!(console.mode, S_IFCHR | 0o620);
     assert_eq!(console.size, 0);
     assert_eq!(metadata_at(0, "/", 0).unwrap().ino, 1);
+
+    // A real directory descriptor resolves relative names through its path.
+    let root = crate::vfs::open(
+        "/",
+        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    assert_eq!(metadata_at(root as i64, "hello.txt", 0).unwrap(), hello);
+    crate::vfs::close(root).unwrap();
+}
+
+#[test]
+fn resolve_dirfd_handles_absolute_cwd_and_open_directories() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    // Absolute paths normalize and ignore even a closed descriptor.
+    assert_eq!(resolve_dirfd(123, "/a/./b"), Ok(String::from("/a/b")));
+    assert_eq!(resolve_dirfd(123, "relative"), Err(Errno::EBADF));
+    assert_eq!(
+        resolve_dirfd(i64::from(at::FDCWD), "hello.txt"),
+        Ok(String::from("/hello.txt"))
+    );
+    assert_eq!(resolve_dirfd(i64::from(at::FDCWD), ""), Err(Errno::ENOENT));
+
+    let dir = crate::vfs::open(
+        "/tmp",
+        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_dirfd(dir as i64, "sub/../file"),
+        Ok(String::from("/tmp/file"))
+    );
+    let file = crate::vfs::open("/hello.txt", OpenFlags::RDONLY, Mode::new(0o644)).unwrap();
+    assert_eq!(resolve_dirfd(file as i64, "x"), Err(Errno::ENOTDIR));
+    crate::vfs::close(file).unwrap();
+    crate::vfs::close(dir).unwrap();
+    assert_eq!(resolve_dirfd(dir as i64, "x"), Err(Errno::EBADF));
 }
 
 #[test]
@@ -1647,9 +1749,19 @@ fn readlink_returns_the_symlink_target_and_rejects_non_links() {
     // An absolute path is accepted with any descriptor.
     let target = readlink_at(123, "/tmp/link").unwrap();
     assert_eq!(target.as_slice(), b"/hello.txt");
+    // A real directory descriptor resolves the link relative to its path.
+    let dir = crate::vfs::open(
+        "/tmp",
+        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    let target = readlink_at(dir as i64, "link").unwrap();
+    assert_eq!(target.as_slice(), b"/hello.txt");
+    crate::vfs::close(dir).unwrap();
     assert_eq!(
         readlink_at(123, "tmp/link").unwrap_err().as_errno(),
-        Errno::EINVAL
+        Errno::EBADF
     );
     assert_eq!(
         crate::vfs::readlink("/hello.txt").unwrap_err().as_errno(),
@@ -1763,6 +1875,42 @@ fn getrlimit_and_prlimit64_validate_arguments() {
         dispatch(nr::PRLIMIT64, 0, RLIMIT_STACK, 0, USER_LIMIT, 0, 0),
         Errno::EFAULT.as_i64()
     );
+}
+
+#[test]
+fn mknod_syscalls_are_dispatched_and_create_fifos() {
+    use kernel_fs::vfs::{S_IFCHR, S_IFIFO, S_IFMT};
+
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    // Los dos números llegan a su implementación: un path nulo es EFAULT, no
+    // ENOSYS, y no inspecciona el modo.
+    let fifo_mode = u64::from(S_IFIFO | 0o600);
+    assert_eq!(
+        dispatch(nr::MKNOD, 0, fifo_mode, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::MKNODAT, at::FDCWD as i64 as u64, 0, fifo_mode, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+
+    // El wrapper del kernel crea la FIFO y el tipo queda en `st_mode`.
+    let path = "/tmp/mknod-dispatch-fifo";
+    let _ = crate::vfs::unlink(path);
+    crate::vfs::mknod(path, Mode::new(S_IFIFO | 0o600), 0).unwrap();
+    let metadata = crate::vfs::stat_path(path).unwrap();
+    assert_eq!(metadata.mode & S_IFMT, S_IFIFO);
+    assert_eq!(metadata.size, 0);
+    crate::vfs::unlink(path).unwrap();
+
+    // Los dispositivos todavía no están soportados.
+    assert_eq!(
+        crate::vfs::mknod(path, Mode::new(S_IFCHR | 0o600), 0).unwrap_err(),
+        KernelError::Abi(Errno::EOPNOTSUPP)
+    );
+    setup_vfs();
 }
 
 #[test]

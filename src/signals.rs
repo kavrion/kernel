@@ -32,6 +32,7 @@ use kernel_core::arch::x86_64::exceptions::InterruptFrame;
 use kernel_core::arch::x86_64::gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
 use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT, read_frame, write_frame};
 use kernel_core::mem::Frame;
+use kernel_core::user_space::{USER_HIGH_BASE, USER_HIGH_LIMIT};
 
 /// Number of modelled signals (1..=64).
 pub const SIGNAL_COUNT: usize = 64;
@@ -67,13 +68,13 @@ pub const SIGTERM: u64 = kernel_abi::signal::SIGTERM as u64;
 pub const SIGCHLD: u64 = kernel_abi::signal::SIGCHLD as u64;
 /// Linux x86_64 `SIGCONT`.
 pub const SIGCONT: u64 = kernel_abi::signal::SIGCONT as u64;
-/// Linux x86_64 `SIGSTOP`; no stop/resume support, treated as ignored.
+/// Linux x86_64 `SIGSTOP`; parks the thread group until `SIGCONT`.
 pub const SIGSTOP: u64 = kernel_abi::signal::SIGSTOP as u64;
-/// Linux x86_64 `SIGTSTP`; no stop/resume support, treated as ignored.
+/// Linux x86_64 `SIGTSTP`; parks the thread group until `SIGCONT`.
 pub const SIGTSTP: u64 = kernel_abi::signal::SIGTSTP as u64;
-/// Linux x86_64 `SIGTTIN`; no stop/resume support, treated as ignored.
+/// Linux x86_64 `SIGTTIN`; background read stop signal.
 pub const SIGTTIN: u64 = kernel_abi::signal::SIGTTIN as u64;
-/// Linux x86_64 `SIGTTOU`; no stop/resume support, treated as ignored.
+/// Linux x86_64 `SIGTTOU`; background write stop signal with `TOSTOP`.
 pub const SIGTTOU: u64 = kernel_abi::signal::SIGTTOU as u64;
 /// Linux x86_64 `SIGURG`.
 pub const SIGURG: u64 = kernel_abi::signal::SIGURG as u64;
@@ -89,6 +90,8 @@ pub const SIGSYS: u64 = kernel_abi::signal::SIGSYS as u64;
 pub const SIGCHLD_BIT: u64 = 1 << 16;
 /// Mask bit of `SIGKILL`; it can never stay blocked.
 pub const SIGKILL_BIT: u64 = 1 << 8;
+/// Mask bit of `SIGSTOP`; it can never stay blocked.
+pub const SIGSTOP_BIT: u64 = 1 << 18;
 /// Magic stored between the saved frame and the restored mask.
 pub const FRAME_MAGIC: u64 = 0x0053_4947_4348_4c44;
 /// Default action.
@@ -105,6 +108,8 @@ pub enum Disposition {
     Handler,
     /// Kill the process; `core` adds `WCOREDUMP` bit `0x80` to the wait status.
     Terminate { core: bool },
+    /// Park the thread group until `SIGCONT`; `SIGKILL` still terminates it.
+    Stop,
 }
 
 /// Bit of `signal` in the 64-bit pending/blocked mask.
@@ -133,15 +138,14 @@ pub fn lowest_signal(mask: u64) -> Option<u64> {
 /// `SIGXFSZ` and `SIGSYS` dump core.
 ///
 /// Ignored: `SIGCHLD`, `SIGCONT`, `SIGWINCH` and `SIGURG`. The stop family
-/// (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`) is also ignored because this
-/// kernel does not implement stop/resume yet.
+/// (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`) parks the thread group until
+/// `SIGCONT` or `SIGKILL`.
 pub fn default_disposition(signal: u64) -> Disposition {
     match signal {
         SIGQUIT | SIGILL | SIGTRAP | SIGABRT | SIGBUS | SIGFPE | SIGSEGV | SIGXCPU | SIGXFSZ
         | SIGSYS => Disposition::Terminate { core: true },
-        SIGCHLD | SIGCONT | SIGWINCH | SIGURG | SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => {
-            Disposition::Ignore
-        }
+        SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => Disposition::Stop,
+        SIGCHLD | SIGCONT | SIGWINCH | SIGURG => Disposition::Ignore,
         _ => Disposition::Terminate { core: false },
     }
 }
@@ -153,6 +157,9 @@ pub fn disposition(action: SigAction, signal: u64) -> Disposition {
     if signal == SIGKILL {
         return Disposition::Terminate { core: false };
     }
+    if signal == SIGSTOP {
+        return Disposition::Stop;
+    }
     if action.handler == SIG_IGN {
         Disposition::Ignore
     } else if action.handler > SIG_IGN {
@@ -162,9 +169,19 @@ pub fn disposition(action: SigAction, signal: u64) -> Disposition {
     }
 }
 
-/// Remove `SIGKILL` from a blocked mask.
+/// Remove `SIGKILL` and `SIGSTOP` from a blocked mask.
 pub const fn sanitize_blocked(mask: u64) -> u64 {
-    mask & !SIGKILL_BIT
+    mask & !(SIGKILL_BIT | SIGSTOP_BIT)
+}
+
+/// POSIX wait status for a stopped child.
+pub const fn stop_exit_status(signal: u64) -> i32 {
+    ((signal & 0xff) as i32) << 8 | 0x7f
+}
+
+/// POSIX wait status for a continued child (`WIFCONTINUED`).
+pub const fn continued_status() -> i32 {
+    0xffff
 }
 
 /// POSIX wait status for a process killed by `signal`.
@@ -375,7 +392,9 @@ pub fn sigreturn(frame: *mut InterruptFrame) -> Option<(i64, u64)> {
     let current = read_frame(frame)?;
     let user_rsp = current.user_rsp();
     let end = user_rsp.checked_add(SIGRETURN_LEN as u64)?;
-    if !(USER_BASE..USER_LIMIT).contains(&user_rsp) || end > USER_LIMIT {
+    let low = (USER_BASE..=USER_LIMIT).contains(&user_rsp) && end <= USER_LIMIT;
+    let high = (USER_HIGH_BASE..=USER_HIGH_LIMIT).contains(&user_rsp) && end <= USER_HIGH_LIMIT;
+    if !low && !high {
         return None;
     }
     let buffer = crate::syscall::user_slice(user_rsp, SIGRETURN_LEN)?;
@@ -415,17 +434,19 @@ pub fn sigreturn(frame: *mut InterruptFrame) -> Option<(i64, u64)> {
 /// ring 3 and the window must be the kernel-owned one. The stronger
 /// [`valid_saved_context`] check still applies to user-forged signal frames.
 pub(crate) fn valid_user_context(frame: &InterruptFrame) -> bool {
-    frame.cs & 3 == 3
-        && frame.ss & 3 == 3
-        && (USER_BASE..USER_LIMIT).contains(&frame.rip)
-        && (USER_BASE..USER_LIMIT).contains(&frame.rsp)
+    let user_address = |address: u64| {
+        (USER_BASE..USER_LIMIT).contains(&address)
+            || (USER_HIGH_BASE..USER_HIGH_LIMIT).contains(&address)
+    };
+    frame.cs & 3 == 3 && frame.ss & 3 == 3 && user_address(frame.rip) && user_address(frame.rsp)
 }
 
 /// Whether `frame` is a safe ring-3 context restored by `rt_sigreturn`.
 ///
-/// Requires the exact user selectors, RIP/RSP inside `USER_BASE..USER_LIMIT`,
-/// the reserved RFLAGS bit set and no IOPL/NT/VM bits. This is the guard that
-/// keeps a forged signal frame from returning to ring 0 through `iretq`.
+/// Requires the exact user selectors, RIP/RSP inside the low or high user
+/// window, the reserved RFLAGS bit set and no IOPL/NT/VM bits. This is the
+/// guard that keeps a forged signal frame from returning to ring 0 through
+/// `iretq`.
 fn valid_saved_context(frame: &InterruptFrame) -> bool {
     frame.cs == USER_CODE_SELECTOR as u64
         && frame.ss == USER_DATA_SELECTOR as u64
@@ -436,10 +457,16 @@ fn valid_saved_context(frame: &InterruptFrame) -> bool {
 
 /// Compute the 8-mod-16 signal stack pointer for `user_rsp`.
 fn signal_stack_pointer(user_rsp: u64) -> Option<u64> {
+    let low = (USER_BASE..=USER_LIMIT).contains(&user_rsp);
+    let high = (USER_HIGH_BASE..=USER_HIGH_LIMIT).contains(&user_rsp);
+    if !low && !high {
+        return None;
+    }
     let below = user_rsp.checked_sub(SIGFRAME_GAP)?;
     let sig_rsp = (below & !15) | 8;
     let end = sig_rsp.checked_add(SIGNAL_FRAME_LEN as u64)?;
-    if sig_rsp < USER_BASE || user_rsp > USER_LIMIT || end > user_rsp {
+    let floor = if high { USER_HIGH_BASE } else { USER_BASE };
+    if sig_rsp < floor || end > user_rsp {
         return None;
     }
     Some(sig_rsp)
@@ -661,9 +688,8 @@ mod tests {
         for signal in [SIGCHLD, SIGCONT, SIGWINCH, SIGURG] {
             assert_eq!(default_disposition(signal), Disposition::Ignore);
         }
-        // No stop/resume: the stop family is documented as ignored.
         for signal in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
-            assert_eq!(default_disposition(signal), Disposition::Ignore);
+            assert_eq!(default_disposition(signal), Disposition::Stop);
         }
         assert_eq!(
             default_disposition(SIGQUIT),
@@ -698,10 +724,22 @@ mod tests {
             disposition(SigAction::default(), SIGWINCH),
             Disposition::Ignore
         );
-        // SIGKILL wins even against a forged handler entry.
+        // SIGKILL wins even against a forged handler entry and SIGSTOP
+        // cannot be caught or ignored.
         assert_eq!(
             disposition(handler, SIGKILL),
             Disposition::Terminate { core: false }
+        );
+        assert_eq!(disposition(handler, SIGSTOP), Disposition::Stop);
+        assert_eq!(
+            disposition(
+                SigAction {
+                    handler: SIG_IGN,
+                    ..handler
+                },
+                SIGSTOP
+            ),
+            Disposition::Stop
         );
     }
 
@@ -715,8 +753,8 @@ mod tests {
         assert_eq!(lowest_signal(SIGCHLD_BIT), Some(SIGCHLD));
         assert_eq!(lowest_signal((1 << 5) | (1 << 9)), Some(6));
 
-        assert_eq!(sanitize_blocked(u64::MAX), !SIGKILL_BIT);
-        assert_eq!(sanitize_blocked(SIGKILL_BIT | 0x2), 0x2);
+        assert_eq!(sanitize_blocked(u64::MAX), !(SIGKILL_BIT | SIGSTOP_BIT));
+        assert_eq!(sanitize_blocked(SIGKILL_BIT | SIGSTOP_BIT | 0x2), 0x2);
 
         assert_eq!(exit_status_from_code(0), 0);
         assert_eq!(exit_status_from_code(7), 7 << 8);
@@ -725,6 +763,8 @@ mod tests {
         assert_eq!(signal_exit_status(SIGKILL, false), 9);
         assert_eq!(signal_exit_status(SIGSEGV, true), 11 | 0x80);
         assert_eq!(signal_exit_status(SIGQUIT, true), 3 | 0x80);
+        assert_eq!(stop_exit_status(SIGTSTP), (SIGTSTP as i32) << 8 | 0x7f);
+        assert_eq!(continued_status(), 0xffff);
     }
 
     #[test]
@@ -739,6 +779,24 @@ mod tests {
         assert_eq!(signal_stack_pointer(0), None);
         assert_eq!(signal_stack_pointer(USER_BASE + 64), None);
         assert_eq!(signal_stack_pointer(USER_LIMIT + 1), None);
+
+        let high_rsp = USER_HIGH_LIMIT - 0x100;
+        let high_sig = signal_stack_pointer(high_rsp).expect("high stack range");
+        assert_eq!(high_sig % 16, 8);
+        assert!(high_sig >= USER_HIGH_BASE);
+        assert!(high_sig + SIGNAL_FRAME_LEN as u64 <= high_rsp);
+    }
+
+    #[test]
+    fn high_user_stack_is_a_valid_signal_context() {
+        let mut frame = zeroed_frame();
+        frame.cs = USER_CODE_SELECTOR as u64;
+        frame.ss = USER_DATA_SELECTOR as u64;
+        frame.rip = USER_BASE + 0x100;
+        frame.rsp = USER_HIGH_LIMIT - 0x100;
+        frame.rflags = 0x202;
+        assert!(valid_user_context(&frame));
+        assert!(valid_saved_context(&frame));
     }
 
     #[test]

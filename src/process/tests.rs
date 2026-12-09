@@ -58,6 +58,9 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: i32) -> Proc
         is_thread: false,
         clear_child_tid: 0,
         state,
+        stop_signal: 0,
+        stop_reported: false,
+        continue_pending: false,
         root: Frame::from_number(0x100 + pid),
         kstack_top: 0x8000,
         user: InterruptFrame::zeroed(),
@@ -1121,6 +1124,9 @@ fn setpgid_moves_the_caller_and_rejects_strangers() {
     // The caller creates group 2 for itself.
     assert_eq!(setpgid_in(&mut table, 0, 0), Ok(()));
     assert_eq!(table.slots[1].as_ref().map(|process| process.pgid), Some(2));
+    // Repeating the call after the child is already in its own group is a
+    // successful no-op (bash does this in both parent and child).
+    assert_eq!(setpgid_in(&mut table, 0, 0), Ok(()));
     // A parent may move its child into an existing group of the session.
     assert_eq!(setpgid_in(&mut table, 3, 2), Ok(()));
     assert_eq!(table.slots[2].as_ref().map(|process| process.pgid), Some(2));
@@ -1295,4 +1301,60 @@ fn exit_group_leaves_a_zombie_leader_and_frees_threads() {
     assert_eq!(tgid, 10);
     assert_eq!(root, Frame::default());
     super::test_support::clear();
+}
+
+#[test]
+fn stop_and_continue_move_every_thread_of_the_group() {
+    let _guard = super::test_support::TABLE_TEST_LOCK.lock();
+    let mut table = ProcessTable::new();
+    table.slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
+    table.slots[1] = Some(fake_process(2, 1, TaskState::Runnable, 0));
+    let mut thread = thread_process(3, 2, 1, TaskState::Runnable);
+    thread.pgid = 2;
+    thread.sid = 2;
+    table.slots[2] = Some(thread);
+    table.current = 0;
+
+    assert_eq!(
+        send_signal_in(&mut table, -2, crate::signals::SIGSTOP),
+        Ok(())
+    );
+    for slot in table.slots.iter().skip(1).take(2) {
+        assert_eq!(slot.as_ref().unwrap().state, TaskState::Stopped);
+    }
+    assert_eq!(
+        table.slots[1].as_ref().unwrap().stop_signal,
+        crate::signals::SIGSTOP
+    );
+
+    assert_eq!(
+        send_signal_in(&mut table, -2, crate::signals::SIGCONT),
+        Ok(())
+    );
+    for slot in table.slots.iter().skip(1).take(2) {
+        assert_eq!(slot.as_ref().unwrap().state, TaskState::Runnable);
+    }
+    let leader = table.slots[1].as_ref().unwrap();
+    assert_eq!(leader.stop_signal, 0);
+    assert!(leader.continue_pending);
+}
+
+#[test]
+fn sigkill_wakes_a_stopped_group_for_delivery() {
+    let _guard = super::test_support::TABLE_TEST_LOCK.lock();
+    let mut table = ProcessTable::new();
+    table.slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
+    table.slots[1] = Some(fake_process(2, 1, TaskState::Stopped, 0));
+    table.current = 0;
+
+    assert_eq!(
+        send_signal_in(&mut table, 2, crate::signals::SIGKILL),
+        Ok(())
+    );
+    let child = table.slots[1].as_ref().unwrap();
+    assert_eq!(child.state, TaskState::Runnable);
+    assert_ne!(
+        child.sig_pending & crate::signals::signal_bit(crate::signals::SIGKILL),
+        0
+    );
 }

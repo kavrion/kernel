@@ -1,0 +1,306 @@
+//! Extended-attribute syscalls (`xattr(7)`, Linux numbers 188-199).
+//!
+//! Path variants resolve relative names against the current working directory.
+//! The `set*`/`remove*` calls require a writable mount and go through
+//! [`crate::vfs::target_for_mutation`]; `get*`/`list*` use
+//! [`crate::vfs::inode_at`] and also work on read-only mounts. The `f*`
+//! variants resolve the inode from the descriptor table with
+//! [`crate::vfs::fd_inode`].
+//!
+//! The VFS walker is still lexical and does not follow a final symbolic link,
+//! so the `l*` variants currently behave exactly like their plain
+//! counterparts.
+
+use alloc::string::String;
+
+use kernel_abi::Errno;
+use kernel_abi::flags::xattr;
+use kernel_core::KernelError;
+use kernel_fs::path::MAX_PATH_LEN;
+use kernel_fs::vfs::InodeRef;
+
+use super::fs::resolve_user_path;
+use super::user::{user_cstr, user_slice, user_slice_mut};
+
+/// Read an attribute name from the user window.
+///
+/// Empty names are rejected with `EINVAL`; names longer than
+/// [`xattr::NAME_MAX`] return `ERANGE` after being copied (the copy bound is
+/// `PATH_MAX`, which is well above the attribute-name limit).
+fn read_name(ptr: u64) -> Result<String, Errno> {
+    let name = user_cstr(ptr, MAX_PATH_LEN)?;
+    if name.is_empty() {
+        return Err(Errno::EINVAL);
+    }
+    if name.len() > xattr::NAME_MAX {
+        return Err(Errno::ERANGE);
+    }
+    Ok(name)
+}
+
+/// Read an attribute value from the user window.
+///
+/// A zero length is valid with a null pointer and yields an empty slice. The
+/// size limit is checked before the pointer is touched, matching Linux.
+fn read_value(ptr: u64, size: u64) -> Result<&'static [u8], Errno> {
+    if size > xattr::SIZE_MAX as u64 {
+        return Err(Errno::E2BIG);
+    }
+    if size == 0 {
+        return Ok(&[]);
+    }
+    let len = usize::try_from(size).map_err(|_| Errno::E2BIG)?;
+    user_slice(ptr, len).ok_or(Errno::EFAULT)
+}
+
+/// Resolve a user path to an inode without requiring a writable mount.
+fn read_inode(path_ptr: u64) -> Result<InodeRef, Errno> {
+    let path = user_cstr(path_ptr, MAX_PATH_LEN)?;
+    let absolute = resolve_user_path(&path)?;
+    crate::vfs::inode_at(&absolute).map_err(KernelError::as_errno)
+}
+
+/// Resolve a user path to an inode on a writable mount.
+fn write_inode(path_ptr: u64) -> Result<InodeRef, Errno> {
+    let path = user_cstr(path_ptr, MAX_PATH_LEN)?;
+    let absolute = resolve_user_path(&path)?;
+    crate::vfs::target_for_mutation(&absolute).map_err(KernelError::as_errno)
+}
+
+/// Resolve a descriptor to its inode.
+fn fd_inode(fd: u64) -> Result<InodeRef, Errno> {
+    let slot = crate::process::current_index().unwrap_or(0);
+    crate::vfs::fd_inode(slot, fd).map_err(KernelError::as_errno)
+}
+
+/// Shared `getxattr` body: length query, exact copy and `ERANGE` on a short
+/// buffer.
+fn get_xattr_inode(inode: &InodeRef, name: &str, value_ptr: u64, size: u64) -> i64 {
+    let value = match inode.get_xattr(name) {
+        Ok(value) => value,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    let needed = value.len();
+    if size == 0 {
+        return needed as i64;
+    }
+    if size < needed as u64 {
+        return Errno::ERANGE.as_i64();
+    }
+    if needed == 0 {
+        return 0;
+    }
+    let Some(buffer) = user_slice_mut(value_ptr, needed) else {
+        return Errno::EFAULT.as_i64();
+    };
+    buffer.copy_from_slice(&value);
+    needed as i64
+}
+
+/// Copy a NUL-separated attribute listing into the user buffer.
+///
+/// `size == 0` returns the required length. A requested size above
+/// [`xattr::LIST_MAX`] or a listing above that limit returns `E2BIG`.
+fn list_xattrs_inode(inode: &InodeRef, list_ptr: u64, size: u64) -> i64 {
+    let names = match inode.list_xattrs() {
+        Ok(names) => names,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    let mut total = 0usize;
+    for name in &names {
+        let Some(next) = total.checked_add(name.len() + 1) else {
+            return Errno::E2BIG.as_i64();
+        };
+        total = next;
+    }
+    if total > xattr::LIST_MAX {
+        return Errno::E2BIG.as_i64();
+    }
+    if size == 0 {
+        return total as i64;
+    }
+    if size < total as u64 {
+        return Errno::ERANGE.as_i64();
+    }
+    if total == 0 {
+        return 0;
+    }
+    let Some(buffer) = user_slice_mut(list_ptr, total) else {
+        return Errno::EFAULT.as_i64();
+    };
+    let mut offset = 0usize;
+    for name in &names {
+        let bytes = name.as_bytes();
+        buffer[offset..offset + bytes.len()].copy_from_slice(bytes);
+        offset += bytes.len();
+        buffer[offset] = 0;
+        offset += 1;
+    }
+    total as i64
+}
+
+/// `setxattr(path, name, value, size, flags)`.
+pub(super) fn sys_setxattr(
+    path_ptr: u64,
+    name_ptr: u64,
+    value_ptr: u64,
+    size: u64,
+    flags: u64,
+) -> i64 {
+    let name = match read_name(name_ptr) {
+        Ok(name) => name,
+        Err(errno) => return errno.as_i64(),
+    };
+    let Ok(flags) = u32::try_from(flags) else {
+        return Errno::EINVAL.as_i64();
+    };
+    let value = match read_value(value_ptr, size) {
+        Ok(value) => value,
+        Err(errno) => return errno.as_i64(),
+    };
+    let inode = match write_inode(path_ptr) {
+        Ok(inode) => inode,
+        Err(errno) => return errno.as_i64(),
+    };
+    match inode.set_xattr(&name, value, flags) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `lsetxattr(path, name, value, size, flags)`.
+pub(super) fn sys_lsetxattr(
+    path_ptr: u64,
+    name_ptr: u64,
+    value_ptr: u64,
+    size: u64,
+    flags: u64,
+) -> i64 {
+    sys_setxattr(path_ptr, name_ptr, value_ptr, size, flags)
+}
+
+/// `fsetxattr(fd, name, value, size, flags)`.
+pub(super) fn sys_fsetxattr(fd: u64, name_ptr: u64, value_ptr: u64, size: u64, flags: u64) -> i64 {
+    let name = match read_name(name_ptr) {
+        Ok(name) => name,
+        Err(errno) => return errno.as_i64(),
+    };
+    let Ok(flags) = u32::try_from(flags) else {
+        return Errno::EINVAL.as_i64();
+    };
+    let value = match read_value(value_ptr, size) {
+        Ok(value) => value,
+        Err(errno) => return errno.as_i64(),
+    };
+    let inode = match fd_inode(fd) {
+        Ok(inode) => inode,
+        Err(errno) => return errno.as_i64(),
+    };
+    match inode.set_xattr(&name, value, flags) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `getxattr(path, name, value, size)`.
+pub(super) fn sys_getxattr(path_ptr: u64, name_ptr: u64, value_ptr: u64, size: u64) -> i64 {
+    let name = match read_name(name_ptr) {
+        Ok(name) => name,
+        Err(errno) => return errno.as_i64(),
+    };
+    if size > xattr::SIZE_MAX as u64 {
+        return Errno::E2BIG.as_i64();
+    }
+    let inode = match read_inode(path_ptr) {
+        Ok(inode) => inode,
+        Err(errno) => return errno.as_i64(),
+    };
+    get_xattr_inode(&inode, &name, value_ptr, size)
+}
+
+/// `lgetxattr(path, name, value, size)`.
+pub(super) fn sys_lgetxattr(path_ptr: u64, name_ptr: u64, value_ptr: u64, size: u64) -> i64 {
+    sys_getxattr(path_ptr, name_ptr, value_ptr, size)
+}
+
+/// `fgetxattr(fd, name, value, size)`.
+pub(super) fn sys_fgetxattr(fd: u64, name_ptr: u64, value_ptr: u64, size: u64) -> i64 {
+    let name = match read_name(name_ptr) {
+        Ok(name) => name,
+        Err(errno) => return errno.as_i64(),
+    };
+    if size > xattr::SIZE_MAX as u64 {
+        return Errno::E2BIG.as_i64();
+    }
+    let inode = match fd_inode(fd) {
+        Ok(inode) => inode,
+        Err(errno) => return errno.as_i64(),
+    };
+    get_xattr_inode(&inode, &name, value_ptr, size)
+}
+
+/// `listxattr(path, list, size)`.
+pub(super) fn sys_listxattr(path_ptr: u64, list_ptr: u64, size: u64) -> i64 {
+    if size > xattr::LIST_MAX as u64 {
+        return Errno::E2BIG.as_i64();
+    }
+    let inode = match read_inode(path_ptr) {
+        Ok(inode) => inode,
+        Err(errno) => return errno.as_i64(),
+    };
+    list_xattrs_inode(&inode, list_ptr, size)
+}
+
+/// `llistxattr(path, list, size)`.
+pub(super) fn sys_llistxattr(path_ptr: u64, list_ptr: u64, size: u64) -> i64 {
+    sys_listxattr(path_ptr, list_ptr, size)
+}
+
+/// `flistxattr(fd, list, size)`.
+pub(super) fn sys_flistxattr(fd: u64, list_ptr: u64, size: u64) -> i64 {
+    if size > xattr::LIST_MAX as u64 {
+        return Errno::E2BIG.as_i64();
+    }
+    let inode = match fd_inode(fd) {
+        Ok(inode) => inode,
+        Err(errno) => return errno.as_i64(),
+    };
+    list_xattrs_inode(&inode, list_ptr, size)
+}
+
+/// `removexattr(path, name)`.
+pub(super) fn sys_removexattr(path_ptr: u64, name_ptr: u64) -> i64 {
+    let name = match read_name(name_ptr) {
+        Ok(name) => name,
+        Err(errno) => return errno.as_i64(),
+    };
+    let inode = match write_inode(path_ptr) {
+        Ok(inode) => inode,
+        Err(errno) => return errno.as_i64(),
+    };
+    match inode.remove_xattr(&name) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `lremovexattr(path, name)`.
+pub(super) fn sys_lremovexattr(path_ptr: u64, name_ptr: u64) -> i64 {
+    sys_removexattr(path_ptr, name_ptr)
+}
+
+/// `fremovexattr(fd, name)`.
+pub(super) fn sys_fremovexattr(fd: u64, name_ptr: u64) -> i64 {
+    let name = match read_name(name_ptr) {
+        Ok(name) => name,
+        Err(errno) => return errno.as_i64(),
+    };
+    let inode = match fd_inode(fd) {
+        Ok(inode) => inode,
+        Err(errno) => return errno.as_i64(),
+    };
+    match inode.remove_xattr(&name) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}

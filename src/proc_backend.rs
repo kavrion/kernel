@@ -318,6 +318,7 @@ fn state_letter(state: TaskState) -> u8 {
     match state {
         TaskState::Running | TaskState::Runnable => b'R',
         TaskState::Blocked | TaskState::Sleeping => b'S',
+        TaskState::Stopped => b'T',
         TaskState::Zombie => b'Z',
         TaskState::Dead => b'X',
     }
@@ -340,13 +341,19 @@ fn meminfo_text() -> Vec<u8> {
     let free_kb = (free as u64).saturating_mul(page_kb);
     let cached_kb = u64::try_from(cache.bytes).unwrap_or(0) / 1024;
     let available_kb = free_kb.saturating_add(cached_kb);
+    let pages = u64::try_from(cache.pages).unwrap_or(u64::MAX);
+    let pinned_pages = u64::try_from(cache.pinned_pages).unwrap_or(u64::MAX);
+    let refs = u64::try_from(cache.refs).unwrap_or(u64::MAX);
     format!(
         "MemTotal:        {total_kb} kB\n\
 MemFree:         {free_kb} kB\n\
 MemAvailable:    {available_kb} kB\n\
 Buffers:             0 kB\n\
 Cached:          {cached_kb} kB\n\
-PageTables:          0 kB\n"
+PageTables:          0 kB\n\
+PageCachePages:  {pages}\n\
+PageCachePinned: {pinned_pages}\n\
+PageCacheRefs:   {refs}\n"
     )
     .into_bytes()
 }
@@ -431,6 +438,9 @@ mod tests {
             "Buffers:",
             "Cached:",
             "PageTables:",
+            "PageCachePages:",
+            "PageCachePinned:",
+            "PageCacheRefs:",
         ] {
             assert!(text.contains(key), "missing {key}");
         }

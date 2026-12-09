@@ -62,6 +62,39 @@ impl Pipe {
         (read, write)
     }
 
+    /// Adjunta un extremo de lectura nuevo a un pipe existente.
+    ///
+    /// Incrementa el contador de lectores antes de que el extremo sea visible.
+    /// `O_NONBLOCK` pertenece a la apertura nueva, así que dos `open` del mismo
+    /// FIFO conservan banderas independientes. El contador se satura sólo para
+    /// evitar un desbordamiento teórico de `usize`; el `Drop` correspondiente
+    /// lo equilibra igualmente.
+    pub(crate) fn attach_read(pipe: Arc<Pipe>, nonblock: bool) -> Arc<PipeReadEnd> {
+        {
+            let mut state = pipe.state.lock();
+            state.readers = state.readers.saturating_add(1);
+        }
+        Arc::new(PipeReadEnd {
+            pipe,
+            nonblock: AtomicBool::new(nonblock),
+        })
+    }
+
+    /// Adjunta un extremo de escritura nuevo a un pipe existente.
+    ///
+    /// Las reglas de contador y banderas son las de
+    /// [`attach_read`](Self::attach_read).
+    pub(crate) fn attach_write(pipe: Arc<Pipe>, nonblock: bool) -> Arc<PipeWriteEnd> {
+        {
+            let mut state = pipe.state.lock();
+            state.writers = state.writers.saturating_add(1);
+        }
+        Arc::new(PipeWriteEnd {
+            pipe,
+            nonblock: AtomicBool::new(nonblock),
+        })
+    }
+
     /// Number of live read ends (descriptors including duplicates).
     #[cfg(test)]
     pub(crate) fn readers(&self) -> usize {

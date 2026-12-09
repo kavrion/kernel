@@ -73,12 +73,49 @@ pub(crate) fn complete_pending(
             maxevents,
             deadline,
         } => complete_epoll(table, slot, frame, &state, events_ptr, maxevents, deadline),
+        Pending::Flock {
+            key,
+            owner,
+            exclusive,
+        } => complete_flock(table, slot, frame, key, owner, exclusive),
     };
     if outcome == PendingOutcome::Blocked && !set_pending(slot, pending) {
         // The slot vanished while blocked; nothing can wait for it anymore.
         return PendingOutcome::Ready;
     }
     outcome
+}
+
+/// Finish a woken `flock` request.
+fn complete_flock(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    key: kernel_fs::vfs::CacheId,
+    owner: u64,
+    exclusive: bool,
+) -> PendingOutcome {
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    match crate::fd::flock_try_lock(key, owner, exclusive) {
+        Ok(()) => {
+            set_frame_result(frame, 0);
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+        Err(KernelError::WouldBlock) => {
+            set_slot_state(table, slot, TaskState::Blocked);
+            PendingOutcome::Blocked
+        }
+        Err(error) => {
+            set_frame_result(frame, error.as_errno().as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+    }
 }
 
 /// Finish a woken private futex wait.

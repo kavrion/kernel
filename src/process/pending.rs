@@ -34,6 +34,7 @@ use kernel_core::{KernelError, KernelResult};
 
 use crate::fd::{EpollState, Pipe, PipeReadEnd, PipeWriteEnd};
 use crate::pty::{PtyPair, PtySide};
+use kernel_fs::vfs::CacheId;
 
 use super::MAX_PROCESSES;
 use super::futex::FutexKey;
@@ -100,6 +101,12 @@ pub enum Pending {
         events_ptr: u64,
         maxevents: u64,
         deadline: Option<u64>,
+    },
+    /// `flock` blocked on a conflicting open-file-description lock.
+    Flock {
+        key: CacheId,
+        owner: u64,
+        exclusive: bool,
     },
 }
 
@@ -339,6 +346,31 @@ pub(crate) fn block_on_pty_write(
         ptr,
         len,
     })
+}
+
+/// Block the current process on a conflicting `flock`.
+pub(crate) fn block_on_flock(key: CacheId, owner: u64, exclusive: bool) -> KernelResult<()> {
+    block_on_io(Pending::Flock {
+        key,
+        owner,
+        exclusive,
+    })
+}
+
+/// Wake every blocked `flock` waiter; completion retries the lock.
+pub(crate) fn wake_flock_waiters() {
+    let mut table = PROCESSES.lock();
+    let pending = PENDING.lock();
+    for (slot, entry) in pending.iter().enumerate() {
+        if !matches!(entry, Some(Pending::Flock { .. })) {
+            continue;
+        }
+        if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
+            && process.state == TaskState::Blocked
+        {
+            process.state = TaskState::Runnable;
+        }
+    }
 }
 
 /// Block the current process on `poll`/`ppoll`.

@@ -11,6 +11,8 @@
 //! caller that needs both must acquire `PROCESSES` first and must never take it
 //! while holding `VMA_TABLES`.
 
+use alloc::vec::Vec;
+
 use kernel_core::mem::PAGE_SIZE;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
@@ -52,6 +54,17 @@ pub struct Vma {
     /// Zero for anonymous mappings. The caller validates that the offset is
     /// 4 KiB aligned; [`VmaTable::insert`] rejects unaligned offsets.
     pub file_offset: u64,
+    /// Every page of this file VMA has a page-cache pin and a shared PTE.
+    ///
+    /// Anonymous VMAs are never pinned. A file VMA is pinned only while it is
+    /// read-only (or `PROT_NONE`) and its inode advertises sharable pages.
+    pub pinned: bool,
+    /// The mapping was created with `MAP_SHARED`.
+    ///
+    /// F2 only supports read-only shared file mappings. Writable shared
+    /// mappings are rejected at `mmap`; `mprotect` uses this flag to reject a
+    /// later write request instead of silently privatizing the pages.
+    pub shared: bool,
 }
 
 impl Vma {
@@ -64,6 +77,8 @@ impl Vma {
             kind: VmaKind::Anon,
             file: None,
             file_offset: 0,
+            pinned: false,
+            shared: false,
         }
     }
 
@@ -79,7 +94,21 @@ impl Vma {
             kind: VmaKind::File,
             file: Some(id),
             file_offset: offset,
+            pinned: false,
+            shared: false,
         }
+    }
+
+    /// Set the page-cache pin state for a new mapping.
+    pub const fn with_pinned(mut self, pinned: bool) -> Self {
+        self.pinned = pinned;
+        self
+    }
+
+    /// Record that the mapping was created with `MAP_SHARED`.
+    pub const fn with_shared(mut self, shared: bool) -> Self {
+        self.shared = shared;
+        self
     }
 }
 
@@ -220,10 +249,10 @@ impl VmaTable {
                 }
                 continue;
             }
-            if vma.start < start && !out.push(Vma { end: start, ..vma }) {
+            if vma.start < start && !out.push(sliced(vma, vma.start, start)) {
                 return Err(KernelError::NoMemory);
             }
-            if vma.end > end && !out.push(Vma { start: end, ..vma }) {
+            if vma.end > end && !out.push(sliced(vma, end, vma.end)) {
                 return Err(KernelError::NoMemory);
             }
         }
@@ -231,11 +260,67 @@ impl VmaTable {
         Ok(())
     }
 
+    /// Remove `start..end` and return every removed piece.
+    ///
+    /// Like [`Self::remove_range`], a split needs a free slot and a full table
+    /// fails unchanged. Callers use the returned pieces to release page-cache
+    /// pins after the page tables have been updated.
+    pub fn remove_range_reporting(&mut self, start: u64, end: u64) -> KernelResult<Vec<Vma>> {
+        Self::validate_range(start, end)?;
+        let mut out = Builder::new();
+        let mut removed = Vec::new();
+        for slot in &self.slots {
+            let Some(vma) = *slot else {
+                break;
+            };
+            if vma.end <= start || vma.start >= end {
+                if !out.push(vma) {
+                    return Err(KernelError::NoMemory);
+                }
+                continue;
+            }
+            let removed_start = vma.start.max(start);
+            let removed_end = vma.end.min(end);
+            removed.push(sliced(vma, removed_start, removed_end));
+            if vma.start < start && !out.push(sliced(vma, vma.start, start)) {
+                return Err(KernelError::NoMemory);
+            }
+            if vma.end > end && !out.push(sliced(vma, end, vma.end)) {
+                return Err(KernelError::NoMemory);
+            }
+        }
+        self.slots = out.slots;
+        Ok(removed)
+    }
+
     /// Change the protection of `start..end`, splitting VMAs at the boundaries.
     ///
     /// The range must be fully covered by existing VMAs. `WRITE | EXEC` is
-    /// rejected with `InvalidArgument` because F2 enforces W^X.
+    /// rejected with `InvalidArgument` because F2 enforces W^X. The pin state
+    /// of every covered piece is preserved.
     pub fn protect_range(&mut self, start: u64, end: u64, prot: u8) -> KernelResult<()> {
+        self.protect_range_inner(start, end, prot, None)
+    }
+
+    /// Like [`Self::protect_range`] but also sets the pin state of the covered
+    /// pieces.
+    pub fn protect_range_with_pinned(
+        &mut self,
+        start: u64,
+        end: u64,
+        prot: u8,
+        pinned: bool,
+    ) -> KernelResult<()> {
+        self.protect_range_inner(start, end, prot, Some(pinned))
+    }
+
+    fn protect_range_inner(
+        &mut self,
+        start: u64,
+        end: u64,
+        prot: u8,
+        pinned: Option<bool>,
+    ) -> KernelResult<()> {
         Self::validate_range(start, end)?;
         if prot & WX_BITS == WX_BITS {
             return Err(KernelError::InvalidArgument);
@@ -254,20 +339,18 @@ impl VmaTable {
                 }
                 continue;
             }
-            if vma.start < start && !out.push(Vma { end: start, ..vma }) {
+            if vma.start < start && !out.push(sliced(vma, vma.start, start)) {
                 return Err(KernelError::NoMemory);
             }
             let covered_start = vma.start.max(start);
             let covered_end = vma.end.min(end);
-            if !out.push(Vma {
-                start: covered_start,
-                end: covered_end,
-                prot,
-                ..vma
-            }) {
+            let mut covered = sliced(vma, covered_start, covered_end);
+            covered.prot = prot;
+            covered.pinned = pinned.unwrap_or(vma.pinned);
+            if !out.push(covered) {
                 return Err(KernelError::NoMemory);
             }
-            if vma.end > end && !out.push(Vma { start: end, ..vma }) {
+            if vma.end > end && !out.push(sliced(vma, end, vma.end)) {
                 return Err(KernelError::NoMemory);
             }
         }
@@ -341,6 +424,21 @@ impl Default for VmaTable {
     }
 }
 
+fn sliced(vma: Vma, start: u64, end: u64) -> Vma {
+    let file_offset = if matches!(vma.kind, VmaKind::File) {
+        vma.file_offset
+            .saturating_add(start.saturating_sub(vma.start))
+    } else {
+        0
+    };
+    Vma {
+        start,
+        end,
+        file_offset,
+        ..vma
+    }
+}
+
 fn highest_start(upper: u64, lower: u64, len: u64) -> Option<u64> {
     let end_limit = upper.checked_sub(len)?;
     let start = end_limit & !(PAGE - 1);
@@ -354,10 +452,23 @@ fn highest_start(upper: u64, lower: u64, len: u64) -> Option<u64> {
 pub(super) static VMA_TABLES: SpinLock<[VmaTable; MAX_PROCESSES]> =
     SpinLock::new([VmaTable::new(); MAX_PROCESSES]);
 
-/// Clear the table of `slot`; out-of-range slots are ignored.
+/// Clear the table of `slot`, releasing its page-cache pins.
+///
+/// Out-of-range slots are ignored. The VMA table is the pin ledger, so this is
+/// the single place that guarantees an exec, exit or reap does not leak pins.
 pub fn reset_slot(slot: usize) {
     let mut tables = VMA_TABLES.lock();
     if let Some(table) = tables.get_mut(slot) {
+        for vma in table.as_slice().iter().flatten() {
+            if !vma.pinned {
+                continue;
+            }
+            let Some(id) = vma.file else {
+                continue;
+            };
+            let count = (vma.end - vma.start) / PAGE;
+            crate::page_cache::unpin_range(id, vma.file_offset / PAGE, count);
+        }
         table.reset();
     }
 }

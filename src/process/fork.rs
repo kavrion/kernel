@@ -122,11 +122,19 @@ pub fn fork() -> KernelResult<u64> {
             return Err(error);
         }
     }
+    // The child page tables already share the parent's cache pages; duplicate
+    // one page-cache pin per shared PTE before publishing the child.
+    if let Err(error) = super::mm::pin_forked_file_pages(parent_slot) {
+        crate::vfs::fd_close_all(slot);
+        crate::init::destroy_address_space(root);
+        return Err(error);
+    }
     let mut table = PROCESSES.lock();
     match table.slots.get(slot) {
         Some(None) => {}
         _ => {
             drop(table);
+            super::mm::unpin_forked_file_pages(parent_slot);
             crate::vfs::fd_close_all(slot);
             crate::init::destroy_address_space(root);
             return Err(KernelError::Busy);
@@ -144,6 +152,9 @@ pub fn fork() -> KernelResult<u64> {
         is_thread: false,
         clear_child_tid: 0,
         state: TaskState::Runnable,
+        stop_signal: 0,
+        stop_reported: false,
+        continue_pending: false,
         root,
         kstack_top: stack_top,
         user: child_user,
@@ -292,6 +303,9 @@ pub fn clone_thread(
         is_thread: true,
         clear_child_tid: clear_child_tid.unwrap_or(0),
         state: TaskState::Runnable,
+        stop_signal: 0,
+        stop_reported: false,
+        continue_pending: false,
         root,
         kstack_top: stack_top,
         user: child_user,

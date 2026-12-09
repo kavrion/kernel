@@ -13,9 +13,54 @@ use crate::pty::PtySide;
 use super::user::{read_user, read_user_u64, user_slice, user_slice_mut, write_user};
 use super::{
     F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, IOVEC_SIZE, MAX_IOV_COUNT,
-    SENDFILE_CHUNK, SENDFILE_MAX, TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCGPGRP, TIOCGPTN,
-    TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ,
+    SENDFILE_CHUNK, SENDFILE_MAX, TCGETS, TCGETS2, TCSETS, TCSETS2, TCSETSF, TCSETSF2, TCSETSW,
+    TCSETSW2, TIOCGPGRP, TIOCGPTN, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK,
+    TIOCSWINSZ,
 };
+
+/// Linux `termios2`: the 44-byte ABI used by `TCGETS2`/`TCSETS*2`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Termios2 {
+    c_iflag: u32,
+    c_oflag: u32,
+    c_cflag: u32,
+    c_lflag: u32,
+    c_line: u8,
+    c_cc: [u8; 19],
+    c_ispeed: u32,
+    c_ospeed: u32,
+}
+
+fn termios_from_2(source: Termios2) -> Termios {
+    let mut termios = Termios {
+        c_iflag: source.c_iflag,
+        c_oflag: source.c_oflag,
+        c_cflag: source.c_cflag,
+        c_lflag: source.c_lflag,
+        c_line: source.c_line,
+        c_cc: [0u8; 32],
+        c_ispeed: source.c_ispeed,
+        c_ospeed: source.c_ospeed,
+    };
+    termios.c_cc[..19].copy_from_slice(&source.c_cc);
+    termios
+}
+
+fn termios_to_2(source: Termios) -> Termios2 {
+    let mut target = Termios2 {
+        c_iflag: source.c_iflag,
+        c_oflag: source.c_oflag,
+        c_cflag: source.c_cflag,
+        c_lflag: source.c_lflag,
+        c_line: source.c_line,
+        c_cc: [0u8; 19],
+        c_ispeed: source.c_ispeed,
+        c_ospeed: source.c_ospeed,
+    };
+    target.c_cc.copy_from_slice(&source.c_cc[..19]);
+    target
+}
 
 /// `read(fd, buf, len)` through the per-process descriptor table.
 ///
@@ -542,6 +587,15 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     }
     match request {
         TCGETS => write_user(arg, crate::console::console_termios()),
+        TCGETS2 => write_user(arg, termios_to_2(crate::console::console_termios())),
+        TCSETS2 | TCSETSW2 | TCSETSF2 => {
+            let termios = match read_user::<Termios2>(arg) {
+                Ok(termios) => termios_from_2(termios),
+                Err(errno) => return errno.as_i64(),
+            };
+            crate::console::set_console_termios(termios);
+            0
+        }
         TCSETS | TCSETSW | TCSETSF => {
             let termios = match read_user::<Termios>(arg) {
                 Ok(termios) => termios,
@@ -551,6 +605,25 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             0
         }
         TIOCGWINSZ => write_user(arg, crate::console::console_winsize()),
+        TIOCSWINSZ => {
+            let winsize = match read_user::<WinSize>(arg) {
+                Ok(winsize) => winsize,
+                Err(errno) => return errno.as_i64(),
+            };
+            let previous = crate::console::console_winsize();
+            let changed = previous.ws_row != winsize.ws_row
+                || previous.ws_col != winsize.ws_col
+                || previous.ws_xpixel != winsize.ws_xpixel
+                || previous.ws_ypixel != winsize.ws_ypixel;
+            crate::console::set_console_winsize(winsize);
+            if changed {
+                let pgrp = crate::console::console_pgrp();
+                if pgrp > 0 {
+                    let _ = crate::process::send_signal(-i64::from(pgrp), crate::signals::SIGWINCH);
+                }
+            }
+            0
+        }
         TIOCGPGRP => write_user(arg, crate::console::console_pgrp()),
         TIOCSPGRP => {
             let pgrp = match read_user::<i32>(arg) {
@@ -571,9 +644,32 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
 }
 
 /// PTY-specific `ioctl` requests.
-fn pty_ioctl(pair: &crate::pty::PtyPair, side: PtySide, request: u64, arg: u64) -> i64 {
+fn pty_ioctl(
+    pair: &alloc::sync::Arc<crate::pty::PtyPair>,
+    side: PtySide,
+    request: u64,
+    arg: u64,
+) -> i64 {
     match request {
         TCGETS => write_user(arg, pair.termios()),
+        TCGETS2 => write_user(arg, termios_to_2(pair.termios())),
+        TCSETS2 | TCSETSW2 => {
+            let termios = match read_user::<Termios2>(arg) {
+                Ok(termios) => termios_from_2(termios),
+                Err(errno) => return errno.as_i64(),
+            };
+            pair.set_termios(termios);
+            0
+        }
+        TCSETSF2 => {
+            let termios = match read_user::<Termios2>(arg) {
+                Ok(termios) => termios_from_2(termios),
+                Err(errno) => return errno.as_i64(),
+            };
+            pair.set_termios(termios);
+            pair.flush_input();
+            0
+        }
         TCSETS | TCSETSW => {
             let termios = match read_user::<Termios>(arg) {
                 Ok(termios) => termios,
@@ -597,7 +693,13 @@ fn pty_ioctl(pair: &crate::pty::PtyPair, side: PtySide, request: u64, arg: u64) 
                 Ok(winsize) => winsize,
                 Err(errno) => return errno.as_i64(),
             };
-            pair.set_winsize(winsize);
+            let changed = pair.set_winsize(winsize);
+            if changed {
+                let pgrp = pair.pgrp();
+                if pgrp > 0 {
+                    let _ = crate::process::send_signal(-i64::from(pgrp), crate::signals::SIGWINCH);
+                }
+            }
             0
         }
         TIOCGPGRP => write_user(arg, pair.pgrp()),
@@ -609,17 +711,37 @@ fn pty_ioctl(pair: &crate::pty::PtyPair, side: PtySide, request: u64, arg: u64) 
             if pgrp <= 0 {
                 return Errno::EINVAL.as_i64();
             }
+            let sid = pair.sid();
+            if sid > 0 {
+                let current_sid = i32::try_from(crate::process::current_sid()).unwrap_or(-1);
+                if current_sid != sid {
+                    return Errno::EPERM.as_i64();
+                }
+                if !crate::process::pgrp_in_session(pgrp as u64, sid as u64) {
+                    return Errno::EPERM.as_i64();
+                }
+            }
             pair.set_pgrp(pgrp);
             0
         }
         TIOCSCTTY => {
+            if !crate::process::current_is_session_leader() {
+                return Errno::EPERM.as_i64();
+            }
             let pgrp = i32::try_from(crate::process::current_pgid()).unwrap_or(i32::MAX);
             let sid = i32::try_from(crate::process::current_sid()).unwrap_or(i32::MAX);
+            if pair.sid() != 0 && pair.sid() != sid && arg != 1 {
+                return Errno::EPERM.as_i64();
+            }
             pair.set_controlling_terminal(pgrp, sid);
+            if let Err(error) = crate::process::set_current_tty(alloc::sync::Arc::clone(pair)) {
+                return error.as_errno().as_i64();
+            }
             0
         }
         TIOCNOTTY => {
             pair.clear_controlling_terminal();
+            crate::process::clear_current_tty();
             0
         }
         TIOCGPTN if side == PtySide::Master => {

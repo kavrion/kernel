@@ -260,6 +260,27 @@ pub fn map_page_bytes(root: Frame, page: u64, bytes: &[u8], flags: PageFlags) ->
     })
 }
 
+/// Map one existing physical page at `page` with explicit permissions.
+///
+/// Used by shared file mappings: the page cache owns the physical page and
+/// keeps it alive through a pin. The caller must have pinned the page and must
+/// include [`PageFlags::SHARED`] in `flags` so unmap paths know not to free it.
+pub fn map_page_phys(root: Frame, page: u64, physical: u64, flags: PageFlags) -> Option<()> {
+    if !page.is_multiple_of(PAGE_SIZE as u64)
+        || !physical.is_multiple_of(PAGE_SIZE as u64)
+        || flags.is_wx()
+        || !flags.contains(PageFlags::USER)
+        || !flags.contains(PageFlags::SHARED)
+    {
+        return None;
+    }
+    crate::init::with_frames(|frames| {
+        let mut builder = PageTableBuilder::with_root(IdentityPageMemory, frames, root).ok()?;
+        map_page(&mut builder, page, PhysAddr::new(physical), flags).ok()?;
+        Some(())
+    })
+}
+
 /// Map one zero-filled 4 KiB page with explicit permissions.
 ///
 /// Used when a `PROT_NONE` anonymous VMA is materialized by `mprotect`.
@@ -380,6 +401,9 @@ fn leaf_bits(flags: PageFlags) -> u64 {
     }
     if flags.contains(PageFlags::GLOBAL) {
         bits |= PageTableEntry::GLOBAL;
+    }
+    if flags.contains(PageFlags::SHARED) {
+        bits |= PageTableEntry::SOFTWARE_SHARED;
     }
     if flags.contains(PageFlags::CACHE_DISABLE) {
         bits |= PageTableEntry::CACHE_DISABLE;

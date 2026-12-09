@@ -6,6 +6,7 @@
 //! update both the page tables and the VMA table for high mappings; ranges in
 //! the low window keep their previous successful no-op behavior.
 
+use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use kernel_abi::Errno;
@@ -88,11 +89,13 @@ pub fn brk(new: u64) -> KernelResult<u64> {
 
 /// `mmap(address, length, protection, flags, fd, offset)`.
 ///
-/// F2 Bloque 1 supports private anonymous mappings in the high user region.
-/// The address is a hint unless `MAP_FIXED` is set; high mappings grow down
-/// from [`USER_HIGH_MMAP_TOP`] and never cross the low window or the future
-/// dynamic stack. `PROT_NONE` creates the VMA without frames; a later
-/// `mprotect` materializes the pages. Writability plus execution is `EINVAL`.
+/// Anonymous and file mappings live in the high user region. The address is a
+/// hint unless `MAP_FIXED` is set; high mappings grow down from
+/// [`USER_HIGH_MMAP_TOP`] and never cross the low window or the future dynamic
+/// stack. `PROT_NONE` creates the VMA without frames; a later `mprotect`
+/// materializes the pages. Read-only mappings of immutable files share the page
+/// cache through pinned PTEs; writable mappings keep private copies.
+/// Writability plus execution is `EINVAL`.
 pub fn mmap(
     address: u64,
     length: u64,
@@ -164,12 +167,14 @@ pub fn mmap(
         Some((inode, id))
     };
 
-    let table = PROCESSES.lock();
-    let index = resource_index(&table).ok_or(KernelError::WouldBlock)?;
-    let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
-        return Err(KernelError::WouldBlock);
+    let (root, index) = {
+        let table = PROCESSES.lock();
+        let index = resource_index(&table).ok_or(KernelError::WouldBlock)?;
+        let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
+            return Err(KernelError::WouldBlock);
+        };
+        (process.root, index)
     };
-    let root = process.root;
     let start = if fixed {
         let end = address
             .checked_add(length)
@@ -179,10 +184,11 @@ pub fn mmap(
             let mut frames = &mut *frames;
             user_space::unmap_user_range(&mut IdentityPageMemory, &mut frames, root, address, end)
         })?;
-        with_table(index, |vmas| vmas.remove_range(address, end))
+        let removed = with_table(index, |vmas| vmas.remove_range_reporting(address, end))
             .ok_or(KernelError::WouldBlock)??;
         // The old leaves may still be cached even with no new mapping.
         user_space::flush_tlb_range(address, end);
+        unpin_removed(&removed);
         address
     } else {
         with_table(index, |vmas| {
@@ -194,8 +200,13 @@ pub fn mmap(
     let end = start
         .checked_add(length)
         .ok_or(KernelError::InvalidArgument)?;
+    let share_pages = file.as_ref().is_some_and(|(inode, _)| {
+        protection != 0 && protection & PROT_WRITE == 0 && inode.cache_sharable()
+    });
     let vma = match &file {
-        Some((_, id)) => Vma::file(start, end, protection as u8, *id, offset),
+        Some((_, id)) => Vma::file(start, end, protection as u8, *id, offset)
+            .with_pinned(share_pages)
+            .with_shared(flags & MAP_SHARED != 0),
         None => Vma::anon(start, end, protection as u8),
     };
     with_table(index, |vmas| vmas.insert(vma)).ok_or(KernelError::WouldBlock)??;
@@ -208,7 +219,16 @@ pub fn mmap(
 
     if protection != 0 {
         let result = match &file {
-            Some((inode, id)) => materialize_file(root, start, end, offset, *id, inode, protection),
+            Some((inode, id)) => materialize_file(
+                root,
+                start,
+                end,
+                offset,
+                *id,
+                inode,
+                protection,
+                share_pages,
+            ),
             None => crate::user::map_anon(root, start, end)
                 .ok_or(KernelError::NoMemory)
                 .and_then(|()| {
@@ -230,7 +250,13 @@ pub fn mmap(
     Ok(start)
 }
 
-/// Copy `[start, end)` from the page cache into private user frames.
+/// Materialize `[start, end)` from the page cache.
+///
+/// With `shared`, every page is pinned and mapped through a `SHARED` PTE; a
+/// failure releases the pins taken so far. Without `shared`, every page is
+/// copied into a private frame. The caller rolls back the page tables and the
+/// VMA on error.
+#[allow(clippy::too_many_arguments)]
 fn materialize_file(
     root: kernel_core::mem::Frame,
     start: u64,
@@ -239,15 +265,37 @@ fn materialize_file(
     id: (u64, u64),
     inode: &kernel_fs::vfs::InodeRef,
     protection: u64,
+    shared: bool,
 ) -> KernelResult<()> {
     let flags = page_flags(protection);
+    let shared_flags = flags.union(PageFlags::SHARED);
+    let first_page = file_offset / PAGE;
+    let mut pinned = 0u64;
     let mut page = start;
     let mut offset = file_offset;
     while page < end {
         let file_page = offset / PAGE;
-        let data = crate::page_cache::read_page(id, inode, file_page)?;
-        if crate::user::map_page_bytes(root, page, &data, flags).is_none() {
-            return Err(KernelError::NoMemory);
+        let outcome = if shared {
+            match crate::page_cache::pin_page(id, inode, file_page) {
+                Ok(data) => {
+                    pinned += 1;
+                    crate::user::map_page_phys(root, page, data.physical_address(), shared_flags)
+                        .ok_or(KernelError::NoMemory)
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            match crate::page_cache::read_page(id, inode, file_page) {
+                Ok(data) => crate::user::map_page_bytes(root, page, &data, flags)
+                    .ok_or(KernelError::NoMemory),
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = outcome {
+            if pinned > 0 {
+                crate::page_cache::unpin_range(id, first_page, pinned);
+            }
+            return Err(error);
         }
         page += PAGE;
         offset = offset
@@ -303,12 +351,14 @@ pub fn munmap(address: u64, length: u64) -> KernelResult<()> {
     };
     let root = process.root;
     drop(table);
-    with_table(index, |vmas| vmas.remove_range(address, end)).ok_or(KernelError::WouldBlock)??;
     crate::init::with_frames(|frames| {
         let mut frames = &mut *frames;
         user_space::unmap_user_range(&mut IdentityPageMemory, &mut frames, root, address, end)
     })?;
+    let removed = with_table(index, |vmas| vmas.remove_range_reporting(address, end))
+        .ok_or(KernelError::WouldBlock)??;
     user_space::flush_tlb_range(address, end);
+    unpin_removed(&removed);
     Ok(())
 }
 
@@ -346,59 +396,289 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> KernelResult<()> 
         return Err(KernelError::WouldBlock);
     }
 
-    let table = PROCESSES.lock();
-    let index = resource_index(&table).ok_or(KernelError::WouldBlock)?;
-    let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
-        return Err(KernelError::WouldBlock);
+    let (root, index) = {
+        let table = PROCESSES.lock();
+        let index = resource_index(&table).ok_or(KernelError::WouldBlock)?;
+        let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
+            return Err(KernelError::WouldBlock);
+        };
+        (process.root, index)
     };
-    let root = process.root;
 
-    // A VMA that was created with PROT_NONE has no frames. Materialize each
-    // page with the new permissions before updating the VMA and the existing
-    // PTEs; a file VMA reads its contents through the page cache, an anon VMA
-    // gets a zero page.
-    if protection != 0 {
-        let flags = page_flags(protection);
-        let mut page = address;
-        while page < end {
-            let vma = with_table(index, |vmas| vma_at(vmas, page))
-                .ok_or(KernelError::WouldBlock)?
-                .ok_or(KernelError::NoMemory)?;
-            if vma.prot == 0 {
-                match (vma.kind, vma.file) {
-                    (VmaKind::File, Some(id)) => {
-                        let inode = crate::page_cache::inode(id).ok_or(KernelError::NoMemory)?;
-                        let file_page = vma
-                            .file_offset
-                            .checked_add(page - vma.start)
-                            .ok_or(KernelError::InvalidArgument)?
-                            / PAGE;
-                        let data = crate::page_cache::read_page(id, &inode, file_page)?;
-                        crate::user::map_page_bytes(root, page, &data, flags)
-                            .ok_or(KernelError::NoMemory)?;
-                    }
-                    _ => {
-                        crate::user::map_zero_page(root, page, flags)
-                            .ok_or(KernelError::NoMemory)?;
-                    }
-                }
-            }
-            page += PAGE;
+    // Split the range at VMA boundaries. Each piece is updated on its own so a
+    // pinned mapping can be converted to private without touching its
+    // neighbours.
+    let segments = with_table(index, |vmas| -> KernelResult<Vec<(Vma, u64, u64)>> {
+        let mut segments = Vec::new();
+        let mut cursor = address;
+        while cursor < end {
+            let vma = vma_at(vmas, cursor).ok_or(KernelError::NotFound)?;
+            let segment_end = vma.end.min(end);
+            segments.push((vma, cursor, segment_end));
+            cursor = segment_end;
         }
-    }
-    with_table(index, |vmas| {
-        vmas.protect_range(address, end, protection as u8)
+        Ok(segments)
     })
     .ok_or(KernelError::WouldBlock)??;
-    user_space::protect_user_range(
-        &mut IdentityPageMemory,
-        root,
-        address,
-        end,
-        page_flags(protection),
-    )?;
+
+    // A writable shared mapping needs writeback and cache coherence, which F2
+    // does not implement. Reject the transition instead of privatizing pages
+    // behind the caller's back.
+    if protection & PROT_WRITE != 0 && segments.iter().any(|(vma, _, _)| vma.shared) {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+
+    // Preflight every file segment that will read or pin pages.
+    for (vma, _, _) in &segments {
+        if let Some(id) = vma.file {
+            let _ = crate::page_cache::inode(id).ok_or(KernelError::NoMemory)?;
+        }
+    }
+
+    // Preflight the VMA splits so a full table fails before any PTE changes.
+    let mut preview = with_table(index, |vmas| *vmas).ok_or(KernelError::WouldBlock)?;
+    for (_, segment_start, segment_end) in &segments {
+        preview.protect_range_with_pinned(*segment_start, *segment_end, protection as u8, false)?;
+    }
+
+    for (vma, segment_start, segment_end) in segments {
+        let wants_share = protection != 0
+            && protection & PROT_WRITE == 0
+            && vma
+                .file
+                .and_then(crate::page_cache::inode)
+                .is_some_and(|inode| inode.cache_sharable());
+        let first_page_present =
+            user_space::user_page_present(&IdentityPageMemory, root, segment_start);
+        let convert = vma.pinned && protection & PROT_WRITE != 0;
+        let materialize = protection != 0 && vma.prot == 0 && !first_page_present;
+        let mut pinned_after = vma.pinned && protection & PROT_WRITE == 0;
+        if materialize && wants_share {
+            pinned_after = true;
+        }
+
+        if convert {
+            let Some((id, inode)) = vma
+                .file
+                .and_then(|id| crate::page_cache::inode(id).map(|inode| (id, inode)))
+            else {
+                return Err(KernelError::NoMemory);
+            };
+            let first_page = file_page_for(&vma, segment_start)?;
+            let flags = page_flags(protection);
+            let mut page = segment_start;
+            while page < segment_end {
+                let file_page = file_page_for(&vma, page)?;
+                let outcome = match crate::page_cache::read_page(id, &inode, file_page) {
+                    Ok(data) => crate::user::map_page_bytes(root, page, &data, flags)
+                        .ok_or(KernelError::NoMemory),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = outcome {
+                    let _ = crate::init::with_frames(|frames| {
+                        let mut frames = &mut *frames;
+                        user_space::unmap_user_range(
+                            &mut IdentityPageMemory,
+                            &mut frames,
+                            root,
+                            segment_start,
+                            page,
+                        )
+                    });
+                    let _ = remap_shared_range(root, vma, segment_start, page, protection);
+                    return Err(error);
+                }
+                page += PAGE;
+            }
+            let count = (segment_end - segment_start) / PAGE;
+            crate::page_cache::unpin_range(id, first_page, count);
+        } else if materialize {
+            let flags = page_flags(protection);
+            let mut pinned = 0u64;
+            let first_page = if wants_share {
+                file_page_for(&vma, segment_start)?
+            } else {
+                0
+            };
+            let mut page = segment_start;
+            while page < segment_end {
+                let outcome = match (vma.kind, vma.file) {
+                    (VmaKind::File, Some(id)) => {
+                        let inode = crate::page_cache::inode(id).ok_or(KernelError::NoMemory)?;
+                        let file_page = file_page_for(&vma, page)?;
+                        if wants_share {
+                            match crate::page_cache::pin_page(id, &inode, file_page) {
+                                Ok(data) => {
+                                    pinned += 1;
+                                    crate::user::map_page_phys(
+                                        root,
+                                        page,
+                                        data.physical_address(),
+                                        flags.union(PageFlags::SHARED),
+                                    )
+                                    .ok_or(KernelError::NoMemory)
+                                }
+                                Err(error) => Err(error),
+                            }
+                        } else {
+                            match crate::page_cache::read_page(id, &inode, file_page) {
+                                Ok(data) => crate::user::map_page_bytes(root, page, &data, flags)
+                                    .ok_or(KernelError::NoMemory),
+                                Err(error) => Err(error),
+                            }
+                        }
+                    }
+                    _ => crate::user::map_zero_page(root, page, flags).ok_or(KernelError::NoMemory),
+                };
+                if let Err(error) = outcome {
+                    let _ = crate::init::with_frames(|frames| {
+                        let mut frames = &mut *frames;
+                        user_space::unmap_user_range(
+                            &mut IdentityPageMemory,
+                            &mut frames,
+                            root,
+                            segment_start,
+                            page,
+                        )
+                    });
+                    if pinned > 0
+                        && let Some(id) = vma.file
+                    {
+                        crate::page_cache::unpin_range(id, first_page, pinned);
+                    }
+                    return Err(error);
+                }
+                page += PAGE;
+            }
+        }
+
+        with_table(index, |vmas| {
+            vmas.protect_range_with_pinned(
+                segment_start,
+                segment_end,
+                protection as u8,
+                pinned_after,
+            )
+        })
+        .ok_or(KernelError::WouldBlock)??;
+        user_space::protect_user_range(
+            &mut IdentityPageMemory,
+            root,
+            segment_start,
+            segment_end,
+            page_flags(protection),
+        )?;
+    }
     user_space::flush_tlb_range(address, end);
     Ok(())
+}
+
+fn file_page_for(vma: &Vma, address: u64) -> KernelResult<u64> {
+    let offset = vma
+        .file_offset
+        .checked_add(address - vma.start)
+        .ok_or(KernelError::InvalidArgument)?;
+    Ok(offset / PAGE)
+}
+
+fn remap_shared_range(
+    root: kernel_core::mem::Frame,
+    vma: Vma,
+    start: u64,
+    end: u64,
+    protection: u64,
+) -> bool {
+    let Some(id) = vma.file else {
+        return false;
+    };
+    let Some(inode) = crate::page_cache::inode(id) else {
+        return false;
+    };
+    let flags = page_flags(protection).union(PageFlags::SHARED);
+    let mut page = start;
+    while page < end {
+        let Ok(file_page) = file_page_for(&vma, page) else {
+            return false;
+        };
+        let Ok(data) = crate::page_cache::read_page(id, &inode, file_page) else {
+            return false;
+        };
+        if crate::user::map_page_phys(root, page, data.physical_address(), flags).is_none() {
+            return false;
+        }
+        page += PAGE;
+    }
+    true
+}
+
+/// Release the page-cache pins of removed VMAs.
+fn unpin_removed(removed: &[Vma]) {
+    for vma in removed {
+        if !vma.pinned {
+            continue;
+        }
+        let Some(id) = vma.file else {
+            continue;
+        };
+        let count = (vma.end - vma.start) / PAGE;
+        crate::page_cache::unpin_range(id, vma.file_offset / PAGE, count);
+    }
+}
+
+/// Pin the child copies of the parent's shared file pages for `fork`.
+///
+/// The child page tables already point at the parent's physical cache pages;
+/// this adds one page-cache pin per shared PTE. On failure every pin taken by
+/// this call is released before returning.
+pub(super) fn pin_forked_file_pages(parent_slot: usize) -> KernelResult<()> {
+    let ranges = with_table(parent_slot, |vmas| {
+        vmas.as_slice()
+            .iter()
+            .flatten()
+            .filter(|vma| vma.pinned)
+            .filter_map(|vma| {
+                vma.file
+                    .map(|id| (id, vma.file_offset / PAGE, (vma.end - vma.start) / PAGE))
+            })
+            .collect::<Vec<_>>()
+    })
+    .ok_or(KernelError::WouldBlock)?;
+    let mut pinned = Vec::new();
+    for (id, first, count) in ranges {
+        for offset in 0..count {
+            let Some(page) = first.checked_add(offset) else {
+                break;
+            };
+            if let Err(error) = crate::page_cache::pin_existing(id, page) {
+                for (id, page) in pinned.iter().rev().copied() {
+                    crate::page_cache::unpin(id, page);
+                }
+                return Err(error);
+            }
+            pinned.push((id, page));
+        }
+    }
+    Ok(())
+}
+
+/// Release the child pins added by [`pin_forked_file_pages`].
+pub(super) fn unpin_forked_file_pages(parent_slot: usize) {
+    let Some(ranges) = with_table(parent_slot, |vmas| {
+        vmas.as_slice()
+            .iter()
+            .flatten()
+            .filter(|vma| vma.pinned)
+            .filter_map(|vma| {
+                vma.file
+                    .map(|id| (id, vma.file_offset / PAGE, (vma.end - vma.start) / PAGE))
+            })
+            .collect::<Vec<_>>()
+    }) else {
+        return;
+    };
+    for (id, first, count) in ranges {
+        crate::page_cache::unpin_range(id, first, count);
+    }
 }
 
 /// Return the VMA covering `addr`, if any.

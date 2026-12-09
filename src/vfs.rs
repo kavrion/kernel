@@ -15,12 +15,14 @@
 //! before `process::init` re-installs PID 1's table.
 
 use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
+use kernel_abi::structs::Timespec;
 use kernel_abi::types::Mode;
 use kernel_core::console::Console;
 use kernel_core::sync::{Once, SpinLock};
@@ -33,7 +35,7 @@ use kernel_fs::path;
 use kernel_fs::tmpfs::Tmpfs;
 #[cfg(test)]
 use kernel_fs::vfs::S_IFCHR;
-use kernel_fs::vfs::{FileType, Inode, InodeFile, S_IFDIR, S_IFMT, S_IFREG, Vfs};
+use kernel_fs::vfs::{FileType, Inode, InodeFile, InodeRef, S_IFDIR, S_IFMT, S_IFREG, Vfs};
 use kernel_fs::{CpioEntrySpec, CpioFs, DevFs, OverlayFs, ProcFs, SysFs};
 use kernel_libs::cpio::CpioArchive;
 
@@ -41,12 +43,12 @@ use kernel_libs::cpio::CpioArchive;
 pub(crate) use crate::fd::{DIRENT64_ALIGN, DIRENT64_HEADER};
 pub use crate::fd::{
     FD_MAX, FdObject, FdSlot, access, close, dup, dup_min, dup2, dup3, fd_access, fd_close,
-    fd_close_all, fd_close_cloexec, fd_copy, fd_dup, fd_dup2, fd_dup3, fd_get_cloexec, fd_getdents,
-    fd_getdents_classic, fd_init, fd_inode, fd_is_console, fd_is_tty, fd_lseek, fd_open, fd_pipe,
-    fd_pipe_read, fd_pipe_write, fd_read, fd_set_cloexec, fd_set_status_flags, fd_stat,
-    fd_status_flags, fd_write, get_cloexec, getdents, getdents64, is_console, is_open, is_tty,
-    lseek, open, pipe, pipe_read_end, pipe_write_end, read, set_cloexec, set_status_flags, stat_fd,
-    status_flags, write,
+    fd_close_all, fd_close_cloexec, fd_copy, fd_dup, fd_dup2, fd_dup3, fd_flock_target,
+    fd_flock_unlock, fd_get_cloexec, fd_getdents, fd_getdents_classic, fd_init, fd_inode,
+    fd_is_console, fd_is_tty, fd_lseek, fd_open, fd_pipe, fd_pipe_read, fd_pipe_write, fd_read,
+    fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags, fd_write, get_cloexec, getdents,
+    getdents64, is_console, is_open, is_tty, lseek, open, pipe, pipe_read_end, pipe_write_end,
+    read, set_cloexec, set_status_flags, stat_fd, status_flags, write,
 };
 
 /// Linux mount flags (`MS_*`) accepted by [`mount`].
@@ -56,11 +58,33 @@ const MS_NODEV: u32 = 4;
 const MS_NOEXEC: u32 = 8;
 
 /// Portable metadata subset reported by the `stat` family.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Metadata {
     pub ino: u64,
     pub mode: u32,
     pub size: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u32,
+    pub atime: Timespec,
+    pub mtime: Timespec,
+    pub ctime: Timespec,
+}
+
+impl Default for Metadata {
+    fn default() -> Self {
+        Self {
+            ino: 0,
+            mode: 0,
+            size: 0,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            atime: Timespec::ZERO,
+            mtime: Timespec::ZERO,
+            ctime: Timespec::ZERO,
+        }
+    }
 }
 
 static VFS: SpinLock<Vfs> = SpinLock::new(Vfs::new());
@@ -128,10 +152,11 @@ fn setup() -> KernelResult<()> {
     // Executable metadata for the initramfs programs and busybox applets.
     // The files are empty in the VFS; exec loads the real image from the cpio
     // archive by name, but ash checks these entries with stat before exec.
-    const APPLETS: [&str; 31] = [
+    const APPLETS: [&str; 36] = [
         "busybox", "ls", "cat", "sh", "pwd", "true", "false", "mkdir", "rmdir", "rm", "mv", "cp",
         "ln", "sleep", "mount", "umount", "ps", "kill", "grep", "sed", "wc", "head", "tail",
-        "sort", "uniq", "env", "id", "df", "du", "find", "tar",
+        "sort", "uniq", "env", "id", "df", "du", "find", "tar", "chmod", "chown", "readlink",
+        "stat", "touch",
     ];
     for name in APPLETS {
         create_file(&vfs, &format!("/bin/{name}"), 0o755, &[])?;
@@ -347,8 +372,40 @@ pub fn unlink(path: &str) -> KernelResult<()> {
     if path.is_empty() {
         return Err(KernelError::InvalidArgument);
     }
+    let (parent, name) = mutable_parent(path)?;
+    parent.unlink(&name)
+}
+
+/// Create the directory at `path`.
+pub fn mkdir(path: &str, mode: Mode) -> KernelResult<()> {
     let absolute = path::resolve_at("/", path)?;
-    VFS.lock().unlink(&absolute)
+    if absolute == "/" {
+        return Err(KernelError::AlreadyExists);
+    }
+    let (mount, _) = {
+        let vfs = VFS.lock();
+        vfs.mount_snapshot(&absolute)?
+    };
+    if mount.flags().contains(MountFlags::RDONLY) {
+        return Err(KernelError::Abi(Errno::EROFS));
+    }
+    VFS.lock().mkdir(&absolute, mode)?;
+    Ok(())
+}
+
+/// Crea un nodo especial o un fichero regular en `path` con `mknod(2)`.
+///
+/// `mode` conserva los bits de tipo (`S_IFREG`/`S_IFIFO`) y los permisos; el
+/// resto de tipos lo decide el driver. `dev` se propaga al inodo pero tmpfs lo
+/// ignora porque aún no existen nodos de dispositivo. El padre debe estar en
+/// un montaje escribible.
+pub fn mknod(path: &str, mode: Mode, dev: u64) -> KernelResult<()> {
+    if path.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let (parent, name) = mutable_parent(path)?;
+    parent.mknod(&name, mode, dev)?;
+    Ok(())
 }
 
 /// Remove the empty directory at `path`.
@@ -358,8 +415,8 @@ pub fn rmdir(path: &str) -> KernelResult<()> {
     if path.is_empty() {
         return Err(KernelError::InvalidArgument);
     }
-    let absolute = path::resolve_at("/", path)?;
-    VFS.lock().rmdir(&absolute)
+    let (parent, name) = mutable_parent(path)?;
+    parent.rmdir(&name)
 }
 
 pub(crate) fn metadata_for(inode: &dyn Inode) -> Metadata {
@@ -367,6 +424,12 @@ pub(crate) fn metadata_for(inode: &dyn Inode) -> Metadata {
         ino: inode.ino().get(),
         mode: inode.mode().get(),
         size: inode.size(),
+        uid: inode.uid(),
+        gid: inode.gid(),
+        nlink: inode.nlink(),
+        atime: inode.atime(),
+        mtime: inode.mtime(),
+        ctime: inode.ctime(),
     }
 }
 
@@ -418,6 +481,140 @@ pub fn readlink(path: &str) -> KernelResult<Vec<u8>> {
     let read = inode.read(0, &mut target)?;
     target.truncate(read);
     Ok(target)
+}
+
+/// Resolve `path` to its inode without enforcing the mount's read-only flag.
+///
+/// Read-only operations (metadata queries, extended-attribute get/list) use
+/// this resolver; mutating callers still go through [`target_for_mutation`].
+pub fn inode_at(path: &str) -> KernelResult<InodeRef> {
+    let absolute = path::resolve_at("/", path)?;
+    let (mount, normalized) = {
+        let vfs = VFS.lock();
+        vfs.mount_snapshot(&absolute)?
+    };
+    kernel_fs::vfs::walk_mount(&mount, &normalized)
+}
+
+/// Resolve `path` and require its mount to be writable.
+pub(crate) fn target_for_mutation(path: &str) -> KernelResult<InodeRef> {
+    let absolute = path::resolve_at("/", path)?;
+    let (mount, normalized) = {
+        let vfs = VFS.lock();
+        vfs.mount_snapshot(&absolute)?
+    };
+    if mount.flags().contains(MountFlags::RDONLY) {
+        return Err(KernelError::Abi(Errno::EROFS));
+    }
+    kernel_fs::vfs::walk_mount(&mount, &normalized)
+}
+
+/// Resolve the parent directory of `path` and require it to be writable.
+fn mutable_parent(path: &str) -> KernelResult<(InodeRef, String)> {
+    let absolute = path::resolve_at("/", path)?;
+    let (mount, _) = {
+        let vfs = VFS.lock();
+        vfs.mount_snapshot(&absolute)?
+    };
+    if mount.flags().contains(MountFlags::RDONLY) {
+        return Err(KernelError::Abi(Errno::EROFS));
+    }
+    VFS.lock().parent(&absolute)
+}
+
+/// Create a symbolic link at `link_path` pointing to `target`.
+pub fn symlink(target: &str, link_path: &str) -> KernelResult<()> {
+    if target.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let (parent, name) = mutable_parent(link_path)?;
+    parent.symlink(&name, target)?;
+    Ok(())
+}
+
+/// Create a hard link `new_path` to the inode at `old_path`.
+pub fn link(old_path: &str, new_path: &str) -> KernelResult<()> {
+    let target = target_for_mutation(old_path)?;
+    let (parent, name) = mutable_parent(new_path)?;
+    if let (Some(target_fs), Some(parent_fs)) = (
+        target.cache_id().map(|(fs, _)| fs),
+        parent.cache_id().map(|(fs, _)| fs),
+    ) && target_fs != parent_fs
+    {
+        return Err(KernelError::Abi(Errno::EXDEV));
+    }
+    parent.hard_link(&name, &target)?;
+    Ok(())
+}
+
+/// Rename `old_path` to `new_path`.
+///
+/// The source is detached first and put back if the destination insertion
+/// fails. Existing non-directory destinations are unlinked; an existing empty
+/// directory is removed with rmdir. Cross-filesystem renames are not supported
+/// yet and surface as `NotSupported` from the filesystem driver.
+pub fn rename(old_path: &str, new_path: &str) -> KernelResult<()> {
+    let old_absolute = path::resolve_at("/", old_path)?;
+    let new_absolute = path::resolve_at("/", new_path)?;
+    if old_absolute == new_absolute {
+        return Ok(());
+    }
+    let (old_parent, old_name) = mutable_parent(&old_absolute)?;
+    let (new_parent, new_name) = mutable_parent(&new_absolute)?;
+    let source = old_parent.take_child(&old_name)?;
+    let source_fs = source.cache_id().map(|(fs, _)| fs);
+    let parent_fs = new_parent.cache_id().map(|(fs, _)| fs);
+    if let (Some(source_fs), Some(parent_fs)) = (source_fs, parent_fs)
+        && source_fs != parent_fs
+    {
+        let _ = old_parent.put_child(&old_name, source);
+        return Err(KernelError::Abi(Errno::EXDEV));
+    }
+    match new_parent.lookup(&new_name) {
+        Ok(existing) => {
+            if Arc::ptr_eq(&existing, &source) {
+                // Renaming one hard link onto another link of the same inode is
+                // a successful no-op; keep both names.
+                old_parent.put_child(&old_name, source)?;
+                return Ok(());
+            }
+            let result = if existing.file_type().is_dir() {
+                new_parent.rmdir(&new_name)
+            } else {
+                new_parent.unlink(&new_name)
+            };
+            if let Err(error) = result {
+                let _ = old_parent.put_child(&old_name, Arc::clone(&source));
+                return Err(error);
+            }
+        }
+        Err(KernelError::NotFound) => {}
+        Err(error) => {
+            let _ = old_parent.put_child(&old_name, Arc::clone(&source));
+            return Err(error);
+        }
+    }
+    if let Err(error) = new_parent.put_child(&new_name, Arc::clone(&source)) {
+        let _ = old_parent.put_child(&old_name, source);
+        return Err(error);
+    }
+    source.set_parent(new_parent.ino())?;
+    Ok(())
+}
+
+/// Change the permission bits of `path`; the file type bits are preserved.
+pub fn chmod(path: &str, mode: Mode) -> KernelResult<()> {
+    target_for_mutation(path)?.set_mode(mode)
+}
+
+/// Change the owner of `path`.
+pub fn chown(path: &str, uid: u32, gid: u32) -> KernelResult<()> {
+    target_for_mutation(path)?.set_owner(uid, gid)
+}
+
+/// Update the access and modification times of `path`.
+pub fn set_times(path: &str, atime: Option<Timespec>, mtime: Option<Timespec>) -> KernelResult<()> {
+    target_for_mutation(path)?.set_times(atime, mtime)
 }
 
 /// Existence check used by `access`; there are no real permission bits yet.

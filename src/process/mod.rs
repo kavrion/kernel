@@ -37,6 +37,7 @@ mod signal;
 mod table;
 #[cfg(test)]
 mod tests;
+mod tty;
 mod vma;
 mod wait;
 
@@ -50,8 +51,9 @@ pub use mm::{brk, mmap, mprotect, munmap};
 pub(crate) use pending::PENDING_TEST_LOCK;
 pub use pending::{Pending, clear_pending, has_pending, pending, set_pending, take_pending};
 pub(crate) use pending::{
-    PipeWaiter, block_on_epoll, block_on_pipe_read, block_on_pipe_write, block_on_poll,
-    block_on_pty_read, block_on_pty_write, wake_pipe_waiters, wake_pty_waiters,
+    PipeWaiter, block_on_epoll, block_on_flock, block_on_pipe_read, block_on_pipe_write,
+    block_on_poll, block_on_pty_read, block_on_pty_write, wake_flock_waiters, wake_pipe_waiters,
+    wake_pty_waiters,
 };
 pub use robust::{ROBUST_LIST_HEAD_SIZE, RobustList, current_robust_list, set_current_robust_list};
 pub use sched::{on_page_fault, on_syscall_exit, on_timer, preemptions, yield_current};
@@ -59,7 +61,7 @@ pub use session::{current_pgid, current_sid, pgid_of, setpgid, setsid, sid_of};
 pub use signal::{
     begin_sigsuspend, current_sig_blocked, current_sig_pending, pid_exists, reset_signals_for_exec,
     send_console_signal, send_signal, set_current_sig_blocked, set_signal_action, signal_action,
-    signal_mask_after, tgkill,
+    signal_blocked_or_ignored, signal_mask_after, tgkill,
 };
 pub use table::{
     Cwd, ProcessInfo, current_brk, current_cwd, current_fs_base, current_index, current_mmap_base,
@@ -67,6 +69,9 @@ pub use table::{
     init, process_info, process_snapshot, set_current_brk, set_current_clear_child_tid,
     set_current_cwd, set_current_fs_base, set_current_mmap_base, set_current_root,
     set_current_umask,
+};
+pub(crate) use tty::{
+    clear_current_tty, current_is_session_leader, current_tty, pgrp_in_session, set_current_tty,
 };
 pub use vma::{MAX_VMAS, Vma, VmaKind, VmaTable, copy_slot, reset_slot, with_table};
 pub use wait::wait4;
@@ -124,6 +129,9 @@ pub(crate) mod test_support {
             is_thread: false,
             clear_child_tid: 0,
             state,
+            stop_signal: 0,
+            stop_reported: false,
+            continue_pending: false,
             root: Frame::from_number(0x100 + pid),
             kstack_top: 0x8000,
             user: InterruptFrame::zeroed(),

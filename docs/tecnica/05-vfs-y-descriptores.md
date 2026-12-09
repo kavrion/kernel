@@ -1,0 +1,369 @@
+# 05 — VFS y descriptores
+
+Registro de montajes, tabla de descriptores por proceso, metadatos, enlaces,
+mutaciones locales, `stat` desde descriptor, `getdents`, límites del VFS y deuda
+de modularización.
+
+## Estado del VFS
+
+El módulo `vfs` mantiene el registro de mounts y delega los descriptores en
+`fd`:
+
+```text
+VFS: SpinLock<Vfs>                        registro de mounts (kernel-fs)
+FD_TABLES: SpinLock<[FdTable; 8]>         una tabla de 64 fds por slot
+FdTable { slots: [Option<FdSlot>; 64] }
+FdSlot { object: Arc<SpinLock<FdObject>>, cloexec: bool }
+FdObject = Console { read, write } | File(FileObject)
+         | PipeRead(Arc<PipeReadEnd>) | PipeWrite(Arc<PipeWriteEnd>)
+         | PtyMaster(PtyEnd) | PtySlave(PtyEnd) | Epoll(Arc<EpollState>)
+FileObject { file: Box<dyn File>, path: Option<String>, flock_owner: Option<u64> }
+```
+
+La implementación vive en `fd/`: `table.rs` (objetos, tabla y helpers),
+`ops.rs` (init/copy/close/open/read/write/lseek/getdents/stat/dup/cloexec,
+`fd_dir_path`, `fd_flock_target`), `pipe.rs` (buffer y extremos), `fifo.rs`
+(registro de FIFOs con nombre), `poll.rs` (readiness), `epoll.rs` (intereses y
+recogida), `flock.rs` (tabla global de advisory locks) y `tests.rs` (host).
+`mod.rs` solo declara, re-exporta y documenta el orden de locks. Las syscalls
+de xattrs y `flock` viven en `syscall/xattr.rs` y `syscall/flock.rs`; la
+resolución `*at` en `syscall/fs.rs`.
+
+`vfs::init()` es idempotente (`kernel_core::sync::Once`): monta un `Tmpfs` en
+`/`, crea `/etc`, `/tmp`, `/bin` y `/overlay`, monta el devtmpfs estático en
+`/dev`, deja `/proc` y `/mnt` como targets para los montajes bajo demanda y
+monta la demo overlay de `/overlay` (lower tmpfs con `hello.txt` y `dir/a`,
+upper/work tmpfs) con `OverlayFs::new`; el resultado se registra como
+`kernel: overlay ok` o `kernel: overlay error`. Antes del primer montaje
+instala los callbacks de consola de devtmpfs (`write` hacia
+`EARLY_CONSOLE`, `read` hacia `syscall::console_read`, que envuelve
+`serial_read`); si la instalación falla se registra
+`kernel: devfs console error` y el arranque continúa. En `kernel_main` se llama
+antes de activar las page tables de usuario y de entrar en ring 3; si falla
+solo se registra `kernel: vfs error` y el arranque continúa.
+
+| Ruta | Tipo | Modo | Contenido |
+|---|---|---|---|
+| `/` | directorio | 0o755 | raíz del tmpfs |
+| `/hello.txt` | fichero | 0o644 | `hello from tmpfs\n` |
+| `/motd` | fichero | 0o644 | `welcome to kavrion\n` |
+| `/etc`, `/tmp` | directorio | 0o755 | vacíos |
+| `/bin` | directorio | 0o755 | metadatos ejecutables vacíos de busybox y sus applets; el ELF real se carga del initramfs |
+| `/usr`, `/lib`, `/lib64` | cpio | 0o755 | initramfs read-only (`CpioFs`); incluye la closure dinámica mínima si `cache/rootfs` está disponible |
+| `/dev` | devtmpfs | 0o755 | `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty` |
+| `/proc` | directorio | 0o555 | target de montaje; el `ProcFs` se adjunta con `mount` |
+| `/mnt` | directorio | 0o555 | target del ext4 read-only sobre virtio-blk (`vfs::mount_ext4`) |
+| `/overlay` | overlay | 0o755 | demo read/write (`lower` + `upper` + `work` tmpfs) con `hello.txt` y `dir/a` en lower |
+
+`/dev` es primero un directorio tmpfs que sirve de target; el devtmpfs lo
+oculta al montarse justo después del root. El árbol es estático (sin hotplug):
+`null` lee EOF y descarta escrituras, `zero` rellena con ceros, `full` devuelve
+`ENOSPC` al escribir, `random`/`urandom` usan xorshift64* (no criptográfico) y
+`console`/`tty` delegan en los callbacks. Los nodos son `S_IFCHR | 0o666`
+(salvo consola y tty, `0o600`) y su tamaño es 0.
+
+`vfs::mount(target, source, fstype, flags)` valida que el target sea absoluto
+y un directorio existente (`stat_path`), elige el driver (`proc` fuerza
+`MountFlags::RDONLY`, `tmpfs`, `devtmpfs`, `sysfs`; otro `-ENODEV`) y llama a
+`Vfs::mount_fs`. `devtmpfs` ya no es un placeholder: construye el árbol
+estático descrito. `vfs::umount(target)` delega en `Vfs::umount`. El montaje de
+`proc` construye un árbol estático en un `Tmpfs` privado (ver documentación de
+`kernel-fs`); no refleja estado real. Un target ya montado devuelve `-EEXIST`
+y `/` no se puede desmontar (`-EBUSY`).
+
+`vfs::unlink`/`vfs::rmdir` resuelven la ruta contra `/` y delegan en
+`Vfs::unlink`/`Vfs::rmdir`; el dispatcher ya entrega la ruta absoluta resuelta
+contra el cwd. En ext4 devuelven `EROFS`; en overlay, `unlink` crea el whiteout
+si la entrada solo existe en lower y `rmdir` exige un directorio vacío en la
+vista fusionada. El montaje ext4 y la demo overlay se detallan en
+`06-virtio.md` y la documentación de `kernel-fs`.
+
+## Mutaciones, enlaces y metadatos
+
+`Metadata` (`src/vfs.rs`) contiene `{ ino, mode, size, uid, gid, nlink, atime,
+mtime, ctime }`. `metadata_for(inode)` consulta los getters del trait
+`kernel_fs::vfs::Inode`; tmpfs los guarda en su `FileMeta` y overlay los delega
+en upper o lower, mientras que cpio, ext4, devfs y procfs conservan los
+defaults (`0/0/1/cero`).
+
+El VFS expone las mutaciones locales que consume `xpm`:
+
+| Función | Comportamiento |
+|---|---|
+| `mkdir(path, mode)` | resuelve el padre y crea el directorio; `/` devuelve `-EEXIST` para que `mkdir -p /` funcione; `mode` se recorta a `0o7777` y no se aplica `umask` |
+| `mknod(path, mode, dev)` | resuelve el padre y delega en `Inode::mknod`; tmpfs acepta `S_IFREG` (fichero vacío) y `S_IFIFO` y devuelve `-EOPNOTSUPP` para `S_IFCHR`/`S_IFBLK`/`S_IFSOCK`; overlay hereda `NotSupported` (`-ENOSYS`) y ext4 corta antes con `-EROFS`; el guard `RDONLY` se aplica en `mutable_parent` |
+| `rmdir(path)` / `unlink(path)` | delegan en `Vfs::rmdir`/`Vfs::unlink`; no pasan por el guard `RDONLY` del VFS y dependen del driver |
+| `symlink(target, link)` | crea un symlink en tmpfs; overlay lo crea en upper (y retira el whiteout) con copy-up del directorio padre; el target se copia tal cual (vacío, NUL o longitud > `MAX_PATH_LEN` -> `-EINVAL`) |
+| `link(old, new)` | crea un hard link al inodo de `old`; directorios `-EPERM`; tmpfs incrementa `nlink` y revierte la entrada si falla; overlay materializa el target lower con copy-up y los alias lower que nunca se copiaron no se unifican; cruce de `cache_id` -> `-EXDEV` |
+| `rename(old, new)` | rename vía `take_child`/`put_child`: mismo path o dos enlaces al mismo inodo son no-op, destino no directorio se `unlink`a y directorio vacío se `rmdir`a; el origen se restaura si falla la inserción; en overlay funciona para ficheros (copy-up del origen lower-only y whiteout del nombre anterior) y devuelve `-EXDEV` para directorios; sin ciclos ni validación completa de tipos |
+| `readlink(path)` | exige un inodo `S_IFLNK`, lee su payload y lo acota a `MAX_PATH_LEN`; no sigue el enlace |
+| `chmod(path, mode)` | fija los permisos conservando los bits de tipo |
+| `chown(path, uid, gid)` | fija uid/gid; el llamador ya resolvió `-1` como “sin cambio” |
+| `set_times(path, atime, mtime)` | fija los tiempos indicados; `None` deja el campo intacto |
+
+`target_for_mutation`/`mutable_parent` comprueban `MountFlags::RDONLY` antes de
+llegar al driver en `mkdir`, `mknod`, `symlink`, `link`, `rename`, `chmod`,
+`chown` y `set_times`, y devuelven `-EROFS`. `unlink`/`rmdir` quedan fuera de
+ese guard. `fchmod`/`fchown` operan sobre el inodo de un fd y tampoco pasan por
+el guard. Overlay implementa `symlink`, `hard_link`, `take_child`/`put_child`
+(rename de ficheros) y `set_mode`/`set_owner`/`set_times` con copy-up de datos,
+metadatos y xattrs; el rename de directorios devuelve `-EXDEV`. Ext4 hereda el
+default `NotSupported` y, al estar montado `RDONLY`, las rutas de mutación se
+cortan antes con `-EROFS`.
+
+tmpfs inicializa los timestamps a cero, no los actualiza en `write`/`truncate`
+y solo los cambia `utimensat`/`set_times`; `utimensat` con `NULL`/`UTIME_NOW`
+los deja a cero en esta fase. Overlay copia al upper el modo, owner y `atime`/`mtime`
+del lower y conserva el campo omitido por `UTIME_OMIT`; `ctime` es el que genera
+la operación en upper. El copy-up también copia los xattrs del lower y, si esa
+copia falla, retira la entrada superior para no dejar metadatos a medias. No hay
+resolución de symlinks en el path walk: `open`/`stat` operan sobre el inodo del
+enlace y solo `readlink` lee el payload. Tampoco hay locks POSIX de `fcntl`;
+`mknod`/FIFOs, `flock` y los xattrs se describen a continuación.
+
+## dirfd real
+
+`fd_open` envuelve cada fichero VFS en un `FileObject` con la ruta absoluta
+normalizada que se usó para abrirlo. `fd_dir_path(slot, fd)` devuelve esa ruta
+si el descriptor es un fichero y su inodo es un directorio; un fd cerrado da
+`-EBADF`, un objeto que no es fichero o no es directorio `-ENOTDIR` y un
+`FileObject` interno sin ruta se traduce a `-EINVAL`.
+
+`syscall/fs.rs` centraliza la resolución en `resolve_dirfd`:
+
+1. una ruta vacía es `-ENOENT` (los llamadores de `AT_EMPTY_PATH` la tratan
+   antes);
+2. una ruta absoluta se normaliza y no inspecciona el descriptor, igual que
+   Linux, aunque el `dirfd` sea inválido;
+3. `AT_FDCWD` resuelve contra el cwd del proceso;
+4. un `dirfd` real se convierte a `u64`, se resuelve con `fd_dir_path` y se une
+   a la ruta relativa con `kernel_fs::path::resolve_at`.
+
+`decode_dirfd` sign-extiende el argumento de 32 bits antes de compararlo, porque
+glibc pasa `AT_FDCWD` con la mitad alta a cero. `openat`, `newfstatat`, `statx`,
+`faccessat`, `unlinkat`, `readlinkat`, `mkdirat`, `symlinkat`, `linkat`,
+`renameat`, `fchmodat`, `fchownat` y `utimensat` usan esta resolución. La ruta
+se guarda al abrir: si el directorio se renombra o se mueve el montaje después,
+la resolución relativa puede quedar obsoleta. No hay `openat2`, `faccessat2`,
+`fchmodat2` ni resolución por dentry.
+
+## xattrs
+
+`kernel_fs::vfs::Inode` expone `get_xattr`, `set_xattr`, `list_xattrs` y
+`remove_xattr`; el default de las cuatro es `EOPNOTSUPP`. tmpfs las implementa
+con un `BTreeMap<String, Arc<[u8]>>` por inodo, separado de `NodeData` para que
+`write`/`truncate`/`chmod` no toquen los atributos y para que los hard links
+compartan el mismo `Arc<TmpInode>`. Overlay las delega en el backing efectivo:
+`get`/`list` leen el upper si ya está materializado y, si no, el lower;
+`set`/`remove` fuerzan copy-up. El copy-up de ficheros y symlinks copia todos
+sus xattrs lower y aborta si el backing no los soporta; la cadena de
+directorios sube con `ensure_upper` (modo, owner y tiempos) sin copiar los
+xattrs del directorio lower.
+
+Reglas de tmpfs:
+
+| Regla | Comportamiento |
+|---|---|
+| Namespace | solo `user.*`; `trusted.*`, `security.*`, `system.*` y prefijos desconocidos `-EOPNOTSUPP` |
+| Nombre | vacío o con NUL `-EINVAL`; más de 255 bytes (`NAME_MAX`) `-ERANGE` |
+| Valor | máximo 64 KiB (`SIZE_MAX`); por encima `-E2BIG` |
+| Presupuesto | la suma de valores del inodo, sin contar el reemplazado, no puede pasar de 64 KiB; si no cabe `-ENOSPC` |
+| Flags | solo `XATTR_CREATE` y `XATTR_REPLACE`; ambos o bits desconocidos `-EINVAL`; crear existente `-EEXIST`; reemplazar ausente `-ENODATA` |
+| Ausencia | `get`/`remove` de un atributo inexistente `-ENODATA` |
+
+Las syscalls 188-199 están completas. `setxattr`/`lsetxattr`/`fsetxattr`,
+`getxattr`/`lgetxattr`/`fgetxattr`, `listxattr`/`llistxattr`/`flistxattr` y
+`removexattr`/`lremovexattr`/`fremovexattr` comparten la validación de nombre y
+tamaño; las variantes `l*` equivalen a las de ruta porque el path walk no sigue
+el symlink final, y las `f*` usan `fd_inode`. `size == 0` devuelve la longitud
+necesaria, un buffer corto `-ERANGE`, una lista por encima de 64 KiB `-E2BIG` y
+un puntero inválido `-EFAULT`. `set*`/`remove*` de ruta pasan por
+`target_for_mutation`, así que un montaje `RDONLY` devuelve `-EROFS`; `get*` y
+`list*` funcionan en solo lectura. Un overlay sobre un backing sin xattrs
+(ext4, cpio, devfs, procfs o sysfs) hereda `-EOPNOTSUPP`; devfs, procfs y sysfs
+no las implementan.
+
+## flock
+
+`fd/flock.rs` mantiene una tabla global `SpinLock<Vec<Entry>>` con
+`{ key: CacheId, owner: u64, exclusive: bool }`. La clave es el `cache_id`
+`(fs_id, ino)` del inodo y el owner es un token del open-file-description que
+vive en `FileObject`; `dup` y `fork` comparten el `FileObject`, así que
+comparten owner y lock, mientras que dos `open` separados compiten.
+
+`flock(73)` acepta `LOCK_SH`, `LOCK_EX`, `LOCK_UN` y el bit `LOCK_NB`; una
+combinación sin operación o con bits desconocidos devuelve `-EINVAL`. La tabla
+solo implementa el intento: si hay conflicto con otro owner y el lock solicitado
+es exclusivo o el existente ya era exclusivo, devuelve `WouldBlock`; sin
+`LOCK_NB` la syscall bloquea con `Pending::Flock` y el hook de planificación
+reintenta al despertar, con `-EINTR` si hay una señal entregable. Un mismo owner
+puede convertir `SH` a `EX` o al revés si no hay otros tenedores. `LOCK_UN`
+libera la entrada y despierta a los waiters; el `Drop` del último `FileObject`
+llama a `release_owner`, de modo que cerrar el último `dup`/hijo también libera.
+
+Un fd que no es `FdObject::File` devuelve `-EINVAL` y un inodo sin `cache_id`
+(overlay, devfs, procfs) `-EOPNOTSUPP`; ext4 y `CpioFs` sí exponen `cache_id` y
+admiten `flock` aunque sean de solo lectura. No hay locks POSIX de `fcntl`, ni
+leases, ni `flock` por proceso: el owner es el open-file-description, no el
+PID.
+
+## Orden de locks
+
+Orden estricto, sin anidarlos:
+
+1. `open`/`stat` toman `VFS` solo para clonar el `MountPoint` con
+   `Vfs::mount_snapshot`; el walk (`kernel_fs::vfs::walk_mount`) y el I/O del
+   filesystem ocurren ya sin el lock global. Así ext4 no lee el disco con el
+   registro de montajes bloqueado. `create` sigue tomando `VFS` porque solo
+   aplica a tmpfs.
+2. Después toma `FD_TABLES` para asignar el descriptor.
+3. `read`/`write`/`lseek`/`close`/`getdents64` clonan el `Arc` bajo
+   `FD_TABLES`, sueltan la tabla y toman el lock del objeto; los locks por
+   inodo de `kernel-fs` quedan siempre por debajo.
+4. `stat_path`/`access_path` toman solo `VFS`; `stat_fd` toma solo la tabla y,
+   como mucho, el lock del objeto. Nunca se anidan VFS y la tabla de fds en la
+   misma operación de metadatos. `process::current_index()` se consulta y se
+   suelta antes de tocar `FD_TABLES`.
+5. `flock` resuelve primero el `FileObject` y su owner (tabla y lock del
+   objeto), suelta ambos y solo entonces toma `LOCKS` en `fd/flock.rs`; la
+   liberación tampoco anida `LOCKS` con `FD_TABLES`.
+
+## Tabla de descriptores por proceso
+
+| Rango | Uso |
+|---|---|
+| 0..=2 | consola inicial (0 lectura, 1/2 escritura); cerrables y duplicables |
+| 3..=63 | ficheros, pipes y duplicados; se asigna el menor fd libre, incluidos 0..=2 |
+| >= 64 | inválido (`-EBADF`) |
+
+`fd_init(slot)` instala 0..=2; `fd_copy(parent, child)` clona Arcs y CLOEXEC en
+un hijo vacío; `fd_close_all(slot)` limpia slots al salir; `fd_close_cloexec`
+se ejecuta tras un `execve` correcto. `open` usa el menor hueco libre y
+devuelve `-EMFILE` si no queda ninguno. `dup`, `dup2` y `dup3` comparten el
+objeto (y por tanto la ruta, el owner de `flock`, el offset o el extremo de
+pipe); `dup2` cierra el destino y es la base de las redirecciones de ash (`>`,
+`>>`, `2>`, `> /dev/null`). `pipe`/`pipe2` instalan ambos extremos en los dos
+huecos más bajos; `fork` comparte los objetos abiertos, no la tabla. Al cerrar
+o reemplazar un descriptor, el `FdSlot` removido se dropea **después** de
+soltar `FD_TABLES`, porque el `Drop` del último `Arc` de un pipe puede
+despertar waiters y tomar `PROCESSES`, y el `Drop` del último `FileObject`
+libera su owner de `flock`.
+
+La semántica de bloqueo, wake y completado de los pipes está en
+`04-ipc-terminal-proc.md`; aquí solo se describe su representación como
+descriptor.
+
+## FIFOs con nombre
+
+Una FIFO es un inodo de tmpfs (`S_IFIFO`) sin buffer propio. Todas las
+aperturas del mismo inodo comparten un único `Pipe` de 4 KiB, gestionado por
+`fd/fifo.rs`:
+
+```text
+FIFOS: SpinLock<BTreeMap<CacheId, Entry>>
+Entry { pipe: Weak<Pipe>, read: Weak<PipeReadEnd>, write: Weak<PipeWriteEnd> }
+```
+
+El registro solo guarda referencias débiles, así que nunca mantiene vivo un
+`Pipe`. `fd_open` detecta `FileType::Fifo` después de `vfs::open_file` y llama a
+`fifo::open`; no envuelve la FIFO en `InodeFile`. La clave es el `cache_id` del
+inodo, que tmpfs expone por inodo. Reglas:
+
+| Caso | Comportamiento |
+|---|---|
+| `O_RDONLY`/`O_WRONLY` | se traduce a `FdObject::PipeRead`/`PipeWrite`; el modo de acceso `O_RDWR` (y `O_ACCMODE == 3`) devuelve `-EINVAL` |
+| Primer `open` | crea un `Pipe::create` y registra la entrada; el extremo no solicitado se libera fuera del lock del registro, de modo que un lector sin escritores ve EOF y un escritor sin lectores recibe `-EPIPE` |
+| `open` posterior | reutiliza el `Pipe` vivo y adjunta un extremo con `Pipe::attach_read`/`attach_write`; los contadores de readers/writers suben y el flag `O_NONBLOCK` es independiente por apertura |
+| `O_NONBLOCK` | se guarda en el extremo; `read`/`write` sobre un FIFO usan `Pending::PipeRead`/`PipeWrite` como los pipes anónimos y devuelven `-EAGAIN` si el extremo es no bloqueante |
+| Cierre | el `Drop` del último extremo libera el `Pipe`; la siguiente apertura crea uno nuevo y el registro descarta las entradas muertas con `retain` |
+| EOF/`EPIPE` | sin escritores, `read` devuelve 0; sin lectores, `write` devuelve `-EPIPE` y encola `SIGPIPE` |
+| `fstat` | al ser `PipeRead`/`PipeWrite`, reporta `S_IFIFO \| 0o600` sintético con tamaño 0; el inodo conserva su modo real para `stat` |
+| `poll`/`epoll` | reutilizan `fd_poll` sobre el `Pipe`: datos, espacio libre, EOF y peer cerrado |
+
+`open` no bloquea esperando al otro extremo: la primera apertura instala el
+extremo y sigue. `lseek` devuelve `-ESPIPE` y `getdents` `-ENOTDIR`, igual que
+en un pipe anónimo. `flock` sobre una FIFO devuelve `-EINVAL` porque el objeto
+no es `FdObject::File`.
+
+## fstat y getdents
+
+`stat_fd(fd)` no toma el lock del VFS: resuelve el fd en la tabla del proceso
+actual. Consola/PTY devuelven un caracter ficticio `S_IFCHR | 0o620` con ino
+`fd + 1` (o el número de par) y metadata por defecto; pipe/epoll y una FIFO
+abierta devuelven FIFO `S_IFIFO | 0o600`; un fichero usa
+`metadata_for(&**file.inode())`, con uid/gid/nlink/timestamps reales en tmpfs y
+overlay; un fd cerrado o fuera de rango devuelve `-EBADF`. La resolución de
+rutas, `Metadata` y `statx` se detallan en `01-arranque-y-abi.md`.
+
+`GETDENTS64` usa el offset del `File` como índice de `readdir`: cada llamada
+empaqueta los registros que caben, actualiza el offset con `seek` y devuelve
+los bytes escritos, o 0 cuando ya no quedan entradas. Si el buffer no admite ni
+el primer registro devuelve `-EINVAL`. `GETDENTS` (78) usa el mismo cursor y
+las mismas reglas con la cabecera clásica de 18 bytes. El registro de
+`getdents64` es el de Linux x86_64:
+
+| Offset | Campo | Tipo |
+|---|---|---|
+| 0 | `d_ino` | `u64` |
+| 8 | `d_off` | `i64` (índice de la siguiente entrada) |
+| 16 | `d_reclen` | `u16` (múltiplo de 8) |
+| 18 | `d_type` | `u8` |
+| 19 | `d_name` | C-string con NUL, rellenado con ceros |
+
+`d_type`: directorio 4, fichero 8, symlink 10, carácter 2, bloque 6, FIFO 1,
+socket 12, desconocido 0. El registro clásico omite `d_type`: `d_ino @0`,
+`d_off @8`, `d_reclen @16` y nombre NUL desde 18, rellenado a 8.
+
+## Límites y heap
+
+Límites actuales: 64 descriptores por proceso, sin fds > 63. `fcntl` modela
+`FD_CLOEXEC`, `F_DUPFD*` y `O_NONBLOCK` de pipes; `flock` cubre
+`SH`/`EX`/`UN`/`NB` con bloqueo real, pero no hay locks POSIX
+(`F_SETLK`/`F_SETLKW`/`F_GETLK`), leases ni flags avanzados. No se aplican
+permisos ni umask, y el page cache solo se usa en mappings file-backed. tmpfs
+crea symlinks, hard links, xattrs `user.*`, ficheros regulares y FIFOs con
+`mknod`; overlay implementa symlink, hard links, rename de ficheros y xattrs
+con copy-up, pero el rename de directorios devuelve `-EXDEV` y los alias lower
+no copiados no se unifican. El path walk no resuelve symlinks y el `dirfd` real
+guarda la ruta del `FileObject`, que puede quedar obsoleta tras un rename de
+directorio o un cambio de montaje. Los FIFOs no admiten `O_RDWR` y `mknod` no
+crea nodos char/block/socket; tampoco hay `openat2`, `faccessat2` ni
+`fchmodat2`. Los límites de pipes, terminal e IPC están en
+`04-ipc-terminal-proc.md`.
+
+El heap es una arena estática de 64 MiB gestionada por el crate
+`libs/free-list-alloc`: lista libre ordenada por dirección, first-fit, split del
+sobrante y coalescing con los vecinos; `dealloc` devuelve los bloques a la
+lista. Está dimensionado para leer el initramfs completo con el fixture opcional
+de busybox (~1.2 MB), las 8 pilas de kernel de 64 KiB y las estructuras del VFS.
+`getdents` (78) empaqueta el mismo listado con la cabecera clásica de 18 bytes
+(`d_ino`, `d_off`, `d_reclen`, nombre desde 18, sin `d_type`).
+
+La demo `/overlay` compone un lower y un upper `Tmpfs`; el workdir se valida
+pero no se usa. El overlay mantiene la ruta lower de cada directorio, crea la
+cadena upper con `ensure_upper`, copia datos, metadatos y xattrs en el copy-up y
+soporta symlink, hard links, rename de ficheros y
+`set_mode`/`set_owner`/`set_times`; el rename de directorios devuelve `-EXDEV`
+y siguen sin soporte opaque dirs, `redirect_dir`, ACLs y el workdir
+transaccional. La implementación vive en `kernel-fs/src/overlay.rs` con los
+módulos `overlay/copy.rs`, `overlay/links.rs` y `overlay/xattr.rs`. Los límites
+de terminal y de IPC están en `04-ipc-terminal-proc.md`.
+
+## Deuda de modularización
+
+`fd/` está dividido en `table`, `ops`, `pipe`, `fifo`, `poll`, `epoll`, `flock`
+y `tests`; `kernel-fs` dividió el overlay en `overlay/{copy,links,xattr}.rs`.
+`ops.rs` ronda las 889 líneas y `syscall/fs.rs` las 846, ambos por
+encima del límite duro de 800; los cortes naturales siguen siendo un
+`dirent.rs`/`wrappers.rs` para `fd/ops.rs` y
+`syscall/fs/{path,stat,meta}.rs` para el dispatcher. `syscall/xattr.rs` (~306)
+y `syscall/flock.rs` (~42) ya están separados por dominio. `process/pending.rs`
+separó `pending/complete.rs` y `pending/tests.rs`. Siguen por encima del límite
+duro `syscall/tests.rs` (~1.8k), `process/tests.rs` (~1.36k),
+`page_cache.rs` (~1.08k), `signals.rs` (~894), `syscall/io.rs` (~855) y
+`process/vma/tests.rs` (~803); se dividirán al tocarlos en
+`process/tests/{table,wait,sched,signal}.rs`,
+`syscall/tests/{io,fs,poll,process,signal}.rs` y
+`signals/{action,frame,delivery}.rs`, y `page_cache.rs` en
+`page_cache/{buf,stats,pin}.rs` si crece. El resto de dominios ya usa `mod.rs` +
+submódulos por responsabilidad.

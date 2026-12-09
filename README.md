@@ -10,16 +10,16 @@ stub UEFI.
 | `init` | `kernel_main(BootInfo)`: valida el handoff, construye page tables, crea PID 1 y entra en ring 3; guarda el initramfs y presta el frame allocator |
 | `exec` | `execve`: resuelve el programa y sus symlinks en el initramfs, clona el address space, carga el ELF y activa el nuevo root |
 | `user` | loader de ELF/cpio, stack inicial SysV y mapeo de la ventana de usuario |
-| `process` | tabla de procesos con hilos (`tgid`/`group_leader`/`clear_child_tid`), `fork`/`clone(CLONE_THREAD)`/`exit`/`exit_group`/`wait4` bloqueante, tabla global de operaciones pendientes por slot (`Pending` en `pending.rs`, con `pending/complete.rs` y `pending/tests.rs`) para syscalls dormidas (`wait4`, pipes, futex privado, `poll`/`ppoll` y `epoll_wait`/`epoll_pwait` con deadline por tick), robust list guardada en `Process`, `current_root`/`set_current_root`, FS base y estado FPU/SSE (`FpuState`) por proceso, memoria de usuario (`brk` bajo, `mmap` anónimo y file-backed alto con tabla de VMAs y `munmap`/`mprotect`), tabla global de acciones por slot, `sig_pending`/`sig_blocked`, `kill`/`tgkill`/pgrp, hooks de salida de syscall, timer y page fault, y scheduler fair por `vruntime` con preempción |
+| `process` | tabla de procesos con hilos (`tgid`/`group_leader`/`clear_child_tid`), `fork`/`clone(CLONE_THREAD)`/`exit`/`exit_group`/`wait4` bloqueante, tabla global de operaciones pendientes por slot (`Pending` en `pending.rs`, con `pending/complete.rs` y `pending/tests.rs`) para syscalls dormidas (`wait4`, pipes, PTY, futex privado, `poll`/`ppoll` y `epoll_wait`/`epoll_pwait` con deadline por tick), robust list guardada en `Process`, `current_root`/`set_current_root`, FS base y estado FPU/SSE (`FpuState`) por proceso, memoria de usuario (`brk` bajo, `mmap` anónimo y file-backed alto con tabla de VMAs y `munmap`/`mprotect`), terminal de control por sesión (`tty.rs`), estado `Stopped` con stop/reanudación de grupos, tabla global de acciones por slot, `sig_pending`/`sig_blocked`, `kill`/`tgkill`/pgrp, hooks de salida de syscall, timer y page fault, y scheduler fair por `vruntime` con preempción |
 | `sched` | helpers CFS-like puros: `NICE_0_LOAD`, `weight_for_nice` (tabla Linux `prio_to_weight`), `vruntime_delta`, `advance` y `pick_next`; sin deadline/EEVDF todavía |
-| `signals` | subconjunto POSIX: `SigAction`, clasificación `SIG_DFL`/`SIG_IGN`/handler, máscaras de 64 bits, frame de 200 bytes (contexto de 22 u64) en la pila de usuario, restorer de musl y `sigreturn`; helpers puros de bits, disposición y wait status |
-| `syscall` | `dispatch(nr, args) -> i64` Linux x86_64; I/O, VFS, procesos, memoria, señales, futex privado, `poll`/`ppoll` y familia `epoll` básica, relojes e identidad; `-ENOSYS` por defecto con log único `kernel: enosys <nr>` |
-| `page_cache` | cache read-through global por `(fs_id, ino, página)`: páginas de 4 KiB en heap, LRU de 2048 páginas, `read_page`/`invalidate`, registro de inodos para materializar `PROT_NONE` y stats de hits/misses/fills/evictions |
+| `signals` | subconjunto POSIX: `SigAction`, clasificación `SIG_DFL`/`SIG_IGN`/handler, máscaras de 64 bits, frame de 200 bytes (contexto de 22 u64) en la pila de usuario baja o alta, restorer de musl y `sigreturn`; stop/reanudación por grupo y helpers puros de bits, disposición y wait status |
+| `syscall` | `dispatch(nr, args) -> i64` Linux x86_64; I/O, VFS con `dirfd` real, `mknod`/FIFOs, xattrs (188-199), `flock`, procesos, memoria, señales, futex privado, `poll`/`ppoll` y familia `epoll` básica, relojes e identidad; `-ENOSYS` por defecto con log único `kernel: enosys <nr>` |
+| `page_cache` | cache read-through global por `(fs_id, ino, página)`: `PageBuf` alineado a 4 KiB, LRU de 2048 páginas con evicción solo de entradas sin pin, `read_page`/`pin_page`/`pin_existing`/`unpin(_range)`/`invalidate`, registro de inodos para materializar `PROT_NONE` y stats de hits/misses/fills/evictions/pins |
 | `dynamic` | loader ELF dinámico: `PT_INTERP`, bias `ET_DYN`/`ET_EXEC`, `AT_PHDR`/`AT_BASE`/`AT_ENTRY`, pila alta de 8 MiB, auxv completo, `AT_RANDOM`/`AT_EXECFN` y registro de VMAs del intérprete/pila |
-| `pty` | pares PTY (`/dev/ptmx`, `/dev/pts/N`): buffers, termios/winsize/pgrp por par, línea canónica, eco, ISIG, EOF, poll y clasificación de paths |
-| `proc_backend` | backend real de `/proc`: uptime, meminfo, mounts, procesos/VMA/fds, cmdline y alias `/proc/self` |
-| `fd` | tablas de descriptores por proceso (`FD_MAX = 64`, índice = slot de `process`), divididas en `fd/{table,ops,pipe,poll,epoll,tests}.rs`: objetos consola/fichero/pipe/`Epoll` compartidos por `Arc`, `dup`/`dup2`/`dup3`, close-on-exec, `O_NONBLOCK` por extremo de pipe, readiness de descriptores y wrappers sin slot para el proceso actual |
-| `vfs` | estado global del VFS: tmpfs raíz, devtmpfs estático en `/dev` con callbacks de consola, initramfs read-only como `CpioFs` en `/usr`, `/lib` y `/lib64`, targets `/proc` y `/mnt` 0555, demo overlay en `/overlay` (lower/upper/work tmpfs) con logs `kernel: cpio ok/error` y `kernel: overlay ok/error`, montajes `mount`/`umount`, `mount_ext4` (ext4 read-only sobre virtio-blk), `unlink`/`rmdir`, metadatos `stat_path`/`access_path` (`Metadata`) y `open_file` para `fd` |
+| `pty` | pares PTY (`/dev/ptmx`, `/dev/pts/N`): buffers, termios/termios2/winsize/pgrp/sesión por par, línea canónica, eco, ISIG, EOF, reglas de fondo (`SIGTTIN`/`SIGTTOU`/`TOSTOP`), `SIGWINCH`, poll y clasificación de paths |
+| `proc_backend` | backend real de `/proc`: uptime, meminfo (incluye `PageCachePages`/`PageCachePinned`/`PageCacheRefs`), mounts, procesos/VMA/fds, cmdline y alias `/proc/self` |
+| `fd` | tablas de descriptores por proceso (`FD_MAX = 64`, índice = slot de `process`), divididas en `fd/{table,ops,pipe,fifo,poll,epoll,flock,tests}.rs`: objetos consola/fichero/pipe/`Epoll` compartidos por `Arc`; `FileObject` envuelve cada fichero con su ruta absoluta y su owner de `flock`; `fifo.rs` mantiene el registro de FIFOs por `CacheId` con referencias débiles y traduce cada apertura a `PipeRead`/`PipeWrite`; `fd_dir_path` alimenta la resolución `*at`; tabla de advisory locks por open-file-description en `flock.rs`; `dup`/`dup2`/`dup3`, close-on-exec, `O_NONBLOCK` por extremo de pipe, readiness de descriptores y wrappers sin slot para el proceso actual |
+| `vfs` | estado global del VFS: tmpfs raíz, devtmpfs estático en `/dev` con callbacks de consola, initramfs read-only como `CpioFs` en `/usr`, `/lib` y `/lib64`, targets `/proc` y `/mnt` 0555, demo overlay en `/overlay` (lower/upper/work tmpfs) con logs `kernel: cpio ok/error` y `kernel: overlay ok/error`, montajes `mount`/`umount`, `mount_ext4` (ext4 read-only sobre virtio-blk), `mkdir`/`rmdir`/`mknod`/`unlink`, `symlink`/`link`/`rename`, `readlink`, `chmod`/`chown`/`set_times`, metadatos `stat_path`/`access_path` (`Metadata` con uid/gid/nlink/atime/mtime/ctime), comprobación de `MountFlags::RDONLY` en las mutaciones de ruta nuevas y `open_file` para `fd` |
 | `virtio_blk` | driver legacy virtio-blk 0.9 sobre I/O BAR (`1AF4:1001`): scan del bus 0, cola split en un `DmaBuffer` contiguo de 4 páginas, `read_sectors`/`write_sectors` síncronos por polling, self-test de sector 0, API global idempotente y `VirtioBlockDevice` (adaptador a `kernel_fs::block::BlockDevice`) |
 | `virtio_rng` | driver legacy virtio-rng 0.9 sobre I/O BAR (`1AF4:1005`): scan del bus 0, cola split en un `DmaBuffer` de 2 páginas, peticiones de hasta 256 bytes por polling y `fill_random` preferente para `getrandom` con fallback al PRNG |
 | `console` | consola serie COM1 en bare metal/UEFI |
@@ -36,8 +36,11 @@ vendorizada.
 
 ## Estado
 
-**F0 completo; F1 funcionalmente cerrado; F2 en curso; F3 con ext4 read-only y
-demo overlay**: el stub compila como PE32+ y arranca en OVMF. Serial:
+**F0 completo; F1 funcionalmente cerrado; F2 y F2.1 cerrados; F3 en curso con
+F3.1-a, F3.1-b y F3.1-c cerrados (metadatos y enlaces locales, `dirfd` real,
+xattrs y `flock`; overlay escribible con hard links, rename de ficheros y
+xattrs; `mknod`/FIFOs), ext4 read-only y pendientes 9p/red/ext4 RW/xpm**: el
+stub compila como PE32+ y arranca en OVMF. Serial:
 
 ```text
 kernel-uefi: start
@@ -82,8 +85,32 @@ cubierta por los smokes de `kernel-tests`; F2 cubre terminal, metadatos,
 (`0x10_0000_0000`), `mmap`/`munmap`/`mprotect` con VMAs, validación por PTE y
 `SIGSEGV` en page faults de ring 3, page cache, `CpioFs`, `mmap` file-backed,
 carga `PT_INTERP`/`ET_DYN` con auxv y pila alta, `ld.so`/`hello-dyn`, bash y
-coreutils dinámicos, `/proc` dinámico y PTY/`/dev/pts` básicos. F3 monta ext4
-read-only en `/mnt` y una demo overlay en `/overlay`.
+coreutils dinámicos, `/proc` dinámico y PTY/`/dev/pts` básicos. F2.1 cierra la
+page cache compartida con pins por PTE, el ciclo fork/exec/exit/mprotect de las
+hojas `SHARED` y el job control completo de PTY: stop/reanudación con
+`SIGSTOP`/`SIGCONT`, `wait4(WUNTRACED|WCONTINUED)`, terminal de control por
+sesión (`/dev/tty`), termios2 y `SIGWINCH`. Bash interactivo cubre Ctrl-Z,
+`jobs`, `bg`, `fg`, Ctrl-C y `SIGWINCH` en el smoke `ptyjob`. F3 monta ext4
+read-only en `/mnt` y una demo overlay en `/overlay`. F3.1-a cerró la superficie
+local de metadatos y enlaces que necesita `xpm`: `stat`/`statx` reportan
+uid/gid/nlink y timestamps del inodo, y tmpfs soporta `mkdir`/`rmdir`, symlinks
+con `readlink`, hard links con `nlink`, `rename` vía `take_child`/`put_child`,
+`chmod`/`chown` y `utimensat`. F3.1-b añadió `dirfd` real en las variantes `*at`,
+xattrs `user.*` en tmpfs (syscalls 188-199, 64 KiB por inodo) y `flock`
+advisory (`SH`/`EX`/`UN`/`NB`, owner por open-file-description y bloqueo con
+`Pending::Flock`); el overlay ganó symlinks y copy-up de metadatos
+(`chmod`/`chown`/`utimensat`, con modo, owner y `atime`/`mtime` del lower).
+F3.1-c cerró `mknod`/`mknodat` (133/259) y los FIFOs con nombre: tmpfs crea
+ficheros regulares vacíos y FIFOs y rechaza char/block/socket con
+`EOPNOTSUPP`; el VFS aplica el guard `RDONLY` y `fd/fifo.rs` comparte un `Pipe`
+por inodo con `O_RDONLY`/`O_WRONLY` y `O_NONBLOCK` (`O_RDWR` `EINVAL`). El
+overlay soporta hard links con copy-up, rename de ficheros con whiteouts y
+xattrs; el rename de directorios sigue devolviendo `EXDEV`. Quedan 9p/virtio-fs,
+red (siguiente F3.2), ext4 RW con journal y la integración `xpm`/`xpm-aur`; en
+la superficie local siguen `O_RDWR` de FIFO, `mknod` de char/block/socket, el
+rename de directorios overlay, la unificación de alias lower no copiados, el
+`dirfd` con ruta obsoleta tras rename de directorio, los locks POSIX de `fcntl`
+y `faccessat2`/`openat2`/`fchmodat2`.
 
 La entrada nativa `syscall` con retorno por `iretq` está activa (`EFER.SCE`,
 `STAR`, `LSTAR`, `FMASK` y área GS) y `int 0x80` se mantiene como puente de
@@ -95,23 +122,35 @@ con `Pending::PipeWrite`, y sin readers devuelve `-EPIPE` y encola `SIGPIPE`),
 `pipe`/`pipe2` (22/293, buffer de 4 KiB y extremos read/write en los dos fds
 libres más bajos), `readv`/`writev` (19/20, `struct iovec` Linux de 16 bytes,
 hasta 1024 entradas, consola o VFS; sobre pipes no bloquean), `ioctl` (16,
-consola y `/dev/tty`: termios y winsize reales, `TIOCGPGRP`/`TIOCSPGRP`),
-`fcntl` (72, flags, `F_DUPFD*` y `O_NONBLOCK` de pipes), `dup`/`dup2`/`dup3`
+consola, `/dev/tty` y PTY: termios y termios2, winsize, `TIOCGPGRP`/
+`TIOCSPGRP`, `TIOCSCTTY`/`TIOCNOTTY` y `SIGWINCH`),
+`fcntl` (72, flags, `F_DUPFD*` y `O_NONBLOCK` de pipes), `flock` (73,
+`LOCK_SH`/`LOCK_EX`/`LOCK_UN` con `LOCK_NB`, owner por open-file-description y
+bloqueo con `Pending::Flock`), `dup`/`dup2`/`dup3`
 (32/33/292), `poll`/`ppoll` (7/271) y `epoll_create1`/`epoll_ctl`/`epoll_wait`/
 `epoll_pwait` (291/233/232/281) con readiness de consola, ficheros y pipes,
 bloqueo con `Pending::Poll`/`Pending::Epoll`, deadline por tick y `-EINTR` por
-señal, `open`/`openat` (solo
-`AT_FDCWD`, con rutas absolutas o relativas al cwd), `close` (incluye 0..=2),
-`unlink`/`unlinkat` (87/263, VFS; `AT_REMOVEDIR` usa `rmdir`), `lseek`,
+señal, `open`/`openat` (`AT_FDCWD` o un `dirfd` de directorio real, con rutas
+absolutas o relativas al cwd), `close` (incluye 0..=2),
+`unlink`/`unlinkat` (87/263, VFS; `AT_REMOVEDIR` usa `rmdir`), `mkdir`/`mkdirat`/`rmdir`
+(83/258/84, `mkdir("/")` devuelve `-EEXIST`), `mknod`/`mknodat` (133/259,
+ficheros regulares y FIFOs), `readlink`/`readlinkat` (89/267),
+`symlink`/`symlinkat` (88/266), `link`/`linkat` (86/265), `rename`/`renameat`
+(82/264), `chmod`/`fchmod`/`fchmodat` (90/91/268), `chown`/`lchown`/`fchown`/
+`fchownat` (92/94/93/260), `utimensat` (280) y las doce syscalls de xattrs
+(188-199, tmpfs `user.*` y overlay con copy-up); las variantes `*at` resuelven
+una ruta relativa contra el `dirfd` abierto (una ruta absoluta lo ignora), con
+`-EBADF` si el descriptor está cerrado y `-ENOTDIR` si no es un directorio. `lseek`,
 `getdents`/`getdents64` (78/217), `statx` (332), `fork` (57), `vfork` (58) y el subconjunto de `clone` (56) que se
 comporta como fork, `wait4` (61), `execve` (59), `exit`/`exit_group` (zombie y
 cambio de tarea), `getpid`/`gettid` (PID actual), `getppid` (PPID actual),
 `getuid`/`geteuid`/`getgid`/`getegid` (0), `uname` (63), `prctl` (157, solo
 `PR_SET_NAME`/`PR_SET_DUMPABLE`/`PR_SET_NO_NEW_PRIVS`), `arch_prctl` (158, FS
 base), `set_tid_address` (218), `set_robust_list`/`get_robust_list` (273/274),
-`futex` (202, solo `WAIT`/`WAKE` privados), `getrandom` (318),
-`brk` (12), `mmap` (9, anónimo privado), `munmap` (11) y `mprotect` (10)
-(no-ops), `stat`/`lstat`/`fstat`/`newfstatat` y `access`/`faccessat`
+`futex` (202, `WAIT`/`WAKE` y bitsets privados), `getrandom` (318),
+`brk` (12), `mmap` (9, anónimo y file-backed con `MAP_PRIVATE` o `MAP_SHARED`
+RO), `munmap` (11) y `mprotect` (10) reales en la región alta,
+`stat`/`lstat`/`fstat`/`newfstatat` y `access`/`faccessat`
 (metadatos VFS, rutas relativas al cwd), `getcwd` (79), `chdir` (80),
 `umask` (95), `rt_sigaction` (13, acciones por proceso para señales 1..=64),
 `rt_sigprocmask` (14), `rt_sigpending` (127), `rt_sigsuspend` (130, bloquea el
@@ -139,19 +178,30 @@ cambia el valor de retorno.
 | `dup` | 32 | duplica `old` en el menor fd libre; comparte objeto y offset (o extremo de pipe); `-EBADF`/`-EMFILE` |
 | `dup2` | 33 | redirige `new` a `old`, cierra el destino; `old == new` es no-op; `-EBADF` |
 | `dup3` | 292 | como `dup2`; solo acepta `O_CLOEXEC`, `old == new` `-EINVAL`, resto de flags `-EINVAL` |
-| `ioctl` | 16 | consola y nodos devtmpfs `console`/`tty` (incluidos sus `dup`): `TIOCGWINSZ` (winsize real, 24x80 por defecto), `TCGETS` (termios real de 60 bytes), `TCSETS`/`TCSETSW`/`TCSETSF` (validan y aplican 60 bytes), `TIOCGPGRP`/`TIOCSPGRP` (pgrp de consola `i32`) y `TIOCNOTTY` (no-op); fichero normal `-ENOTTY`; fd cerrado `-EBADF`; puntero inválido `-EFAULT` |
+| `ioctl` | 16 | consola, nodos devtmpfs `console`/`tty` y PTY: `TIOCGWINSZ`/`TIOCSWINSZ` (winsize real; un cambio emite `SIGWINCH` al pgrp de primer plano), `TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF` de 60 bytes, `TCGETS2`/`TCSETS2`/`TCSETSW2`/`TCSETSF2` de 44 bytes, `TIOCGPGRP`/`TIOCSPGRP` (`i32`; en PTY se valida que el pgrp pertenezca a la sesión), `TIOCSCTTY`/`TIOCNOTTY` (terminal de control por sesión), `TIOCGPTN`/`TIOCSPTLCK` en el maestro y `TIOCNOTTY` no-op en consola; fichero normal `-ENOTTY`; fd cerrado `-EBADF`; puntero inválido `-EFAULT` |
 | `readv` | 19 | iovec Linux de 16 bytes, máximo 1024; comprueba que el fd sea legible y usa `fd_read`; valida todos los buffers antes de transferir; corta en lectura corta; `-EINVAL`/`-EFAULT`/`-EBADF` |
 | `writev` | 20 | iovec Linux de 16 bytes, máximo 1024; comprueba que el fd sea escribible y usa `fd_write`; valida todos los buffers antes de transferir; corta en escritura corta; `-EINVAL`/`-EFAULT`/`-EBADF` |
 | `open` | 2 | `openat(AT_FDCWD, ...)` |
 | `close` | 3 | cierra cualquier fd abierto, incluidos 0..=2; un fd ya cerrado o fuera de `0..FD_MAX` da `-EBADF` |
 | `unlink` | 87 | resuelve la ruta contra el cwd y llama a `vfs::unlink`; ext4 devuelve `-EROFS`; en overlay crea el whiteout si la entrada solo existe en lower |
-| `unlinkat` | 263 | `dirfd` `AT_FDCWD` o ruta absoluta; `AT_REMOVEDIR` (0x200) llama a `rmdir`, el resto a `unlink`; flags desconocidos o ruta relativa con `dirfd` real `-EINVAL`; `-EFAULT`/`-ENOENT`/`-ENOTEMPTY` |
-| `stat`/`lstat` | 4/6 | resuelve contra el cwd, escribe `struct stat`; ruta vacía `-EINVAL`, inexistente `-ENOENT`, buffer inválido `-EFAULT` |
-| `fstat` | 5 | consola: caracter ficticio `S_IFCHR\|0o620` (ino `fd+1`, tamaño 0); pipe: FIFO `S_IFIFO\|0o600` (ino `fd+1`, tamaño 0); fichero: inodo del descriptor; fd cerrado `-EBADF` |
+| `unlinkat` | 263 | `AT_FDCWD` o un `dirfd` de directorio real; una ruta absoluta ignora el descriptor; `AT_REMOVEDIR` (0x200) llama a `rmdir`, el resto a `unlink`; flags desconocidos `-EINVAL`; fd cerrado `-EBADF`, descriptor no directorio `-ENOTDIR`; `-EFAULT`/`-ENOENT`/`-ENOTEMPTY` |
+| `mkdir`/`mkdirat` | 83/258 | crea un directorio con `mode & 0o7777` (sin aplicar `umask`); resuelve `AT_FDCWD` o un `dirfd` de directorio real (una ruta absoluta ignora el descriptor); un montaje `RDONLY` devuelve `-EROFS`; ruta existente `-EEXIST`, padre inexistente `-ENOENT`, padre no directorio `-ENOTDIR`; `mkdir("/")` devuelve `-EEXIST` para que `mkdir -p /` de busybox funcione |
+| `mknod`/`mknodat` | 133/259 | crea un inodo con `mode & 0o7777` y el tipo de `mode`: `S_IFREG` produce un fichero regular vacío y `S_IFIFO` una FIFO con nombre; `S_IFCHR`/`S_IFBLK`/`S_IFSOCK` devuelven `-EOPNOTSUPP` y un tipo desconocido `-EINVAL`; `dev` se propaga al driver pero tmpfs lo ignora; solo tmpfs lo implementa (overlay `-ENOSYS`, ext4 `-EROFS` por `RDONLY`); el padre debe existir y estar en un montaje escribible (`-EROFS`), ruta existente `-EEXIST`, padre no directorio `-ENOTDIR`; `mknodat` acepta `AT_FDCWD` o un `dirfd` real (una ruta absoluta lo ignora, `-EBADF`/`-ENOTDIR`) |
+| `rmdir` | 84 | elimina un directorio vacío vía `vfs::rmdir`; directorio no vacío `-ENOTEMPTY`, fichero `-ENOTDIR`; en ext4 devuelve `-EROFS`; `/` `-EINVAL`; no pasa por el guard `RDONLY` del VFS |
+| `readlink`/`readlinkat` | 89/267 | lee el payload del inodo symlink sin NUL y devuelve los bytes copiados (mínimo entre payload y `buf`); `bufsize == 0` `-EINVAL`; inodo no symlink `-EINVAL`; `AT_FDCWD` o `dirfd` de directorio real; una ruta absoluta ignora el descriptor; fd cerrado `-EBADF`, no directorio `-ENOTDIR` |
+| `symlink`/`symlinkat` | 88/266 | crea un symlink con el target copiado tal cual; target vacío, con NUL o mayor que `MAX_PATH_LEN` `-EINVAL`; nombre existente `-EEXIST`; tmpfs y overlay lo implementan (overlay escribe en upper y retira el whiteout); ext4 `-EROFS`; un montaje `RDONLY` se corta en el VFS con `-EROFS`; `symlinkat` acepta `dirfd` real |
+| `link`/`linkat` | 86/265 | crea un hard link a un inodo existente; directorios `-EPERM`; tmpfs incrementa `nlink` y revierte la entrada si falla; `AT_SYMLINK_FOLLOW` se acepta pero no se sigue ningún symlink; otro flag `-EINVAL`; `linkat` acepta `dirfd` reales en ambos lados; tmpfs y overlay (el overlay materializa el target con copy-up; los alias lower que nunca se copiaron no se unifican); ext4 `-EROFS`; cruce de filesystems `-EXDEV` cuando ambos `cache_id` están disponibles |
+| `rename`/`renameat` | 82/264 | rename con `take_child`/`put_child`: mismo path o dos enlaces al mismo inodo son no-op, el destino no directorio se `unlink`a y el directorio vacío se `rmdir`a; el origen se restaura si falla la inserción; `renameat` acepta `dirfd` reales; sin ciclos ni validación completa de tipos; tmpfs y overlay de ficheros (el overlay hace copy-up del origen lower-only y deja whiteout del nombre anterior); el rename de directorios en overlay devuelve `-EXDEV`; cruce de filesystems `-EXDEV` cuando ambos `cache_id` están disponibles |
+| `chmod`/`fchmod`/`fchmodat` | 90/91/268 | cambia los bits `mode & 0o7777` conservando el tipo; sin comprobación de permisos; ruta en montaje `RDONLY` `-EROFS`; `fchmodat` acepta `dirfd` real y una ruta absoluta ignora el descriptor; overlay hace copy-up del fichero, symlink o directorio; `fchmod` opera sobre el inodo del fd y no pasa por el guard de montaje |
+| `chown`/`lchown`/`fchown`/`fchownat` | 92/94/93/260 | fija uid/gid; `-1` (`u32::MAX`) deja el campo intacto; `lchown` se comporta como `chown` porque no se siguen symlinks; `fchownat` acepta `AT_SYMLINK_NOFOLLOW` y `dirfd` real; overlay hace copy-up con los mismos metadatos; sin comprobación de privilegios; ruta en montaje `RDONLY` `-EROFS`, `fchown` va directo al inodo |
+| `utimensat` | 280 | fija `atime`/`mtime` desde dos `Timespec`; `UTIME_OMIT` deja el campo, `UTIME_NOW` y `times == NULL` se guardan como `{0,0}` en esta fase; los tiempos explícitos se copian sin validar `tv_nsec`; solo `AT_SYMLINK_NOFOLLOW`; `dirfd` real y ruta absoluta ignora el descriptor; overlay hace copy-up preservando el campo omitido; ruta en montaje `RDONLY` `-EROFS`; sin `AT_EMPTY_PATH` |
+| `setxattr`…`fremovexattr` | 188-199 | xattrs de inodo; `l*` equivalen a las variantes de ruta porque el path walk no sigue el symlink final y `f*` usan el inodo del fd; nombres vacíos `-EINVAL` y mayores que `xattr::NAME_MAX` (255) `-ERANGE`; valor o lista por encima de 64 KiB `-E2BIG`; `XATTR_CREATE`/`XATTR_REPLACE` (ambos o desconocidos `-EINVAL`); `size == 0` consulta la longitud, buffer corto `-ERANGE` y puntero inválido `-EFAULT`; atributo ausente `-ENODATA`; tmpfs (`user.*`, presupuesto de 64 KiB por inodo) y overlay (get/list del backing efectivo; set/remove con copy-up y copia de los xattrs lower en ficheros y symlinks); ext4/cpio/devfs/procfs/sysfs `-EOPNOTSUPP`; `set*`/`remove*` de ruta en montaje `RDONLY` `-EROFS` |
+| `stat`/`lstat` | 4/6 | resuelve contra el cwd, escribe `struct stat`; el VFS no sigue symlinks, así que ambos reportan el inodo del enlace; ruta vacía `-EINVAL`, inexistente `-ENOENT`, buffer inválido `-EFAULT` |
+| `fstat` | 5 | consola/PTY: caracter ficticio `S_IFCHR\|0o620` (ino `fd+1` o número de par, tamaño 0, metadata por defecto); pipe/epoll y FIFO abierta: FIFO `S_IFIFO\|0o600` (tamaño 0); fichero: inodo del descriptor con uid/gid/nlink/timestamps reales en tmpfs y overlay; fd cerrado `-EBADF` |
 | `access` | 21 | `stat` de existencia contra el cwd; sin permisos reales (`mode` se ignora) |
-| `newfstatat` | 262 | `AT_FDCWD` resuelve contra el cwd; ruta absoluta acepta cualquier `dirfd`; path vacío + `AT_EMPTY_PATH` -> `fstat(dirfd)`; ruta relativa con `dirfd` real `-EINVAL` |
-| `statx` | 332 | misma resolución que `newfstatat`; escribe 256 bytes con `stx_mask = STATX_BASIC_STATS` (0x7ff), `stx_blksize = 4096`, `stx_nlink = 1`, modo/ino/tamaño/bloques reales, uid/gid 0, timestamps y device 0 y `stx_mnt_id = 0`; `AT_SYMLINK_NOFOLLOW` y `mask` se ignoran; buffer inválido `-EFAULT` |
-| `faccessat` | 269 | como `newfstatat` sin buffer de salida; sin flags, path vacío `-ENOENT` |
+| `newfstatat` | 262 | `AT_FDCWD` resuelve contra el cwd; un `dirfd` de directorio real resuelve la ruta relativa contra su ruta absoluta y una ruta absoluta ignora el descriptor; path vacío + `AT_EMPTY_PATH` -> `fstat(dirfd)`; fd cerrado `-EBADF`, no directorio `-ENOTDIR`; `AT_SYMLINK_NOFOLLOW` se ignora |
+| `statx` | 332 | misma resolución que `newfstatat`; escribe 256 bytes con `stx_mask = STATX_BASIC_STATS` (0x7ff), `stx_blksize = 4096`, `stx_nlink`/`stx_uid`/`stx_gid`/timestamps desde el inodo (tmpfs y overlay reales; cpio/ext4/devfs/procfs conservan los defaults 0/0/1/cero), modo/ino/tamaño/bloques reales, device 0 y `stx_mnt_id = 0`; `AT_SYMLINK_NOFOLLOW` y `mask` se ignoran; buffer inválido `-EFAULT` |
+| `faccessat` | 269 | como `newfstatat` sin buffer de salida, con `dirfd` real; sin flags, path vacío `-ENOENT` |
 | `getcwd` | 79 | copia el cwd absoluto + NUL; `size < len+1` `-ERANGE`, buffer inválido `-EFAULT`; devuelve el puntero |
 | `chdir` | 80 | resuelve contra el cwd, exige un directorio en el VFS y lo guarda; `-ENOTDIR`, `-ENOENT`, `-EFAULT`, `-ENAMETOOLONG` |
 | `fchdir` | 81 | `-ENOSYS` todavía |
@@ -159,13 +209,14 @@ cambia el valor de retorno.
 | `sendfile` | 40 | `in_fd` y `out_fd` deben estar abiertos; copia en trozos de 4 KiB con `fd_read`/`fd_write`, `count` limitado a 1 MiB; `offset` no nulo lee en esa posición, restaura el cursor y actualiza `*offset`; `-EBADF`/`-EFAULT`/`-EINVAL` |
 | `mount` | 165 | `source` nulo -> `""`, `target` absoluto y existente como directorio, `fstype` `proc` (fuerza `RDONLY`), `tmpfs`, `devtmpfs` o `sysfs`, otro `-ENODEV`; mapea `MS_RDONLY`/`MS_NOSUID`/`MS_NODEV`/`MS_NOEXEC`; target ya montado `-EEXIST`; `data` ignorado |
 | `umount2` | 166 | `vfs::umount(target)`; `/` `-EBUSY`, target sin montaje `-ENOENT`; flags ignorados |
-| `mmap` | 9 | solo anónimo privado (`MAP_PRIVATE\|MAP_ANONYMOUS`); crece hacia abajo desde `mmap_base`; `MAP_FIXED`/`MAP_SHARED`/no anónimo `-EINVAL`; `len == 0` `-EINVAL`; sin hueco `-ENOMEM` |
-| `mprotect` | 10 | no-op: 0 (no cambia permisos) |
-| `munmap` | 11 | no-op: 0 (no libera frames) |
+| `mmap` | 9 | región alta; anónimo exige `MAP_PRIVATE\|MAP_ANONYMOUS`; fichero admite `MAP_PRIVATE` RO/RX/RW con copia privada y `MAP_SHARED` RO; RO/RX de `CpioFs`/ext4 RO comparten páginas del page cache con pin por PTE; `MAP_SHARED` escribible `-EINVAL`; `MAP_FIXED` reemplaza el rango; `len == 0`/offset no alineado o fuera del fichero `-EINVAL`; sin hueco/frames `-ENOMEM` |
+| `mprotect` | 10 | valida cobertura y PTEs, materializa `PROT_NONE` y rechaza W^X; un mapeo privado pinned que pasa a RW se privatiza (copia desde el page cache y suelta los pins); un `MAP_SHARED` que pasa a RW devuelve `-EINVAL`; el rango bajo sigue siendo no-op |
+| `munmap` | 11 | desmapea la región alta, libera frames privados, suelta los pins de las VMAs retiradas y recorta/divide VMAs; el rango bajo sigue siendo no-op |
 | `brk` | 12 | `0` devuelve el break actual; crece mapeando páginas zeroed; si no cabe devuelve el break actual sin error; decrecer solo baja el puntero |
 | `getdents` | 78 | `struct linux_dirent` (cabecera 18 bytes, nombre NUL alineado a 8) desde el mismo offset que `getdents64` |
 | `getdents64` | 217 | `linux_dirent64` desde el offset del fichero |
-| `fcntl` | 72 | `F_GETFD`/`F_SETFD` modelan `FD_CLOEXEC`; `F_DUPFD`/`F_DUPFD_CLOEXEC` duplican desde `arg`; `F_GETFL`/`F_SETFL` consultan y fijan `O_NONBLOCK` en pipes (consola/ficheros conservan el no-op); fd cerrado `-EBADF`; resto `-EINVAL` |
+| `fcntl` | 72 | `F_GETFD`/`F_SETFD` modelan `FD_CLOEXEC`; `F_DUPFD`/`F_DUPFD_CLOEXEC` duplican desde `arg`; `F_GETFL`/`F_SETFL` consultan y fijan `O_NONBLOCK` en pipes y PTY (consola/ficheros conservan el no-op); fd cerrado `-EBADF`; resto `-EINVAL`; los locks POSIX (`F_SETLK`/`F_SETLKW`/`F_GETLK`) siguen sin implementarse |
+| `flock` | 73 | advisory lock por open-file-description: `LOCK_SH`/`LOCK_EX`/`LOCK_UN` con `LOCK_NB` opcional; la clave es `(fs_id, ino)` y el owner vive en el `FileObject`, así que `dup`/`fork` lo comparten y dos `open` separados compiten; un conflicto sin `LOCK_NB` duerme con `Pending::Flock` y se reintenta al liberar; `LOCK_UN` o el cierre del último duplicado libera; fd no fichero `-EINVAL`, inodo sin `cache_id` (overlay/dev/proc) `-EOPNOTSUPP`, conflicto con `LOCK_NB` `-EAGAIN`; la conversión `SH`/`EX` del mismo owner actualiza el modo |
 | `poll` | 7 | `nfds <= 1024`; valida el array de `pollfd` (8 bytes) y consulta `fd_poll`: consola lista en la dirección permitida, ficheros en `POLLIN`/`POLLOUT`, pipes según datos/espacio/EOF/peer cerrado (`POLLIN`/`POLLOUT`/`POLLHUP`/`POLLERR`), fd cerrado `POLLNVAL`, fd negativo ignorado; `timeout` en ms redondeado a ticks (`0` sondeo, negativo infinito); si no hay nadie listo duerme con `Pending::Poll`; `-EINVAL`/`-EFAULT`/`-EINTR` |
 | `ppoll` | 271 | como `poll` pero el timeout es `timespec` (nulo = infinito, `tv_nsec` fuera de rango `-EINVAL`); la máscara de señales se ignora y una señal entregable cancela con `-EINTR` |
 | `epoll_create1` | 291 | crea un `FdObject::Epoll` compartido por `dup`/`fork`; solo acepta `EPOLL_CLOEXEC` (0o2000000), otro flag `-EINVAL`; devuelve el fd |
@@ -176,7 +227,7 @@ cambia el valor de retorno.
 | `gettimeofday` | 96 | escribe `Timeval` con el reloj REALTIME nominal; timezone ignorada |
 | `time` | 201 | devuelve los segundos REALTIME y, si `tloc != NULL`, los escribe como `i64` |
 | `nanosleep`/`clock_nanosleep` | 35/230 | validan clockid/flags/timespec y devuelven 0; todavía no duermen |
-| `openat` | 257 | solo `AT_FDCWD`; rutas absolutas o relativas al cwd |
+| `openat` | 257 | `AT_FDCWD` o un `dirfd` de directorio real; una ruta absoluta ignora el descriptor; fd cerrado `-EBADF`, no directorio `-ENOTDIR`; valida flags y modo antes de copiar la ruta |
 | `getpid`/`gettid` | 39/186 | PID del proceso actual |
 | `getppid` | 110 | PPID del proceso actual (0 para PID 1) |
 | `getuid`/`geteuid`/`getgid`/`getegid` | 102/107/104/108 | 0 |
@@ -192,20 +243,20 @@ cambia el valor de retorno.
 | `rt_sigprocmask` | 14 | `how` 0/1/2 (BLOCK/UNBLOCK/SETMASK) y `sigsetsize == 8`; aplica `set` u64, escribe `oldset` y devuelve la máscara anterior; `SIGKILL` no se puede bloquear (se limpia el bit); `-EINVAL`/`-EFAULT` |
 | `rt_sigpending` | 127 | escribe `pending & !blocked` (máscara u64 de señales 1..=64); puntero inválido `-EFAULT` |
 | `rt_sigsuspend` | 130 | `sigsetsize == 8`; lee `mask` (o 0 si es nulo), guarda la máscara anterior, instala la nueva y marca `in_sigsuspend`; si hay cualquier señal entregable pendiente devuelve 0 sin dormir; si no, marca el proceso `Blocked` y devuelve 0 (el hook guarda el frame y cambia); `-EINVAL`/`-EFAULT` |
-| `rt_sigreturn` | 15 | restaura el frame y la máscara guardados por `signals::deliver` (cualquier señal); valida el magic en `user_rsp+176`; devuelve el `rax` guardado o `-EFAULT` si el frame o el magic no son válidos |
-| `kill` | 62 | `sig == 0`: comprueba existencia (`pid > 0`, `pid == 0` = pgrp actual, `pid < 0` = pgrp `-pid`); `1..=64`: pending en todos los destinos, despierta un `Blocked` que no bloquee la señal; `-ESRCH`/`-EINVAL` |
-| `tgkill` | 234 | `tgid` debe existir y `tid` puede ser cualquier hilo del grupo; `sig == 0` comprueba existencia; `1..=64` encola solo en ese hilo; `-ESRCH`/`-EINVAL` |
+| `rt_sigreturn` | 15 | restaura el frame y la máscara guardados por `signals::deliver` (cualquier señal); acepta pila baja o región alta; valida el magic en `user_rsp+176`, los selectores ring 3 y RIP/RSP dentro de la ventana baja o alta; devuelve el `rax` guardado o `-EFAULT` si el frame o el magic no son válidos |
+| `kill` | 62 | `sig == 0`: comprueba existencia (`pid > 0`, `pid == 0` = pgrp actual, `pid < 0` = pgrp `-pid`); `1..=64`: pending en todos los destinos y despierta un `Blocked` que no bloquee la señal; `SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU` paran el grupo y `SIGCONT` lo reanuda; `SIGKILL` despierta grupos parados para poder terminarlos; `-ESRCH`/`-EINVAL` |
+| `tgkill` | 234 | `tgid` debe existir y `tid` puede ser cualquier hilo del grupo; `sig == 0` comprueba existencia; `1..=64` encola solo en ese hilo; la entrega del hook aplica las mismas reglas de stop/reanudación; `-ESRCH`/`-EINVAL` |
 | `getpgrp` | 111 | `pgid` del proceso actual |
 | `getpgid` | 121 | `pgid` de `pid` (0 = actual); PID desconocido `-ESRCH` |
-| `setpgid` | 109 | mueve el actual o un hijo directo a un grupo de la misma sesión; `pgid == 0` usa el PID objetivo; líder de sesión/grupo inexistente `-EPERM`; PID desconocido `-ESRCH` (simplificación: un hijo que hizo `execve` aún puede moverse) |
-| `setsid` | 112 | crea sesión con `pgid = sid = pid`; si ya es líder (`pgid == pid`) `-EPERM` |
+| `setpgid` | 109 | mueve el actual o un hijo directo a un grupo de la misma sesión; `pgid == 0` usa el PID objetivo; repetir el mismo `pgid` es no-op; líder de sesión/grupo inexistente `-EPERM`; PID desconocido `-ESRCH` (simplificación: un hijo que hizo `execve` aún puede moverse) |
+| `setsid` | 112 | crea sesión con `pgid = sid = pid`, limpia su terminal de control y falla con `-EPERM` si ya es líder (`pgid == pid`) |
 | `getsid` | 124 | `sid` de `pid` (0 = actual); PID desconocido `-ESRCH` |
 | `vfork` | 58 | igual que `fork`; el hijo ejecuta enseguida |
 | `clone` | 56 | sin `CLONE_THREAD` se sirve con `fork`; `CLONE_THREAD|CLONE_VM` crea un hilo con slot líder, pila/TLS propios y `ptid`/`ctid`; flags de namespace `-EINVAL`; `clone3` sigue `-ENOSYS` |
 | `fork` | 57 | clona el address space; 0 en el hijo, PID en el padre |
 | `execve` | 59 | busca el programa en el initramfs, clona/carga el address space y reinicia el frame; errores: `-ENOENT`, `-EACCES`, `-ENOEXEC`, `-E2BIG`, `-EFAULT` |
-| `futex` | 202 | `FUTEX_WAIT`/`WAIT_BITSET`/`WAKE`/`WAKE_BITSET` con o sin `FUTEX_PRIVATE_FLAG`; el dominio es `(tgid, uaddr)`, compartido por los hilos del proceso. `WAIT` compara el `u32`, devuelve `-EAGAIN` si cambió y bloquea con `Pending::Futex`; `WAKE` despierta hasta `val`. Timeouts, `REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/`FD`/PI siguen `-ENOSYS`; sin futex compartido entre procesos distintos |
-| `wait4` | 61 | `pid > 0` exacto, `pid == -1` cualquiera, `pid == 0` el pgrp del llamador y `pid < -1` el grupo `-pid`; cosecha un zombie y escribe el wait status POSIX ya codificado (`(exit & 0xff) << 8` o señal + `0x80` core); con hijos vivos y `WNOHANG` devuelve 0; sin `WNOHANG` marca el proceso `Blocked` con `Pending::Wait` y devuelve 0 (el hook completa con el PID cuando el hijo sale); `-ECHILD` sin hijos, `-EFAULT` si el puntero de estado no es escribible; `rusage` se ignora |
+| `futex` | 202 | `FUTEX_WAIT`/`WAIT_BITSET`/`WAKE`/`WAKE_BITSET` con o sin `FUTEX_PRIVATE_FLAG`; el dominio es `(tgid, uaddr)`, compartido por los hilos del proceso. `WAIT` compara el `u32`, devuelve `-EAGAIN` si cambió y bloquea con `Pending::Futex`; `WAIT_BITSET` exige `val3 != 0` y acepta el deadline sin usarlo; `WAKE` despierta hasta `val`. El timeout de `WAIT`, `REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/`FD`/PI siguen `-ENOSYS`; sin futex compartido entre procesos distintos |
+| `wait4` | 61 | `pid > 0` exacto, `pid == -1` cualquiera, `pid == 0` el pgrp del llamador y `pid < -1` el grupo `-pid`; cosecha un zombie y escribe el wait status POSIX ya codificado (`(exit & 0xff) << 8` o señal + `0x80` core); con `WUNTRACED` reporta un hijo `Stopped` sin cosecharlo (`señal << 8 \| 0x7f`) y con `WCONTINUED` reporta `0xffff` una vez por reanudación; con hijos vivos y `WNOHANG` devuelve 0; sin `WNOHANG` marca el proceso `Blocked` con `Pending::Wait` y devuelve 0 (el hook completa con el PID en el siguiente evento); `-ECHILD` sin hijos, `-EFAULT` si el puntero de estado no es escribible; `rusage` se ignora |
 | `sched_yield` | 24 | avanza el `vruntime` del actual un quantum (`advance(vruntime, 1, weight)`) y devuelve 0; el hook de salida elige al mínimo |
 | `exit`/`exit_group` | 60/231 | `exit` de un hilo libera su slot; `exit` de proceso/`exit_group` deja el líder zombie, cierra fds una vez y libera el root; PID 1 reporta el estado una vez |
 | resto | | `-ENOSYS`; log único `kernel: enosys <nr>` para 0..=511 |
@@ -227,11 +278,20 @@ offset  campo       tipo          offset  campo       tipo
 120     __unused    [i64; 3]
 ```
 
+`vfs::Metadata` es el subconjunto portable que produce `kernel-fs`:
+`{ ino, mode, size, uid, gid, nlink, atime, mtime, ctime }`. `metadata_for`
+consulta los getters del `Inode`; tmpfs guarda y devuelve los valores reales y
+overlay delega en upper o lower, mientras que cpio, ext4, devfs y procfs heredan
+los defaults del trait (`uid = gid = 0`, `nlink = 1`, timestamps a cero) hasta
+que implementen sus propios metadatos.
+
 `stat_to_abi` rellena `st_ino` y `st_mode` desde el inodo (el modo incluye los
-bits de tipo `S_IF*`), `st_nlink = 1`, `st_uid = st_gid = 0`,
-`st_blksize = 4096`, `st_blocks = (size + 511) / 512` y los tres timestamps a
-cero. `st_dev`/`st_rdev` también son 0: no hay números de dispositivo en el
-VFS todavía.
+bits de tipo `S_IF*`), `st_nlink`/`st_uid`/`st_gid` y los tres timestamps desde
+`Metadata`, `st_blksize = 4096` y `st_blocks = (size + 511) / 512`.
+`st_dev`/`st_rdev` siguen siendo 0: no hay números de dispositivo en el VFS
+todavía. `statx_to_abi` aplica el mismo criterio a `stx_nlink`, `stx_uid`,
+`stx_gid`, `stx_atime`, `stx_mtime` y `stx_ctime`; `fstat` sobre consola, PTY,
+pipe y epoll mantiene la metadata sintética con esos defaults.
 
 Cada proceso guarda su cwd en un `Cwd` inline de 256 bytes (`CWD_MAX`), sin
 allocación: PID 1 arranca en `/`, `fork` lo copia y `execve` lo conserva, como
@@ -242,14 +302,24 @@ Linux. `chdir` resuelve la ruta contra el cwd con
 `-ERANGE` si `size < len+1` o `-EFAULT` si el buffer no es válido. `fchdir`
 sigue en `-ENOSYS`.
 
-Todas las rutas de usuario pasan por el helper `resolve_user_path` del
-dispatcher: `open`/`openat` (solo `AT_FDCWD`), `stat`/`lstat`/`access`,
-`newfstatat`/`faccessat` y `execve` aceptan rutas absolutas o relativas al cwd.
-`stat_path` mantiene además su resolución interna contra `/` para llamadas
-directas y tests. `newfstatat`/`faccessat` aceptan `AT_FDCWD` para cualquier
-ruta y una ruta absoluta con cualquier `dirfd`; una ruta relativa con un
-`dirfd` real devuelve `-EINVAL`. El path vacío solo se resuelve con
+Las rutas de usuario sin `dirfd` pasan por `resolve_user_path`:
+`stat`/`lstat`/`access`, `unlink`/`mkdir`/`rmdir`, `chmod`/`chown`, `execve` y
+las variantes sin `*at`. `open`/`openat` y las variantes `*at` usan
+`resolve_dirfd`: `AT_FDCWD` resuelve contra el cwd, un descriptor de directorio
+real resuelve la ruta relativa contra su ruta absoluta guardada y una ruta
+absoluta ignora el descriptor aunque sea inválido. Un fd cerrado devuelve
+`-EBADF`, un descriptor que no es directorio `-ENOTDIR` y un `FileObject`
+interno sin ruta `-EINVAL`. `stat_path` mantiene además su resolución interna
+contra `/` para llamadas directas y tests. El path vacío solo se resuelve con
 `AT_EMPTY_PATH` (`0x1000`) sobre el propio `dirfd`.
+
+La ruta del `FileObject` se captura al abrir: si el directorio se renombra o se
+mueve el montaje después, la resolución relativa puede quedar obsoleta. Es la
+limitación conocida del `dirfd` actual; no hay `openat2` ni resolución por
+`dentry`. El VFS no sigue symlinks al recorrer un path: `stat` y `lstat`
+reportan el inodo del enlace, `open` abre ese inodo y solo `readlink` lee su
+payload; `execve` sigue resolviendo los symlinks del initramfs. Tampoco hay
+`fchdir` ni `statfs` todavía.
 
 Los relojes son nominales y no están calibrados: `ticks()` del LAPIC se divide
 por `TIMER_TICKS_PER_SEC = 100`. `CLOCK_REALTIME` suma el epoch fijo
@@ -270,6 +340,18 @@ por `TIMER_TICKS_PER_SEC = 100`. `CLOCK_REALTIME` suma el epoch fijo
 | `/proc` | directorio | 0o555 | target de montaje; el procfs estático se adjunta con `mount` |
 | `/overlay` | overlay | 0o755 | demo read/write: lower tmpfs con `hello.txt` y `dir/a`, upper y work tmpfs; los logs son `kernel: overlay ok` o `kernel: overlay error` |
 
+`mkdir`/`mkdirat` no aplican el `umask` del proceso y `mkdir("/")` responde
+`-EEXIST` para que `mkdir -p /` de busybox funcione. tmpfs guarda
+uid/gid/nlink/timestamps, crea ficheros regulares y FIFOs con `mknod`, crea
+symlinks y hard links, renombra con `take_child`/`put_child`, aplica
+`chmod`/`chown`/`utimensat` y guarda xattrs `user.*`. Overlay añade symlinks,
+hard links, rename de ficheros y xattrs con copy-up de datos, metadatos y
+xattrs sobre su upper; el rename de directorios devuelve `EXDEV`. Ext4 sigue
+read-only y no implementa las operaciones nuevas. Las mutaciones de ruta nuevas
+comprueban `MountFlags::RDONLY` y devuelven `-EROFS`; `unlink`/`rmdir` siguen
+delegando en el driver. El `flock` es independiente del filesystem y se indexa
+por `cache_id`, así que overlay, devfs y procfs devuelven `-EOPNOTSUPP`.
+
 Cada proceso tiene su propia tabla de `FD_MAX = 64` descriptores:
 
 | Rango | Uso |
@@ -279,15 +361,19 @@ Cada proceso tiene su propia tabla de `FD_MAX = 64` descriptores:
 | >= 64 | inválido (`-EBADF`) |
 
 `FdSlot` guarda un `Arc<SpinLock<FdObject>>` y el bit close-on-exec.
-`FdObject` es `Console { read, write }`, `File(Box<dyn File>)`,
-`PipeRead(Arc<PipeReadEnd>)`, `PipeWrite(Arc<PipeWriteEnd>)` o
-`Epoll(Arc<EpollState>)`; el pipe usa un buffer de 4 KiB y extremos con
-contadores, y `EpollState` guarda la lista de intereses compartida por los
-duplicados. `fork` clona los Arcs (padre e hijo comparten
-ficheros y offsets, no la tabla) y `exec` cierra solo los CLOEXEC. `dup`,
-`dup2` y `dup3` comparten el objeto y son la base de las redirecciones de ash
-(`echo hi > /tmp/x`, `echo x > /dev/null`). La tabla no se mantiene bloqueada
-durante la I/O bloqueante: se clona el Arc y se suelta el lock.
+`FdObject` es `Console { read, write }`, `File(FileObject)`,
+`PipeRead(Arc<PipeReadEnd>)`, `PipeWrite(Arc<PipeWriteEnd>)`,
+`PtyMaster`/`PtySlave(PtyEnd)` o `Epoll(Arc<EpollState>)`. `FileObject`
+envuelve el `File` con su ruta absoluta (para `fd_dir_path`) y su owner de
+`flock`, de modo que `dup`/`fork` comparten ruta, offset y lock. El pipe usa un
+buffer de 4 KiB y extremos con contadores, y `EpollState` guarda la lista de
+intereses compartida por los duplicados. `fork` clona los Arcs (padre e hijo
+comparten ficheros y offsets, no la tabla) y `exec` cierra solo los CLOEXEC.
+`dup`, `dup2` y `dup3` comparten el objeto y son la base de las redirecciones
+de ash (`echo hi > /tmp/x`, `echo x > /dev/null`). La tabla no se mantiene
+bloqueada durante la I/O bloqueante: se clona el Arc y se suelta el lock. La
+tabla de `flock` vive en `fd/flock.rs` y se indexa por `(fs_id, ino)`; el owner
+se libera en el `Drop` del último `FileObject`.
 
 El heap es una arena estática de 64 MiB gestionada por `libs/free-list-alloc`
 (lista libre ordenada, first-fit, split y coalescing; `alloc`/`dealloc` reales).
@@ -414,7 +500,7 @@ Acciones por defecto:
 | `SIGHUP`, `SIGINT`, `SIGKILL`, `SIGPIPE`, `SIGTERM` | terminar |
 | `SIGQUIT`, `SIGILL`, `SIGTRAP`, `SIGABRT`, `SIGBUS`, `SIGFPE`, `SIGSEGV`, `SIGXCPU`, `SIGXFSZ`, `SIGSYS` | terminar con core (`+0x80` en el wait status) |
 | `SIGCHLD`, `SIGCONT`, `SIGWINCH`, `SIGURG` | ignorar |
-| `SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU` | ignorar (sin stop/resume; ver limitaciones) |
+| `SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU` | parar el grupo (`Stopped`) hasta `SIGCONT`; `SIGKILL` también lo termina |
 | resto del rango | terminar |
 
 `kill(pid, sig)` implementa los tres selectores POSIX: `pid > 0` un proceso,
@@ -424,6 +510,15 @@ comprueba existencia y devuelve `-ESRCH` si no hay ningún destino. Con
 `1..=64` escribe el bit de pending en todos los destinos y pasa a `Runnable`
 cualquier destino `Blocked` que no bloquee esa señal. `tgkill(tgid, tid, sig)`
 localiza el hilo `tid` dentro del grupo `tgid` y encola la señal solo en él.
+
+El grupo de stop (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`) se aplica cuando la
+disposición efectiva es `Stop`: todos los hilos vivos del grupo pasan a
+`TaskState::Stopped` y el líder guarda `stop_signal`/`stop_reported`; el padre
+recibe `SIGCHLD`. Un hilo `Running` se para en el siguiente hook de entrega
+(posee el frame vivo), no desde el emisor. `SIGCONT` limpia los stop pendientes,
+mueve los `Stopped` a `Runnable`, marca `continue_pending` y notifica al padre.
+`SIGKILL` despierta un grupo parado para que la entrega pueda terminarlo.
+`wait4` consume estos eventos con `WUNTRACED` y `WCONTINUED`.
 
 La entrega se hace al volver a ring 3, después de activar CR3/TSS/FS/GS del
 destino, en `on_syscall_exit` y `on_timer`, y también cuando el destino sigue
@@ -440,17 +535,18 @@ sig_rsp + 192   máscara a restaurar en rt_sigreturn
 ```
 
 `sig_rsp = ((user_rsp - 256) & !15) | 8`; se exige
-`sig_rsp + 200 <= user_rsp` y que el rango caiga en `USER_BASE..USER_LIMIT`.
+`sig_rsp + 200 <= user_rsp` y que el rango caiga en la ventana baja
+(`USER_BASE..USER_LIMIT`) o en la región alta (`USER_HIGH_BASE..USER_HIGH_LIMIT`).
 El handler arranca con `rip = handler`, `cs = 0x23`, `ss = 0x1b`,
 `rsp = sig_rsp`, `rflags = 0x202`, `rdi = señal`, `rax = 0` y el resto de GPRs
 a cero. `rt_sigreturn` reconstruye el frame, valida el magic en `+176`,
 comprueba con `valid_saved_context` que `cs`/`ss` son de usuario, que RIP/RSP
-caen en la ventana y que RFLAGS no trae IOPL/NT/VM, restaura la máscara de
-`+184` y devuelve el `rax` salvado. Si el handler no tiene restorer se registra
-una vez `kernel: signal no restorer`; si la entrega falla, el pending se
-conserva. `rt_sigsuspend` considera entregable cualquier pending no bloqueado,
-recuerda la máscara anterior en `sigsuspend_old_mask` y bloquea el proceso si no
-hay ninguno.
+caen en la ventana baja o alta y que RFLAGS no trae IOPL/NT/VM, restaura la
+máscara de `+184` y devuelve el `rax` salvado. Si el handler no tiene restorer
+se registra una vez `kernel: signal no restorer`; si la entrega falla, el
+pending se conserva. `rt_sigsuspend` considera entregable cualquier pending no
+bloqueado, recuerda la máscara anterior en `sigsuspend_old_mask` y bloquea el
+proceso si no hay ninguno.
 
 Si la disposición efectiva termina el proceso, el hook marca el destino
 `Zombie`, guarda el wait status POSIX (`señal` en los 7 bits bajos, `+0x80` si
@@ -471,12 +567,12 @@ su handler y recupera el prompt.
 
 Limitaciones de este subconjunto: no hay `siginfo`/`siginfo_t`, `sigaltstack`,
 señales síncronas de hardware (las excepciones no se traducen a `SIGSEGV`/
-`SIGFPE`), `SA_RESTART` ni stop/reanudación real (`SIGSTOP`/`SIGTSTP` se
-ignoran); el `sa_mask` del handler es simplificado (solo se restaura la máscara
-guardada) y la pila de señal se valida contra la ventana de usuario, no contra
-las páginas realmente mapeadas. Un `wait4` bloqueado se cancela con `-EINTR`
-cuando llega una señal entregable (no bloqueada y con acción distinta de
-`SIG_IGN`), antes de ejecutar el handler o terminar; no hay `SA_RESTART`.
+`SIGFPE`) ni `SA_RESTART`; el `sa_mask` del handler es simplificado (solo se
+restaura la máscara guardada) y la pila de señal se valida contra la ventana de
+usuario (baja o alta), no contra las páginas realmente mapeadas. Un `wait4`
+bloqueado se cancela con `-EINTR` cuando llega una señal entregable (no
+bloqueada y con acción distinta de `SIG_IGN`), antes de ejecutar el handler o
+terminar; no hay `SA_RESTART`.
 
 `exit` marca el proceso como `Zombie`, guarda el wait status POSIX
 `(status & 0xff) << 8` y publica `SIGCHLD` pendiente en el padre. La muerte por
@@ -486,12 +582,14 @@ una sola vez `kernel: userland exit status=<status>` con el código original.
 `pid > 0` el exacto, `pid == -1` cualquiera, `pid == 0` el process group del
 llamador y `pid < -1` el grupo `-pid`. Si hay un zombie lo cosecha (libera el
 slot) y copia el wait status crudo tal cual en los 4 bytes indicados, sin
-volver a desplazarlo; con solo hijos vivos y `WNOHANG` devuelve 0; sin
-`WNOHANG` el proceso pasa a `Blocked`, guarda `Pending::Wait` y devuelve 0, y
-el hook de planificación termina la syscall (PID en `rax` y estado escrito)
-cuando el hijo sale. Sin hijos devuelve `-ECHILD`. Un puntero de estado nulo
-no escribe; uno fuera de la ventana devuelve `-EFAULT` antes de cosechar. Los
-builtins de ash que decodifican `status >> 8` siguen funcionando para exits
+volver a desplazarlo. Con `WUNTRACED` reporta una parada (`señal << 8 | 0x7f`)
+y con `WCONTINUED` una reanudación (`0xffff`) sin cosechar el hijo; cada evento
+se consume una vez. Con solo hijos vivos y `WNOHANG` devuelve 0; sin `WNOHANG`
+el proceso pasa a `Blocked`, guarda `Pending::Wait` y devuelve 0, y el hook de
+planificación termina la syscall (PID en `rax` y estado escrito) cuando el hijo
+sale, se para o continúa. Sin hijos devuelve `-ECHILD`. Un puntero de estado
+nulo no escribe; uno fuera de la ventana devuelve `-EFAULT` antes de cosechar.
+Los builtins de ash que decodifican `status >> 8` siguen funcionando para exits
 normales; una muerte por señal se ve como el número de señal en los bits bajos.
 
 El despertar del padre lo hace `exit`/la muerte por señal: además de poner
@@ -500,9 +598,9 @@ acepta al hijo que salió, lo marca `Runnable`. Si el padre no espera, el zombie
 permanece en la tabla hasta `wait4`. Una señal entregable cancela la espera con
 `-EINTR` (sin `SA_RESTART`); `SIGKILL` termina el proceso y limpia el pending.
 La tabla `Pending` está indexada por slot (`SpinLock<[Option<Pending>; 8]>`) y
-contiene `Wait`, `PipeRead`, `PipeWrite` y `Futex`; se vacía al reapear, en
-`exit`/muerte por señal y al reutilizar un slot en `fork`, para que un slot
-reutilizado no herede una espera.
+contiene `Wait`, `PipeRead`, `PipeWrite`, `PtyRead`, `PtyWrite`, `Poll`,
+`Epoll`, `Futex` y `Flock`; se vacía al reapear, en `exit`/muerte por señal y al
+reutilizar un slot en `fork`, para que un slot reutilizado no herede una espera.
 
 `futex(uaddr, op, val, timeout, uaddr2, val3)` implementa `WAIT`/`WAKE` y sus
 variantes `WAIT_BITSET`/`WAKE_BITSET` (con o sin `FUTEX_PRIVATE_FLAG`). El
@@ -510,14 +608,15 @@ waiter se indexa por `(tgid, uaddr)`: los hilos del mismo proceso comparten el
 dominio; `fork` crea otro tgid y páginas privadas. `WAIT` lee el `u32` de
 `uaddr` (`-EFAULT`), devuelve `-EAGAIN` si ya no vale `val` y, si coincide,
 duerme con `Pending::Futex`; al despertar `complete_pending` pone `rax = 0`,
-salvo una señal entregable, que cancela con `-EINTR` como `wait4`/pipes. `WAKE`
-no lee el puntero, despierta hasta `val` waiters `Blocked` de la misma clave
-(`val == 0` no despierta a
-nadie), los marca `Runnable` y devuelve cuántos despertó. No hay
-timeouts/hrtimers (`timeout != 0` es `-ENOSYS`), `REQUEUE`, `WAKE_OP`,
-`WAIT_BITSET`, `WAKE_BITSET` ni prioridad heredada. `set_robust_list` guarda
-`head`/`len` (24) en el proceso y `get_robust_list` los devuelve; la lista no se
-recorre al salir, así que los robust mutexes aún no se liberan al morir.
+salvo una señal entregable, que cancela con `-EINTR` como `wait4`/pipes.
+`WAIT_BITSET` exige `val3 != 0` (`-EINVAL`) y acepta un deadline nulo/cero sin
+usarlo. `WAKE`/`WAKE_BITSET` no leen el puntero, despiertan hasta `val` waiters
+`Blocked` de la misma clave (`val == 0` no despierta a nadie), los marcan
+`Runnable` y devuelven cuántos despertó. No hay timeouts/hrtimers en `WAIT`
+(`timeout != 0` es `-ENOSYS`), `REQUEUE`, `WAKE_OP` ni prioridad heredada.
+`set_robust_list` guarda `head`/`len` (24) en el proceso y `get_robust_list`
+los devuelve; la lista no se recorre al salir, así que los robust mutexes aún
+no se liberan al morir.
 
 La shell demuestra el ciclo completo:
 
@@ -595,59 +694,48 @@ de usuario, nunca a memoria del kernel. La shell invoca
 `execve("/bin/echo", ["echo", "hello", "from", "exec"], NULL)` en el hijo y el
 padre imprime el wait status.
 
-### Memoria de usuario: brk y mmap anónimo
+### Memoria de usuario: brk, mmap y page cache compartida
 
-Cada proceso tiene dos punteros de memoria en su address space:
-
-- `brk`: fin del mayor segmento `LOAD` (redondeado a 4 KiB) o `USER_BASE` si no
-  hay segmentos. Es el break inicial que hereda `fork` y que `execve` reinicia
-  con el valor del nuevo ELF.
-- `mmap_base`: dirección más baja de la región anónima; arranca en
-  `USER_STACK_BOTTOM` y crece hacia abajo.
-
-El layout de la ventana de 4 MiB queda así:
+Cada proceso conserva el `brk` bajo y usa la región alta para `mmap`:
 
 ```text
 0x0040_0000  USER_BASE
-             imagen ELF (segmentos LOAD)
-             brk -> crece hacia arriba con brk(12)
-             ...
-             guard page (sin mapear)
-             ... mmap anónimo -> crece hacia abajo con mmap(9)
-             mmap_base
-0x007F_C000  USER_STACK_BOTTOM
-             pila inicial SysV (16 KiB)
+             imagen ELF (segmentos LOAD) y brk -> crece hacia arriba
+0x007F_C000  USER_STACK_BOTTOM / pila SysV
 0x0080_0000  USER_LIMIT
+
+0x0010_0000_0000  USER_HIGH_BASE (intérprete dinámico)
+                  mmap anónimo/file-backed -> crece hacia abajo
+0x0010_037F_F000  USER_HIGH_MMAP_TOP (guard page bajo la pila)
+0x0010_0380_0000  USER_HIGH_STACK_BOTTOM (pila dinámica de 8 MiB)
+0x0010_0400_0000  USER_HIGH_LIMIT
 ```
 
-`brk(12)`:
+`brk(12)` mantiene el comportamiento Linux: `0` consulta, crecer mapea páginas
+zeroed RW|USER|NX, decrecer solo mueve el puntero y una petición que no cabe
+devuelve el break actual. `mmap(9)` admite anónimo privado y fichero en la
+región alta, con `MAP_FIXED` y offset alineado; `munmap` y `mprotect` son reales
+allí y los rangos bajos siguen siendo no-op. W^X se rechaza en `mmap` y
+`mprotect`.
 
-- `addr == 0` devuelve el break actual.
-- Si `addr > mmap_base - 4 KiB` no crece y devuelve el break actual (sin error),
-  igual que Linux.
-- Al crecer mapea con `user::map_anon` solo las páginas nuevas
-  (`page_align_up(actual)..page_align_up(nuevo)`) con frames zeroed RW|USER y
-  NX; si falla la asignación devuelve el break actual.
-- Al decrecer solo actualiza el puntero: no desmapea ni libera frames, así que
-  un crecimiento posterior vuelve a mapear esas páginas (con contenido zeroed).
+Para ficheros, `CpioFs` y ext4 read-only declaran `Inode::cache_sharable`:
+los mapeos RO/RX y `MAP_SHARED` RO comparten la página física del page cache y
+la fijan con un pin por PTE. `fork` duplica el pin de cada hoja `SHARED`; un
+`mprotect` a RW sobre un mapeo privado pinned copia la página a un frame
+privado y suelta el pin; `MAP_SHARED` escribible se rechaza con `-EINVAL`
+(no hay writeback). tmpfs, overlay, devtmpfs y procfs no son compartibles: sus
+mapeos RO usan copias privadas del page cache. No hay COW ni demand paging.
 
-`mmap(9)` solo admite mapeos anónimos privados
-(`MAP_PRIVATE|MAP_ANONYMOUS`). `addr` es una pista y se ignora; `prot` es
-informativo (las páginas son siempre RW y NX) y `fd`/`offset` se ignoran.
-Redondea `len` a 4 KiB, coloca la región en `mmap_base - len` y exige que quede
-al menos una guard page sobre `brk` y que no baje de `USER_BASE`. Si no cabe o
-el frame allocator se agota devuelve `-ENOMEM`. `MUNMAP` (11) y `MPROTECT` (10)
-devuelven 0 sin tocar el mapeo: no hay liberación de frames ni cambios de
-permisos todavía.
+La page cache (`src/page_cache.rs`) indexa `PageBuf` de 4 KiB alineados por
+`(fs_id, ino, página)`, con capacidad de 2048 páginas y LRU que solo desaloja
+entradas sin pin. `pin_page` rellena y fija, `pin_existing` fija una página ya
+residente (fork), `unpin`/`unpin_range` sueltan referencias; la invalidación
+también respeta los pins. `/proc/meminfo` expone `PageCachePages`,
+`PageCachePinned` y `PageCacheRefs` además de `Cached`.
 
-Límites actuales de esta memoria:
-
-- Ventana fija de 4 MiB (`USER_BASE..USER_LIMIT`) compartida por imagen, brk,
-  guard page, mmap y pila; no hay crecimiento fuera de ella.
-- Sin `MAP_FIXED`, sin mapeos de fichero, sin `MAP_SHARED` y sin COW.
-- `munmap`/`mprotect` son no-ops y `brk` al decrecer no libera nada; los frames
-  solo se reciclan cuando exista un camino de liberación de address spaces.
-- Una sola guard page entre brk y mmap.
+Límites: sin COW, sin writeback ni páginas sucias, sin `MAP_SHARED` escribible,
+sin crecimiento fuera de las dos ventanas (4 MiB bajas y 64 MiB altas) y una
+guard page entre `brk` y la región de mmap.
 
 ### I/O vectorizado y terminal
 
@@ -665,19 +753,27 @@ escribibles y un fichero admite ambos según `open`. Un fd redirigido con
 mirar el número de fd.
 
 `fcntl` mantiene el bit `FD_CLOEXEC` (`F_GETFD`/`F_SETFD`), duplica con
-`F_DUPFD`/`F_DUPFD_CLOEXEC` desde `arg` y acepta `F_GETFL`/`F_SETFL` como
-no-op sobre un fd abierto; un fd cerrado devuelve `-EBADF` y el resto `-EINVAL`.
-No hay locks (`F_SETLK`/`flock`).
+`F_DUPFD`/`F_DUPFD_CLOEXEC` desde `arg` y consulta o fija `O_NONBLOCK` en
+pipes/PTY; un fd cerrado devuelve `-EBADF` y el resto `-EINVAL`. Los locks
+POSIX (`F_SETLK`/`F_SETLKW`/`F_GETLK`) no están implementados; `flock` (73) es
+una llamada aparte con su propia tabla.
 
 `ioctl` atiende los descriptores de consola (aunque 1/2 se hayan redirigido a
-un fichero, el objeto manda) y los nodos devtmpfs `console`/`tty` abiertos
-(por ejemplo `/dev/tty` y sus duplicados). `TIOCGWINSZ` escribe el `struct
-winsize` real (24x80 por defecto) y `TCGETS` el `struct termios` x86_64 de 60
-bytes con `ICRNL`, `OPOST`, `lflag = ISIG|ICANON|ECHO|ECHOE|ECHOK|IEXTEN`
-(0x803b), `c_cc[VMIN] = 1`, `c_cc[VTIME] = 0` y `B38400`; `TCSETS`/`TCSETSW`/
-`TCSETSF` validan 60 bytes y actualizan el estado global. `TIOCGPGRP` escribe
-el pgrp de consola y `TIOCSPGRP` lo fija (pgrp > 0). Un fd de fichero normal
-devuelve `-ENOTTY`; uno cerrado `-EBADF`.
+un fichero, el objeto manda), los nodos devtmpfs `console`/`tty` y los PTY. El
+estado de la consola es global; cada par PTY tiene su propio `termios`,
+`winsize`, pgrp y sesión. `TIOCGWINSZ`/`TIOCSWINSZ` leen o fijan el `winsize`
+(24x80 por defecto) y un cambio real emite `SIGWINCH` al pgrp de primer plano.
+`TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF` usan el `termios` x86_64 de 60 bytes;
+`TCGETS2`/`TCSETS2`/`TCSETSW2`/`TCSETSF2` usan el `termios2` de 44 bytes
+(`c_cc[19]`), y `TCSETSF*` vacía la entrada. `TIOCGPGRP`/`TIOCSPGRP` leen o
+fijan el pgrp; en un PTY se exige que el llamador pertenezca a la sesión y que
+el pgrp exista en ella. `TIOCSCTTY`/`TIOCNOTTY` instalan o retiran el terminal
+de control de la sesión y `setsid` lo limpia; `/dev/tty` se resuelve por la
+tabla de terminal de control (`src/process/tty.rs`) y cae al nodo de consola si
+no hay PTY. En el esclavo, una lectura de fondo genera `SIGTTIN` y una escritura
+`SIGTTOU` solo con `TOSTOP`; con la señal bloqueada o ignorada la lectura
+devuelve `-EIO` y la escritura continúa. Un fd de fichero normal devuelve
+`-ENOTTY`; uno cerrado `-EBADF`.
 
 ### Fixture busybox opcional
 
@@ -705,9 +801,9 @@ aparece: `bb cat /hello.txt` copia con `sendfile` y termina con
 `rt_sigaction` (13), `rt_sigprocmask` (14) ni `getcwd` (79). `bb ls /` sigue
 siendo diagnóstico en `interactive-smoke.py`, pero sus marcadores
 (`hello.txt` y `bb: status=0`) están presentes. En el flujo manual `bb sh` +
-`mount`/`umount` aparece `kernel: enosys 89` (`readlink`, que busybox consulta
-al comprobar/actualizar `/etc/mtab`); el montaje y el desmontaje igualmente
-terminan bien.
+`mount`/`umount` ya no aparece `kernel: enosys 89`: `readlink` (89/267) está
+implementado, así que busybox puede consultar los enlaces de `/etc/mtab`; el
+montaje y el desmontaje terminan bien.
 
 `poll`/`ppoll` (7/271) y la familia `epoll` básica usan `fd_poll`: la consola
 está lista en la dirección permitida, los ficheros regulares en ambas, y los
@@ -738,10 +834,11 @@ Con un applet externo, ash recupera el prompt como se describió arriba: el
 bucle `while (!got_sigchld && !pending_sig) sigsuspend()` sale porque el kernel
 entrega `SIGCHLD` y ejecuta el handler de busybox; `rt_sigreturn` restaura el
 contexto. Al ejecutar un comando externo, ash usa `wait4` sin `WNOHANG` y queda
-`Blocked` hasta que el hijo sale, sin polling ni busy-loop. `Ctrl-C`/`kill` ya entregan
-`SIGINT`/`SIGTERM` y matan al applet por defecto; ash con handler recupera el
-prompt. Sigue sin haber stop/reanudación real (`SIGSTOP`/`SIGTSTP` se ignoran),
-`SIGWINCH` se ignora y no hay `siginfo`.
+`Blocked` hasta que el hijo sale, sin polling ni busy-loop. `Ctrl-C`/`kill` ya
+entregan `SIGINT`/`SIGTERM` y matan al applet por defecto; ash con handler
+recupera el prompt. `Ctrl-Z` sobre un PTY detiene el grupo con `SIGTSTP` y
+`jobs`/`bg`/`fg` funcionan sobre `wait4(WUNTRACED|WCONTINUED)`; `TIOCSWINSZ`
+entrega `SIGWINCH`. No hay `siginfo`.
 
 Limitaciones actuales:
 
@@ -749,68 +846,94 @@ Limitaciones actuales:
   deadline/EEVDF: usa `vruntime` y peso por nice, pero no hay syscall `nice`
   todavía (todos los procesos pesan `NICE_0_LOAD`), no mide el tiempo real de
   CPU (1 tick = 1 unidad), el quantum es fijo y SMP/runqueues por CPU siguen
-  pendientes; `wait4`, los pipes y el futex privado usan `Pending` y el hook de
-  salida. La inanición está acotada por `vruntime`, no por una cota de latencia.
+  pendientes; `wait4`, los pipes, los PTY y el futex privado usan `Pending` y
+  el hook de salida. La inanición está acotada por `vruntime`, no por una cota
+  de latencia.
 - `futex` cubre `WAIT`/`WAKE` y bitsets dentro del mismo tgid; sin futex
   compartido entre procesos, `REQUEUE`, `WAKE_OP`, prioridad heredada ni
   timeouts (no hay hrtimers). La robust list se guarda pero no se procesa en
   `exit`; los robust mutexes no se liberan todavía.
 - `vfork`/`clone` se sirven como `fork`: no comparten address space ni
   suspenden al padre; los hilos usan `clone(CLONE_THREAD|CLONE_VM)`.
-- Las señales 1..=64 tienen acciones, pending y entrega real, pero el modelo
-  es un subconjunto: no hay `siginfo`, `sigaltstack`, señales síncronas de
-  hardware, `SA_RESTART` ni stop/reanudación (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/
-  `SIGTTOU` se ignoran). El `sa_mask` del handler es simplificado (solo se
-  restaura la máscara guardada) y la pila de señal se valida contra la ventana
-  de usuario, no contra las páginas mapeadas. Si la entrega de un handler
-  falla, el pending se conserva.
+- Las señales 1..=64 tienen acciones, pending, entrega real y stop/reanudación
+  por grupo, pero el modelo es un subconjunto: no hay `siginfo`, `sigaltstack`,
+  señales síncronas de hardware ni `SA_RESTART`. El `sa_mask` del handler es
+  simplificado (solo se restaura la máscara guardada) y la pila de señal se
+  valida contra la ventana de usuario baja o alta, no contra las páginas
+  mapeadas. Si la entrega de un handler falla, el pending se conserva.
 - `poll`/`ppoll`/`epoll` soportan bloqueo y deadline, pero el timeout se mide
   en ticks del LAPIC sin calibrar (precisión de un tick, redondeo hacia arriba);
   `ppoll`/`epoll_pwait` ignoran la máscara de señales. La familia `epoll` es
   básica: sin `epoll_create` (213), `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE`,
   `eventfd` ni anidamiento de epoll; solo `epoll_create1`, `epoll_ctl` y
   `epoll_wait`/`epoll_pwait`.
-- `execve` no soporta enlazador dinámico: solo ELF estáticos con segmentos
-  dentro de `USER_BASE..USER_LIMIT`.
-- `envp` se copia a la pila, pero la shell pasa `NULL`; no hay entorno real.
+- `execve` soporta ELF estáticos y dinámicos (`PT_INTERP`), pero los segmentos
+  principales siguen limitados a las ventanas de usuario y no hay COW/demand
+  paging.
+- `envp` se copia a la pila; la shell pasa `NULL`, pero bash/ld.so reciben un
+  entorno mínimo cuando el fixture lo construye.
 - Cada proceso tiene 64 descriptores como máximo (`FD_MAX`); no hay fds > 63.
   Los pipes usan un buffer circular (`VecDeque`) de 4 KiB, extremos con
   contadores de readers/writers y `Pending::PipeRead`/`PipeWrite` para el
   bloqueo. `readv`/`writev` sobre un pipe no duermen (devuelven `-EAGAIN` si no
   hay progreso); `poll`/`epoll` sí informan de datos disponibles y del espacio
-  libre. No hay `splice`/`tee` ni pipes con nombre/FIFO en el VFS.
+  libre. No hay `splice`/`tee`; los FIFOs con nombre existen en tmpfs y
+  comparten un `Pipe` por inodo, pero no admiten `O_RDWR` ni bloquean en
+  `open` esperando al otro extremo.
 - `fcntl` solo modela `FD_CLOEXEC`, `F_DUPFD`/`F_DUPFD_CLOEXEC`, `O_NONBLOCK`
-  de pipes y los flags básicos; no hay `flock`, `F_SETLK`/`F_SETLKW`, leases ni
-  flags avanzados.
-- La consola tiene termios y winsize globales reales, y los procesos tienen
-  `pgid`/`sid`; `TIOCGPGRP`/`TIOCSPGRP` mueven el grupo de primer plano. ash
-  entra en job control sin el aviso `can't access tty`. `Ctrl-C`/`Ctrl-\`
-  generan `SIGINT`/`SIGQUIT` por `ISIG` y `kill`/`tgkill` entregan señales 1..=64;
-  `Ctrl-Z` genera `SIGTSTP`, que se ignora porque no hay stop/reanudación. Las
-  reglas de `setpgid` están simplificadas: no se comprueba que el hijo haya
-  hecho `execve` y no hay terminal de control por sesión.
+  de pipes y PTY y los flags básicos; no hay `F_SETLK`/`F_SETLKW`/`F_GETLK`,
+  leases ni flags avanzados. `flock` (73) es independiente: cubre
+  `SH`/`EX`/`UN`/`NB` con owner por open-file-description, bloqueo con
+  `Pending::Flock` y liberación al cerrar el último duplicado; overlay, devfs y
+  procfs no exponen `cache_id` y devuelven `-EOPNOTSUPP`.
+- La consola tiene termios y winsize globales reales y cada PTY su propio
+  estado; los procesos tienen `pgid`/`sid` y un terminal de control por sesión
+  (`src/process/tty.rs`). `TIOCGPGRP`/`TIOCSPGRP` mueven el grupo de primer
+  plano y `TIOCSCTTY`/`TIOCNOTTY` lo instalan o retiran. `Ctrl-C`/`Ctrl-\`
+  generan `SIGINT`/`SIGQUIT` por `ISIG`, `Ctrl-Z` genera `SIGTSTP` y
+  `kill`/`tgkill` entregan señales 1..=64; stop/reanudación y `jobs`/`bg`/`fg`
+  funcionan sobre PTY. Las reglas de `setpgid` siguen simplificadas: no se
+  comprueba que el hijo haya hecho `execve`.
 - Los zombies solo se cosechan con `wait4`; si nadie espera, el slot queda
-  ocupado (8 procesos como máximo).
-- No se liberan los address spaces ni los frames de los hijos al cosecharlos.
-  Tampoco se liberan el root clonado ni los frames de un `execve` fallido.
-- `munmap`/`mprotect` son no-ops y `brk` al decrecer no libera frames; la región
-  anónima de cada proceso está limitada por la ventana de 4 MiB y una guard
-  page sobre `brk`. Sin `MAP_FIXED`, sin mapeos de fichero y sin COW.
-- `fchdir` (81), `readlink` (89) y `statfs` (137) siguen devolviendo
-  `-ENOSYS`; el flujo manual de `umount` registra `89`. `statx` (332) ya está
-  implementado.
-  `sendfile` (40) ya está implementado para descriptor->descriptor, sin
-  sockets ni `splice`.
-  `writev`, `fcntl`, `ioctl`, `getcwd`, `chdir`, `rt_sigaction`,
-  `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`, `rt_sigreturn`, `kill` y
-  `tgkill` ya están cubiertos. El VFS/tmpfs no crea symlinks: `execve` solo resuelve los
-  `S_IFLNK` del initramfs (máximo 8 saltos, `..` acotado en `/`). Tampoco hay
-  permisos reales (uid/gid siempre 0); el `umask` se guarda pero no se aplica a
-  `open`/`create`.
-- `wait4` bloquea sin `WNOHANG` con `Pending::Wait`; no hay `waitid`,
-  `WUNTRACED`/`WCONTINUED` ni restart con `SA_RESTART` (una señal entregable
-  devuelve `-EINTR`). Los filtros de pgrp (`pid <= 0`) son básicos: comparan
-  el `pgid` actual del hijo, sin job control ni parada/reanudación.
+  ocupado (8 procesos como máximo). El reaping y `execve` liberan el root y los
+  frames privados; las hojas `SHARED` las posee el page cache y solo se
+  desenlazan.
+- `munmap`/`mprotect` son reales en la región alta y `brk` al decrecer sigue sin
+  liberar frames. La ventana baja es de 4 MiB y la región de mmap de 64 MiB;
+  sin COW, sin writeback ni `MAP_SHARED` escribible.
+- `fchdir` (81), `statfs` (137), `faccessat2` (439), `openat2` (437) y
+  `fchmodat2` (452) siguen devolviendo `-ENOSYS`.
+  `statx` (332), `readlink`/`readlinkat` (89/267), `mkdir`/`rmdir`,
+  `mknod`/`mknodat` (133/259), `symlink`/`link`/`rename`, `chmod`/`chown`,
+  `utimensat`, `flock` y las syscalls de xattrs ya están implementados. El VFS
+  no sigue symlinks: los crea y `readlink` lee el payload, pero
+  `stat`/`lstat`/`open` operan sobre el inodo del enlace; `execve` solo resuelve
+  los `S_IFLNK` del initramfs (máximo 8 saltos, `..` acotado en `/`). Overlay
+  implementa symlink, `hard_link`, `take_child`/`put_child` (rename de ficheros,
+  `-EXDEV` en directorios) y xattrs con copy-up; ext4 sigue read-only. Un
+  montaje `RDONLY` corta las mutaciones de ruta con `-EROFS`; `unlink`/`rmdir`
+  no usan ese guard y dependen del driver. El `dirfd` real guarda la ruta del
+  `FileObject` y puede quedar obsoleto si el directorio se renombra o cambia el
+  montaje. `sendfile` (40), `writev`, `fcntl`, `ioctl`, `getcwd`, `chdir`,
+  `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`,
+  `rt_sigreturn`, `kill` y `tgkill` ya están cubiertos.
+- tmpfs y overlay reportan uid/gid/nlink/atime/mtime/ctime reales (overlay
+  delega en upper o lower); cpio, ext4, devfs y procfs conservan los defaults
+  (`0/0/1/cero`). Los timestamps de tmpfs se inicializan a cero y no se
+  actualizan en `write`/`truncate`: solo cambian con `utimensat`/`set_times`, y
+  `utimensat` con `NULL`/`UTIME_NOW` los deja a cero en esta fase. Los xattrs
+  existen en tmpfs (`user.*`, nombres de hasta 255 bytes, valor y lista de hasta
+  64 KiB, presupuesto de 64 KiB por inodo, `ENODATA` si falta) y en overlay
+  (get/list del backing efectivo, set/remove con copy-up y copia de los xattrs
+  lower; el copy-up falla si el backing no los soporta). ext4, cpio, devfs y
+  procfs devuelven `-EOPNOTSUPP`. No hay permisos reales (los ids de proceso
+  siguen siendo 0) ni se aplica `umask` a `open`/`create`/`mkdir`; tampoco
+  `O_RDWR` de FIFO, `mknod` de char/block/socket, locks POSIX de `fcntl` ni
+  resolución de symlinks en el path walk.
+- `wait4` bloquea sin `WNOHANG` con `Pending::Wait`, acepta `WUNTRACED` y
+  `WCONTINUED`, pero no hay `waitid` ni restart con `SA_RESTART` (una señal
+  entregable devuelve `-EINTR`). Los filtros de pgrp (`pid <= 0`) comparan el
+  `pgid` actual del hijo.
 - `int 0x80` no participa en el cambio de tarea; `fork`/`execve`/`exit` usan la
   entrada nativa `syscall`.
 - La pila de kernel por proceso es de 64 KiB y vive en el heap (se reserva
@@ -888,7 +1011,8 @@ F3 integra `libs/ext4-ro` como filesystem real de solo lectura:
 Limitaciones: sin escritura ni journal replay, sin caché de inodos/extents,
 un solo dispositivo y una sola imagen; las lecturas normales de ext4 no pasan
 por el page cache (solo los mappings file-backed lo usan). El overlay es un driver
-aparte (`kernel-fs/src/overlay.rs`), no una capa sobre ext4. El smoke
+aparte (`kernel-fs/src/overlay.rs` y `overlay/{copy,links,xattr}.rs`), no una
+capa sobre ext4. El smoke
 `repos/kernel-tests/qemu/ext4-smoke.py` crea una imagen real de 16 MiB con
 `mkfs.ext4 -d` y verifica `hello.txt`/`subdir` y `cat /mnt/hello.txt`.
 
@@ -933,28 +1057,41 @@ sin reutilización concurrente de la cola, sin CSPRNG certificado y el
 
 F3 integra ext4 read-only sobre virtio-blk en `/mnt`, con escaneo de
 particiones MBR/GPT (`PartitionDevice`) y fallback whole-disk, y una demo
-overlay en `/overlay` con whiteouts y copy-up; quedan para F3 9p/virtio-fs,
-red, ext4 RW y journal replay. El overlay no tiene
-xattrs, directorios opacos ni `rename`, y el workdir se valida pero no se usa.
-F2 ya cubre `poll`/`ppoll`, la familia `epoll` básica, región alta, VMAs,
-`mmap`/`munmap`/`mprotect`, page cache, `CpioFs` en `/usr`/`/lib`/`/lib64`,
-block layer MBR/GPT con `PartitionDevice` y montaje ext4 por partición,
-`mmap` file-backed con copias privadas, loader dinámico (`PT_INTERP`,
-`AT_PHDR`/`AT_BASE`, pila alta de 8 MiB), bash/coreutils dinámicos, `/proc`
-dinámico, PTY/`/dev/pts` con bloqueo de E/S y pthreads básicos. Quedan la
-compartición de page cache/refcounts, job control completo de PTY
-(`SIGSTOP`/`SIGCONT`), `epoll` avanzado y `rseq`/`pselect` completos; límites
-de hilos: máximo 8 slots, exec solo desde el líder, robust list sin procesar.
-Higher-half y SMP siguen pendientes; el heap tiene `alloc`/`free` reales y el
-reaping/exec liberan address spaces. Los hilos están limitados a 8 slots, exec
-solo desde el líder y robust list sin procesar.
+overlay en `/overlay` con whiteouts y copy-up. F3.1-a cierra la superficie local
+de metadatos y enlaces para `xpm`: tmpfs implementa symlink/readlink, hard links
+con `nlink`, rename vía `take_child`/`put_child`, `chmod`/`chown`/`utimensat` y
+`stat`/`statx` reportan esos campos; el smoke `fsmeta` lo valida con busybox.
+F3.1-b añade `dirfd` real en las variantes `*at`, xattrs `user.*` en tmpfs y
+`flock` advisory con bloqueo real; el overlay gana symlinks y copy-up de
+metadatos y el smoke `overlay` cubre `ln -s`, `readlink`, `chmod`, `chown` y
+`touch -d`. `fsat` valida el `dirfd` real y `xattrflock` los xattrs y `flock`
+(con wake entre padre e hijo). F3.1-c cierra `mknod`/`mknodat` y los FIFOs con
+nombre: el smoke `mknod` valida ficheros regulares, FIFOs, tipos con
+`newfstatat` e I/O no bloqueante; `overlay` amplía su cobertura con hard
+links/`nlink`, rename de ficheros y `setfattr`/`removexattr` tras copy-up.
+Quedan para F3 9p/virtio-fs, la red de F3.2, ext4 RW con journal, nodos de block
+device en el VFS y la integración `xpm`/`xpm-aur`. El overlay mantiene `EXDEV`
+al renombrar directorios, no unifica alias lower que nunca se copiaron y no usa
+el workdir; los FIFOs no admiten `O_RDWR` y `mknod` solo crea ficheros
+regulares y FIFOs.
+
+F2 y F2.1 cubren `poll`/`ppoll`, la familia `epoll` básica, región alta, VMAs,
+`mmap`/`munmap`/`mprotect` reales, page cache compartida con pins por PTE,
+`CpioFs` en `/usr`/`/lib`/`/lib64`, block layer MBR/GPT, `mmap` file-backed
+compartido o con copia privada, loader dinámico (`PT_INTERP`, `AT_PHDR`/
+`AT_BASE`, pila alta de 8 MiB), bash/coreutils dinámicos, `/proc` dinámico,
+PTY/`/dev/pts` con bloqueo de E/S, job control completo de PTY y pthreads
+básicos. Quedan `epoll` avanzado, `rseq`/`pselect` completos, robust list sin
+procesar y `clone3`. Límites de hilos: máximo 8 slots, exec solo desde el
+líder. Higher-half y SMP siguen pendientes; el heap tiene `alloc`/`free` reales
+y el reaping/exec liberan address spaces.
 
 ## Build y test
 
 ```bash
 source scripts/env.sh
 
-# Host (lib + tests, 334 tests de host; 819 en el workspace)
+# Host (lib + tests, 365 tests de host; 890 en el workspace)
 cargo test -p kernel
 
 # Kernel bare-metal (librería)
@@ -972,16 +1109,30 @@ prueba interactiva (ls, cat, pid, fork/wait, fork/exec/wait y exit) en
 `python3 ../kernel-tests/qemu/interactive-smoke.py ../../esp`, el smoke ext4
 en `python3 ../kernel-tests/qemu/ext4-smoke.py ../../esp`, el de `poll`/`epoll`
 en `python3 ../kernel-tests/qemu/poll-smoke.py ../../esp`, el de overlay en
-`python3 ../kernel-tests/qemu/overlay-smoke.py ../../esp` y el de región alta
-en `python3 ../kernel-tests/qemu/high-smoke.py ../../esp`, el de ficheros
-mapeados en `python3 ../kernel-tests/qemu/filemap-smoke.py ../../esp`, el
-dinámico en `dyn-smoke.py`, bash en `bash-smoke.py`, PTY en `pty-smoke.py` y
-pthread en `pthread-smoke.py` y particiones MBR/GPT en `partition-smoke.py`.
+`python3 ../kernel-tests/qemu/overlay-smoke.py ../../esp` (copy-up, symlinks y
+metadatos, hard links/NLINK, rename de ficheros y setfattr/removexattr), el de
+metadatos y enlaces en `python3 ../kernel-tests/qemu/fsmeta-smoke.py ../../esp`,
+el de `dirfd` real en `python3 ../kernel-tests/qemu/fsat-smoke.py ../../esp`, el
+de xattrs y `flock` en `python3 ../kernel-tests/qemu/xattrflock-smoke.py
+../../esp`, el de `mknod`/FIFOs en
+`python3 ../kernel-tests/qemu/mknod-smoke.py ../../esp` y el de región alta en
+`python3 ../kernel-tests/qemu/high-smoke.py ../../esp`,
+el de ficheros mapeados en `python3 ../kernel-tests/qemu/filemap-smoke.py
+../../esp` (exige `filemap: share ok` cuando el `CpioFs` está montado), el
+dinámico en `dyn-smoke.py`, bash en `bash-smoke.py`, PTY en `pty-smoke.py`, job
+control en `job-smoke.py` y `ptyjob-smoke.py`, pthread en `pthread-smoke.py` y
+particiones MBR/GPT en `partition-smoke.py`. La matriz ejecuta `fsmeta`, `fsat`,
+`xattrflock` y `mknod` por defecto (`FSMETA=1`, `FSAT=1`, `XATTRFLOCK=1`,
+`MKNOD=1`); el valor `0` omite cada uno.
 
 ## Documentación
 
-- [`docs/README.md`](docs/README.md): índice, estado y por dónde empezar.
-- [`docs/tecnica.md`](docs/tecnica.md): diseño, ABI de syscalls y limitaciones.
+- [`docs/README.md`](docs/README.md): portal, estado y por dónde empezar.
+- [`docs/tecnica.md`](docs/tecnica.md): índice de la documentación técnica y
+  orden de lectura.
+- [`docs/tecnica/`](docs/tecnica/): detalle por dominio (arranque/ABI,
+  procesos/scheduler/señales, memoria/page cache, IPC/terminal, VFS/fds,
+  virtio, testing y próximos pasos).
 - [`docs/estructura.md`](docs/estructura.md): árbol, responsabilidades, dónde
   añadir código/tests y límites del repo.
 

@@ -9,7 +9,9 @@ use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};
 
-use crate::signals::{self, Disposition, SIG_IGN, SIGKILL, SIGNAL_COUNT, SIGSTOP, SigAction};
+use crate::signals::{
+    self, Disposition, SIG_IGN, SIGCONT, SIGKILL, SIGNAL_COUNT, SIGSTOP, SigAction,
+};
 
 use super::MAX_PROCESSES;
 use super::exit::terminate_slot;
@@ -17,6 +19,7 @@ use super::table::{
     INIT_OK, PROCESSES, Process, ProcessTable, SIG_ACTIONS, current_index, current_pid,
     current_process, current_process_mut,
 };
+use super::wait::{note_child_continue, note_child_stop};
 
 /// Slot that owns the signal actions of each physical slot.
 ///
@@ -270,12 +273,15 @@ pub(super) fn send_signal_in(table: &mut ProcessTable, pid: i64, signal: u64) ->
     } else {
         signals::signal_bit(signal)
     };
-    let mut matched = 0;
-    for process in table.slots.iter_mut().flatten() {
+    let mut matched_indices = alloc::vec::Vec::new();
+    for (index, slot) in table.slots.iter_mut().enumerate() {
+        let Some(process) = slot.as_mut() else {
+            continue;
+        };
         if !target.matches(process) {
             continue;
         }
-        matched += 1;
+        matched_indices.push(index);
         if signal == 0 {
             continue;
         }
@@ -284,10 +290,174 @@ pub(super) fn send_signal_in(table: &mut ProcessTable, pid: i64, signal: u64) ->
             process.state = TaskState::Runnable;
         }
     }
-    if matched == 0 {
-        Err(KernelError::Abi(Errno::ESRCH))
+    if matched_indices.is_empty() {
+        return Err(KernelError::Abi(Errno::ESRCH));
+    }
+    if signal == 0 {
+        return Ok(());
+    }
+
+    let stop_signal = matches!(
+        signal,
+        SIGSTOP | signals::SIGTSTP | signals::SIGTTIN | signals::SIGTTOU
+    );
+    for index in matched_indices {
+        if stop_signal {
+            let action = action_for_slot(index, signal);
+            if signals::disposition(action, signal) == Disposition::Stop {
+                stop_group(table, index, signal, false);
+            }
+        } else if signal == SIGCONT {
+            resume_group(table, index);
+        } else if signal == SIGKILL {
+            wake_stopped_group(table, index);
+        }
+    }
+    Ok(())
+}
+
+/// Leader slot of the thread group containing `index`.
+fn group_leader(table: &ProcessTable, index: usize) -> usize {
+    let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
+        return index;
+    };
+    let leader = process.group_leader;
+    if table
+        .slots
+        .get(leader)
+        .and_then(|slot| slot.as_ref())
+        .is_some_and(|candidate| candidate.tgid == process.tgid)
+    {
+        leader
     } else {
-        Ok(())
+        index
+    }
+}
+
+const fn stop_mask() -> u64 {
+    signals::signal_bit(SIGSTOP)
+        | signals::signal_bit(signals::SIGTSTP)
+        | signals::signal_bit(signals::SIGTTIN)
+        | signals::signal_bit(signals::SIGTTOU)
+}
+
+/// Park every live thread of the group containing `index`.
+///
+/// A currently `Running` thread cannot be parked from the sender because its
+/// live frame belongs to the CPU; its pending stop signal parks it in the next
+/// delivery hook. All other threads move to `Stopped` immediately. The parent
+/// is notified once, without reaping anything.
+fn stop_group(table: &mut ProcessTable, index: usize, signal: u64, delivery: bool) {
+    let leader_index = group_leader(table, index);
+    let Some(tgid) = table
+        .slots
+        .get(leader_index)
+        .and_then(|slot| slot.as_ref())
+        .map(|process| process.tgid)
+    else {
+        return;
+    };
+    let mut parent = None;
+    if let Some(leader) = table
+        .slots
+        .get_mut(leader_index)
+        .and_then(|slot| slot.as_mut())
+    {
+        leader.stop_signal = signal;
+        leader.stop_reported = false;
+        if leader.ppid != 0 {
+            parent = Some((leader.ppid, leader.pid, leader.pgid));
+        }
+    }
+    let mut stopped = false;
+    for slot in table.slots.iter_mut().flatten() {
+        if slot.tgid != tgid || matches!(slot.state, TaskState::Zombie | TaskState::Dead) {
+            continue;
+        }
+        match slot.state {
+            TaskState::Running if delivery => {
+                slot.sig_pending &= !stop_mask();
+                slot.state = TaskState::Stopped;
+                stopped = true;
+            }
+            TaskState::Running => {
+                // Keep the queued stop signal for the next delivery hook; the
+                // running frame belongs to the CPU until then.
+            }
+            TaskState::Runnable | TaskState::Blocked | TaskState::Sleeping => {
+                slot.sig_pending &= !stop_mask();
+                slot.state = TaskState::Stopped;
+                stopped = true;
+            }
+            TaskState::Stopped => {
+                slot.sig_pending &= !stop_mask();
+            }
+            _ => {}
+        }
+    }
+    if stopped && let Some((ppid, child_pid, child_pgid)) = parent {
+        note_child_stop(table, ppid, child_pid, child_pgid);
+    }
+}
+
+/// Resume every stopped thread of the group containing `index`.
+fn resume_group(table: &mut ProcessTable, index: usize) {
+    let leader_index = group_leader(table, index);
+    let Some(tgid) = table
+        .slots
+        .get(leader_index)
+        .and_then(|slot| slot.as_ref())
+        .map(|process| process.tgid)
+    else {
+        return;
+    };
+    let mut parent = None;
+    let mut resumed = false;
+    for slot in table.slots.iter_mut().flatten() {
+        if slot.tgid != tgid {
+            continue;
+        }
+        slot.sig_pending &= !stop_mask();
+        if slot.state == TaskState::Stopped {
+            slot.state = TaskState::Runnable;
+            resumed = true;
+        }
+    }
+    if !resumed {
+        return;
+    }
+    if let Some(leader) = table
+        .slots
+        .get_mut(leader_index)
+        .and_then(|slot| slot.as_mut())
+    {
+        leader.stop_signal = 0;
+        leader.continue_pending = true;
+        leader.stop_reported = false;
+        if leader.ppid != 0 {
+            parent = Some((leader.ppid, leader.pid, leader.pgid));
+        }
+    }
+    if let Some((ppid, child_pid, child_pgid)) = parent {
+        note_child_continue(table, ppid, child_pid, child_pgid);
+    }
+}
+
+/// Make a stopped group schedulable so a pending `SIGKILL` can terminate it.
+fn wake_stopped_group(table: &mut ProcessTable, index: usize) {
+    let leader_index = group_leader(table, index);
+    let Some(tgid) = table
+        .slots
+        .get(leader_index)
+        .and_then(|slot| slot.as_ref())
+        .map(|process| process.tgid)
+    else {
+        return;
+    };
+    for slot in table.slots.iter_mut().flatten() {
+        if slot.tgid == tgid && slot.state == TaskState::Stopped {
+            slot.state = TaskState::Runnable;
+        }
     }
 }
 
@@ -442,6 +612,25 @@ fn clear_ignored_pending(slot: usize, process: &mut Process) {
     }
 }
 
+/// Whether the running process blocks or ignores `signal`.
+///
+/// Job control uses this to decide between queuing a stop signal and failing
+/// the operation with `EIO`/allowing the write.
+pub fn signal_blocked_or_ignored(signal: u64) -> bool {
+    if !INIT_OK.load(Ordering::Acquire) {
+        return false;
+    }
+    let table = PROCESSES.lock();
+    let index = table.current;
+    let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
+        return false;
+    };
+    if process.sig_blocked & signals::signal_bit(signal) != 0 {
+        return true;
+    }
+    signals::disposition(action_for_slot(index, signal), signal) == Disposition::Ignore
+}
+
 /// Whether `slot` has a signal that must interrupt a blocked syscall.
 ///
 /// `SIGKILL` always qualifies. Other signals only count when they are pending,
@@ -472,6 +661,9 @@ pub(super) enum DeliveryOutcome {
     Keep,
     /// A default-terminate action or `SIGKILL` turned it into a zombie.
     Died,
+    /// A stop signal parked the thread group; the scheduler must pick another
+    /// runnable task without returning this frame.
+    Stopped,
 }
 
 /// Deliver the pending signals of slot `index` into `frame`.
@@ -548,6 +740,10 @@ pub(super) fn deliver_pending(
             Disposition::Terminate { core } => {
                 terminate_slot(table, index, signal, core);
                 return DeliveryOutcome::Died;
+            }
+            Disposition::Stop => {
+                stop_group(table, index, signal, true);
+                return DeliveryOutcome::Stopped;
             }
         }
     }

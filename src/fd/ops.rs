@@ -1,5 +1,6 @@
 //! Descriptor operations and the slot-less wrappers used by the syscalls.
 
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -8,15 +9,17 @@ use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::{Mode, Off, seek};
 use kernel_core::console::Console;
 use kernel_core::{KernelError, KernelResult};
-use kernel_fs::vfs::{DirEntry, FileType, InodeRef, S_IFCHR, S_IFIFO, S_IFMT};
+use kernel_fs::vfs::{CacheId, DirEntry, FileType, InodeRef, S_IFCHR, S_IFIFO, S_IFMT};
 
 use crate::pty::{self, PtyEnd, PtyPath, PtySide};
 use crate::signals::SIGPIPE;
 use crate::vfs::Metadata;
 
+use super::fifo;
 use super::pipe::{Pipe, PipeReadEnd, PipeWriteEnd};
 use super::table::{
-    FD_MAX, FD_TABLES, FdObject, FdSlot, active_slot, fd_index, fd_insert, fd_object, table_mut,
+    FD_MAX, FD_TABLES, FdObject, FdSlot, FileObject, active_slot, fd_index, fd_insert, fd_object,
+    table_mut,
 };
 
 /// Initialize the descriptor table of process `slot`.
@@ -126,6 +129,18 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
     if access == 0o3 {
         return Err(KernelError::InvalidArgument);
     }
+    // /dev/tty resolves to the controlling terminal of the current session
+    // when one is installed; without a controlling PTY it keeps falling back
+    // to the serial console node provided by devtmpfs.
+    if path == "/dev/tty"
+        && let Some(pair) = crate::process::current_tty()
+    {
+        return fd_insert(
+            slot,
+            FdObject::PtySlave(PtyEnd::slave(pair, flags)),
+            flags.contains(OpenFlags::CLOEXEC),
+        );
+    }
     // PTY nodes are served by the descriptor layer, not by devtmpfs: opening
     // /dev/ptmx must allocate a fresh pair and /dev/pts/N needs the slave of an
     // existing unlocked pair. Character-device I/O through InodeFile cannot
@@ -143,12 +158,78 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
         };
         return fd_insert(slot, object, flags.contains(OpenFlags::CLOEXEC));
     }
-    let file = crate::vfs::open_file(path, flags, mode)?;
-    fd_insert(
-        slot,
-        FdObject::File(alloc::boxed::Box::new(file)),
-        flags.contains(OpenFlags::CLOEXEC),
-    )
+    let cwd = crate::process::current_cwd();
+    let absolute = kernel_fs::path::resolve_at(cwd.as_str(), path)?;
+    let file = crate::vfs::open_file(&absolute, flags, mode)?;
+    // Un FIFO con nombre no se sirve con InodeFile: todas sus aperturas deben
+    // compartir el mismo Pipe, y el inodo sólo aporta la identidad estable.
+    let object = if file.inode_ref().file_type() == FileType::Fifo {
+        fifo::open(&**file.inode_ref(), flags)?
+    } else {
+        FdObject::File(FileObject::new(
+            alloc::boxed::Box::new(file),
+            Some(absolute),
+        ))
+    };
+    fd_insert(slot, object, flags.contains(OpenFlags::CLOEXEC))
+}
+
+/// Resolve the flock identity `(inode key, open-file-description owner)`.
+///
+/// The owner is allocated lazily on the first flock request and stored in the
+/// shared `FileObject`, so `dup` and `fork` keep the same owner.
+pub fn fd_flock_target(slot: usize, fd: u64) -> KernelResult<(CacheId, u64)> {
+    let object = fd_object(slot, fd)?;
+    let mut entry = object.lock();
+    let FdObject::File(file) = &mut *entry else {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    };
+    let key = file
+        .inode()
+        .cache_id()
+        .ok_or(KernelError::Abi(Errno::EOPNOTSUPP))?;
+    let owner = match file.flock_owner() {
+        Some(owner) => owner,
+        None => {
+            let owner = super::flock::new_owner();
+            file.set_flock_owner(Some(owner));
+            owner
+        }
+    };
+    Ok((key, owner))
+}
+
+/// Release the flock of `fd` and detach its owner token.
+pub fn fd_flock_unlock(slot: usize, fd: u64) -> KernelResult<()> {
+    let (key, owner) = fd_flock_target(slot, fd)?;
+    let object = fd_object(slot, fd)?;
+    {
+        let mut entry = object.lock();
+        if let FdObject::File(file) = &mut *entry {
+            file.set_flock_owner(None);
+        }
+    }
+    super::flock::unlock(key, owner);
+    Ok(())
+}
+
+/// Absolute path of the directory behind `fd`.
+///
+/// Returns `EBADF` for a missing or closed descriptor and `ENOTDIR` when the
+/// object is not a file or its inode is not a directory. A directory opened
+/// through [`fd_open`] always carries its normalized absolute path; `None` is
+/// reserved for internal test files created without a path, which the `*at`
+/// resolver reports as `EINVAL`.
+pub fn fd_dir_path(slot: usize, fd: u64) -> KernelResult<Option<String>> {
+    let object = fd_object(slot, fd)?;
+    let entry = object.lock();
+    let FdObject::File(file) = &*entry else {
+        return Err(KernelError::Abi(Errno::ENOTDIR));
+    };
+    if !file.inode().file_type().is_dir() {
+        return Err(KernelError::Abi(Errno::ENOTDIR));
+    }
+    Ok(file.path().map(String::from))
 }
 
 /// Create an anonymous pipe in `slot` and install both ends.
@@ -436,16 +517,19 @@ pub fn fd_stat(slot: usize, fd: u64) -> KernelResult<Metadata> {
             ino: fd + 1,
             mode: S_IFCHR | 0o620,
             size: 0,
+            ..Metadata::default()
         }),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => Ok(Metadata {
             ino: end.pair().number() as u64 + 1,
             mode: S_IFCHR | 0o620,
             size: 0,
+            ..Metadata::default()
         }),
         FdObject::PipeRead(_) | FdObject::PipeWrite(_) | FdObject::Epoll(_) => Ok(Metadata {
             ino: fd + 1,
             mode: S_IFIFO | 0o600,
             size: 0,
+            ..Metadata::default()
         }),
         FdObject::File(file) => Ok(crate::vfs::metadata_for(&**file.inode())),
     }

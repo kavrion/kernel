@@ -36,6 +36,36 @@ pub(super) fn resolve_user_path(path: &str) -> Result<String, Errno> {
     resolve_path(path).map_err(KernelError::as_errno)
 }
 
+/// Resolve a `*at` path against `dirfd`.
+///
+/// An absolute path is normalized and does not inspect `dirfd`, matching
+/// Linux even when the descriptor is invalid. An empty path is `ENOENT`; the
+/// `AT_EMPTY_PATH` callers handle that flag before reaching here. `AT_FDCWD`
+/// resolves against the current working directory, and a real descriptor
+/// requires an open directory whose recorded absolute path becomes the base of
+/// [`kernel_fs::path::resolve_at`].
+pub(super) fn resolve_dirfd(dirfd: i64, path: &str) -> Result<String, Errno> {
+    let dirfd = i64::from(dirfd as u32 as i32);
+    if path.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    if path.starts_with('/') {
+        return kernel_fs::path::normalize(path).map_err(KernelError::as_errno);
+    }
+    if dirfd == i64::from(at::FDCWD) {
+        return resolve_user_path(path);
+    }
+    let fd = u64::try_from(dirfd).map_err(|_| Errno::EBADF)?;
+    // Threads share the descriptor table of their group leader.
+    let slot = crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0);
+    let base = crate::fd::fd_dir_path(slot, fd)
+        .map_err(KernelError::as_errno)?
+        .ok_or(Errno::EINVAL)?;
+    kernel_fs::path::resolve_at(&base, path).map_err(KernelError::as_errno)
+}
+
 /// `getcwd(buf, size)`: copy the absolute cwd plus a NUL into `buf`.
 pub(super) fn sys_getcwd(ptr: u64, size: u64) -> i64 {
     let cwd = crate::process::current_cwd();
@@ -146,9 +176,8 @@ pub(super) fn sys_unlink(ptr: u64) -> i64 {
 
 /// `unlinkat(dirfd, path, flags)`: `AT_REMOVEDIR` selects `rmdir`.
 ///
-/// Resolution matches `newfstatat`: `AT_FDCWD` accepts absolute and
-/// cwd-relative paths, while a real descriptor only accepts an absolute path.
-/// Any flag other than `AT_REMOVEDIR` returns `EINVAL`.
+/// Resolution is shared through [`resolve_dirfd`]. Any flag other than
+/// `AT_REMOVEDIR` returns `EINVAL`.
 pub(super) fn sys_unlinkat(dirfd: u64, ptr: u64, flags: u64) -> i64 {
     let dirfd = decode_dirfd(dirfd);
     let Ok(flags) = u32::try_from(flags) else {
@@ -162,13 +191,9 @@ pub(super) fn sys_unlinkat(dirfd: u64, ptr: u64, flags: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let absolute = if path.starts_with('/') || dirfd == i64::from(at::FDCWD) {
-        match resolve_user_path(&path) {
-            Ok(path) => path,
-            Err(errno) => return errno.as_i64(),
-        }
-    } else {
-        return Errno::EINVAL.as_i64();
+    let absolute = match resolve_dirfd(dirfd, &path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
     };
     let result = if flags & removedir != 0 {
         crate::vfs::rmdir(&absolute)
@@ -183,19 +208,11 @@ pub(super) fn sys_unlinkat(dirfd: u64, ptr: u64, flags: u64) -> i64 {
 
 /// Resolve the path of `readlink`/`readlinkat` and return the link payload.
 ///
-/// Resolution matches the other `*at` calls: `AT_FDCWD` accepts absolute and
-/// cwd-relative paths and an absolute path is accepted with any descriptor.
-/// A relative path tied to a real directory descriptor is not supported yet
-/// and returns `EINVAL`.
+/// Resolution is shared through [`resolve_dirfd`], so a real directory
+/// descriptor resolves relative names against its recorded path.
 pub(super) fn readlink_at(dirfd: i64, path: &str) -> KernelResult<Vec<u8>> {
     let dirfd = i64::from(dirfd as u32 as i32);
-    let absolute = if path.starts_with('/') {
-        kernel_fs::path::normalize(path)?
-    } else if dirfd == i64::from(at::FDCWD) {
-        resolve_path(path)?
-    } else {
-        return Err(KernelError::InvalidArgument);
-    };
+    let absolute = resolve_dirfd(dirfd, path).map_err(KernelError::Abi)?;
     crate::vfs::readlink(&absolute)
 }
 
@@ -238,12 +255,13 @@ pub(super) fn sys_readlinkat(dirfd: u64, ptr: u64, buf: u64, bufsize: u64) -> i6
     }
 }
 
-/// `openat(dirfd, path, flags, mode)`; only `AT_FDCWD`, with cwd resolution.
+/// `openat(dirfd, path, flags, mode)`.
+///
+/// Absolute paths ignore `dirfd`, `AT_FDCWD` resolves against the cwd and a
+/// real directory descriptor resolves relative names against its recorded
+/// path. Flags and the access mode are validated before the path is copied.
 pub(super) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
     let dirfd = i64::from(dirfd as u32 as i32);
-    if dirfd != i64::from(at::FDCWD) {
-        return Errno::EINVAL.as_i64();
-    }
     let Ok(flags) = u32::try_from(flags) else {
         return Errno::EINVAL.as_i64();
     };
@@ -258,7 +276,7 @@ pub(super) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let absolute = match resolve_user_path(&path) {
+    let absolute = match resolve_dirfd(dirfd, &path) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
@@ -268,7 +286,8 @@ pub(super) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
     }
 }
 
-/// `stat(path, buf)` and `lstat(path, buf)`: the VFS has no symlinks yet, so
+/// `stat(path, buf)` and `lstat(path, buf)`: the final component is not
+/// followed by the walk, so a symlink reports its own mode and size.
 /// both perform the same lookup. Relative paths resolve against the cwd.
 pub(super) fn sys_stat(ptr: u64, buf: u64) -> i64 {
     let path = match user_cstr(ptr, MAX_PATH_LEN) {
@@ -295,12 +314,11 @@ pub(super) fn sys_fstat(fd: u64, buf: u64) -> i64 {
     write_user(buf, stat_to_abi(metadata))
 }
 
-/// Resolve the path argument of a `*at` syscall against the cwd.
+/// Resolve the path argument of a `*at` syscall and report its metadata.
 ///
-/// `AT_FDCWD` covers every path, resolving relative names against the current
-/// working directory, and an absolute path is accepted with any descriptor.
-/// Relative paths tied to a real directory descriptor are not supported yet
-/// and return `EINVAL`.
+/// Resolution is shared through [`resolve_dirfd`]. An empty path with
+/// `AT_EMPTY_PATH` stats the descriptor itself; without the flag it is
+/// `ENOENT`.
 pub(super) fn metadata_at(dirfd: i64, path: &str, flags: u32) -> KernelResult<Metadata> {
     let dirfd = i64::from(dirfd as u32 as i32);
     if path.is_empty() {
@@ -309,13 +327,7 @@ pub(super) fn metadata_at(dirfd: i64, path: &str, flags: u32) -> KernelResult<Me
         }
         return crate::vfs::stat_fd(dirfd as u64);
     }
-    let absolute = if path.starts_with('/') {
-        kernel_fs::path::normalize(path)?
-    } else if dirfd == i64::from(at::FDCWD) {
-        resolve_path(path)?
-    } else {
-        return Err(KernelError::InvalidArgument);
-    };
+    let absolute = resolve_dirfd(dirfd, path).map_err(KernelError::Abi)?;
     crate::vfs::stat_path(&absolute)
 }
 
@@ -335,11 +347,13 @@ pub(super) fn sys_newfstatat(dirfd: u64, ptr: u64, buf: u64, flags: u64) -> i64 
 
 /// `statx(dirfd, path, flags, mask, buf)`.
 ///
-/// Resolution is the same as [`metadata_at`]: `AT_FDCWD` accepts absolute and
-/// cwd-relative paths, a real directory descriptor only accepts absolute paths
-/// and an empty path with `AT_EMPTY_PATH` stats the descriptor itself.
+/// Resolution is the same as [`metadata_at`]: absolute paths ignore the
+/// descriptor, `AT_FDCWD` resolves against the cwd, a real directory descriptor
+/// resolves relative names against its recorded path and an empty path with
+/// `AT_EMPTY_PATH` stats the descriptor itself.
 /// `AT_SYMLINK_NOFOLLOW` and the requested `mask` are ignored because the VFS
-/// has no symlinks and only basic attributes; the call always reports
+/// reports the portable VFS metadata; unsupported owners/timestamps fall back
+/// to the driver defaults. The call always reports
 /// `STATX_BASIC_STATS` into the 256-byte `struct statx`.
 pub(super) fn sys_statx(dirfd: u64, ptr: u64, flags: u64, _mask: u64, buf: u64) -> i64 {
     let dirfd = decode_dirfd(dirfd);
@@ -393,8 +407,9 @@ pub(super) fn sys_faccessat(dirfd: u64, ptr: u64) -> i64 {
 
 /// Build the Linux x86_64 `struct stat` from the portable VFS metadata.
 ///
-/// The VFS does not track owners, devices or timestamps, so those fields are
-/// zero and `st_nlink` is always one. `st_blocks` uses 512-byte units.
+/// Devices are not tracked yet, so `st_dev`/`st_rdev` stay zero. Owner, link
+/// count and timestamp fields come from the inode; drivers that do not track
+/// them use the trait defaults. `st_blocks` uses 512-byte units.
 pub fn stat_to_abi(meta: Metadata) -> Stat {
     let size = meta.size.min(i64::MAX as u64) as i64;
     let blocks = meta.size.saturating_add(511) / 512;
@@ -402,27 +417,35 @@ pub fn stat_to_abi(meta: Metadata) -> Stat {
     Stat {
         st_dev: 0,
         st_ino: meta.ino,
-        st_nlink: 1,
+        st_nlink: u64::from(meta.nlink),
         st_mode: meta.mode,
-        st_uid: 0,
-        st_gid: 0,
+        st_uid: meta.uid,
+        st_gid: meta.gid,
         __pad0: 0,
         st_rdev: 0,
         st_size: size,
         st_blksize: 4096,
         st_blocks: blocks,
-        st_atim: Timespec::ZERO,
-        st_mtim: Timespec::ZERO,
-        st_ctim: Timespec::ZERO,
+        st_atim: meta.atime,
+        st_mtim: meta.mtime,
+        st_ctim: meta.ctime,
         __unused: [0; 3],
+    }
+}
+
+fn statx_timestamp(time: Timespec) -> StatxTimestamp {
+    StatxTimestamp {
+        tv_sec: time.tv_sec,
+        tv_nsec: u32::try_from(time.tv_nsec).unwrap_or(0),
+        __reserved: 0,
     }
 }
 
 /// Build the Linux x86_64 `struct statx` from the portable VFS metadata.
 ///
-/// Only basic attributes are tracked: `stx_mask` is `STATX_BASIC_STATS`,
-/// ownership is root, timestamps and device numbers are zero, `stx_nlink` is
-/// one and `stx_blocks` uses 512-byte units. The result is exactly the 256
+/// `stx_mask` is `STATX_BASIC_STATS`; ownership, link count and timestamps come
+/// from the inode (root/1/zero for drivers with defaults) and device numbers
+/// stay zero. `stx_blocks` uses 512-byte units. The result is exactly the 256
 /// bytes userspace expects.
 pub fn statx_to_abi(meta: Metadata) -> Statx {
     let zero = StatxTimestamp::default();
@@ -430,19 +453,19 @@ pub fn statx_to_abi(meta: Metadata) -> Statx {
         stx_mask: StatxMask::BASIC_STATS.bits(),
         stx_blksize: 4096,
         stx_attributes: 0,
-        stx_nlink: 1,
-        stx_uid: 0,
-        stx_gid: 0,
+        stx_nlink: meta.nlink,
+        stx_uid: meta.uid,
+        stx_gid: meta.gid,
         stx_mode: (meta.mode & 0xffff) as u16,
         __spare0: [0; 1],
         stx_ino: meta.ino,
         stx_size: meta.size,
         stx_blocks: meta.size.saturating_add(511) / 512,
         stx_attributes_mask: 0,
-        stx_atime: zero,
+        stx_atime: statx_timestamp(meta.atime),
         stx_btime: zero,
-        stx_ctime: zero,
-        stx_mtime: zero,
+        stx_ctime: statx_timestamp(meta.ctime),
+        stx_mtime: statx_timestamp(meta.mtime),
         stx_rdev_major: 0,
         stx_rdev_minor: 0,
         stx_dev_major: 0,
@@ -528,6 +551,337 @@ pub(super) fn sys_getdents_common(
     };
     match read(fd, buffer) {
         Ok(written) => written as i64,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+fn read_path(ptr: u64) -> Result<String, Errno> {
+    user_cstr(ptr, MAX_PATH_LEN)
+}
+
+/// `symlinkat(target, newdirfd, linkpath)`.
+pub(super) fn sys_symlinkat(target_ptr: u64, newdirfd: u64, link_ptr: u64) -> i64 {
+    let target = match read_path(target_ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let link = match read_path(link_ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_dirfd(decode_dirfd(newdirfd), &link) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::symlink(&target, &absolute) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `linkat(olddirfd, oldpath, newdirfd, newpath, flags)`.
+///
+/// Symlink following is only supported through the default path walk; the
+/// `AT_SYMLINK_FOLLOW` flag does not change the result yet.
+pub(super) fn sys_linkat(
+    olddirfd: u64,
+    old_ptr: u64,
+    newdirfd: u64,
+    new_ptr: u64,
+    flags: u64,
+) -> i64 {
+    if flags & !u64::from(at::SYMLINK_FOLLOW as u32) != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    let old = match read_path(old_ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let new = match read_path(new_ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let old_absolute = match resolve_dirfd(decode_dirfd(olddirfd), &old) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let new_absolute = match resolve_dirfd(decode_dirfd(newdirfd), &new) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::link(&old_absolute, &new_absolute) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `renameat(olddirfd, oldpath, newdirfd, newpath)`.
+pub(super) fn sys_renameat(olddirfd: u64, old_ptr: u64, newdirfd: u64, new_ptr: u64) -> i64 {
+    let old = match read_path(old_ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let new = match read_path(new_ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let old_absolute = match resolve_dirfd(decode_dirfd(olddirfd), &old) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let new_absolute = match resolve_dirfd(decode_dirfd(newdirfd), &new) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::rename(&old_absolute, &new_absolute) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `rename(old, new)`.
+pub(super) fn sys_rename(old_ptr: u64, new_ptr: u64) -> i64 {
+    sys_renameat(
+        at::FDCWD as i64 as u64,
+        old_ptr,
+        at::FDCWD as i64 as u64,
+        new_ptr,
+    )
+}
+
+/// `chmod(path, mode)`.
+pub(super) fn sys_chmod(ptr: u64, mode: u64) -> i64 {
+    let path = match read_path(ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let mode = Mode::new((mode as u32) & 0o7777);
+    let absolute = match resolve_user_path(&path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::chmod(&absolute, mode) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `fchmod(fd, mode)`.
+pub(super) fn sys_fchmod(fd: u64, mode: u64) -> i64 {
+    let slot = crate::process::current_index().unwrap_or(0);
+    let inode = match crate::vfs::fd_inode(slot, fd) {
+        Ok(inode) => inode,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    match inode.set_mode(Mode::new((mode as u32) & 0o7777)) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `fchmodat(dirfd, path, mode)`.
+pub(super) fn sys_fchmodat(dirfd: u64, ptr: u64, mode: u64) -> i64 {
+    let path = match read_path(ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_dirfd(decode_dirfd(dirfd), &path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::chmod(&absolute, Mode::new((mode as u32) & 0o7777)) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+fn owner_ids(uid: u64, gid: u64) -> (Option<u32>, Option<u32>) {
+    let uid = uid as u32;
+    let gid = gid as u32;
+    (
+        (uid != u32::MAX).then_some(uid),
+        (gid != u32::MAX).then_some(gid),
+    )
+}
+
+fn apply_owner(inode: &dyn kernel_fs::vfs::Inode, uid: u64, gid: u64) -> i64 {
+    let (uid, gid) = owner_ids(uid, gid);
+    let current_uid = inode.uid();
+    let current_gid = inode.gid();
+    match inode.set_owner(uid.unwrap_or(current_uid), gid.unwrap_or(current_gid)) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `chown(path, uid, gid)` and `lchown`.
+pub(super) fn sys_chown(ptr: u64, uid: u64, gid: u64) -> i64 {
+    let path = match read_path(ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_user_path(&path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::target_for_mutation(&absolute) {
+        Ok(inode) => apply_owner(&*inode, uid, gid),
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `fchown(fd, uid, gid)`.
+pub(super) fn sys_fchown(fd: u64, uid: u64, gid: u64) -> i64 {
+    let slot = crate::process::current_index().unwrap_or(0);
+    match crate::vfs::fd_inode(slot, fd) {
+        Ok(inode) => apply_owner(&*inode, uid, gid),
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `fchownat(dirfd, path, uid, gid, flags)`.
+pub(super) fn sys_fchownat(dirfd: u64, ptr: u64, uid: u64, gid: u64, flags: u64) -> i64 {
+    if flags & !u64::from(at::SYMLINK_NOFOLLOW as u32) != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    let path = match read_path(ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_dirfd(decode_dirfd(dirfd), &path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::target_for_mutation(&absolute) {
+        Ok(inode) => apply_owner(&*inode, uid, gid),
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `utimensat(dirfd, path, times, flags)`.
+pub(super) fn sys_utimensat(dirfd: u64, ptr: u64, times_ptr: u64, flags: u64) -> i64 {
+    if flags & !u64::from(at::SYMLINK_NOFOLLOW as u32) != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    let path = match read_path(ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_dirfd(decode_dirfd(dirfd), &path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    const UTIME_NOW: i64 = (1 << 30) - 1;
+    const UTIME_OMIT: i64 = (1 << 30) - 2;
+    let (atime, mtime) = if times_ptr == 0 {
+        (Some(Timespec::ZERO), Some(Timespec::ZERO))
+    } else {
+        let atime = match super::user::read_user::<Timespec>(times_ptr) {
+            Ok(time) => time,
+            Err(errno) => return errno.as_i64(),
+        };
+        let mtime = match super::user::read_user::<Timespec>(times_ptr + 16) {
+            Ok(time) => time,
+            Err(errno) => return errno.as_i64(),
+        };
+        let convert = |time: Timespec| match time.tv_nsec {
+            UTIME_OMIT => None,
+            UTIME_NOW => Some(Timespec::ZERO),
+            _ => Some(time),
+        };
+        (convert(atime), convert(mtime))
+    };
+    match crate::vfs::set_times(&absolute, atime, mtime) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `mkdir(path, mode)`.
+pub(super) fn sys_mkdir(ptr: u64, mode: u64) -> i64 {
+    let path = match read_path(ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_user_path(&path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::mkdir(&absolute, Mode::new((mode as u32) & 0o7777)) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `mkdirat(dirfd, path, mode)`.
+pub(super) fn sys_mkdirat(dirfd: u64, ptr: u64, mode: u64) -> i64 {
+    let path = match read_path(ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_dirfd(decode_dirfd(dirfd), &path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::mkdir(&absolute, Mode::new((mode as u32) & 0o7777)) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `mknod(path, mode, dev)`: crea un fichero regular o una FIFO.
+///
+/// `mode` lleva el tipo (`S_IFREG`/`S_IFIFO`) y los permisos; el driver
+/// rechaza dispositivos y sockets con `EOPNOTSUPP` y cualquier otro tipo con
+/// `EINVAL`. `dev` se propaga al inodo pero tmpfs no crea nodos de dispositivo.
+/// La ruta relativa se resuelve contra el cwd del proceso.
+pub(super) fn sys_mknod(ptr: u64, mode: u64, dev: u64) -> i64 {
+    let path = match read_path(ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_user_path(&path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::mknod(&absolute, Mode::new(mode as u32), dev) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `mknodat(dirfd, path, mode, dev)`: `mknod` relativo a un descriptor.
+///
+/// Comparte la resolución `*at` con el resto de syscalls ([`resolve_dirfd`]);
+/// una ruta absoluta ignora `dirfd`, `AT_FDCWD` usa el cwd y un descriptor
+/// real exige un directorio abierto.
+pub(super) fn sys_mknodat(dirfd: u64, ptr: u64, mode: u64, dev: u64) -> i64 {
+    let path = match read_path(ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_dirfd(decode_dirfd(dirfd), &path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::mknod(&absolute, Mode::new(mode as u32), dev) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `rmdir(path)`.
+pub(super) fn sys_rmdir(ptr: u64) -> i64 {
+    let path = match read_path(ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_user_path(&path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::rmdir(&absolute) {
+        Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }
 }

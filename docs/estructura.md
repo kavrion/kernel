@@ -2,8 +2,9 @@
 
 Referencia de "qué hay y dónde va cada cosa" en el crate `kernel`. Se actualiza
 al crear o mover módulos, al cambiar APIs y al cerrar cada fase. El diseño y el
-comportamiento se detallan en [`tecnica.md`](tecnica.md); este documento se
-centra en la organización física.
+comportamiento se detallan en [`tecnica/`](tecnica/) (índice en
+[`tecnica.md`](tecnica.md)); este documento se centra en la organización
+física.
 
 ## 1. Vista general
 
@@ -20,15 +21,16 @@ kernel/
 ├── README.md               # propósito, syscalls, estado y uso
 ├── LICENSE / NOTICE        # GPL-3.0-or-later y atribución
 ├── docs/
-│   ├── README.md           # índice de documentación
-│   ├── tecnica.md          # diseño, ABI, estado y limitaciones
+│   ├── README.md           # portal de documentación
+│   ├── tecnica.md          # índice técnico
+│   ├── tecnica/            # detalle por dominio (01..08)
 │   └── estructura.md       # este documento
 └── src/
     ├── lib.rs              # raíz: módulos, re-exports de servicios y constantes
     ├── panic.rs            # #[panic_handler] solo en target_os = "none"
     ├── console.rs          # consola serie COM1 y estado global de terminal
     ├── init.rs             # kernel_main: arranque, page tables y entrada a ring 3
-    ├── page_cache.rs       # page cache read-through (fs_id, ino, pagina)
+    ├── page_cache.rs       # page cache read-through con PageBuf, pins y stats
     ├── dynamic.rs          # loader ELF dinamico, PT_INTERP, auxv y stack alto
     ├── proc_backend.rs     # backend real de /proc
     ├── exec.rs             # execve desde el initramfs
@@ -43,13 +45,15 @@ kernel/
     ├── virtio_rng.rs       # driver legacy virtio-rng 0.9
     ├── bin/
     │   └── uefi.rs         # stub UEFI: BootInfo, initramfs y handoff
-    ├── fd/                 # tabla de descriptores por proceso, pipes y poll
+    ├── fd/                 # tabla de descriptores, pipes, FIFOs, PTY, poll y flock
     │   ├── mod.rs          # declaraciones, re-exports y orden de locks
     │   ├── table.rs        # FD_MAX, FdObject, FdSlot, tablas y lookup
     │   ├── ops.rs          # open/read/write/lseek/getdents/stat/dup...
-    │   ├── pipe.rs         # Pipe, extremos, buffer de 4 KiB y Drop
+    │   ├── pipe.rs         # Pipe, extremos, buffer de 4 KiB, attach y Drop
+    │   ├── fifo.rs         # registro de FIFOs por CacheId con Weak<Pipe>
     │   ├── poll.rs         # readiness de consola/fichero/pipe para poll/epoll
     │   ├── epoll.rs        # EpollState, epoll_ctl y recogida de eventos
+    │   ├── flock.rs        # tabla de advisory locks por open-file-description
     │   └── tests.rs        # tests de host del dominio
     ├── process/            # procesos, scheduler, señales por slot y esperas
     │   ├── mod.rs          # declaraciones, re-exports y constantes
@@ -57,11 +61,13 @@ kernel/
     │   ├── sched.rs        # hooks de timer, salida de syscall y page fault
     │   ├── fork.rs         # fork y CLONE_THREAD (slot lider, TLS, tid/ctid)
     │   ├── exit.rs         # exit de hilo, exit_group y liberacion diferida
-    │   ├── vma.rs          # tabla de VMAs Anon/File de la región alta
-    │   ├── vma/tests.rs    # tests host de place/insert/remove/protect
+    │   ├── vma.rs          # tabla de VMAs Anon/File, flags pinned/shared
+    │   ├── vma/tests.rs    # tests host de place/insert/remove/protect/pinned
     │   ├── wait.rs         # exit, wait4, reaping, liberación de roots y SIGCHLD
-    │   ├── signal.rs       # acciones, pending, entrega y kill/tgkill
-    │   ├── pending.rs      # Pending por slot, wake de pipes/poll y deadlines
+    │   ├── wait/tests.rs   # tests host de wait4, stop/continue y reaping
+    │   ├── signal.rs       # acciones, pending, entrega, stop/continue y kill/tgkill
+    │   ├── tty.rs          # terminal de control por sesión (CTTY)
+    │   ├── pending.rs      # Pending por slot, wake de pipes/PTY/poll y deadlines
     │   ├── pending/
     │   │   ├── complete.rs # finalización con CR3 del destino y EINTR
     │   │   └── tests.rs    # tests de host de la tabla Pending
@@ -74,7 +80,9 @@ kernel/
     └── syscall/            # dispatcher y dominios de syscalls
         ├── mod.rs          # dispatch, constantes y registro por número
         ├── user.rs         # validación y copia de memoria de usuario
-        ├── fs.rs           # open/stat/getdents/mount/cwd/unlink/unlinkat
+        ├── fs.rs           # open/stat/getdents/mount/cwd, dirfd y mutaciones
+        ├── xattr.rs        # xattrs 188-199
+        ├── flock.rs        # flock advisory 73
         ├── io.rs           # read/write/readv/writev/ioctl/fcntl
         ├── poll.rs         # poll/ppoll y familia epoll básica
         ├── select.rs       # select/pselect6 por fd_set
@@ -98,54 +106,58 @@ kernel/
 | `src/bin/uefi.rs` | Stub UEFI: `ExitBootServices`, mapa de memoria, GOP, RSDP, rango de imagen, initramfs desde `EFI\BOOT\initramfs.cpio` y salto a `kernel_main`. | Usa el crate externo `uefi = "=0.42.0"` (vendorizado) y una arena estática de 64 MiB con el allocator free-list de `libs/free-list-alloc` (lazy init y `GlobalAlloc` con spinlock). Es la única dependencia externa permitida. |
 | `src/init.rs` | `kernel_main`: valida `BootInfo`, inicializa arch/syscall, framebuffer, frame allocator, ACPI, page tables, VFS, timer, virtio y procesos; entra en ring 3 o queda en `idle`. También expone `with_frames`, `initramfs` y `clone_address_space`. | Orquesta el arranque; no implementa políticas de servicio. Contiene `unsafe` acotado con `// SAFETY:` para el mapa de memoria, CR3 y la entrada a ring 3. |
 
-### Userland, VFS y consola
+### Userland, VFS, memoria y consola
 
 | Archivo | Responsabilidad | Notas |
 |---|---|---|
-| `src/exec.rs` | `execve`: resuelve la ruta y los symlinks del initramfs, detecta `PT_INTERP`, lee el intérprete por VFS, clona el address space, carga ELF principal/intérprete y activa el nuevo root/frame. | Un fallo antes de activar destruye el root nuevo y deja la imagen vieja intacta; tras el cambio de CR3 libera el root viejo. |
+| `src/exec.rs` | `execve`: resuelve la ruta y los symlinks del initramfs, detecta `PT_INTERP`, lee el intérprete por VFS, clona el address space, carga ELF principal/intérprete y activa el nuevo root/frame. | Un fallo antes de activar destruye el root nuevo y deja la imagen vieja intacta; tras el cambio de CR3 libera el root viejo y `reset_slot` suelta los pins de las VMAs antiguas. |
 | `src/dynamic.rs` | Loader dinámico: bias `ET_DYN`/`ET_EXEC`, `PT_INTERP`, `AT_PHDR`/`AT_BASE`/`AT_ENTRY`, pila alta de 8 MiB, auxv completo, `AT_RANDOM`/`AT_EXECFN` y VMAs de intérprete/pila. | Sin COW/demand paging; el main sigue en la ventana baja y el intérprete bajo `USER_HIGH_MMAP_FLOOR`. |
-| `src/pty.rs` | Pares PTY para `/dev/ptmx` y `/dev/pts/N`: buffers, termios/winsize/pgrp, canónico, eco, ISIG/EOF y poll readiness. | El bloqueo se completa con `Pending::PtyRead/PtyWrite`; job control completo y `/dev/tty` por PTY quedan pendientes. |
-| `src/proc_backend.rs` | Backend de `/proc`: uptime, meminfo, mounts, procesos, VMA, fds, cmdline y readlink. | Snapshots cortos bajo `PROCESSES`; datos aproximados donde el kernel no lleva contador. |
-| `src/user.rs` | Loader de userland: parsea cpio, valida y carga ELF64, construye el stack SysV (`argc/argv/envp/auxv`), mapea ventana baja y región alta y expone `map_anon`, `map_zero_page`, `map_page_bytes`, `page_align_up` y `USER_*`. | Usa `kernel_libs::cpio`/`elf`; contiene `unsafe` de mapeo con `FrameSource`/`PageTableMemory` documentado como deuda del TCB. |
-| `src/vfs.rs` | Estado global del VFS: monta el tmpfs raíz, `/dev` devtmpfs, `CpioFs` en `/usr`/`/lib`/`/lib64`, crea `/proc`, `/mnt` y `/overlay`, monta la demo overlay, instala el hook de invalidación del page cache y expone `mount_ext4`/`mount_ext4_disk` (escaneo MBR/GPT y fallback whole-disk). | Re-exporta las operaciones de `fd`; el filesystem real vive en `kernel-fs`. Logs `kernel: ext4 mounted partition=N`, `kernel: cpio ok/error` y `kernel: overlay ok/error`. |
-| `src/vfs/tests.rs` | Tests de host del VFS: init, open/read, metadatos, devtmpfs, montajes, `unlink`/`rmdir` y demo `/overlay` (lower, copy-up y whiteout). | Usa `TEST_LOCK` y no toca hardware ni CR3. |
+| `src/page_cache.rs` | Page cache global por `(fs_id, ino, página)`: `PageBuf` alineado a 4 KiB, LRU de 2048 páginas, `read_page`/`pin_page`/`pin_existing`/`unpin(_range)`/`invalidate`, registro de inodos y `CacheStats`. | La evicción y la invalidación saltan entradas pinned; los inodos compartibles (CpioFs/ext4 RO) mapean la página física con `PageFlags::SHARED`; sin writeback ni estado `Loading`. |
+| `src/pty.rs` | Pares PTY para `/dev/ptmx` y `/dev/pts/N`: buffers, termios/termios2/winsize/pgrp/sesión, canónico, eco, ISIG/EOF, `TOSTOP`, `SIGTTIN`/`SIGTTOU`, `SIGWINCH` y poll readiness. | El bloqueo se completa con `Pending::PtyRead/PtyWrite`; el terminal de control se resuelve en `process/tty.rs` y `/dev/tty` en `fd/ops.rs`. |
+| `src/proc_backend.rs` | Backend de `/proc`: uptime, meminfo, mounts, procesos, VMA, fds, cmdline y readlink. | Snapshots cortos bajo `PROCESSES`; `meminfo` incluye `PageCachePages`/`PageCachePinned`/`PageCacheRefs`; datos aproximados donde el kernel no lleva contador. |
+| `src/user.rs` | Loader de userland: parsea cpio, valida y carga ELF64, construye el stack SysV (`argc/argv/envp/auxv`), mapea ventana baja y región alta y expone `map_anon`, `map_zero_page`, `map_page_bytes`, `map_page_phys`, `page_align_up` y `USER_*`. | Usa `kernel_libs::cpio`/`elf`; contiene `unsafe` de mapeo con `FrameSource`/`PageTableMemory` documentado como deuda del TCB. `map_page_phys` materializa páginas `SHARED` del page cache. |
+| `src/vfs.rs` | Estado global del VFS: monta el tmpfs raíz, `/dev` devtmpfs, `CpioFs` en `/usr`/`/lib`/`/lib64`, crea `/proc`, `/mnt` y `/overlay`, monta la demo overlay, instala el hook de invalidación del page cache y expone `mount_ext4`/`mount_ext4_disk` (escaneo MBR/GPT y fallback whole-disk). También compone `mkdir`/`rmdir`/`unlink`, `symlink`/`link`/`rename`, `readlink`, `chmod`/`chown`/`set_times`, `inode_at`/`target_for_mutation`, `Metadata` y el guard `RDONLY` de las mutaciones de ruta. | Re-exporta las operaciones de `fd`; el filesystem real vive en `kernel-fs`. La invalidación de tmpfs respeta las páginas pinned. Logs `kernel: ext4 mounted partition=N`, `kernel: cpio ok/error` y `kernel: overlay ok/error`. |
+| `src/vfs/tests.rs` | Tests de host del VFS: init, open/read, metadatos, devtmpfs, montajes, `unlink`/`rmdir`, demo `/overlay` (lower, copy-up y whiteout) y `symlink`/`link`/`rename`/`chmod`/`chown`/`set_times` sobre tmpfs. | Usa `TEST_LOCK` y no toca hardware ni CR3. |
 | `src/console.rs` | Consola serie COM1 y estado global de terminal: `Termios`, `WinSize`, pgrp de consola, `ISIG` y helpers de escritura. | El estado es único para todos los descriptores de consola y nodos devtmpfs `console`/`tty`. |
-| `src/signals.rs` | Modelo POSIX: `SigAction`, clasificación por defecto, máscaras de 64 bits, frame de señal de 200 bytes, `deliver` (con root explícito), `sigreturn` y `valid_user_context`. | Las acciones por proceso viven en `process`; `deliver` valida la pila contra las PTEs del root recibido para no recursar `PROCESSES`. |
+| `src/signals.rs` | Modelo POSIX: `SigAction`, clasificación por defecto (incluido `Stop`), máscaras de 64 bits, frame de señal de 200 bytes, `deliver` (con root explícito), `sigreturn`, `valid_user_context` y wait status de stop/continue. | Las acciones por proceso viven en `process`; `deliver` y `sigreturn` aceptan pila baja o región alta y validan las PTEs del root recibido para no recursar `PROCESSES`. |
 
 ### Procesos y scheduler
 
 | Archivo | Responsabilidad | Notas |
 |---|---|---|
 | `src/process/mod.rs` | Declara los submódulos, re-exporta la API pública y define `MAX_PROCESSES = 8`, `KERNEL_STACK_SIZE = 64 KiB`, `CWD_MAX = 256` y `DEFAULT_UMASK`. | Solo declaraciones/re-exports; no debe crecer con lógica. |
-| `src/process/table.rs` | `Process`, `ProcessTable`, `Cwd`, tabla global `PROCESSES`, pool de pilas `STACK_TOPS`, `init`, helpers de slot y getters/setters del proceso actual (`root`, `fs_base`, `brk`, `mmap_base`, `cwd`, `umask`). | Estado por slot; el frame de usuario se guarda por valor. Mantiene el contrato de `process::init` idempotente. |
-| `src/process/sched.rs` | Hooks de planificación: `on_syscall_exit`, `on_timer` y `on_page_fault`; selección del siguiente `Runnable`, cambio de CR3/TSS/FS/GS, restauración de FPU y entrega de señales. | Aquí vive la política efectiva; `src/sched.rs` solo aporta fórmulas puras. Preempción y SIGSEGV solo desde ring 3. |
-| `src/process/fork.rs` | `fork` y `clone_thread`: hilos con slot lider, pila/TLS propios, `tgid` compartido y `ptid`/`ctid`; fork copia ambas regiones y VMAs. | Los hilos no copian fds/VMA/root; comparten los del lider. Un slot libre con fds obsoletos se limpia y reintenta una vez. |
-| `src/process/exit.rs` | Salida de hilo, `exit_group`, finalizacion del grupo, `clear_child_tid` y cola de roots activos. | Un hilo libera solo su slot; el lider zombie se cosecha con `wait4` cuando no quedan hilos. |
-| `src/process/vma.rs` | Tabla fija de 64 VMAs por slot (`Vma`, `VmaTable`), `insert`, `remove_range`, `protect_range`, `place_top_down`, `copy_from` y helpers por slot. | Orden `PROCESSES -> VMA_TABLES`; no fusiona entradas adyacentes para permitir splits. |
-| `src/process/wait.rs` | `exit`, `wait4` (filtros POSIX, zombie, `WNOHANG`, bloqueo con `Pending::Wait`), reaping, liberación diferida del root, `note_child_exit`, `SIGCHLD` y finalización de esperas. | La escritura del wait status ocurre con el CR3 del padre activo y root explícito; el root del zombie se destruye al cosecharlo. |
-| `src/process/signal.rs` | Estado de señales por slot: acciones, `sig_blocked`, `sig_pending`, `rt_sigsuspend`, entrega (`deliver_pending`), `kill`/`tgkill`, `pid_exists` y `send_console_signal`. | `SIGKILL` no se puede capturar ni bloquear; `SIGSTOP`/`SIGTSTP` se ignoran. `deliver_pending` pasa el root del slot a `signals::deliver`. |
-| `src/process/pending.rs` | Tabla `PENDING` por slot con `Wait`, `Futex`, `PipeRead`, `PipeWrite`, `PtyRead`, `PtyWrite`, `Poll` y `Epoll`; bloqueo, wake de pipes/PTY y deadlines. | Orden `PROCESSES -> PENDING -> pipe/PTY state`; un `Pending::Epoll` mantiene vivo el `EpollState`. |
-| `src/process/pending/complete.rs` | Finalización de la operación pendiente con el CR3 del destino activo: reintenta `wait4`, pipes, PTY, `poll` y `epoll`, prioriza readiness sobre deadline y cancela con `-EINTR`. | Un despertar espurio restaura el `Pending` y deja el proceso `Blocked`. |
+| `src/process/table.rs` | `Process`, `ProcessTable`, `Cwd`, tabla global `PROCESSES`, pool de pilas `STACK_TOPS`, `init`, helpers de slot y getters/setters del proceso actual (`root`, `fs_base`, `brk`, `mmap_base`, `cwd`, `umask`). | Estado por slot; el frame de usuario se guarda por valor e incluye `stop_signal`/`stop_reported`/`continue_pending`. Mantiene el contrato de `process::init` idempotente. |
+| `src/process/sched.rs` | Hooks de planificación: `on_syscall_exit`, `on_timer` y `on_page_fault`; selección del siguiente `Runnable`, cambio de CR3/TSS/FS/GS, restauración de FPU y entrega de señales. | Aquí vive la política efectiva; `src/sched.rs` solo aporta fórmulas puras. Preempción y SIGSEGV solo desde ring 3; la entrega puede devolver `Stopped`. |
+| `src/process/fork.rs` | `fork` y `clone_thread`: hilos con slot lider, pila/TLS propios, `tgid` compartido y `ptid`/`ctid`; fork copia ambas regiones y VMAs y duplica los pins de page cache. | Los hilos no copian fds/VMA/root; comparten los del lider. `pin_forked_file_pages` revierte sus pins si el fork falla; un slot libre con fds obsoletos se limpia y reintenta una vez. |
+| `src/process/exit.rs` | Salida de hilo, `exit_group`, finalizacion del grupo, `clear_child_tid` y cola de roots activos. | Un hilo libera solo su slot; `reset_slot` suelta los pins de sus VMAs y el lider zombie se cosecha con `wait4` cuando no quedan hilos. |
+| `src/process/vma.rs` | Tabla fija de 64 VMAs por slot (`Vma`, `VmaTable`), `insert`, `remove_range`, `protect_range_with_pinned`, `place_top_down`, `copy_from` y helpers por slot. | Orden `PROCESSES -> VMA_TABLES`; no fusiona entradas adyacentes para permitir splits; `pinned` y `shared` describen la relación con la page cache. |
+| `src/process/wait.rs` | `exit`, `wait4` (filtros POSIX, zombie, `WNOHANG`, `WUNTRACED`, `WCONTINUED`, bloqueo con `Pending::Wait`), reaping, liberación diferida del root, `note_child_exit/stop/continue`, `SIGCHLD` y finalización de esperas. | La escritura del wait status ocurre con el CR3 del padre activo y root explícito; el root del zombie se destruye al cosecharlo y `reset_slot` suelta sus pins. |
+| `src/process/signal.rs` | Estado de señales por slot: acciones, `sig_blocked`, `sig_pending`, `rt_sigsuspend`, entrega (`deliver_pending`), stop/reanudación de grupos (`stop_group`/`resume_group`), `kill`/`tgkill`, `pid_exists` y `send_console_signal`. | `SIGKILL` no se puede capturar ni bloquear; `SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU` paran el grupo y `SIGCONT` lo reanuda. `deliver_pending` pasa el root del slot a `signals::deliver`. |
+| `src/process/tty.rs` | Terminal de control por sesión: `CTTY` indexada por el slot del líder, `current_tty`, `set_current_tty`, `clear_current_tty`, `clear_slot`, `pgrp_in_session` y `current_is_session_leader`. | Orden `PROCESSES -> CTTY`; `fork` no copia nada y `setsid`/`TIOCNOTTY` limpian la entrada. |
+| `src/process/pending.rs` | Tabla `PENDING` por slot con `Wait`, `Futex`, `PipeRead`, `PipeWrite`, `PtyRead`, `PtyWrite`, `Poll`, `Epoll` y `Flock`; bloqueo, wake de pipes/PTY/flock y deadlines. | Orden `PROCESSES -> PENDING -> pipe/PTY state`; un `Pending::Epoll` mantiene vivo el `EpollState` y `Flock` reintenta la tabla de `fd/flock.rs`. |
+| `src/process/pending/complete.rs` | Finalización de la operación pendiente con el CR3 del destino activo: reintenta `wait4`, pipes, PTY, `poll`, `epoll` y `flock`, prioriza readiness sobre deadline y cancela con `-EINTR`. | Un despertar espurio restaura el `Pending` y deja el proceso `Blocked`. |
 | `src/process/pending/tests.rs` | Tests de host de la tabla `Pending`, wake de pipes y deadlines de poll/epoll. | No mapea memoria real; usa `PENDING_TEST_LOCK`. |
 | `src/process/fpu.rs` | `reset_fpu_for_exec`: instala el `FpuState` por defecto y resetea el scratch tras `execve`. | El guardado/restauración real está en los hooks y en `kernel-core::fpu`. |
-| `src/process/mm.rs` | `brk` bajo, `mmap` anónimo y file-backed de seis argumentos en la región alta, `MAP_FIXED`, `munmap`/`mprotect` reales sobre VMAs y materialización desde page cache. | Filtra permisos, rechaza W^X y `MAP_SHARED` escribible, libera frames y hace `invlpg`; los rangos bajos de `munmap`/`mprotect` siguen siendo no-op. |
+| `src/process/mm.rs` | `brk` bajo, `mmap` anónimo y file-backed de seis argumentos en la región alta, `MAP_FIXED`, `munmap`/`mprotect` reales sobre VMAs y materialización desde page cache con PTEs `SHARED`. | Filtra permisos, rechaza W^X y `MAP_SHARED` escribible, comparte/pinea RO/RX, privatiza pinned->RW, revierte pins y frames en fallos y hace `invlpg`; los rangos bajos siguen siendo no-op. |
 | `src/process/futex.rs` | `FutexKey` por `(tgid, uaddr)`, `block_on_futex` y `wake_futex`; los hilos del mismo tgid comparten dominio. | `WAIT`/`WAKE` y bitsets basicos; sin `REQUEUE`, PI ni timeouts. |
 | `src/process/robust.rs` | Guarda `head`/`len` de la robust list por proceso y la expone a `get_robust_list`. | No se recorre en `exit`; los robust mutexes no se liberan al morir. |
-| `src/process/session.rs` | `pgid`/`sid` por proceso: `getpgrp`, `getpgid`, `setpgid`, `setsid`, `getsid`. | Reglas simplificadas: no comprueba `execve` del hijo ni terminal de control por sesión. |
-| `src/process/tests.rs` | Tests de host del dominio: tabla, scheduling, fork, wait, señales, cwd, umask, brk/mmap y robust list. | No ejecuta CR3 ni mapea memoria real; usa la tabla fake de `test_support`. |
+| `src/process/session.rs` | `pgid`/`sid` por proceso: `getpgrp`, `getpgid`, `setpgid`, `setsid`, `getsid`. | `setpgid` repetido es no-op; `setsid` limpia el terminal de control (`tty::clear_slot`). Sigue sin comprobar `execve` del hijo. |
+| `src/process/tests.rs` | Tests de host del dominio: tabla, scheduling, fork, wait, señales, stop/continue, cwd, umask, brk/mmap y robust list. | No ejecuta CR3 ni mapea memoria real; usa la tabla fake de `test_support`. |
 | `src/sched.rs` | Política fair pura: `NICE_0_LOAD`, tabla `prio_to_weight`, `weight_for_nice`, `vruntime_delta`, `advance`, `pick_next`. | No toca la tabla de procesos; testeable en host. |
 
 ### Descriptores y pipes
 
 | Archivo | Responsabilidad | Notas |
 |---|---|---|
-| `src/fd/mod.rs` | Declara `table`, `ops`, `pipe`, `poll`, `epoll` y tests; re-exporta la API; documenta el orden de locks. | `mod.rs` solo declara/re-exporta/dispatcha. |
-| `src/fd/table.rs` | `FD_MAX = 64`, `FdObject` (`Console`, `File`, `PipeRead`, `PipeWrite`, `Epoll`), `FdSlot`, `FD_TABLES` por slot y helpers de lookup/inserción. | El objeto se comparte con `Arc<SpinLock<FdObject>>`; `fork`/`dup` clonan el `Arc`. |
-| `src/fd/ops.rs` | Operaciones sin slot y wrappers: `fd_init`, `fd_copy`, `fd_close*`, `fd_open`, `fd_read/write`, `fd_lseek`, `fd_getdents*`, `fd_stat`, `fd_dup*`, `fd_pipe*`, `fd_access`, CLOEXEC y flags. | No mantiene la tabla bloqueada durante I/O bloqueante; clona el `Arc` y suelta el lock. |
-| `src/fd/pipe.rs` | `Pipe`, `PipeReadEnd`, `PipeWriteEnd`, buffer `VecDeque` de 4 KiB, contadores de extremos, `O_NONBLOCK`, `Drop` y consultas de readiness. | Un `Pipe` se comparte con `Arc`; cerrar el último extremo despierta al lado contrario y a los waiters de poll/epoll. |
-| `src/fd/poll.rs` | `fd_poll(slot, fd, events)`: traduce consola, ficheros, pipes y `Epoll` a `POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP`/`POLLNVAL`. | Un fd cerrado da `POLLNVAL`; un epoll anidado no reporta readiness propia. |
+| `src/fd/mod.rs` | Declara `table`, `ops`, `pipe`, `fifo`, `poll`, `epoll`, `flock` y tests; re-exporta la API; documenta el orden de locks. | `mod.rs` solo declara/re-exporta/dispatcha. |
+| `src/fd/table.rs` | `FD_MAX = 64`, `FileObject` (`file`, `path`, `flock_owner`), `FdObject` (`Console`, `File`, `PipeRead`, `PipeWrite`, `PtyMaster`, `PtySlave`, `Epoll`), `FdSlot`, `FD_TABLES` por slot y helpers de lookup/inserción. | El objeto se comparte con `Arc<SpinLock<FdObject>>`; `fork`/`dup` clonan el `Arc` y comparten ruta/owner de `flock`. El `Drop` del último `FileObject` libera el owner. |
+| `src/fd/ops.rs` | Operaciones sin slot y wrappers: `fd_init`, `fd_copy`, `fd_close*`, `fd_open` (incluye `/dev/tty` por CTTY y detecta FIFOs), `fd_read/write`, `fd_lseek`, `fd_getdents*`, `fd_stat`, `fd_dup*`, `fd_pipe*`, `fd_access`, CLOEXEC, flags, `fd_dir_path`, `fd_flock_target` y `fd_flock_unlock`. | No mantiene la tabla bloqueada durante I/O bloqueante; clona el `Arc` y suelta el lock. `/dev/tty` usa la tabla de terminal de control y cae al nodo de consola. Una FIFO se sirve con `fifo::open`, no con `InodeFile`. |
+| `src/fd/pipe.rs` | `Pipe`, `PipeReadEnd`, `PipeWriteEnd`, buffer `VecDeque` de 4 KiB, contadores de extremos, `O_NONBLOCK`, `attach_read`/`attach_write`, `Drop` y consultas de readiness. | Un `Pipe` se comparte con `Arc`; cerrar el último extremo despierta al lado contrario y a los waiters de poll/epoll. |
+| `src/fd/fifo.rs` | Registro global `BTreeMap<CacheId, Entry>` con `Weak<Pipe>`/`Weak` de los extremos; `open` traduce `O_RDONLY`/`O_WRONLY` a `PipeRead`/`PipeWrite` y rechaza `O_RDWR`. | No mantiene vivo el `Pipe`; el registro se limpia al abrir y nunca se destruye un pipe bajo su lock. Usa `Pipe::attach_read`/`attach_write` y el `Pending` de pipes. |
+| `src/fd/poll.rs` | `fd_poll(slot, fd, events)`: traduce consola, ficheros, pipes, PTY y `Epoll` a `POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP`/`POLLNVAL`. | Un fd cerrado da `POLLNVAL`; un epoll anidado no reporta readiness propia. |
 | `src/fd/epoll.rs` | `EpollState`, `EpollEvent` packed de 12 bytes, `fd_epoll_create`, `fd_epoll_ctl` (`ADD`/`DEL`/`MOD`) y `epoll_collect`. | Los duplicados y `fork` comparten la lista de intereses; los fds cerrados se descartan al recoger. |
-| `src/fd/tests.rs` | Tests de host de tabla, operaciones, dup/CLOEXEC y pipes. | Usa el estado global bajo `TEST_LOCK`; no toca el UART. |
+| `src/fd/flock.rs` | Tabla global `Vec<Entry>` indexada por `(fs_id, ino)` y owner; `new_owner`, `try_lock`, `unlock` y `release_owner`. | No bloquea dentro de la tabla: devuelve `WouldBlock` y `Pending::Flock` reintenta. Libera al cerrar el último duplicado. |
+| `src/fd/tests.rs` | Tests de host de tabla, operaciones, dup/CLOEXEC, pipes, `/dev/tty`/PTY y `fd_dir_path`. | Usa el estado global bajo `TEST_LOCK`; no toca el UART. |
 
 ### Syscalls
 
@@ -153,16 +165,18 @@ kernel/
 |---|---|---|
 | `src/syscall/mod.rs` | `dispatch(number, a1..a6) -> i64`, constantes ABI, log único de `ENOSYS`, identidad/grupos (`getpid`, `getppid`, ids, `getpgrp`, `setpgid`, etc.) y registro de todos los dominios. | El número y los argumentos llegan crudos desde `kernel-core`; el resultado es valor o `-errno`. |
 | `src/syscall/user.rs` | Validación por PTE de la ventana baja y la región alta, `read_user`, `write_user`, `user_slice(_for)`, `user_slice_mut(_for)`, `user_cstr`, `user_string_array` y copias seguras. | Único punto de acceso a memoria de usuario; las variantes `_for` reciben el root para las rutas de finalización que ya tienen `PROCESSES`. Contiene `unsafe` documentado. |
-| `src/syscall/fs.rs` | `open`/`openat`, `close`, `unlink`/`unlinkat`, `stat`/`lstat`/`fstat`/`newfstatat`/`statx`, `access`/`faccessat`, `getdents*`, `getcwd`, `chdir`, `mount`/`umount2` y conversión `Stat`/`Statx`. | Resuelve rutas contra el cwd con `kernel_fs::path::resolve_at`; `dirfd` real solo en `AT_FDCWD`/`AT_EMPTY_PATH`; `unlinkat` acepta `AT_REMOVEDIR`. |
-| `src/syscall/io.rs` | `read`/`write`, `readv`/`writev`, `pipe`/`pipe2`, `dup`/`dup2`/`dup3`, `fcntl`, `ioctl`, `lseek` y `sendfile`. | Los pipes bloquean con `Pending`; `readv`/`writev` sobre pipes no duermen. |
+| `src/syscall/fs.rs` | `open`/`openat`, `close`, `unlink`/`unlinkat`, `mkdir`/`mkdirat`/`rmdir`, `symlink`/`symlinkat`, `link`/`linkat`, `rename`/`renameat`, `chmod`/`fchmod`/`fchmodat`, `chown`/`lchown`/`fchown`/`fchownat`, `utimensat`, `readlink`/`readlinkat`, `stat`/`lstat`/`fstat`/`newfstatat`/`statx`, `access`/`faccessat`, `getdents*`, `getcwd`, `chdir`, `mount`/`umount2` y conversión `Stat`/`Statx`. | `resolve_dirfd` unifica `AT_FDCWD`, ruta absoluta que ignora el descriptor y `dirfd` real vía `fd_dir_path` (`-EBADF`/`-ENOTDIR`/`-EINVAL`); `unlinkat` acepta `AT_REMOVEDIR`; las mutaciones de ruta comprueban `RDONLY` en `vfs.rs`. |
+| `src/syscall/xattr.rs` | `setxattr`/`lsetxattr`/`fsetxattr`, `getxattr`/`lgetxattr`/`fgetxattr`, `listxattr`/`llistxattr`/`flistxattr` y `removexattr`/`lremovexattr`/`fremovexattr` (188-199). | Valida nombre (<= 255 bytes), valor/lista (<= 64 KiB), flags `CREATE`/`REPLACE`, `ENODATA`, `ERANGE`/`E2BIG`; `set*`/`remove*` de ruta pasan por `target_for_mutation` (`RDONLY` -> `EROFS`). |
+| `src/syscall/flock.rs` | `flock` (73): `LOCK_SH`/`LOCK_EX`/`LOCK_UN` con `LOCK_NB`; usa `fd_flock_target` y `Pending::Flock`. | Conflicto con `LOCK_NB` `EAGAIN`; sin `cache_id` (overlay/dev/proc) `EOPNOTSUPP`; fd no fichero `EINVAL`. |
+| `src/syscall/io.rs` | `read`/`write`, `readv`/`writev`, `pipe`/`pipe2`, `dup`/`dup2`/`dup3`, `fcntl`, `ioctl` (termios/termios2, winsize, pgrp, CTTY, PTY), `lseek` y `sendfile`. | Los pipes/PTY bloquean con `Pending`; `readv`/`writev` sobre pipes no duermen; `TIOCSWINSZ` emite `SIGWINCH`; `fcntl` no implementa locks POSIX. |
 | `src/syscall/poll.rs` | `poll`/`ppoll`, `epoll_create1`, `epoll_ctl`, `epoll_wait`/`epoll_pwait`; validación de `pollfd`/`epoll_event`, deadlines y bloqueo. | Usa `fd_poll`/`epoll_collect` y `Pending::Poll`/`Epoll`; el timeout se mide en ticks sin calibrar. |
-| `src/syscall/mm.rs` | `brk`, `mmap` de seis argumentos, `munmap` y `mprotect`. | `mmap` decodifica la ABI completa y delega en `process`; `mprotect` traduce rango no cubierto a `ENOMEM`. |
-| `src/syscall/process.rs` | `fork`, `vfork`, `clone` fork-like y `CLONE_THREAD`, `execve`, `wait4`, rlimits, afinidad y `umask`. | Los hilos comparten tgid/recursos del líder; flags de namespace `EINVAL`, `clone3` `ENOSYS`. |
+| `src/syscall/mm.rs` | `brk`, `mmap` de seis argumentos, `munmap` y `mprotect`. | `mmap` decodifica la ABI completa y delega en `process`; `mprotect` traduce rango no cubierto a `ENOMEM` y propaga el rechazo de `MAP_SHARED` a RW. |
+| `src/syscall/process.rs` | `fork`, `vfork`, `clone` fork-like y `CLONE_THREAD`, `execve`, `wait4` (`WNOHANG`/`WUNTRACED`/`WCONTINUED`), rlimits, afinidad y `umask`. | Los hilos comparten tgid/recursos del líder; flags de namespace `EINVAL`, `clone3` `ENOSYS`. |
 | `src/syscall/signal.rs` | `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`, `rt_sigreturn`, `kill` y `tgkill`. | Valida `sigset_t` de 8 bytes y el `struct sigaction` de 32 bytes. |
 | `src/syscall/time.rs` | `clock_gettime`, `clock_getres`, `gettimeofday`, `time`, `nanosleep` y `clock_nanosleep`. | Relojes nominales con `TIMER_TICKS_PER_SEC = 100` y epoch fijo; los sleeps no duermen. |
 | `src/syscall/misc.rs` | `uname`, `prctl`, `arch_prctl` y `getrandom`. | `getrandom` usa virtio-rng si existe y cae a xorshift64*; no es CSPRNG. |
-| `src/syscall/futex.rs` | `futex` privado (`WAIT`/`WAKE`, con o sin `FUTEX_PRIVATE_FLAG`), `set_robust_list` y `get_robust_list`. | El resto de operaciones devuelve `-ENOSYS`; `timeout != 0` también. |
-| `src/syscall/tests.rs` | Tests de host del dispatcher y de los dominios: punteros inválidos, flags, errores, relojes, señales, futex, memoria y pipes. | No escribe en memoria de usuario válida salvo casos controlados; no mapea frames reales. |
+| `src/syscall/futex.rs` | `futex` privado (`WAIT`/`WAKE` y bitsets, con o sin `FUTEX_PRIVATE_FLAG`), `set_robust_list` y `get_robust_list`. | `timeout != 0` en `WAIT` y el resto de operaciones devuelven `-ENOSYS`; `WAIT_BITSET` acepta un deadline nulo/cero sin usarlo. |
+| `src/syscall/tests.rs` | Tests de host del dispatcher y de los dominios: punteros inválidos, flags, errores, relojes, señales, futex, memoria, pipes, `resolve_dirfd` y dispatch de xattrs. | No escribe en memoria de usuario válida salvo casos controlados; no mapea frames reales. |
 
 ### Drivers legacy
 
@@ -189,7 +203,9 @@ lib.rs
 │   └── virtio_blk / virtio_rng -> kernel-core (dma, port, mem)
 ├── syscall/
 │   ├── user.rs -> kernel-core (USER_BASE/LIMIT)
-│   ├── fs.rs -> vfs.rs
+│   ├── fs.rs -> vfs.rs (resolve_dirfd -> fd)
+│   ├── xattr.rs -> vfs.rs, kernel-fs Inode
+│   ├── flock.rs -> vfs.rs, fd::flock, process::pending
 │   ├── io.rs -> fd, vfs, console, signals
 │   ├── poll.rs -> fd::poll/epoll, process::pending, timer
 │   ├── mm.rs -> process::mm
@@ -201,18 +217,21 @@ lib.rs
 ├── process/
 │   ├── table.rs -> sched, signals, user, kernel-core
 │   ├── sched.rs -> sched, signals, pending, kernel-core
-│   ├── wait.rs -> signals, pending, kernel-core
-│   ├── signal.rs -> signals, pending, wait
+│   ├── wait.rs -> signals, pending, tty, kernel-core
+│   ├── signal.rs -> signals, pending, wait, tty
+│   ├── tty.rs -> pty, table
 │   ├── pending.rs -> fd, signals, futex, timer
 │   ├── pending/complete.rs -> wait, pipes, fd::poll/epoll, signals
-│   └── mm.rs -> user, kernel-core
+│   └── mm.rs -> user, page_cache, kernel-core
 ├── fd/
 │   ├── ops.rs -> vfs, signals, kernel-fs
 │   ├── pipe.rs -> process (wake)
 │   ├── poll.rs -> table, pipe readiness
 │   ├── epoll.rs -> table, poll, ops
+│   ├── flock.rs -> process (wake), kernel-fs CacheId
 │   └── table.rs -> process (MAX_PROCESSES)
 ├── vfs.rs -> kernel-fs (Vfs, Ext4Fs), fd, console, process
+├── page_cache.rs -> kernel-fs (Inode), kernel-core sync
 ├── exec.rs -> init, user, process, kernel-core paging, kernel-libs cpio
 ├── user.rs -> kernel-core paging/mem, kernel-libs cpio/elf
 ├── sched.rs -> kernel-core task
@@ -236,20 +255,24 @@ Reglas:
 
 | Cambio | Dónde | Pasos |
 |---|---|---|
-| Nueva syscall | `src/syscall/<dominio>.rs` | Añade el handler con la firma `pub(super) fn sys_*`, usa los helpers de `syscall/user.rs` para memoria de usuario, declara el `match` en `dispatch` (`syscall/mod.rs`) y añade tests en `syscall/tests.rs`. Actualiza la tabla de syscalls de `README.md` y `tecnica.md`. |
+| Nueva syscall | `src/syscall/<dominio>.rs` | Añade el handler con la firma `pub(super) fn sys_*`, usa los helpers de `syscall/user.rs` para memoria de usuario, declara el `match` en `dispatch` (`syscall/mod.rs`) y añade tests en `syscall/tests.rs`. Actualiza la tabla de syscalls de `README.md` y el archivo de dominio en `docs/tecnica/`. |
 | Nueva readiness de descriptor | `src/fd/poll.rs` | Añade el caso a `fd_poll` con los bits Linux (`POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP`/`POLLNVAL`) y cubre datos, EOF y peer cerrado en `fd/poll.rs`; los waiters de `poll`/`epoll` se despiertan desde el dominio que cambia el estado (por ejemplo `pipe.rs`). |
 | Nueva operación epoll | `src/fd/epoll.rs` + `src/syscall/poll.rs` | La lista de intereses y `epoll_collect` viven en `fd/epoll.rs`; el ABI, los flags y el bloqueo en `syscall/poll.rs` con `Pending::Epoll`. Mantén el evento packed de 12 bytes y los errores `EBADF`/`EEXIST`/`ENOENT`/`EINVAL`. |
 | Nueva operación de descriptor | `src/fd/ops.rs` | Reutiliza `FdSlot`/`FdObject` de `table.rs`; si el objeto es nuevo, añádelo a `FdObject`; si bloquea, usa `process::pending`; tests en `fd/tests.rs`. |
 | Nuevo pipe o cambio de bloqueo | `src/fd/pipe.rs` | Mantén el orden `PROCESSES -> PENDING -> pipe state`; el `Drop` del último extremo despierta waiters; completa la operación en `process/pending/complete.rs`. |
-| Nuevo estado por proceso | `src/process/table.rs` | Añade el campo a `Process`, inicialízalo en `init`/`fork`/`execve` y limpia al reapear. Si es grande, valora una tabla lateral por slot como `SIG_ACTIONS` o `PENDING`. |
+| Nuevo estado por proceso | `src/process/table.rs` | Añade el campo a `Process`, inicialízalo en `init`/`fork`/`execve` y limpia al reapear. Si es grande, valora una tabla lateral por slot como `SIG_ACTIONS`, `PENDING` o `CTTY`. |
 | Nuevo módulo de proceso | `src/process/<nombre>.rs` | Declara el archivo en `process/mod.rs`, re-exporta solo la API pública y usa `PROCESSES`/`PENDING`; tests en `process/tests.rs` o en el propio archivo. Mantenlo bajo 600 líneas. |
+| Job control o terminal de control | `src/process/tty.rs` + `src/pty.rs` + `src/syscall/io.rs` | La tabla `CTTY` vive en `tty.rs` (locks `PROCESSES -> CTTY`); las reglas del esclavo (`TOSTOP`, `SIGTTIN`/`SIGTTOU`, `SIGWINCH`) en `pty.rs`; el ABI y `TIOCSCTTY`/`TIOCNOTTY`/`TIOCSPGRP` en `syscall/io.rs`. Cubre `job-smoke.py`/`ptyjob-smoke.py`. |
 | Nueva operación dormida | `src/process/pending.rs` + `src/process/pending/complete.rs` | Añade una variante a `Pending`, su wake en el dominio que la produce y su finalización en `complete_pending`; si tiene deadline, añádelo a `next_io_deadline`/`wake_expired_io`; devuelve `PendingOutcome::Blocked` mientras no se cumpla la condición. Tests en `process/pending/tests.rs`. |
+| Cambiar page cache, pins o PTEs compartidos | `src/page_cache.rs` + `src/process/mm.rs` + `src/process/vma.rs` | Mantén el pin por PTE y el flag `PageFlags::SHARED`/`SOFTWARE_SHARED`; cualquier camino de retirada de VMA debe llamar a `unpin_removed`/`reset_slot` y los fallos de `mmap`/`mprotect` deben revertir pins. Tests en `page_cache.rs`, `process/vma/tests.rs` y `kernel-core` para el clonado de hojas. |
+| Cambiar stop/reanudación o `wait4` | `src/process/signal.rs` + `src/process/wait.rs` + `src/syscall/process.rs` | `stop_group`/`resume_group` viven en `signal.rs`; los eventos `WUNTRACED`/`WCONTINUED` y `stop_reported`/`continue_pending` en `wait.rs`; el ABI en `syscall/process.rs`. Tests en `process/tests.rs` y `process/wait/tests.rs`. |
 | Nuevo hook de scheduler | `src/process/sched.rs` + `src/sched.rs` | La fórmula pura va en `sched.rs`; el acceso a la tabla, CR3/TSS/FS/FPU y la entrega de señales, en `process/sched.rs`. Tests en `process/tests.rs` y `sched.rs`. |
 | Nueva syscall de FS o VFS | `src/syscall/fs.rs` + `src/vfs.rs` | La implementación del filesystem va en `kernel-fs`; aquí solo se envuelve y se valida el ABI. No dupliques inodos ni mounts. Los ejemplos F3 son `vfs::mount_ext4` + `VirtioBlockDevice` y la demo `setup_overlay` + `OverlayFs` de `kernel-fs`. |
+| Nuevo xattr o cambio de `flock` | `src/syscall/xattr.rs` / `src/syscall/flock.rs` + `src/fd/flock.rs` | Los xattrs se implementan en el `Inode` de `kernel-fs`; aquí se valida el ABI y se resuelve la ruta/fd. `flock` usa la tabla de `fd/flock.rs` y `Pending::Flock`; el owner debe vivir en `FileObject` para que `dup`/`fork` lo compartan. |
 | Nueva demo o montaje de FS | `src/vfs.rs` + `src/vfs/tests.rs` | Crea los nodos con `Tmpfs`/`InodeRef`, monta con `mount_fs` y registra el resultado (`kernel: <fs> ok` o `kernel: <fs> error`). Los tests de la demo van en `vfs/tests.rs`, no en `syscall/tests.rs`. |
 | Nuevo driver | `kernel-drivers` (otro repo) | Los drivers nuevos no entran aquí. La excepción actual son los dos virtio legacy, que necesitan `DmaBuffer`/port I/O al arrancar; cualquier excepción nueva debe documentarse y justificarse. |
 | Nueva API del TCB | `kernel-core` (otro repo) | No implementes page tables, IRQ, FPU ni CPU en `kernel`; solicita la API segura a `kernel-core` y limita este repo a la política. |
-| Nuevo test host | `#[cfg(test)] mod tests` del archivo, `*_tests.rs` del dominio o `src/vfs/tests.rs` | Los tests unitarios viven en el crate; los e2e/smoke van a `kernel-tests` (`poll-smoke.py`, `overlay-smoke.py`). Sin crates externos ni QEMU desde este repo. |
+| Nuevo test host | `#[cfg(test)] mod tests` del archivo, `*_tests.rs` del dominio o `src/vfs/tests.rs` | Los tests unitarios viven en el crate; los e2e/smoke van a `kernel-tests` (`poll-smoke.py`, `overlay-smoke.py`, `fsat-smoke.py`, `xattrflock-smoke.py`). Sin crates externos ni QEMU desde este repo. |
 
 Checklist rápida para una syscall:
 
@@ -258,42 +281,38 @@ Checklist rápida para una syscall:
 2. Valida todos los punteros con `syscall/user.rs` antes de escribir.
 3. Devuelve `-ENOSYS` solo si la operación no existe; documenta el caso.
 4. Añade tests de éxito, `EFAULT`, `EINVAL` y `EBADF`/`ESRCH` cuando aplique.
-5. Actualiza `README.md`, `docs/tecnica.md` y, si hay módulo nuevo,
-   `docs/estructura.md`.
+5. Actualiza `README.md`, el archivo de dominio en `docs/tecnica/` y, si hay
+   módulo nuevo, `docs/estructura.md`.
 
 ## 5. Dónde van los tests
 
 - **Tests unitarios de host**: dentro de `src/` con `#[cfg(test)] mod tests` o
   en el `tests.rs` del dominio (`fd/tests.rs`, `fd/poll.rs`, `fd/epoll.rs`,
-  `process/tests.rs`, `process/pending/tests.rs`, `syscall/tests.rs`,
-  `vfs/tests.rs`). Se ejecutan con `cargo test -p kernel`.
+  `process/tests.rs`, `process/wait/tests.rs`, `process/pending/tests.rs`,
+  `process/vma/tests.rs`, `syscall/tests.rs`, `vfs/tests.rs`). `page_cache.rs`
+  y `signals.rs` llevan sus tests inline. Se ejecutan con
+  `cargo test -p kernel`.
 - **Estado global**: los dominios con tablas globales (`vfs`, `fd`, `process`,
   `syscall`) serializan con `TEST_LOCK`/`TABLE_TEST_LOCK`; no tocan UART, CR3
   ni memoria física real.
 - **Smokes de guest**: en `kernel-tests` (boot TCG/KVM, virtio, ext4, overlay,
-  interactive, ash, signal, poll, preempt, fpu, screenshot). No se ejecutan
-  aquí.
+  fsmeta, fsat, xattrflock, mknod, interactive, ash, signal, poll, preempt, fpu,
+  filemap, job, ptyjob, screenshot). No se ejecutan aquí.
 
-Distribución actual de los 241 tests de host (a fecha de esta revisión):
+El crate suma 365 tests de host (890 en el workspace). La distribución por
+archivo cambia al añadir casos; los grupos actuales son:
 
-| Archivo | Tests |
-|---|---:|
-| `src/console.rs` | 3 |
-| `src/exec.rs` | 5 |
-| `src/fd/epoll.rs` | 2 |
-| `src/fd/poll.rs` | 2 |
-| `src/fd/tests.rs` | 19 |
-| `src/process/pending/tests.rs` | 10 |
-| `src/process/tests.rs` | 53 |
-| `src/process/wait.rs` | 13 |
-| `src/sched.rs` | 11 |
-| `src/signals.rs` | 11 |
-| `src/syscall/futex.rs` | 12 |
-| `src/syscall/tests.rs` | 63 |
-| `src/user.rs` | 5 |
-| `src/vfs/tests.rs` | 14 |
-| `src/virtio_blk.rs` | 10 |
-| `src/virtio_rng.rs` | 8 |
+| Dominio | Archivos principales |
+|---|---|
+| Dispatcher y syscalls | `src/syscall/tests.rs`, `src/syscall/futex.rs` |
+| Procesos, esperas y scheduler | `src/process/tests.rs`, `src/process/wait/tests.rs`, `src/process/pending/tests.rs`, `src/process/vma/tests.rs`, `src/sched.rs` |
+| Señales | `src/signals.rs` |
+| Memoria y page cache | `src/page_cache.rs`, `src/user.rs` |
+| VFS, descriptores y PTY | `src/vfs/tests.rs`, `src/fd/tests.rs`, `src/fd/poll.rs`, `src/fd/epoll.rs`, `src/fd/flock.rs` |
+| Carga y miscelánea | `src/exec.rs`, `src/console.rs`, `src/proc_backend.rs`, `src/virtio_blk.rs`, `src/virtio_rng.rs` |
+
+Los tests de `kernel-core` (clone/clear con hojas `SHARED` y `PROT_NONE` altas)
+se ejecutan en el workspace, no con `cargo test -p kernel`.
 
 ## 6. Artefactos generados
 
@@ -323,18 +342,32 @@ Distribución actual de los 241 tests de host (a fecha de esta revisión):
 
 ## 8. Notas de mantenimiento
 
+- Tamaños aproximados tras F3.1-c: `syscall/tests.rs` ~1.9k, `process/tests.rs`
+  1360, `page_cache.rs` 1082, `fd/ops.rs` 893, `signals.rs` 894,
+  `syscall/io.rs` 855, `syscall/fs.rs` 887, `syscall/xattr.rs` 306,
+  `fd/table.rs` 194, `fd/flock.rs` 108, `syscall/flock.rs` 42, `pty.rs` 772,
+  `process/signal.rs` 750, `process/mm.rs` 705, `process/table.rs` 665,
+  `process/wait.rs` 558, `process/vma.rs` 500, `process/exit.rs` 444,
+  `process/fork.rs` 346, `process/session.rs` 171, `fd/fifo.rs` 130 y
+  `process/tty.rs` 110. No hace falta exactitud al byte; evita que las cifras
+  de este documento y las de `docs/README.md` diverjan.
 - `src/init.rs`, `src/user.rs` y `src/syscall/user.rs` contienen las únicas
   excepciones de `unsafe` en este crate; cualquier cambio ahí requiere revisar
   `// SAFETY:` y la frontera usuario/kernel.
-- `src/syscall/tests.rs` y `src/process/tests.rs` superan el límite blando de
-  600 líneas. Al tocarlos, divide por subdominio (`io/fs/process/signal`,
-  `table/wait/sched/signal`) según el estándar. `process/pending.rs` ya separó
-  `pending/complete.rs` y `pending/tests.rs`.
+- Superan el límite duro de 800 líneas `syscall/tests.rs` (~1.9k),
+  `process/tests.rs` (~1.36k), `page_cache.rs` (~1.08k), `signals.rs` (~894),
+  `fd/ops.rs` (~889), `syscall/io.rs` (~855), `syscall/fs.rs` (~846) y
+  `process/vma/tests.rs` (~803); `exec.rs` está en el límite. Al tocarlos,
+  divide por subdominio (`io/fs/xattr/flock/process/signal`,
+  `table/wait/sched/signal`, `page_cache/{buf,pin,stats}`) según el estándar.
 - `src/fd/poll.rs` y `src/fd/epoll.rs` solo calculan readiness y lista de
   intereses; el bloqueo, los deadlines y el `EINTR` viven en
   `syscall/poll.rs` y `process/pending*`. Mantén esa separación al añadir
   eventos nuevos.
-- `src/signals.rs` ronda las 800 líneas: si crece, el corte natural es
+- `src/signals.rs` ronda las 894 líneas: si crece, el corte natural es
   `signals/{action,frame,delivery}.rs`.
+- `src/process/tty.rs` concentra la tabla `CTTY`; si el job control crece,
+  mantén las reglas del esclavo en `pty.rs` y el ABI en `syscall/io.rs` para no
+  mezclar capas. Los smokes `job`/`ptyjob` cubren el ciclo completo.
 - La documentación de este archivo debe actualizarse en el mismo bloque que
   cree o mueva un módulo; si no, el bloque no está terminado.

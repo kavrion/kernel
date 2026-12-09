@@ -23,6 +23,9 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: i32) -> Proc
         is_thread: false,
         clear_child_tid: 0,
         state,
+        stop_signal: 0,
+        stop_reported: false,
+        continue_pending: false,
         root: Frame::from_number(0x100 + pid),
         kstack_top: 0x8000,
         user: InterruptFrame::zeroed(),
@@ -356,4 +359,81 @@ fn wait4_without_a_table_reports_echild_but_bad_status_first() {
     assert_eq!(wait4(-1, 0, 0), Err(KernelError::Abi(Errno::ECHILD)));
     assert_eq!(wait4(-1, 1, 0), Err(KernelError::Abi(Errno::EFAULT)));
     assert_eq!(process_ids(&ProcessTable::new()), (1, 0));
+}
+
+#[test]
+fn wait_in_reports_a_stopped_child_once() {
+    let mut table = ProcessTable::new();
+    table.slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
+    table.slots[1] = Some(fake_process(2, 1, TaskState::Stopped, 0));
+    if let Some(child) = table.slots[1].as_mut() {
+        child.stop_signal = crate::signals::SIGTSTP;
+    }
+    table.current = 0;
+
+    assert_eq!(
+        wait_in(&mut table, -1, 0, WUNTRACED, &mut None),
+        Ok(WaitOutcome::Reported {
+            pid: 2,
+            status: crate::signals::stop_exit_status(crate::signals::SIGTSTP),
+        })
+    );
+    assert!(table.slots[1].is_some());
+    assert!(table.slots[1].as_ref().unwrap().stop_reported);
+    assert_eq!(
+        wait_in(&mut table, -1, 0, WUNTRACED | WNOHANG, &mut None),
+        Ok(WaitOutcome::Running)
+    );
+    // Without WUNTRACED the event is ignored and the child stays live.
+    assert_eq!(
+        wait_in(&mut table, -1, 0, WNOHANG, &mut None),
+        Ok(WaitOutcome::Running)
+    );
+}
+
+#[test]
+fn wait_in_reports_a_continued_child_once() {
+    let mut table = ProcessTable::new();
+    table.slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
+    table.slots[1] = Some(fake_process(2, 1, TaskState::Runnable, 0));
+    if let Some(child) = table.slots[1].as_mut() {
+        child.continue_pending = true;
+    }
+    table.current = 0;
+
+    assert_eq!(
+        wait_in(&mut table, -1, 0, WCONTINUED, &mut None),
+        Ok(WaitOutcome::Reported {
+            pid: 2,
+            status: crate::signals::continued_status(),
+        })
+    );
+    assert_eq!(
+        wait_in(&mut table, -1, 0, WCONTINUED | WNOHANG, &mut None),
+        Ok(WaitOutcome::Running)
+    );
+    assert!(!table.slots[1].as_ref().unwrap().continue_pending);
+}
+
+#[test]
+fn wait_events_respect_the_pid_filter() {
+    let mut table = ProcessTable::new();
+    table.slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
+    table.slots[1] = Some(fake_process(2, 1, TaskState::Stopped, 0));
+    if let Some(child) = table.slots[1].as_mut() {
+        child.stop_signal = crate::signals::SIGSTOP;
+    }
+    table.current = 0;
+
+    assert_eq!(
+        wait_in(&mut table, 3, 0, WUNTRACED | WNOHANG, &mut None),
+        Err(KernelError::Abi(Errno::ECHILD))
+    );
+    assert_eq!(
+        wait_in(&mut table, 2, 0, WUNTRACED, &mut None),
+        Ok(WaitOutcome::Reported {
+            pid: 2,
+            status: crate::signals::stop_exit_status(crate::signals::SIGSTOP),
+        })
+    );
 }

@@ -1,84 +1,218 @@
 # kernel — documentación
 
-Índice de la documentación del crate `kernel`, el composition root del kernel de
-X Linux. Este crate inicializa el TCB, compone los servicios y expone la entrada
-de syscalls y el userland inicial.
+Esta carpeta reúne la documentación de `kernel`, el composition root del kernel
+de X Linux. Aquí se explica qué documento abrir según la tarea, qué módulos
+existen y dónde está su código y su verificación. El diseño detallado vive en
+[`tecnica.md`](tecnica.md) (índice) y en [`tecnica/`](tecnica/) (detalle por
+dominio); la organización física está en [`estructura.md`](estructura.md).
+Este índice no repite esas tablas.
 
-## Propósito
+## Cómo usar esta carpeta
 
-`kernel` es el único crate que compone servicios. Su responsabilidad es:
+| Documento | Propósito | Contenido y secciones clave | Cuándo abrirlo |
+|---|---|---|---|
+| [`../README.md`](../README.md) | Vista rápida del crate | Propósito, tabla de módulos, tabla de syscalls, estado, build, virtio y limitaciones | Primera lectura o consulta puntual de una syscall |
+| [`tecnica.md`](tecnica.md) | Índice técnico | Propósito, tabla archivo -> contenido, orden de lectura y enlaces a `tecnica/*.md` | Primera parada para localizar el detalle |
+| [`tecnica/`](tecnica/) | Detalle por dominio | Arranque/ABI, procesos/scheduler/señales, memoria/page cache, IPC/terminal/`/proc`, VFS/fds, virtio, testing y próximos pasos | Para entender o cambiar un mecanismo concreto |
+| [`estructura.md`](estructura.md) | Organización física | Árbol de `src/`, responsabilidad por archivo, dependencias, dónde añadir código/tests, artefactos y límites | Antes de crear, mover o dividir un módulo |
+| [`../LICENSE`](../LICENSE) y [`../NOTICE`](../NOTICE) | Licencia y atribución | GPL-3.0-or-later y copyright | Distribución y cabeceras |
 
-- arrancar desde el `BootInfo` que produce el stub UEFI;
-- construir el address space inicial, cargar el initramfs y entrar en ring 3;
-- mantener la tabla de procesos, el scheduler preemptivo y las señales;
-- despachar las syscalls Linux x86_64 sobre VFS, descriptores, memoria,
-  procesos, señales, tiempo, futex privado, `poll`/`ppoll` y la familia `epoll`
-  básica;
-- montar el VFS de demostración: tmpfs raíz, devtmpfs, procfs bajo demanda,
-  ext4 read-only en `/mnt` y overlay read/write en `/overlay`;
-- alojar los drivers legacy virtio-blk y virtio-rng que usa el arranque,
-  incluido el adaptador de bloque para ext4;
-- mantener la consola serie y el estado de terminal compartido.
+## Estructura de la documentación
 
-No implementa el filesystem, la pila de red ni los drivers genéricos: eso vive
-en `kernel-fs`, `kernel-net` y `kernel-drivers`. Las reglas de dependencia, de
-`unsafe` y de modularización son las del workspace: cada crate respeta su
-`Cargo.toml`, sin ciclos y sin crates externos salvo el stub UEFI vendorizado.
+| Documento | Rol |
+|---|---|
+| [`README.md`](README.md) | Portal: estado, mapa por tarea, contratos y verificación |
+| [`tecnica.md`](tecnica.md) | Índice técnico breve: qué contiene cada archivo y en qué orden leerlo |
+| [`tecnica/*.md`](tecnica/) | Detalle por dominio: arranque/ABI, procesos/scheduler/señales, memoria/page cache, IPC/terminal, VFS/fds, virtio, testing y próximos pasos |
+| [`estructura.md`](estructura.md) | Mapa del código: árbol de `src/`, responsabilidad por archivo y dónde añadir código o tests |
 
-## Estado actual
+Los archivos de `tecnica/` se dividen por dominio cuando superan unas 400-600
+líneas. Si un tema crece o cambia de dueño, muévelo al archivo de dominio
+correspondiente y actualiza el índice y este portal; no crees un monolito nuevo.
 
-- **F0 completo**: stub UEFI, GDT/TSS/IDT, excepciones, page tables propias,
-  frame allocator, ACPI, LAPIC/timer y entrada nativa `syscall`/`iretq`.
-- **Heap real**: el stub UEFI usa una arena estática de 64 MiB y
-  `libs/free-list-alloc` (lista ordenada, first-fit, split y coalescing) en
-  lugar del bump sin free; `GlobalAlloc` con lazy init y spinlock.
-- **F1 funcionalmente cerrado**: initramfs cpio, ELF estático, ring 3,
-  procesos, scheduler fair por `vruntime` con preempción por timer, señales
-  POSIX básicas, VFS/tmpfs/devtmpfs/procfs estático, tabla de fds por proceso,
-  pipes bloqueantes, `wait4` bloqueante, futex privado, TLS/FPU por tarea y los
-  drivers legacy virtio-blk/virtio-rng. La aceptación con busybox 1.35 y ash
-  interactivo está cubierta por los smokes de `kernel-tests`.
-- **F2 en curso**: `statx`, termios/ioctl, `getdents` clásico, job control,
-  `wait4` bloqueante, futex privado, `unlink`/`unlinkat`, `poll`/`ppoll` con
-  bloqueo y deadline, `epoll_create1`/`epoll_ctl`/`epoll_wait`/`epoll_pwait`
-  básicos, región alta de usuario (`0x10_0000_0000`), VMAs, `mmap` de seis
-  argumentos, `munmap`/`mprotect` reales, validación por PTE, `SIGSEGV` en
-  page faults de ring 3, page cache read-through, `CpioFs` en
-  `/usr`/`/lib`/`/lib64` y `mmap` file-backed (copias privadas). Quedan
-  `/proc` dinámico, `/dev/pts` con bash -i y bloqueo de E/S, loader dinámico
-  (`PT_INTERP`, auxv, ld.so), bash/coreutils dinámicos, PTY básico y pthreads
-  (`CLONE_THREAD`, futex por tgid, `exit_group`, join/mutex/cond). Quedan
-  shared page cache/refcounts, job control completo de PTY, `epoll` avanzado
-  (ET/ONESHOT/eventfd) y `rseq`/`pselect` completos; límites de hilos: 8
-  slots, exec solo desde el líder y robust list sin procesar.
-- **F3 en curso**: `libs/ext4-ro` integrado read-only en `/mnt` sobre
-  virtio-blk (`vfs::mount_ext4`, `VirtioBlockDevice`) y demo overlay en
-  `/overlay` con lower/upper/work tmpfs, whiteouts y copy-up
-  (`kernel-fs/src/overlay.rs`, logs `kernel: overlay ok`/`kernel: overlay error`).
-  Sin escritura en ext4, journal replay ni xattrs/opaque/rename en overlay;
-  el page cache ya cubre mmap file-backed y lecturas de fichero mapeado.
+El README raíz es un buen resumen, pero algunas de sus frases de estado pueden
+quedar por detrás del código. Si una afirmación de estado contradice
+`src/`, los tests o los smokes, prioriza el código y actualiza la documentación
+en el mismo cambio.
 
-Tests de host: **334 en este crate** (819 en el workspace a fecha de esta
-revisión). Los smokes de arranque, virtio, ext4, overlay, ash, señales, poll,
-preempción, FPU, región alta, filemap, dinámico, bash, PTY, pthread y particiones viven en
-`kernel-tests` y no se ejecutan desde este repo.
+## Estado verificado
 
-## Por dónde empezar
+- **F0 completo**: stub UEFI PE, `BootInfo`, GDT/TSS/IDT, excepciones,
+  page tables propias, frame allocator, ACPI, LAPIC/timer y entrada nativa
+  `syscall`/`iretq`; `int 0x80` sigue como puente.
+- **F1 funcionalmente cerrado**: initramfs cpio, ELF64 estático, ring 3,
+  procesos, scheduler fair con preempción por timer, señales POSIX básicas,
+  VFS/tmpfs/devtmpfs, tabla de fds por proceso, pipes bloqueantes, `wait4`
+  bloqueante, futex privado, TLS/FPU por tarea y virtio-blk/rng legacy.
+- **F2 cerrado**: región alta de usuario en `0x10_0000_0000` (64 MiB de VA),
+  VMAs (64 por proceso), `mmap` de seis argumentos anónimo y file-backed,
+  `munmap`/`mprotect` reales, `SIGSEGV` en page faults de ring 3, page cache
+  read-through, `CpioFs` en `/usr`/`/lib`/`/lib64`, loader dinámico
+  (`PT_INTERP`, `ET_DYN`, auxv, ld.so), bash/coreutils dinámicos, `/proc`
+  dinámico, PTY/`/dev/pts` y pthreads (`CLONE_THREAD`/`CLONE_VM`, `tgid`,
+  `exit_group`, futex por tgid).
+- **F2.1 cerrado**: page cache compartida con `PageBuf` alineado a 4 KiB y un
+  pin por PTE (`pin_page`, `pin_existing`, `unpin`, `unpin_range`), PTEs
+  `SHARED` con ciclo fork/exec/exit/mprotect, stop/reanudación de grupos
+  (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`/`SIGCONT`, `TaskState::Stopped`),
+  `wait4(WUNTRACED|WCONTINUED)`, `SIGKILL` sobre grupos parados, terminal de
+  control por sesión (`/dev/tty`, `TIOCSCTTY`/`TIOCNOTTY`), termios2,
+  `SIGWINCH` y job control PTY (`SIGTTIN`/`SIGTTOU`/`TOSTOP`). Bash `-i` con
+  Ctrl-Z, `jobs`, `bg`, `fg`, Ctrl-C y `SIGWINCH` queda cubierto por `ptyjob`.
+- **F3 en curso; F3.1-a, F3.1-b y F3.1-c cerrados**: superficie local de
+  metadatos, enlaces, `dirfd`, xattrs, `flock`, `mknod`/FIFOs y overlay
+  escribible. tmpfs soporta `mkdir`/`rmdir`, symlink/readlink, hard links con
+  `nlink`, rename vía `take_child`/`put_child`, `chmod`/`chown`/`utimensat`,
+  xattrs `user.*` (64 KiB por inodo), `mknod` de ficheros regulares/FIFOs y
+  `O_RDONLY`/`O_WRONLY` sobre FIFOs con `O_NONBLOCK`; `Metadata` y
+  `stat`/`statx` reportan uid/gid/nlink/atime/mtime/ctime en tmpfs y overlay
+  (overlay delega en upper o lower; cpio, ext4, devfs y procfs conservan los
+  defaults del trait). Las variantes `*at` resuelven rutas relativas contra un
+  directorio real (`fd_dir_path`), con `-EBADF`/`-ENOTDIR`; `flock` cubre
+  `SH`/`EX`/`UN`/`NB` con owner por open-file-description y bloqueo con
+  `Pending::Flock`; `fd/fifo.rs` comparte un `Pipe` por inodo, produce EOF al
+  cerrar el último escritor y `EPIPE` en la siguiente escritura tras cerrar el
+  último lector. También están
+  ext4 read-only sobre virtio-blk montado en `/mnt`, el escaneo MBR/GPT con
+  `PartitionDevice` y la demo overlay en `/overlay` (lower/upper/work,
+  whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename
+  de ficheros con `EXDEV` para directorios). Quedan 9p/virtio-fs, red (F3.2),
+  ext4 RW con journal, nodos de block device en el VFS y la integración
+  `xpm`/`xpm-aur`.
+- **Aparcado**: SMP, higher-half, crecimiento/contabilidad del heap y
+  calibración real del timer.
 
-| Documento | Contenido | Cuándo usarlo |
-|---|---|---|
-| [`../README.md`](../README.md) | Propósito, módulos, syscalls soportadas, estado, build y limitaciones | Primera lectura y referencia de comportamiento |
-| [`tecnica.md`](tecnica.md) | Diseño detallado: arranque, ABI de syscalls, procesos/scheduler, señales, VFS/fds, `poll`/`epoll`, overlay, virtio y testing | Para entender o cambiar un mecanismo |
-| [`estructura.md`](estructura.md) | Árbol de `src/`, responsabilidad de cada archivo, mapa de dependencias, dónde añadir código y tests, límites del repo | Antes de crear o mover módulos, o para localizar código |
-| [`../LICENSE`](../LICENSE) y [`../NOTICE`](../NOTICE) | Licencia GPL-3.0-or-later y atribución | Distribución y cabeceras |
+Referencia de la última revisión: 890 tests de host en el workspace, 365 en
+este crate. Los conteos por archivo cambian; ejecuta `cargo test -p kernel`
+para el número real.
 
-## Orden de lectura recomendado
+## Mapa por tarea
 
-1. `README.md` raíz: qué hace el kernel y qué syscalls hay.
-2. `docs/tecnica.md`: cómo encajan init, syscall, procesos, VFS y drivers.
-3. `docs/estructura.md`: dónde está cada cosa y dónde va el código nuevo.
+Cada fila responde a una pregunta concreta: dónde se explica, dónde se
+implementa y cómo se verifica. La tabla exhaustiva de archivos está en
+[`estructura.md`](estructura.md); el detalle de comportamiento, en
+[`tecnica/`](tecnica/) (índice en [`tecnica.md`](tecnica.md)).
 
-## Build y test rápido
+| Necesito... | Documento y sección | Código | Verificación |
+|---|---|---|---|
+| Seguir el arranque UEFI, el initramfs y la entrada a ring 3 | [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#flujo-de-arranque-objetivo); `estructura.md` §1-2 | [`src/bin/uefi.rs`](../src/bin/uefi.rs), [`src/init.rs`](../src/init.rs), [`src/user.rs`](../src/user.rs) | `boot-smoke.sh esp`, `interactive-smoke.py esp` |
+| Añadir o cambiar una syscall | `estructura.md` §4 (checklist); [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#tabla-de-syscalls) | [`src/syscall/mod.rs`](../src/syscall/mod.rs), dominio en [`src/syscall/`](../src/syscall/), validación en [`src/syscall/user.rs`](../src/syscall/user.rs), ABI en [`kernel-abi`](../../kernel-abi/docs/README.md) | `cargo test -p kernel`; smoke del dominio afectado |
+| Entender `fork`, `clone`, hilos, `execve`, `wait4` y `exit` | [`tecnica/02-procesos-scheduler-senales.md`](tecnica/02-procesos-scheduler-senales.md#fork-y-hilos); `estructura.md` §2 | [`src/process/fork.rs`](../src/process/fork.rs), [`src/exec.rs`](../src/exec.rs), [`src/process/wait.rs`](../src/process/wait.rs), [`src/process/exit.rs`](../src/process/exit.rs) | `ash-smoke.py esp`, `pthread-smoke.py esp`, `dyn-smoke.py esp`, `bash-smoke.py esp`, `job-smoke.py esp` |
+| Cambiar señales, `sigaction`, `sigreturn`, stop/reanudación o el reparto por pgrp | [`tecnica/02-procesos-scheduler-senales.md`](tecnica/02-procesos-scheduler-senales.md); `estructura.md` §2 | [`src/signals.rs`](../src/signals.rs), [`src/process/signal.rs`](../src/process/signal.rs), [`src/syscall/signal.rs`](../src/syscall/signal.rs) | `signal-smoke.py esp`, `job-smoke.py esp`, `ptyjob-smoke.py esp` |
+| Trabajar en `mmap`, VMAs, `munmap`, `mprotect`, page cache o pins por PTE | [`tecnica/03-memoria-y-page-cache.md`](tecnica/03-memoria-y-page-cache.md#page-cache-compartida-y-pins); `estructura.md` §2 | [`src/process/mm.rs`](../src/process/mm.rs), [`src/process/vma.rs`](../src/process/vma.rs), [`src/page_cache.rs`](../src/page_cache.rs), [`src/user.rs`](../src/user.rs) | `high-smoke.py esp`, `filemap-smoke.py esp` (marcador `filemap: share ok`) |
+| Tocar VFS, montajes, fds, pipes, FIFOs, `mknod`, `stat` o `getdents` | [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md#estado-del-vfs) y [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md#pipes-bloqueantes); `estructura.md` §2 | [`src/vfs.rs`](../src/vfs.rs), [`src/fd/`](../src/fd/), [`src/fd/fifo.rs`](../src/fd/fifo.rs), [`src/syscall/fs.rs`](../src/syscall/fs.rs), [`src/syscall/io.rs`](../src/syscall/io.rs); FS real en [`kernel-fs`](../../kernel-fs/docs/README.md) | `interactive-smoke.py esp`, `ash-smoke.py esp`, `overlay-smoke.py esp`, `fsmeta-smoke.py esp`, `mknod-smoke.py esp` |
+| Resolver `*at` contra un `dirfd` o depurar rutas relativas | [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md#dirfd-real), [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#reglas-de-dispatch) | [`src/fd/ops.rs`](../src/fd/ops.rs) (`fd_dir_path`), [`src/syscall/fs.rs`](../src/syscall/fs.rs) (`resolve_dirfd`), [`src/fd/table.rs`](../src/fd/table.rs) (`FileObject`) | `cargo test -p kernel`; `fsat-smoke.py esp` (`FSAT=1` en la matriz) |
+| Implementar o depurar xattrs y `flock` | [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md#xattrs) y [`flock`](tecnica/05-vfs-y-descriptores.md#flock), [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#tabla-de-syscalls) | [`src/syscall/xattr.rs`](../src/syscall/xattr.rs), [`src/syscall/flock.rs`](../src/syscall/flock.rs), [`src/fd/flock.rs`](../src/fd/flock.rs), [`kernel-fs/src/tmpfs.rs`](../../kernel-fs/src/tmpfs.rs), [`kernel-fs/src/overlay/xattr.rs`](../../kernel-fs/src/overlay/xattr.rs) | `cargo test -p kernel`; `xattrflock-smoke.py esp` (`XATTRFLOCK=1` en la matriz) y `overlay-smoke.py esp` |
+| Crear directorios, nodos, symlinks, hard links, renombrar o cambiar metadatos | [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md#mutaciones-enlaces-y-metadatos), [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#metadatos-vfs-y-struct-stat) | [`src/vfs.rs`](../src/vfs.rs) (`mkdir`, `mknod`, `symlink`, `link`, `rename`, `chmod`, `chown`, `set_times`, `readlink`), [`src/syscall/fs.rs`](../src/syscall/fs.rs), [`kernel-fs/src/tmpfs.rs`](../../kernel-fs/src/tmpfs.rs); overlay en [`kernel-fs/src/overlay.rs`](../../kernel-fs/src/overlay.rs) y [`kernel-fs/src/overlay/links.rs`](../../kernel-fs/src/overlay/links.rs) | `cargo test -p kernel`; `fsmeta-smoke.py esp` (`FSMETA=1` en la matriz), `mknod-smoke.py esp` y `overlay-smoke.py esp` |
+| Trabajar en consola, `termios`, PTY, terminal de control o job control | [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#ioctl-termios-y-terminal) y [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md); `estructura.md` §2 | [`src/console.rs`](../src/console.rs), [`src/pty.rs`](../src/pty.rs), [`src/process/tty.rs`](../src/process/tty.rs), [`src/fd/ops.rs`](../src/fd/ops.rs), [`src/syscall/io.rs`](../src/syscall/io.rs) | `pty-smoke.py esp`, `ptyjob-smoke.py esp`, `job-smoke.py esp`, `interactive-smoke.py esp` |
+| Cambiar `/proc` o sus datos | [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md); `estructura.md` §2 | [`src/proc_backend.rs`](../src/proc_backend.rs), [`src/vfs.rs`](../src/vfs.rs) | `ash-smoke.py esp`; manual `mount -t proc proc /proc` |
+| Cambiar el loader ELF, `PT_INTERP`, auxv o ld.so | [`tecnica/03-memoria-y-page-cache.md`](tecnica/03-memoria-y-page-cache.md); `estructura.md` §2 | [`src/dynamic.rs`](../src/dynamic.rs), [`src/exec.rs`](../src/exec.rs), [`src/user.rs`](../src/user.rs) | `dyn-smoke.py esp`, `bash-smoke.py esp`, `pty-smoke.py esp`, `pthread-smoke.py esp` |
+| Tocar virtio-blk/rng, ext4, particiones u overlay | [`tecnica/06-virtio.md`](tecnica/06-virtio.md) y [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md#estado-del-vfs); docs de [`kernel-fs`](../../kernel-fs/docs/README.md) | [`src/virtio_blk.rs`](../src/virtio_blk.rs), [`src/virtio_rng.rs`](../src/virtio_rng.rs), [`src/vfs.rs`](../src/vfs.rs); drivers en `kernel-fs/src/{ext4_fs,partition,overlay}.rs` | `virtio-smoke.py esp`, `ext4-smoke.py esp`, `partition-smoke.py esp`, `overlay-smoke.py esp` |
+| Cambiar scheduler, preempción o FPU | [`tecnica/02-procesos-scheduler-senales.md`](tecnica/02-procesos-scheduler-senales.md); `estructura.md` §2 | [`src/sched.rs`](../src/sched.rs), [`src/process/sched.rs`](../src/process/sched.rs), [`src/process/fpu.rs`](../src/process/fpu.rs) | `preempt-smoke.py esp`, `fpu-smoke.py esp` |
+| Añadir o depurar tests | [`tecnica/07-testing-y-panic.md`](tecnica/07-testing-y-panic.md); [`kernel-tests/qemu/README.md`](../../kernel-tests/qemu/README.md) | Tests `#[cfg(test)]` en `src/`; fixtures en `kernel-tests` | `cargo test -p kernel`; matriz de QEMU |
+
+## Mapa de módulos
+
+La responsabilidad línea a línea está en [`estructura.md`](estructura.md) §2.
+Este mapa agrupa por subsistema para localizar rápido el punto de entrada.
+
+| Subsistema | Archivos principales | Responsabilidad | Límite o nota |
+|---|---|---|---|
+| Raíz y arranque | [`src/lib.rs`](../src/lib.rs), [`src/init.rs`](../src/init.rs), [`src/panic.rs`](../src/panic.rs), [`src/bin/uefi.rs`](../src/bin/uefi.rs) | Declarar módulos, orquestar `kernel_main`, validar `BootInfo`, construir page tables, montar el VFS y entrar en ring 3 | `init.rs` contiene `unsafe` acotado de TCB |
+| Carga de usuario | [`src/exec.rs`](../src/exec.rs), [`src/user.rs`](../src/user.rs), [`src/dynamic.rs`](../src/dynamic.rs) | `execve`, carga ELF/cpio, stack SysV, región alta y loader dinámico | `exec.rs` está en el límite duro de 800 líneas; `dynamic.rs` ronda 758 |
+| Procesos y scheduler | [`src/process/`](../src/process/), [`src/sched.rs`](../src/sched.rs) | Tabla de 8 slots, `fork`/`clone`, hilos, `exit`/`wait4`, `Pending`, VMAs, FPU, futex, sesiones, terminal de control, stop/reanudación y hooks de planificación | `process/tests.rs` supera el límite duro; dividir por dominio al tocarlo |
+| Señales | [`src/signals.rs`](../src/signals.rs), [`src/process/signal.rs`](../src/process/signal.rs) | Acciones, máscaras, frame de 200 bytes en pila baja o alta, entrega, `sigreturn`, `kill`/`tgkill`, stop/reanudación y grupos | `signals.rs` supera el límite duro de 800 líneas |
+| Memoria y page cache | [`src/process/mm.rs`](../src/process/mm.rs), [`src/process/vma.rs`](../src/process/vma.rs), [`src/page_cache.rs`](../src/page_cache.rs), [`src/user.rs`](../src/user.rs) | `brk` bajo, `mmap` alto, `munmap`/`mprotect`, page cache read-through con pins, PTEs `SHARED` y mapeo de frames | 64 VMAs por proceso; page cache de 2048 páginas; pinned puede exceder la capacidad |
+| VFS y descriptores | [`src/vfs.rs`](../src/vfs.rs), [`src/fd/`](../src/fd/), [`src/syscall/xattr.rs`](../src/syscall/xattr.rs), [`src/syscall/flock.rs`](../src/syscall/flock.rs) | Montajes, tmpfs/devtmpfs/CpioFs/ProcFs, mutaciones locales (`mkdir`, `mknod`, `symlink`, `link`, `rename`, `chmod`, `chown`, `set_times`), `readlink`, `dirfd` real, xattrs, `flock`, tabla de 64 fds, pipes anónimos y FIFOs con nombre (`fd/fifo.rs`), `poll`/`epoll`, `getdents` y metadatos | `fd/ops.rs` y `syscall/fs.rs` superan el límite duro; `fd/table.rs` guarda `FileObject` (ruta y owner); `fd/poll.rs` y `fd/epoll.rs` solo calculan readiness; `fd/flock.rs` mantiene la tabla de locks; `fd/fifo.rs` indexa por `CacheId` y solo guarda `Weak` |
+| Terminal | [`src/console.rs`](../src/console.rs), [`src/pty.rs`](../src/pty.rs), [`src/process/tty.rs`](../src/process/tty.rs) | Consola COM1, `termios`/`winsize`/pgrp, pares PTY, `termios2`, reglas de fondo, `/dev/tty` y terminal de control por sesión | `pty.rs` ronda 772 líneas; `process/tty.rs` ~110 |
+| `/proc` | [`src/proc_backend.rs`](../src/proc_backend.rs) | Backend real de uptime, meminfo, mounts, procesos, VMA, fds, cmdline y `exe` | Sin backend, procfs mantiene el árbol estático de respaldo |
+| Drivers legacy | [`src/virtio_blk.rs`](../src/virtio_blk.rs), [`src/virtio_rng.rs`](../src/virtio_rng.rs) | virtio-blk/rng 0.9 sobre PCI I/O BAR, polling y adaptador de bloque | `virtio_blk.rs` ronda 752 líneas; sin IRQ ni liberación de DMA |
+| Tests | `src/**/tests.rs` y módulos `#[cfg(test)]` | Tests de host de scheduler, syscalls, procesos, VFS, fds, PTY y drivers | No tocan CR3, UART ni frames reales; serializan con locks de test |
+
+Regla de tamaño: límite blando de 600 líneas por archivo y duro de 800. A fecha
+de esta revisión, los archivos por encima del duro son `syscall/tests.rs`
+(~1.8k), `process/tests.rs` (~1.36k), `page_cache.rs` (~1.08k), `signals.rs`
+(~894), `fd/ops.rs` (~889), `syscall/io.rs` (~855), `syscall/fs.rs` (~846) y
+`process/vma/tests.rs` (~803); `exec.rs` está en el límite. Superan el blando `pty.rs` (~772),
+`dynamic.rs` (~758), `process/signal.rs` (~750), `user.rs` (~707),
+`process/mm.rs` (~705), `process/table.rs` (~665) y `process/sched.rs` (~622).
+`fd/flock.rs` (~108), `syscall/xattr.rs` (~306) y `syscall/flock.rs` (~42)
+quedan dentro del límite.
+El corte natural de cada uno está anotado en [`estructura.md`](estructura.md)
+§8. No añadir responsabilidades nuevas a un archivo que ya está por encima del
+límite: divide primero por responsabilidad.
+
+## Contratos ABI y syscalls
+
+La ABI es Linux x86_64: número en `rax`, argumentos en `rdi`, `rsi`, `rdx`,
+`r10`, `r8` y `r9`, resultado en `rax` y `-errno` en error. La entrada nativa
+`syscall` retorna por `iretq` con el `InterruptFrame` canónico de 22 palabras;
+`int 0x80` comparte dispatcher como puente de compatibilidad. El contrato
+binario (structs `repr(C)`, flags, `errno`, números de syscall, señales,
+`Stat`, `Statx`, `Termios`, `WinSize`, `LinuxDirent`) vive en
+[`kernel-abi`](../../kernel-abi/docs/README.md); sus layouts y reglas de
+compatibilidad están en [`kernel-abi/docs/tecnica.md`](../../kernel-abi/docs/tecnica.md).
+
+Cobertura actual por grupos. La referencia rápida por número está en
+[`../README.md`](../README.md) (sección "Syscalls") y los detalles de
+implementación y límites en
+[`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#tabla-de-syscalls),
+con los dominios de VFS/fds en
+[`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md) y los de
+IPC/terminal en
+[`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md); si una
+entrada discrepa, manda el `match` de
+[`src/syscall/mod.rs`](../src/syscall/mod.rs).
+
+- **Descriptores e I/O**: `read`, `write`, `pread64`, `readv`/`writev`,
+  `pipe`/`pipe2`, `dup`/`dup2`/`dup3`, `fcntl`, `flock`, `ioctl`, `lseek`,
+  `sendfile`.
+- **Ficheros y VFS**: `open`/`openat` y variantes `*at` con `dirfd` real,
+  `close`, `unlink`/`unlinkat`, `mkdir`/`mkdirat`/`rmdir`, `mknod`/`mknodat`,
+  `symlink`/`symlinkat`, `link`/`linkat`, `rename`/`renameat`,
+  `chmod`/`fchmod`/`fchmodat`, `chown`/`lchown`/`fchown`/`fchownat`,
+  `utimensat`, `stat`/`lstat`/`fstat`/`newfstatat`/`statx`,
+  `access`/`faccessat`, `getdents`/`getdents64`, `readlink`/`readlinkat`,
+  `getcwd`, `chdir`, `mount`/`umount2` y las doce syscalls de xattrs
+  (188-199).
+- **Memoria**: `brk`, `mmap`, `mprotect`, `munmap`, `madvise`.
+- **Procesos e hilos**: `fork`, `vfork`, `clone` (fork-like y
+  `CLONE_THREAD|CLONE_VM`), `execve`, `exit`/`exit_group`, `wait4`,
+  `getpid`/`gettid`/`getppid`, `set_tid_address`, `sched_yield`,
+  `sched_getaffinity`, `getrlimit`/`prlimit64`.
+- **Señales y sesiones**: `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`,
+  `rt_sigsuspend`, `rt_sigreturn`, `kill`, `tgkill`, `getpgrp`, `getpgid`,
+  `setpgid`, `setsid`, `getsid`.
+- **Espera y multiplexación**: `poll`, `ppoll`, `epoll_create1`, `epoll_ctl`,
+  `epoll_wait`, `epoll_pwait`, `select`, `pselect6`.
+- **Tiempo, azar y miscelánea**: `clock_gettime`, `clock_getres`,
+  `gettimeofday`, `time`, `nanosleep`, `clock_nanosleep`, `uname`, `prctl`,
+  `arch_prctl`, `getrandom`, `umask`.
+- **Futex**: `futex` con `WAIT`/`WAKE` y bitsets privados; `set_robust_list`
+  y `get_robust_list`.
+
+Límites que conviene tener presentes: `getpid` devuelve el `tgid` y `gettid`
+el tid; `clone3` sigue en `-ENOSYS`; `fchdir`, `statfs`, `faccessat2`,
+`openat2`, `fchmodat2`, `rseq` y `epoll_create` clásico no están
+implementados; `nanosleep` valida pero no duerme; `getrandom` prefiere
+virtio-rng y cae a xorshift64* (no es CSPRNG); `epoll` es básico y
+`ppoll`/`epoll_pwait` ignoran la máscara de señales. Las mutaciones locales
+viven en tmpfs y, con copy-up, en el upper del overlay; ext4 RO hereda los
+defaults del trait `Inode` (`-ENOSYS`), y un montaje `RDONLY` corta las rutas
+nuevas con `-EROFS`; `unlink`/`rmdir` dependen del driver. Los xattrs existen en
+tmpfs (`user.*`, 64 KiB por inodo) y en overlay (backing efectivo y copy-up);
+`flock` solo funciona en inodos con `cache_id` (no en overlay/dev/proc).
+`mknod` solo crea ficheros regulares y FIFOs (char/block/socket
+`-EOPNOTSUPP`); los FIFOs no admiten `O_RDWR` y el rename de directorios del
+overlay devuelve `-EXDEV`. Tampoco hay resolución de symlinks en el path walk,
+permisos reales, locks POSIX de `fcntl` ni resolución de `dirfd` por dentry: la
+ruta guardada puede quedar obsoleta tras un rename de directorio o un cambio de
+montaje. El resto devuelve `-ENOSYS` con un log único `kernel: enosys <nr>` para
+números menores de 512.
+
+## Tests host y smokes QEMU
+
+Los tests de host viven dentro del crate y no necesitan QEMU:
 
 ```bash
 source scripts/env.sh
@@ -88,17 +222,136 @@ cargo check -p kernel --target x86_64-unknown-none
 cargo clippy -p kernel --target x86_64-unknown-none -- -D warnings
 ```
 
-El stub UEFI y la imagen se compilan con `cargo xtask uefi`, `cargo xtask image`
-y `cargo xtask run` desde el workspace. No se debe usar `--all-features` en el
-workspace: activaría el stub UEFI para el host.
+No uses `--all-features` en el workspace: activaría el stub UEFI para el host.
+La distribución histórica de tests por archivo está en
+[`estructura.md`](estructura.md) §5; los conteos cambian y se actualizan al
+cerrar cada bloque. La cobertura detallada, la matriz de smokes y los criterios
+de aceptación están en
+[`tecnica/07-testing-y-panic.md`](tecnica/07-testing-y-panic.md).
 
-## Convenciones
+Los smokes de guest se ejecutan desde la raíz del workspace y necesitan una ESP
+preparada con `cargo xtask image` (ver
+[`kernel-tools`](../../kernel-tools/docs/README.md)):
 
-- Documentación en español; código, identificadores y `// SAFETY:` en inglés.
-- Sin emojis en archivos.
-- Límite blando de 600 líneas por archivo y duro de 800; al superarlo se divide
-  por responsabilidad (`mod.rs` + submódulos).
-- `unsafe` nuevo fuera del TCB está prohibido; las excepciones actuales en
-  `init`, `user` y `syscall::user` son deuda documentada.
-- Sin `unwrap`/`expect`/`todo!`/`unimplemented!` fuera de tests.
-- Licencia GPL-3.0-or-later en todo el repo.
+```bash
+cargo xtask image
+bash repos/kernel-tests/qemu/boot-smoke.sh esp
+TIMEOUT=90 bash repos/kernel-tests/qemu/matrix-smoke.sh
+python3 repos/kernel-tests/qemu/interactive-smoke.py esp
+BUSYBOX=1 python3 repos/kernel-tests/qemu/interactive-smoke.py esp
+python3 repos/kernel-tests/qemu/fsmeta-smoke.py esp
+python3 repos/kernel-tests/qemu/fsat-smoke.py esp
+python3 repos/kernel-tests/qemu/xattrflock-smoke.py esp
+python3 repos/kernel-tests/qemu/mknod-smoke.py esp
+```
+
+La matriz de smokes (cobertura, marcadores y criterios de aceptación) está en
+[`tecnica/07-testing-y-panic.md`](tecnica/07-testing-y-panic.md#matriz-de-smokes).
+
+Invocación individual desde la raíz del workspace, con la ESP ya preparada:
+
+```bash
+python3 repos/kernel-tests/qemu/interactive-smoke.py esp
+python3 repos/kernel-tests/qemu/ash-smoke.py esp
+python3 repos/kernel-tests/qemu/signal-smoke.py esp
+python3 repos/kernel-tests/qemu/poll-smoke.py esp
+python3 repos/kernel-tests/qemu/preempt-smoke.py esp
+python3 repos/kernel-tests/qemu/fpu-smoke.py esp
+python3 repos/kernel-tests/qemu/high-smoke.py esp
+python3 repos/kernel-tests/qemu/filemap-smoke.py esp
+python3 repos/kernel-tests/qemu/dyn-smoke.py esp
+python3 repos/kernel-tests/qemu/bash-smoke.py esp
+python3 repos/kernel-tests/qemu/pty-smoke.py esp
+python3 repos/kernel-tests/qemu/job-smoke.py esp
+python3 repos/kernel-tests/qemu/ptyjob-smoke.py esp
+python3 repos/kernel-tests/qemu/pthread-smoke.py esp
+python3 repos/kernel-tests/qemu/virtio-smoke.py esp
+python3 repos/kernel-tests/qemu/ext4-smoke.py esp
+python3 repos/kernel-tests/qemu/partition-smoke.py esp
+python3 repos/kernel-tests/qemu/overlay-smoke.py esp
+python3 repos/kernel-tests/qemu/fsmeta-smoke.py esp
+python3 repos/kernel-tests/qemu/fsat-smoke.py esp
+python3 repos/kernel-tests/qemu/xattrflock-smoke.py esp
+python3 repos/kernel-tests/qemu/mknod-smoke.py esp
+```
+
+La matriz omite con aviso los pasos cuyo fixture opcional falta (`pthread`,
+`mkfs.ext4`, `sfdisk`/`sgdisk`, etc.); `overlay` se omite sin busybox y
+`fsmeta` falla sin él. `dyn`, `bash`, `pty` y `ptyjob` fallan con un mensaje
+claro si la imagen no lleva la closure dinámica. `fsmeta`, `fsat`,
+`xattrflock` y `mknod` se ejecutan por defecto (`FSMETA=1`, `FSAT=1`,
+`XATTRFLOCK=1`, `MKNOD=1`) y se omiten con el valor `0`.
+Los requisitos exactos, las variables (`EXT4`, `PARTITION`, `DYN`, `BASH`,
+`PTY`, `PTYJOB`, `PTHREAD`, `FSMETA`, `FSAT`, `XATTRFLOCK`, `MKNOD`, etc.) y
+los marcadores de cada script están en
+[`kernel-tests/qemu/README.md`](../../kernel-tests/qemu/README.md).
+
+## Deuda, límites y próximos pasos
+
+- **Pendiente de F2/F2.1**: `rseq`/`pselect` completos, `epoll` avanzado
+  (`EPOLLET`, `EPOLLONESHOT`, `eventfd`, anidamiento), procesar la robust list
+  en `exit` y `clone3`.
+- **F3 en curso; F3.1-a, F3.1-b y F3.1-c cerrados**: la superficie local de
+  metadatos, enlaces, `dirfd`, xattrs, `flock`, `mknod`/FIFOs y overlay
+  escribible ya está disponible (tmpfs con symlink/readlink, hard links,
+  rename, chmod/chown/utimensat, xattrs `user.*`, `mknod` de ficheros/FIFOs y
+  `stat`/`statx` con uid/gid/nlink/timestamps; overlay con symlinks, hard
+  links, rename de ficheros y xattrs con copy-up). Quedan `O_RDWR` de FIFO,
+  `mknod` de char/block/socket, rename de directorios en overlay, unificar los
+  alias lower que nunca se copiaron, los locks POSIX de `fcntl`, la resolución
+  de `dirfd` por dentry (hoy la ruta guardada puede quedar obsoleta),
+  `faccessat2`/`openat2`/`fchmodat2`, 9p/virtio-fs, red (F3.2), ext4 RW con
+  journal replay, nodos de block device en el VFS y la integración
+  `xpm`/`xpm-aur`.
+- **Aparcado de F1**: SMP (APs, per-CPU, IPIs, TLB shootdown), higher-half,
+  crecimiento del heap por frames, contabilidad del heap y calibración del
+  timer.
+- **Límites actuales**: 8 slots de proceso/hilo, 64 fds por proceso, 64 VMAs
+  por proceso, pipes de 4 KiB, heap estático de 64 MiB, ventana alta de 64 MiB
+  de VA, sin COW, sin writeback ni `MAP_SHARED` escribible, sin permisos
+  reales (los ids de proceso siguen siendo 0; tmpfs y overlay ya guardan
+  uid/gid/nlink/timestamps), sin resolución de symlinks en el path walk, xattrs
+  en tmpfs y overlay, `flock` sin `cache_id` en overlay/dev/proc, FIFOs sin
+  `O_RDWR`, `mknod` limitado a ficheros/FIFOs, rename de directorios overlay
+  `EXDEV`, `dirfd` con ruta obsoleta tras rename de directorio, sin locks POSIX
+  y sin `siginfo`/`sigaltstack`/`SA_RESTART`.
+- **Deuda documental**: el README raíz y algunas frases de los archivos de
+  `tecnica/` conservan límites de bloques anteriores (por ejemplo, "solo ELF
+  estáticos" o "futex sin hilos"). Al tocar un mecanismo, corrige la frase en
+  el mismo cambio en lugar de añadir una nota nueva.
+
+## Documentos relacionados
+
+- [`kernel-abi/docs/README.md`](../../kernel-abi/docs/README.md): contrato
+  binario, layouts y números de syscall.
+- [`kernel-fs/docs/README.md`](../../kernel-fs/docs/README.md): VFS, tmpfs,
+  devtmpfs, procfs, ext4 read-only, particiones y overlay.
+- [`kernel-core/docs/README.md`](../../kernel-core/docs/README.md): TCB,
+  paging, CPU, excepciones, FPU y sincronización.
+- [`kernel-boot/docs/README.md`](../../kernel-boot/docs/README.md): `BootInfo`
+  y contrato de arranque.
+- [`kernel-libs/docs/README.md`](../../kernel-libs/docs/README.md): parsers de
+  cpio y ELF.
+- [`kernel-drivers/docs/README.md`](../../kernel-drivers/docs/README.md): PCI,
+  ACPI y primitivas de driver.
+- [`kernel-tests/docs/README.md`](../../kernel-tests/docs/README.md) y
+  [`kernel-tests/qemu/README.md`](../../kernel-tests/qemu/README.md): matriz de
+  integración, fixtures y requisitos de QEMU/OVMF.
+- [`kernel-tools/docs/README.md`](../../kernel-tools/docs/README.md): `xtask`
+  de build, imagen, QEMU y screenshot.
+- [`kernel-packaging/docs/README.md`](../../kernel-packaging/docs/README.md):
+  `PKGBUILD`, mkinitcpio, UKI y firma.
+
+## Cómo mantener este índice
+
+1. Al crear, mover o dividir un módulo, actualiza [`estructura.md`](estructura.md)
+   y la fila correspondiente del mapa de módulos.
+2. Al cambiar el comportamiento o el ABI de una syscall, actualiza el archivo
+   de dominio en [`tecnica/`](tecnica/) y la tabla de
+   [`../README.md`](../README.md); aquí solo se enlaza el grupo afectado.
+3. Al añadir un smoke o un fixture, actualiza la tabla de tests y el README de
+   `kernel-tests/qemu`.
+4. Al cerrar un bloque de F2/F3, mueve el punto de la lista de deuda y ajusta
+   la sección de estado; no dejes dos listas contradictorias.
+5. Verifica que los enlaces relativos resuelven dentro del repo y que no se
+   cuelan rutas locales, secretos ni artefactos generados.

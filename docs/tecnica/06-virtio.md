@@ -1,0 +1,237 @@
+# 06 — virtio
+
+Drivers legacy virtio-blk y virtio-rng, cola split, peticiones por polling,
+API, integración con ext4/VFS y límites.
+
+## virtio-blk legacy (`virtio_blk.rs`)
+
+### Alcance
+
+Driver mínimo para el dispositivo legacy virtio-blk 0.9 sobre PCI
+(`vendor=0x1AF4`, `device=0x1001`), el que expone QEMU con
+`-device virtio-blk-pci,disable-modern=on`. Se inicializa en `kernel_main`
+después de `paging active` y antes de `process::init`/userland, cuando la
+identidad y el direct map ya están activos y `DmaBuffer` puede tocar los frames.
+No hay IRQ, block layer ni VFS: la única integración es la API del módulo.
+
+### Descubrimiento y configuración
+
+1. `LegacyPciConfig` escanea el bus 0 (dispositivos 0..32). Para cada función
+   presente lee `vendor_id` y `header_type`; si el bit 7 de `header_type` está
+   activo recorre las 8 funciones. Un `device` con `0x1AF4:0x1001` es el
+   objetivo; `0x1AF4:0x1042` (moderno) registra
+   `kernel: virtio-blk modern not supported` y devuelve `NotSupported`. Sin
+   coincidencia devuelve `NotFound`.
+2. Lee BAR0 (`0x10`): exige que sea I/O (`bit0=1`) y toma `base = bar & !3`.
+   Comprueba que `base + 0x1C` cabe en los 16 bits de puertos.
+3. Lee `command` (`0x04`) y activa I/O space (`bit0`) y bus master (`bit2`) sin
+   tocar el resto de bits.
+4. Asigna antes de tocar el dispositivo un `DmaBuffer` contiguo de 4 páginas
+   (16 KiB) con `DmaBuffer::alloc`; si falla devuelve `NoMemory` y el
+   dispositivo queda intacto.
+5. Secuencia legacy: status `0` (reset), `ACKNOWLEDGE|DRIVER`, lectura e
+   ignorado de las features del dispositivo, features de driver `0`, selección
+   de la cola 0, lectura del `Queue Size`, PFN del buffer
+   (`dma.phys() >> 12`), capacidad de sectores y `DRIVER_OK`. Nunca se escribe
+   `FEATURES_OK`: no existe en el transporte legacy.
+6. `init()` guarda el dispositivo en `SpinLock<Option<VirtioBlk>>` y es
+   idempotente; las llamadas posteriores devuelven `(bus, device, capacity)`
+   sin reescanear PCI ni repetir el self-test.
+
+### Layout de la cola
+
+El transporte legacy no negocia el tamaño de cola: el dispositivo calcula los
+offsets de avail/used a partir de su propio `Queue Size`. QEMU reporta 256
+entradas para virtio-blk legacy, así que el layout debe dimensionarse con 256
+(y no con 128) para que el device encuentre el avail ring. Las 4 páginas
+alcanzan justo:
+
+| Región | Offset | Bytes |
+|---|---:|---:|
+| descriptor table | 0 | 4096 (`256 * 16`) |
+| available ring | 4096 | 518 (`6 + 2*256`) |
+| used ring | 8192 | 2054 (`6 + 8*256`) |
+| header de request | 10256 | 16 |
+| datos | 10272 | 4096 (8 sectores) |
+| status | 14368 | 1 |
+| fin | 14369 | `<= 16384` |
+
+El descriptor table empieza en el PFN; avail se alinea a 2 y used a 4096
+(`PAGE_SIZE`). Las regiones de header/datos/status se colocan después del used
+ring, alineadas a 16, y una función pura (`RingLayout::for_size`) rechaza
+cualquier tamaño que no sea potencia de dos entre 8 y 256 o que no quepa en el
+buffer. Para 128 descriptores los offsets son 2048/4096/5136/5152/9248.
+
+### Peticiones
+
+Cada `read_sectors(sector, out)` o `write_sectors(sector, data)` valida que la
+longitud sea distinta de cero, múltiplo de 512, `<= 4096` y que
+`sector + sectores` no desborde ni supere `capacity`. Después:
+
+1. escribe tres descriptores: 0 header (`NEXT`, `next=1`), 1 datos
+   (`NEXT|WRITE` solo si el dispositivo escribe, es decir, en lectura) y 2
+   status (`WRITE`, `next=0`);
+2. escribe el header `type=REQ_IN/REQ_OUT`, `reserved=0`, `sector` y copia los
+   datos de entrada en el área DMA;
+3. pone el status a `0`, publica `avail.idx` incrementado y
+   `avail.ring[avail_idx % size] = 0`, ejecuta `fence(SeqCst)` y notifica la
+   cola 0;
+4. hace polling de `used.idx` con `core::hint::spin_loop` y un máximo de
+   10.000.000 iteraciones; al completar lee el ISR (read-to-clear) y el status:
+   `0` OK, `1` `KernelError::Io`, `2` `NotSupported`, otro `Corrupted`. En
+   timeout marca `FAILED` y devuelve `Timeout`.
+
+`last_used` conserva el último `used.idx` observado. Solo hay una petición en
+vuelo, así que un único descriptor chain es suficiente.
+
+### Self-test y logs
+
+`init()` lee el sector 0 (512 bytes) y registra
+`kernel: virtio-blk sector0=<hex>` con los primeros cuatro bytes en
+little-endian, o `kernel: virtio-blk read error` si falla. Es la única lectura
+automática; el driver nunca escribe durante el boot. El wiring de `kernel_main`
+registra:
+
+- `kernel: virtio-blk capacity=<sectores>` si `init()` devuelve `Ok`;
+- `kernel: virtio-blk none` si no hay dispositivo (`NotFound`);
+- `kernel: virtio-blk error` para cualquier otro error (moderno, BAR no I/O,
+  cola inválida, sin memoria, etc.).
+
+Ningún fallo bloquea el boot.
+
+### API
+
+- `pub fn init() -> KernelResult<(u16, u16, u64)>`: `(bus, device, capacity)`.
+- `pub fn read_sectors(sector: u64, out: &mut [u8]) -> KernelResult<()>`.
+- `pub fn write_sectors(sector: u64, data: &[u8]) -> KernelResult<()>`.
+- `pub fn capacity_sectors() -> KernelResult<u64>`.
+- `pub struct VirtioBlockDevice`: implementa
+  `kernel_fs::block::BlockDevice` con bloques de 512 bytes. `read_blocks`
+  rechaza buffers vacíos o no alineados, valida `first * 512`, trocea en
+  peticiones de <= 8 sectores y delega en `read_sectors`.
+
+`VirtioBlk` y el global `VIRTIO_BLK` son privados; las funciones públicas
+devuelven `NotFound` mientras no se haya inicializado el driver.
+
+### Integración con el VFS (F3)
+
+`vfs::mount_ext4(device)` construye `Ext4Fs` sobre el `Arc<dyn BlockDevice>`
+(que en el kernel es `VirtioBlockDevice`), obtiene la raíz ext4 y la monta en
+`/mnt` con `MountFlags::RDONLY`. `Ext4Fs::new` valida superbloque y
+descriptores mediante `libs/ext4-ro`; el I/O de montaje ocurre antes de tomar
+el lock del VFS. El parser y el dispositivo quedan bajo un `SpinLock` propio y
+los inodos ext4 (`ino`, `mode`, `size`, ruta absoluta) implementan `lookup`,
+`readdir` y `read`; las mutaciones devuelven `EROFS`.
+
+`kernel: ext4 mounted` indica éxito; `kernel: ext4 none` cubre un disco
+ausente o una imagen sin superbloque ext4 válido; `kernel: ext4 error` cubre
+fallos de I/O, timeout o memoria. Ninguno altera el arranque normal.
+
+### Limitaciones
+
+- Sin IRQ: todo es polling síncrono con un límite de iteraciones.
+- Solo transporte PCI legacy 0.9; no se soporta `0x1042`/virtio 1.0, MMIO ni
+  MSI-X.
+- Solo LBA con sectores de 512 bytes; no se interpreta MBR/GPT ni hay block
+  layer genérico (ext4 usa el adaptador directo `VirtioBlockDevice`).
+- Sin caché, flush, particiones ni segmentos múltiples; ext4 solo lee.
+- Una petición en vuelo y sin reutilización concurrente de la cola.
+- El `DmaBuffer` de 4 páginas no se libera: `kernel-core` todavía no tiene una
+  API de liberación de frames para DMA.
+
+## virtio-rng legacy (`virtio_rng.rs`)
+
+### Alcance
+
+Driver mínimo para el dispositivo legacy virtio-rng 0.9 sobre PCI
+(`vendor=0x1AF4`, `device=0x1005`), el que expone QEMU con
+`-device virtio-rng-pci,disable-modern=on`. Se inicializa en `kernel_main`
+justo después de `virtio_blk::init()` y antes de `process::init`/userland.
+Alimenta la syscall `getrandom`; no hay IRQ, entropía acumulada ni CSPRNG.
+
+### Descubrimiento y configuración
+
+1. `LegacyPciConfig` escanea el bus 0 (dispositivos 0..32, funciones 0..8 si el
+   bit 7 de `header_type` está activo). Un `0x1AF4:0x1005` es el objetivo;
+   `0x1AF4:0x1044` (moderno) registra `kernel: virtio-rng modern not supported`
+   y devuelve `NotSupported`. Sin coincidencia devuelve `NotFound`.
+2. Lee BAR0 (`0x10`): exige I/O (`bit0=1`), toma `base = bar & !3` y comprueba
+   que `base + 0x1C` cabe en los 16 bits de puertos.
+3. Lee `command` (`0x04`) y activa I/O space (`bit0`) y bus master (`bit2`).
+4. Asigna antes de tocar el dispositivo un `DmaBuffer` contiguo de 2 páginas
+   (8 KiB); si falla devuelve `NoMemory` y el dispositivo queda intacto.
+5. Secuencia legacy: status `0` (reset), `ACKNOWLEDGE|DRIVER`, lectura e
+   ignorado de las features del dispositivo, features de driver `0`, selección
+   de la cola 0 y lectura del `Queue Size`. El tamaño debe ser potencia de dos
+   y `<= 128`; después publica el PFN (`dma.phys() >> 12`) y escribe
+   `ACKNOWLEDGE|DRIVER|DRIVER_OK`.
+6. `init()` guarda el dispositivo en `SpinLock<Option<VirtioRng>>` y es
+   idempotente: las llamadas posteriores devuelven `Ok(())` sin reescanear PCI.
+
+### Layout de la cola
+
+El transporte legacy deriva los offsets de avail/used del `Queue Size` del
+dispositivo. QEMU reporta 8 entradas para virtio-rng legacy; el driver acepta
+hasta 128 porque el used ring debe quedar alineado a una página y el buffer de
+datos de 256 bytes debe caber en la segunda página. Para 8 descriptores:
+
+| Región | Offset | Bytes |
+|---|---:|---:|
+| descriptor table | 0 | 128 (`8 * 16`) |
+| available ring | 128 | 22 (`6 + 2*8`) |
+| used ring | 4096 | 70 (`6 + 8*8`) |
+| datos aleatorios | 4176 | 256 |
+| fin | 4432 | `<= 8192` |
+
+`RingLayout::for_size` rechaza tamaños cero, no potencia de dos, `> 128` o que
+no quepan en el buffer; avail se alinea a 2, used a 4096 y los datos a 16,
+siempre sin solapes. Para 64 descriptores los offsets son 1024/4096/4624 y para
+128 son 2048/4096/5136.
+
+### Peticiones
+
+`fill_random(buffer)` trocea el buffer en bloques de como máximo 256 bytes. Por
+cada bloque:
+
+1. escribe el descriptor 0 con `addr = phys(data)`, `len = bloque`, flags
+   `WRITE` y `next = 0` (sin `NEXT`);
+2. publica `avail.ring[avail_idx % size] = 0`, incrementa `avail.idx`, ejecuta
+   `fence(SeqCst)` y notifica la cola 0;
+3. hace polling de `used.idx` con `spin_loop` y un máximo de 10.000.000
+   iteraciones; si expira marca `FAILED` y devuelve `Timeout`;
+4. lee el elemento `used.ring[last_used % size]`, exige `id == 0` y
+   `len == bloque` (`Corrupted` si no), avanza `last_used` y copia los datos del
+   área DMA al buffer del llamante. El ISR se lee para limpiarlo aunque no haya
+   IRQ.
+
+Solo hay una petición en vuelo: el `SpinLock` global serializa las llamadas y
+`last_used`/`avail_idx` conservan los índices entre bloques.
+
+### Logs y API
+
+`init()` no hace self-test. El wiring de `kernel_main` registra:
+
+- `kernel: virtio-rng ok` si `init()` devuelve `Ok`;
+- `kernel: virtio-rng none` si no hay dispositivo (`NotFound`);
+- `kernel: virtio-rng error` para cualquier otro error (moderno, BAR no I/O,
+  cola inválida, sin memoria, etc.).
+
+Ningún fallo bloquea el boot. API pública:
+
+- `pub fn init() -> KernelResult<()>`: idempotente.
+- `pub fn fill_random(buffer: &mut [u8]) -> KernelResult<()>`: vacío es
+  `Ok(())`; sin dispositivo devuelve `NotFound`.
+
+`VirtioRng` y `VIRTIO_RNG` son privados. `getrandom` (318) llama a
+`fill_random` después de validar flags y el buffer; si devuelve error, usa el
+xorshift64* existente sin cambiar el valor de retorno (`len`) ni `EFAULT`.
+
+### Limitaciones
+
+- Sin IRQ: polling síncrono con un límite de 10M iteraciones por bloque.
+- Solo transporte PCI legacy 0.9; no se soporta `0x1044`/virtio 1.0, MMIO ni
+  MSI-X.
+- Una petición en vuelo; el lock global serializa todos los llamantes.
+- Sin entropía acumulada, sin `RDRAND` y sin certificación de CSPRNG.
+- El `DmaBuffer` de 2 páginas no se libera: no hay API de liberación de frames
+  para DMA.

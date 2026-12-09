@@ -23,6 +23,8 @@ pub const ECHO: u32 = 0x8;
 pub const ECHOE: u32 = 0x10;
 /// `ECHOK`: echo KILL.
 pub const ECHOK: u32 = 0x20;
+/// `TOSTOP`: signal the foreground group when a background process writes.
+pub const TOSTOP: u32 = 0x100;
 /// `IEXTEN`: enable implementation-defined input processing.
 pub const IEXTEN: u32 = 0x8000;
 /// `B38400`: nominal line speed.
@@ -43,7 +45,7 @@ pub const VSUSP: u8 = 0x1a;
 ///
 /// `ISIG` in `c_lflag` enables the translation; the default serial terminal
 /// uses the traditional control bytes because its `c_cc` starts zeroed.
-/// `Ctrl-Z` yields `SIGTSTP`, which this kernel ignores (no stop/resume).
+/// `Ctrl-Z` yields `SIGTSTP`, which parks the foreground group until SIGCONT.
 pub fn isig_signal(termios: &Termios, byte: u8) -> Option<u64> {
     if termios.c_lflag & ISIG == 0 {
         return None;
