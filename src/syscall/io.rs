@@ -4,15 +4,17 @@ use core::mem::size_of;
 
 use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
-use kernel_abi::structs::Termios;
+use kernel_abi::structs::{Termios, WinSize};
 use kernel_abi::types::seek;
 use kernel_core::{KernelError, KernelResult};
+
+use crate::pty::PtySide;
 
 use super::user::{read_user, read_user_u64, user_slice, user_slice_mut, write_user};
 use super::{
     F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, IOVEC_SIZE, MAX_IOV_COUNT,
-    SENDFILE_CHUNK, SENDFILE_MAX, TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCGPGRP, TIOCGWINSZ,
-    TIOCNOTTY, TIOCSPGRP,
+    SENDFILE_CHUNK, SENDFILE_MAX, TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCGPGRP, TIOCGPTN,
+    TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ,
 };
 
 /// `read(fd, buf, len)` through the per-process descriptor table.
@@ -33,26 +35,76 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
         return Errno::EFAULT.as_i64();
     };
     match crate::vfs::read(fd, buffer) {
-        Ok(read) => read as i64,
+        Ok(read) => {
+            if let Some(slot) = crate::process::current_index()
+                && let Some((pair, _)) = crate::fd::fd_pty(slot, fd)
+            {
+                crate::process::wake_pty_waiters(&pair);
+            }
+            read as i64
+        }
         // A pipe with no buffered data and a live writer blocks (or is
         // EAGAIN when O_NONBLOCK was requested on the open end). The user
         // pointer is stored in Pending and retried with CR3 active after the
         // scheduler wakes the task; no user slice crosses the block.
         Err(KernelError::WouldBlock) => {
-            let Some(end) = crate::vfs::pipe_read_end(fd) else {
+            if let Some(end) = crate::vfs::pipe_read_end(fd) {
+                if end.nonblock() {
+                    return Errno::EAGAIN.as_i64();
+                }
+                let Ok(len) = u64::try_from(len) else {
+                    return Errno::EINVAL.as_i64();
+                };
+                return match crate::process::block_on_pipe_read(end, ptr, len) {
+                    Ok(()) => 0,
+                    Err(error) => error.as_errno().as_i64(),
+                };
+            }
+            let Some(slot) = crate::process::current_index() else {
                 return Errno::EAGAIN.as_i64();
             };
-            if end.nonblock() {
+            let Some((pair, side)) = crate::fd::fd_pty(slot, fd) else {
+                return Errno::EAGAIN.as_i64();
+            };
+            if crate::fd::fd_pty_nonblock(slot, fd).unwrap_or(true) {
                 return Errno::EAGAIN.as_i64();
             }
             let Ok(len) = u64::try_from(len) else {
                 return Errno::EINVAL.as_i64();
             };
-            match crate::process::block_on_pipe_read(end, ptr, len) {
+            match crate::process::block_on_pty_read(pair, side, ptr, len) {
                 Ok(()) => 0,
                 Err(error) => error.as_errno().as_i64(),
             }
         }
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `pread64(fd, buf, count, offset)`: positional read from a regular file.
+///
+/// The descriptor cursor is not modified. The offset must fit in a signed
+/// `off_t`; a negative value is `EINVAL`. A zero `count` still validates the
+/// descriptor (closed `EBADF`, stream `ESPIPE`) but never touches the user
+/// buffer, matching the kernel's zero-length read paths.
+pub(super) fn sys_pread64(fd: u64, ptr: u64, count: u64, offset: u64) -> i64 {
+    let Ok(count) = usize::try_from(count) else {
+        return Errno::EINVAL.as_i64();
+    };
+    if offset > i64::MAX as u64 {
+        return Errno::EINVAL.as_i64();
+    }
+    if count == 0 {
+        return match crate::fd::pread(fd, &mut [], offset) {
+            Ok(_) => 0,
+            Err(error) => error.as_errno().as_i64(),
+        };
+    }
+    let Some(buffer) = user_slice_mut(ptr, count) else {
+        return Errno::EFAULT.as_i64();
+    };
+    match crate::fd::pread(fd, buffer, offset) {
+        Ok(read) => read as i64,
         Err(error) => error.as_errno().as_i64(),
     }
 }
@@ -72,22 +124,44 @@ pub(super) fn sys_write(fd: u64, ptr: u64, len: u64) -> i64 {
         return Errno::EFAULT.as_i64();
     };
     match crate::vfs::write(fd, bytes) {
-        Ok(written) => written as i64,
+        Ok(written) => {
+            if let Some(slot) = crate::process::current_index()
+                && let Some((pair, _)) = crate::fd::fd_pty(slot, fd)
+            {
+                crate::process::wake_pty_waiters(&pair);
+            }
+            written as i64
+        }
         // A full pipe with live readers blocks (or is EAGAIN with
         // O_NONBLOCK); completion copies from the stored user pointer with
         // the writer address space active. `EPIPE` is returned by the fd
         // layer after queueing SIGPIPE.
         Err(KernelError::WouldBlock) => {
-            let Some(end) = crate::vfs::pipe_write_end(fd) else {
+            if let Some(end) = crate::vfs::pipe_write_end(fd) {
+                if end.nonblock() {
+                    return Errno::EAGAIN.as_i64();
+                }
+                let Ok(len) = u64::try_from(len) else {
+                    return Errno::EINVAL.as_i64();
+                };
+                return match crate::process::block_on_pipe_write(end, ptr, len) {
+                    Ok(()) => 0,
+                    Err(error) => error.as_errno().as_i64(),
+                };
+            }
+            let Some(slot) = crate::process::current_index() else {
                 return Errno::EAGAIN.as_i64();
             };
-            if end.nonblock() {
+            let Some((pair, side)) = crate::fd::fd_pty(slot, fd) else {
+                return Errno::EAGAIN.as_i64();
+            };
+            if crate::fd::fd_pty_nonblock(slot, fd).unwrap_or(true) {
                 return Errno::EAGAIN.as_i64();
             }
             let Ok(len) = u64::try_from(len) else {
                 return Errno::EINVAL.as_i64();
             };
-            match crate::process::block_on_pipe_write(end, ptr, len) {
+            match crate::process::block_on_pty_write(pair, side, ptr, len) {
                 Ok(()) => 0,
                 Err(error) => error.as_errno().as_i64(),
             }
@@ -450,13 +524,17 @@ pub(super) fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
     }
 }
 
-/// `ioctl(fd, request, arg)` for the console and `/dev/tty`.
+/// `ioctl(fd, request, arg)` for PTYs, the console and `/dev/tty`.
 ///
-/// Console descriptors and opened devtmpfs `console`/`tty` nodes share one
-/// terminal state. Termios writes replace it, `TIOCSPGRP` moves the foreground
-/// process group and `TIOCGPGRP` reads it. A non-tty file returns `ENOTTY`; a
-/// closed descriptor returns `EBADF`.
+/// PTY descriptors keep their own terminal state and implement the pty master
+/// requests (`TIOCGPTN`, `TIOCSPTLCK`) plus `TIOCSCTTY`. Console descriptors
+/// and opened devtmpfs `console`/`tty` nodes keep sharing the serial terminal
+/// state. A non-tty file returns `ENOTTY`; a closed descriptor returns `EBADF`.
 pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
+    let slot = crate::process::current_index().unwrap_or(0);
+    if let Some((pair, side)) = crate::fd::fd_pty(slot, fd) {
+        return pty_ioctl(&pair, side, request, arg);
+    }
     match crate::vfs::is_tty(fd) {
         Some(true) => {}
         Some(false) => return Errno::ENOTTY.as_i64(),
@@ -488,6 +566,79 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         // The serial console is the controlling terminal for the whole boot;
         // detaching it is a no-op that libc and ash accept.
         TIOCNOTTY => 0,
+        _ => Errno::ENOTTY.as_i64(),
+    }
+}
+
+/// PTY-specific `ioctl` requests.
+fn pty_ioctl(pair: &crate::pty::PtyPair, side: PtySide, request: u64, arg: u64) -> i64 {
+    match request {
+        TCGETS => write_user(arg, pair.termios()),
+        TCSETS | TCSETSW => {
+            let termios = match read_user::<Termios>(arg) {
+                Ok(termios) => termios,
+                Err(errno) => return errno.as_i64(),
+            };
+            pair.set_termios(termios);
+            0
+        }
+        TCSETSF => {
+            let termios = match read_user::<Termios>(arg) {
+                Ok(termios) => termios,
+                Err(errno) => return errno.as_i64(),
+            };
+            pair.set_termios(termios);
+            pair.flush_input();
+            0
+        }
+        TIOCGWINSZ => write_user(arg, pair.winsize()),
+        TIOCSWINSZ => {
+            let winsize = match read_user::<WinSize>(arg) {
+                Ok(winsize) => winsize,
+                Err(errno) => return errno.as_i64(),
+            };
+            pair.set_winsize(winsize);
+            0
+        }
+        TIOCGPGRP => write_user(arg, pair.pgrp()),
+        TIOCSPGRP => {
+            let pgrp = match read_user::<i32>(arg) {
+                Ok(pgrp) => pgrp,
+                Err(errno) => return errno.as_i64(),
+            };
+            if pgrp <= 0 {
+                return Errno::EINVAL.as_i64();
+            }
+            pair.set_pgrp(pgrp);
+            0
+        }
+        TIOCSCTTY => {
+            let pgrp = i32::try_from(crate::process::current_pgid()).unwrap_or(i32::MAX);
+            let sid = i32::try_from(crate::process::current_sid()).unwrap_or(i32::MAX);
+            pair.set_controlling_terminal(pgrp, sid);
+            0
+        }
+        TIOCNOTTY => {
+            pair.clear_controlling_terminal();
+            0
+        }
+        TIOCGPTN if side == PtySide::Master => {
+            let number = u32::try_from(pair.number()).unwrap_or(u32::MAX);
+            write_user(arg, number)
+        }
+        // Linux unlocks when the argument is null; otherwise it reads an i32.
+        TIOCSPTLCK if side == PtySide::Master => {
+            if arg == 0 {
+                pair.set_locked(false);
+                return 0;
+            }
+            let locked = match read_user::<i32>(arg) {
+                Ok(locked) => locked,
+                Err(errno) => return errno.as_i64(),
+            };
+            pair.set_locked(locked != 0);
+            0
+        }
         _ => Errno::ENOTTY.as_i64(),
     }
 }

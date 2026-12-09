@@ -28,10 +28,14 @@ kernel/
     ├── panic.rs            # #[panic_handler] solo en target_os = "none"
     ├── console.rs          # consola serie COM1 y estado global de terminal
     ├── init.rs             # kernel_main: arranque, page tables y entrada a ring 3
+    ├── page_cache.rs       # page cache read-through (fs_id, ino, pagina)
+    ├── dynamic.rs          # loader ELF dinamico, PT_INTERP, auxv y stack alto
+    ├── proc_backend.rs     # backend real de /proc
     ├── exec.rs             # execve desde el initramfs
     ├── user.rs             # loader cpio/ELF, stack SysV y mapeo de usuario
     ├── sched.rs            # política fair pura (pesos y vruntime)
     ├── signals.rs          # modelo POSIX de señales y frame de usuario
+    ├── pty.rs              # pares PTY, line discipline y /dev/ptmx
     ├── vfs.rs              # estado VFS: tmpfs raíz, mounts, demo overlay y wrappers
     ├── vfs/
     │   └── tests.rs        # tests de host del VFS y de la demo overlay
@@ -52,7 +56,7 @@ kernel/
     │   ├── table.rs        # Process, ProcessTable, pilas y getters/setters
     │   ├── sched.rs        # hooks de timer, salida de syscall y page fault
     │   ├── fork.rs         # clonado de contexto, address space, VMAs y estado
-    │   ├── vma.rs          # tabla de VMAs anónimas de la región alta
+    │   ├── vma.rs          # tabla de VMAs Anon/File de la región alta
     │   ├── vma/tests.rs    # tests host de place/insert/remove/protect
     │   ├── wait.rs         # exit, wait4, reaping, liberación de roots y SIGCHLD
     │   ├── signal.rs       # acciones, pending, entrega y kill/tgkill
@@ -72,6 +76,7 @@ kernel/
         ├── fs.rs           # open/stat/getdents/mount/cwd/unlink/unlinkat
         ├── io.rs           # read/write/readv/writev/ioctl/fcntl
         ├── poll.rs         # poll/ppoll y familia epoll básica
+        ├── select.rs       # select/pselect6 por fd_set
         ├── mm.rs           # brk/mmap/mprotect/munmap
         ├── process.rs      # fork/clone/vfork/execve/wait4/umask
         ├── signal.rs       # rt_sig*/kill/tgkill
@@ -96,9 +101,12 @@ kernel/
 
 | Archivo | Responsabilidad | Notas |
 |---|---|---|
-| `src/exec.rs` | `execve`: resuelve la ruta y los symlinks del initramfs, clona el address space, limpia ambas regiones de usuario, carga el ELF y activa el nuevo root/frame. | Un fallo antes de activar destruye el root nuevo y deja la imagen vieja intacta; tras el cambio de CR3 libera el root viejo. |
-| `src/user.rs` | Loader de userland: parsea cpio, valida y carga ELF64, construye el stack SysV (`argc/argv/envp/auxv`), mapea ventana baja y región alta y expone `map_anon`, `page_align_up` y `USER_*`. | Usa `kernel_libs::cpio`/`elf`; contiene `unsafe` de mapeo con `FrameSource`/`PageTableMemory` documentado como deuda del TCB. |
-| `src/vfs.rs` | Estado global del VFS: monta el tmpfs raíz, `/dev` devtmpfs, crea `/proc`, `/mnt` y `/overlay` como targets, crea ficheros de demostración y metadatos de applets en `/bin`, monta la demo overlay (`setup_overlay`), envuelve `open`/`stat`/`mount`/`umount`/`unlink`/`rmdir` y expone `mount_ext4` (I/O fuera del lock del VFS). | Re-exporta las operaciones de `fd`; el filesystem real vive en `kernel-fs`. Respeta el orden `VFS -> FD_TABLES -> objeto -> inodo`. La demo overlay usa lower/upper/work tmpfs y registra `kernel: overlay ok` o `kernel: overlay error`. |
+| `src/exec.rs` | `execve`: resuelve la ruta y los symlinks del initramfs, detecta `PT_INTERP`, lee el intérprete por VFS, clona el address space, carga ELF principal/intérprete y activa el nuevo root/frame. | Un fallo antes de activar destruye el root nuevo y deja la imagen vieja intacta; tras el cambio de CR3 libera el root viejo. |
+| `src/dynamic.rs` | Loader dinámico: bias `ET_DYN`/`ET_EXEC`, `PT_INTERP`, `AT_PHDR`/`AT_BASE`/`AT_ENTRY`, pila alta de 8 MiB, auxv completo, `AT_RANDOM`/`AT_EXECFN` y VMAs de intérprete/pila. | Sin COW/demand paging; el main sigue en la ventana baja y el intérprete bajo `USER_HIGH_MMAP_FLOOR`. |
+| `src/pty.rs` | Pares PTY para `/dev/ptmx` y `/dev/pts/N`: buffers, termios/winsize/pgrp, canónico, eco, ISIG/EOF y poll readiness. | El bloqueo se completa con `Pending::PtyRead/PtyWrite`; job control completo y `/dev/tty` por PTY quedan pendientes. |
+| `src/proc_backend.rs` | Backend de `/proc`: uptime, meminfo, mounts, procesos, VMA, fds, cmdline y readlink. | Snapshots cortos bajo `PROCESSES`; datos aproximados donde el kernel no lleva contador. |
+| `src/user.rs` | Loader de userland: parsea cpio, valida y carga ELF64, construye el stack SysV (`argc/argv/envp/auxv`), mapea ventana baja y región alta y expone `map_anon`, `map_zero_page`, `map_page_bytes`, `page_align_up` y `USER_*`. | Usa `kernel_libs::cpio`/`elf`; contiene `unsafe` de mapeo con `FrameSource`/`PageTableMemory` documentado como deuda del TCB. |
+| `src/vfs.rs` | Estado global del VFS: monta el tmpfs raíz, `/dev` devtmpfs, `CpioFs` en `/usr`/`/lib`/`/lib64`, crea `/proc`, `/mnt` y `/overlay` como targets, ficheros de demostración y metadatos de applets en `/bin`, monta la demo overlay (`setup_overlay`), instala el hook de invalidación del page cache, envuelve `open`/`stat`/`mount`/`umount`/`unlink`/`rmdir` y expone `mount_ext4` (I/O fuera del lock del VFS). | Re-exporta las operaciones de `fd`; el filesystem real vive en `kernel-fs`. Respeta el orden `VFS -> FD_TABLES -> objeto -> inodo`. Logs `kernel: cpio ok/error` y `kernel: overlay ok/error`. |
 | `src/vfs/tests.rs` | Tests de host del VFS: init, open/read, metadatos, devtmpfs, montajes, `unlink`/`rmdir` y demo `/overlay` (lower, copy-up y whiteout). | Usa `TEST_LOCK` y no toca hardware ni CR3. |
 | `src/console.rs` | Consola serie COM1 y estado global de terminal: `Termios`, `WinSize`, pgrp de consola, `ISIG` y helpers de escritura. | El estado es único para todos los descriptores de consola y nodos devtmpfs `console`/`tty`. |
 | `src/signals.rs` | Modelo POSIX: `SigAction`, clasificación por defecto, máscaras de 64 bits, frame de señal de 200 bytes, `deliver` (con root explícito), `sigreturn` y `valid_user_context`. | Las acciones por proceso viven en `process`; `deliver` valida la pila contra las PTEs del root recibido para no recursar `PROCESSES`. |
@@ -114,11 +122,11 @@ kernel/
 | `src/process/vma.rs` | Tabla fija de 64 VMAs por slot (`Vma`, `VmaTable`), `insert`, `remove_range`, `protect_range`, `place_top_down`, `copy_from` y helpers por slot. | Orden `PROCESSES -> VMA_TABLES`; no fusiona entradas adyacentes para permitir splits. |
 | `src/process/wait.rs` | `exit`, `wait4` (filtros POSIX, zombie, `WNOHANG`, bloqueo con `Pending::Wait`), reaping, liberación diferida del root, `note_child_exit`, `SIGCHLD` y finalización de esperas. | La escritura del wait status ocurre con el CR3 del padre activo y root explícito; el root del zombie se destruye al cosecharlo. |
 | `src/process/signal.rs` | Estado de señales por slot: acciones, `sig_blocked`, `sig_pending`, `rt_sigsuspend`, entrega (`deliver_pending`), `kill`/`tgkill`, `pid_exists` y `send_console_signal`. | `SIGKILL` no se puede capturar ni bloquear; `SIGSTOP`/`SIGTSTP` se ignoran. `deliver_pending` pasa el root del slot a `signals::deliver`. |
-| `src/process/pending.rs` | Tabla `PENDING` por slot con `Wait`, `Futex`, `PipeRead`, `PipeWrite`, `Poll` y `Epoll`; `set/take/clear/has_pending`, bloqueo de poll/epoll, wake de pipes, deadlines (`next_io_deadline`/`wake_expired_io`) y re-export de `complete_pending`. | Orden `PROCESSES -> PENDING -> pipe state`; un `Pending::Epoll` mantiene vivo el `EpollState` aunque se cierren sus fds. |
-| `src/process/pending/complete.rs` | Finalización de la operación pendiente con el CR3 del destino activo: reintenta `wait4`, pipes, `poll` y `epoll`, prioriza readiness sobre deadline y cancela con `-EINTR` si hay señal entregable. | Un despertar espurio restaura el `Pending` y deja el proceso `Blocked`. |
+| `src/process/pending.rs` | Tabla `PENDING` por slot con `Wait`, `Futex`, `PipeRead`, `PipeWrite`, `PtyRead`, `PtyWrite`, `Poll` y `Epoll`; bloqueo, wake de pipes/PTY y deadlines. | Orden `PROCESSES -> PENDING -> pipe/PTY state`; un `Pending::Epoll` mantiene vivo el `EpollState`. |
+| `src/process/pending/complete.rs` | Finalización de la operación pendiente con el CR3 del destino activo: reintenta `wait4`, pipes, PTY, `poll` y `epoll`, prioriza readiness sobre deadline y cancela con `-EINTR`. | Un despertar espurio restaura el `Pending` y deja el proceso `Blocked`. |
 | `src/process/pending/tests.rs` | Tests de host de la tabla `Pending`, wake de pipes y deadlines de poll/epoll. | No mapea memoria real; usa `PENDING_TEST_LOCK`. |
 | `src/process/fpu.rs` | `reset_fpu_for_exec`: instala el `FpuState` por defecto y resetea el scratch tras `execve`. | El guardado/restauración real está en los hooks y en `kernel-core::fpu`. |
-| `src/process/mm.rs` | `brk` bajo, `mmap` anónimo privado de seis argumentos en la región alta, `MAP_FIXED`, `munmap`/`mprotect` reales sobre VMAs y cálculo de `brk_limit`. | Filtra permisos, rechaza W^X, libera frames y hace `invlpg`; los rangos bajos de `munmap`/`mprotect` siguen siendo no-op. |
+| `src/process/mm.rs` | `brk` bajo, `mmap` anónimo y file-backed de seis argumentos en la región alta, `MAP_FIXED`, `munmap`/`mprotect` reales sobre VMAs y materialización desde page cache. | Filtra permisos, rechaza W^X y `MAP_SHARED` escribible, libera frames y hace `invlpg`; los rangos bajos de `munmap`/`mprotect` siguen siendo no-op. |
 | `src/process/futex.rs` | `FutexKey` por `(slot, uaddr)`, `block_on_futex` y `wake_futex` para `WAIT`/`WAKE` privados. | No hay futex compartido, `REQUEUE`, bitsets ni timeouts. |
 | `src/process/robust.rs` | Guarda `head`/`len` de la robust list por proceso y la expone a `get_robust_list`. | No se recorre en `exit`; los robust mutexes no se liberan al morir. |
 | `src/process/session.rs` | `pgid`/`sid` por proceso: `getpgrp`, `getpgid`, `setpgid`, `setsid`, `getsid`. | Reglas simplificadas: no comprueba `execve` del hijo ni terminal de control por sesión. |

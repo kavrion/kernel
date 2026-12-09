@@ -30,6 +30,8 @@ const WX_BITS: u8 = PROT_WRITE_BIT | PROT_EXEC_BIT;
 pub enum VmaKind {
     /// Anonymous private mapping.
     Anon,
+    /// File-backed mapping.
+    File,
 }
 
 /// One user mapping.
@@ -43,6 +45,42 @@ pub struct Vma {
     pub prot: u8,
     /// Backing kind.
     pub kind: VmaKind,
+    /// Backing file identity `(fs_id, ino)`; only set for [`VmaKind::File`].
+    pub file: Option<(u64, u64)>,
+    /// Page-aligned offset of the first mapped page inside the backing file.
+    ///
+    /// Zero for anonymous mappings. The caller validates that the offset is
+    /// 4 KiB aligned; [`VmaTable::insert`] rejects unaligned offsets.
+    pub file_offset: u64,
+}
+
+impl Vma {
+    /// Anonymous mapping: no backing file and zero file offset.
+    pub const fn anon(start: u64, end: u64, prot: u8) -> Self {
+        Self {
+            start,
+            end,
+            prot,
+            kind: VmaKind::Anon,
+            file: None,
+            file_offset: 0,
+        }
+    }
+
+    /// File-backed mapping anchored at `offset` inside `id = (fs_id, ino)`.
+    ///
+    /// `offset` must be 4 KiB aligned. The caller validates it;
+    /// [`VmaTable::insert`] rejects unaligned offsets.
+    pub const fn file(start: u64, end: u64, prot: u8, id: (u64, u64), offset: u64) -> Self {
+        Self {
+            start,
+            end,
+            prot,
+            kind: VmaKind::File,
+            file: Some(id),
+            file_offset: offset,
+        }
+    }
 }
 
 /// Fixed, sorted, non-overlapping VMA table.
@@ -135,10 +173,13 @@ impl VmaTable {
 
     /// Insert a VMA, keeping the table sorted.
     ///
-    /// Rejects empty, misaligned or reversed ranges, overlaps and a full table.
+    /// Rejects empty, misaligned or reversed ranges, inconsistent backing
+    /// metadata, overlaps and a full table. A file-backed VMA needs an
+    /// identity and a 4 KiB aligned offset; an anonymous VMA needs neither.
     /// Adjacent ranges are allowed and are never merged.
     pub fn insert(&mut self, vma: Vma) -> KernelResult<()> {
         Self::validate_range(vma.start, vma.end)?;
+        Self::validate_backing(&vma)?;
         let len = self.len();
         let mut position = len;
         for (index, slot) in self.slots.iter().take(len).enumerate() {
@@ -222,7 +263,7 @@ impl VmaTable {
                 start: covered_start,
                 end: covered_end,
                 prot,
-                kind: vma.kind,
+                ..vma
             }) {
                 return Err(KernelError::NoMemory);
             }
@@ -265,6 +306,22 @@ impl VmaTable {
     /// Replace this table with a copy of `other`.
     pub fn copy_from(&mut self, other: &VmaTable) {
         *self = *other;
+    }
+
+    fn validate_backing(vma: &Vma) -> KernelResult<()> {
+        match vma.kind {
+            VmaKind::Anon => {
+                if vma.file.is_some() || vma.file_offset != 0 {
+                    return Err(KernelError::InvalidArgument);
+                }
+            }
+            VmaKind::File => {
+                if vma.file.is_none() || !vma.file_offset.is_multiple_of(PAGE) {
+                    return Err(KernelError::InvalidArgument);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate_range(start: u64, end: u64) -> KernelResult<()> {

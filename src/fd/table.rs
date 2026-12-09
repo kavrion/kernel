@@ -13,6 +13,7 @@ use kernel_core::{KernelError, KernelResult};
 use kernel_fs::vfs::File;
 
 use crate::process::MAX_PROCESSES;
+use crate::pty::PtyEnd;
 
 use super::epoll::EpollState;
 use super::pipe::{PipeReadEnd, PipeWriteEnd};
@@ -32,6 +33,10 @@ pub enum FdObject {
     PipeWrite(Arc<PipeWriteEnd>),
     /// An epoll instance shared by every duplicate of this descriptor.
     Epoll(Arc<EpollState>),
+    /// Master end of a pseudo-terminal.
+    PtyMaster(PtyEnd),
+    /// Slave end of a pseudo-terminal.
+    PtySlave(PtyEnd),
 }
 
 /// One descriptor table entry.

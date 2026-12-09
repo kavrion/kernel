@@ -3,7 +3,9 @@
 //! Each process slot owns a fixed table of [`FD_MAX`] descriptors. The table
 //! stores [`FdSlot`] entries whose object is shared through an `Arc` so `fork`
 //! and the `dup` family can reference the same open file (and therefore the
-//! same offset) or the same pipe end without copying it.
+//! same offset), pipe end or PTY endpoint without copying it. `/dev/ptmx` and
+//! `/dev/pts/N` are intercepted in [`fd_open`] and become
+//! [`FdObject::PtyMaster`]/[`FdObject::PtySlave`] objects instead of VFS files.
 //!
 //! Lock order is strict:
 //!
@@ -48,10 +50,11 @@ pub(crate) use ops::{DIRENT_ALIGN, DIRENT_HEADER, DIRENT64_ALIGN, DIRENT64_HEADE
 pub use ops::{
     access, close, dup, dup_min, dup2, dup3, fd_access, fd_close, fd_close_all, fd_close_cloexec,
     fd_copy, fd_dup, fd_dup2, fd_dup3, fd_get_cloexec, fd_getdents, fd_getdents_classic, fd_init,
-    fd_is_console, fd_is_open, fd_is_tty, fd_lseek, fd_open, fd_pipe, fd_pipe_read, fd_pipe_write,
-    fd_read, fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags, fd_write, get_cloexec,
-    getdents, getdents64, is_console, is_open, is_tty, lseek, open, pipe, pipe_read_end,
-    pipe_write_end, read, set_cloexec, set_status_flags, stat_fd, status_flags, write,
+    fd_inode, fd_is_console, fd_is_open, fd_is_tty, fd_lseek, fd_open, fd_pipe, fd_pipe_read,
+    fd_pipe_write, fd_pread, fd_pty, fd_pty_nonblock, fd_read, fd_set_cloexec, fd_set_status_flags,
+    fd_stat, fd_status_flags, fd_write, get_cloexec, getdents, getdents64, is_console, is_open,
+    is_tty, lseek, open, pipe, pipe_read_end, pipe_write_end, pread, read, set_cloexec,
+    set_status_flags, stat_fd, status_flags, write,
 };
 pub use pipe::{PIPE_CAPACITY, Pipe, PipeReadEnd, PipeWriteEnd};
 pub use poll::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, fd_poll};

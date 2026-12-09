@@ -10,12 +10,16 @@ stub UEFI.
 | `init` | `kernel_main(BootInfo)`: valida el handoff, construye page tables, crea PID 1 y entra en ring 3; guarda el initramfs y presta el frame allocator |
 | `exec` | `execve`: resuelve el programa y sus symlinks en el initramfs, clona el address space, carga el ELF y activa el nuevo root |
 | `user` | loader de ELF/cpio, stack inicial SysV y mapeo de la ventana de usuario |
-| `process` | tabla de procesos, `fork`/`exit`/`wait4` bloqueante, tabla global de operaciones pendientes por slot (`Pending` en `pending.rs`, con `pending/complete.rs` y `pending/tests.rs`) para syscalls dormidas (`wait4`, pipes, futex privado, `poll`/`ppoll` y `epoll_wait`/`epoll_pwait` con deadline por tick), robust list guardada en `Process`, `current_root`/`set_current_root`, FS base y estado FPU/SSE (`FpuState`) por proceso, memoria de usuario (`brk` bajo, `mmap` anónimo alto con tabla de VMAs y `munmap`/`mprotect`), tabla global de acciones por slot, `sig_pending`/`sig_blocked`, `kill`/`tgkill`/pgrp, hooks de salida de syscall, timer y page fault, y scheduler fair por `vruntime` con preempción |
+| `process` | tabla de procesos, `fork`/`exit`/`wait4` bloqueante, tabla global de operaciones pendientes por slot (`Pending` en `pending.rs`, con `pending/complete.rs` y `pending/tests.rs`) para syscalls dormidas (`wait4`, pipes, futex privado, `poll`/`ppoll` y `epoll_wait`/`epoll_pwait` con deadline por tick), robust list guardada en `Process`, `current_root`/`set_current_root`, FS base y estado FPU/SSE (`FpuState`) por proceso, memoria de usuario (`brk` bajo, `mmap` anónimo y file-backed alto con tabla de VMAs y `munmap`/`mprotect`), tabla global de acciones por slot, `sig_pending`/`sig_blocked`, `kill`/`tgkill`/pgrp, hooks de salida de syscall, timer y page fault, y scheduler fair por `vruntime` con preempción |
 | `sched` | helpers CFS-like puros: `NICE_0_LOAD`, `weight_for_nice` (tabla Linux `prio_to_weight`), `vruntime_delta`, `advance` y `pick_next`; sin deadline/EEVDF todavía |
 | `signals` | subconjunto POSIX: `SigAction`, clasificación `SIG_DFL`/`SIG_IGN`/handler, máscaras de 64 bits, frame de 200 bytes (contexto de 22 u64) en la pila de usuario, restorer de musl y `sigreturn`; helpers puros de bits, disposición y wait status |
 | `syscall` | `dispatch(nr, args) -> i64` Linux x86_64; I/O, VFS, procesos, memoria, señales, futex privado, `poll`/`ppoll` y familia `epoll` básica, relojes e identidad; `-ENOSYS` por defecto con log único `kernel: enosys <nr>` |
+| `page_cache` | cache read-through global por `(fs_id, ino, página)`: páginas de 4 KiB en heap, LRU de 2048 páginas, `read_page`/`invalidate`, registro de inodos para materializar `PROT_NONE` y stats de hits/misses/fills/evictions |
+| `dynamic` | loader ELF dinámico: `PT_INTERP`, bias `ET_DYN`/`ET_EXEC`, `AT_PHDR`/`AT_BASE`/`AT_ENTRY`, pila alta de 8 MiB, auxv completo, `AT_RANDOM`/`AT_EXECFN` y registro de VMAs del intérprete/pila |
+| `pty` | pares PTY (`/dev/ptmx`, `/dev/pts/N`): buffers, termios/winsize/pgrp por par, línea canónica, eco, ISIG, EOF, poll y clasificación de paths |
+| `proc_backend` | backend real de `/proc`: uptime, meminfo, mounts, procesos/VMA/fds, cmdline y alias `/proc/self` |
 | `fd` | tablas de descriptores por proceso (`FD_MAX = 64`, índice = slot de `process`), divididas en `fd/{table,ops,pipe,poll,epoll,tests}.rs`: objetos consola/fichero/pipe/`Epoll` compartidos por `Arc`, `dup`/`dup2`/`dup3`, close-on-exec, `O_NONBLOCK` por extremo de pipe, readiness de descriptores y wrappers sin slot para el proceso actual |
-| `vfs` | estado global del VFS: tmpfs raíz, devtmpfs estático en `/dev` con callbacks de consola, targets `/proc` y `/mnt` 0555, demo overlay en `/overlay` (lower/upper/work tmpfs) con logs `kernel: overlay ok` o `kernel: overlay error`, montajes `mount`/`umount`, `mount_ext4` (ext4 read-only sobre virtio-blk), `unlink`/`rmdir`, metadatos `stat_path`/`access_path` (`Metadata`) y `open_file` para `fd` |
+| `vfs` | estado global del VFS: tmpfs raíz, devtmpfs estático en `/dev` con callbacks de consola, initramfs read-only como `CpioFs` en `/usr`, `/lib` y `/lib64`, targets `/proc` y `/mnt` 0555, demo overlay en `/overlay` (lower/upper/work tmpfs) con logs `kernel: cpio ok/error` y `kernel: overlay ok/error`, montajes `mount`/`umount`, `mount_ext4` (ext4 read-only sobre virtio-blk), `unlink`/`rmdir`, metadatos `stat_path`/`access_path` (`Metadata`) y `open_file` para `fd` |
 | `virtio_blk` | driver legacy virtio-blk 0.9 sobre I/O BAR (`1AF4:1001`): scan del bus 0, cola split en un `DmaBuffer` contiguo de 4 páginas, `read_sectors`/`write_sectors` síncronos por polling, self-test de sector 0, API global idempotente y `VirtioBlockDevice` (adaptador a `kernel_fs::block::BlockDevice`) |
 | `virtio_rng` | driver legacy virtio-rng 0.9 sobre I/O BAR (`1AF4:1005`): scan del bus 0, cola split en un `DmaBuffer` de 2 páginas, peticiones de hasta 256 bytes por polling y `fill_random` preferente para `getrandom` con fallback al PRNG |
 | `console` | consola serie COM1 en bare metal/UEFI |
@@ -76,8 +80,10 @@ a una shell interactiva. La aceptación F1
 cubierta por los smokes de `kernel-tests`; F2 cubre terminal, metadatos,
 `poll`/`ppoll`, la familia `epoll` básica, la región alta de usuario
 (`0x10_0000_0000`), `mmap`/`munmap`/`mprotect` con VMAs, validación por PTE y
-`SIGSEGV` en page faults de ring 3; todavía no incluye enlazador dinámico.
-F3 monta ext4 read-only en `/mnt` y una demo overlay en `/overlay`.
+`SIGSEGV` en page faults de ring 3, page cache, `CpioFs`, `mmap` file-backed,
+carga `PT_INTERP`/`ET_DYN` con auxv y pila alta, `ld.so`/`hello-dyn`, bash y
+coreutils dinámicos, `/proc` dinámico y PTY/`/dev/pts` básicos. F3 monta ext4
+read-only en `/mnt` y una demo overlay en `/overlay`.
 
 La entrada nativa `syscall` con retorno por `iretq` está activa (`EFER.SCE`,
 `STAR`, `LSTAR`, `FMASK` y área GS) y `int 0x80` se mantiene como puente de
@@ -259,7 +265,8 @@ por `TIMER_TICKS_PER_SEC = 100`. `CLOCK_REALTIME` suma el epoch fijo
 | `/hello.txt` | fichero | 0o644 | `hello from tmpfs\n` |
 | `/motd` | fichero | 0o644 | `welcome to kavrion\n` |
 | `/etc`, `/tmp`, `/bin` | directorio | 0o755 | `/bin` expone metadatos ejecutables vacíos de los applets; el ELF real se carga del initramfs |
-| `/dev` | devtmpfs | 0o755 | `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty` |
+| `/usr`, `/lib`, `/lib64` | cpio | 0o755 | initramfs read-only (`CpioFs`); con `cache/rootfs` incluye `hello-dyn`, `ld-linux` y `libc` |
+| `/dev` | devtmpfs | 0o755 | `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx`, `pts/` |
 | `/proc` | directorio | 0o555 | target de montaje; el procfs estático se adjunta con `mount` |
 | `/overlay` | overlay | 0o755 | demo read/write: lower tmpfs con `hello.txt` y `dir/a`, upper y work tmpfs; los logs son `kernel: overlay ok` o `kernel: overlay error` |
 
@@ -879,8 +886,9 @@ F3 integra `libs/ext4-ro` como filesystem real de solo lectura:
 - `ls /mnt`, `cat`, `stat`, `getdents` y `open` funcionan por el VFS normal;
   `write`/`create`/`mkdir`/`unlink`/`rmdir`/`truncate` devuelven `-EROFS`.
 
-Limitaciones: sin escritura ni journal replay, sin page cache ni caché de
-inodos/extents, un solo dispositivo y una sola imagen. El overlay es un driver
+Limitaciones: sin escritura ni journal replay, sin caché de inodos/extents,
+un solo dispositivo y una sola imagen; las lecturas normales de ext4 no pasan
+por el page cache (solo los mappings file-backed lo usan). El overlay es un driver
 aparte (`kernel-fs/src/overlay.rs`), no una capa sobre ext4. El smoke
 `repos/kernel-tests/qemu/ext4-smoke.py` crea una imagen real de 16 MiB con
 `mkfs.ext4 -d` y verifica `hello.txt`/`subdir` y `cat /mnt/hello.txt`.
@@ -926,11 +934,15 @@ sin reutilización concurrente de la cola, sin CSPRNG certificado y el
 
 F3 integra ext4 read-only sobre virtio-blk en `/mnt` y una demo overlay en
 `/overlay` con whiteouts y copy-up; quedan para F3 el block layer genérico
-(MBR/GPT), page cache, 9p y la escritura/journal replay del ext4. El overlay
-no tiene xattrs, directorios opacos ni `rename`, y el workdir se valida pero no
-se usa. F2 ya cubre `poll`/`ppoll`, la familia `epoll` básica, región alta, VMAs y
-`mmap`/`munmap`/`mprotect`; quedan `/proc` dinámico, `/dev/pts`, `epoll`
-avanzado, page cache y soporte de enlazador dinámico (`PT_INTERP`/ld.so).
+(MBR/GPT), 9p y la escritura/journal replay del ext4. El overlay no tiene
+xattrs, directorios opacos ni `rename`, y el workdir se valida pero no se usa.
+F2 ya cubre `poll`/`ppoll`, la familia `epoll` básica, región alta, VMAs,
+`mmap`/`munmap`/`mprotect`, page cache, `CpioFs` en `/usr`/`/lib`/`/lib64`,
+`mmap` file-backed con copias privadas, loader dinámico (`PT_INTERP`,
+`AT_PHDR`/`AT_BASE`, pila alta de 8 MiB), bash/coreutils dinámicos, `/proc`
+dinámico y PTY/`/dev/pts` con bloqueo de E/S. Quedan la compartición de page
+cache/refcounts, job control completo de PTY (`SIGSTOP`/`SIGCONT`), `epoll`
+avanzado, hilos reales y `rseq`/`pselect` completos.
 Higher-half, SMP e hilos reales siguen pendientes; el heap tiene
 `alloc`/`free` reales y el reaping/exec liberan address spaces.
 
@@ -939,7 +951,7 @@ Higher-half, SMP e hilos reales siguen pendientes; el heap tiene
 ```bash
 source scripts/env.sh
 
-# Host (lib + tests, 269 tests de host)
+# Host (lib + tests, 328 tests de host)
 cargo test -p kernel
 
 # Kernel bare-metal (librería)
@@ -958,7 +970,9 @@ prueba interactiva (ls, cat, pid, fork/wait, fork/exec/wait y exit) en
 en `python3 ../kernel-tests/qemu/ext4-smoke.py ../../esp`, el de `poll`/`epoll`
 en `python3 ../kernel-tests/qemu/poll-smoke.py ../../esp`, el de overlay en
 `python3 ../kernel-tests/qemu/overlay-smoke.py ../../esp` y el de región alta
-en `python3 ../kernel-tests/qemu/high-smoke.py ../../esp`.
+en `python3 ../kernel-tests/qemu/high-smoke.py ../../esp`, el de ficheros
+mapeados en `python3 ../kernel-tests/qemu/filemap-smoke.py ../../esp`, el
+dinámico en `dyn-smoke.py`, bash en `bash-smoke.py` y PTY en `pty-smoke.py`.
 
 ## Documentación
 

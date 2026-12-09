@@ -119,6 +119,21 @@ pub(super) struct ProcessTable {
     pub(super) next_pid: u64,
 }
 
+/// Immutable process identity and state for `/proc` snapshots.
+///
+/// The process table lock is released before this value reaches a caller, so
+/// formatting or VMA collection never runs under `PROCESSES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessInfo {
+    /// Slot index in the process and VMA tables.
+    pub slot: usize,
+    pub pid: u64,
+    pub ppid: u64,
+    pub pgid: u64,
+    pub sid: u64,
+    pub state: TaskState,
+}
+
 impl ProcessTable {
     pub(super) const fn new() -> Self {
         Self {
@@ -493,6 +508,37 @@ pub(super) fn update_umask(table: &mut ProcessTable, mask: u32) -> KernelResult<
 
 pub(super) fn process_ids(table: &ProcessTable) -> (u64, u64) {
     current_process(table).map_or((1, 0), |process| (process.pid, process.ppid))
+}
+
+/// Copy the live process table into a fixed snapshot.
+///
+/// The lock is held only for the copy. Procfs uses the snapshot to format
+/// files and to resolve a PID to its descriptor and VMA slots without keeping
+/// `PROCESSES` locked.
+pub fn process_snapshot() -> [Option<ProcessInfo>; MAX_PROCESSES] {
+    let table = PROCESSES.lock();
+    let mut snapshot = [None; MAX_PROCESSES];
+    for (slot, entry) in table.slots.iter().enumerate() {
+        if let Some(process) = entry {
+            snapshot[slot] = Some(ProcessInfo {
+                slot,
+                pid: process.pid,
+                ppid: process.ppid,
+                pgid: process.pgid,
+                sid: process.sid,
+                state: process.state,
+            });
+        }
+    }
+    snapshot
+}
+
+/// Snapshot one process by PID.
+pub fn process_info(pid: u64) -> Option<ProcessInfo> {
+    process_snapshot()
+        .into_iter()
+        .flatten()
+        .find(|process| process.pid == pid)
 }
 
 pub(super) fn current_process(table: &ProcessTable) -> Option<&Process> {

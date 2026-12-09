@@ -203,6 +203,50 @@ fn open_read_seek_getdents_and_close() {
 }
 
 #[test]
+fn fd_inode_resolves_files_and_rejects_uncacheable_objects() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let fd = open_hello(PARENT);
+    let inode = fd_inode(PARENT, fd).unwrap();
+    assert_eq!(inode.size(), HELLO.len() as u64);
+    let mut buffer = [0u8; 32];
+    let read = inode.read(0, &mut buffer).unwrap();
+    assert_eq!(&buffer[..read], HELLO);
+
+    // The cloned inode outlives the descriptor used to reach it.
+    fd_close(PARENT, fd).unwrap();
+    assert_eq!(inode.size(), HELLO.len() as u64);
+    assert_eq!(
+        fd_inode(PARENT, fd).err(),
+        Some(KernelError::Abi(Errno::EBADF))
+    );
+    assert_eq!(
+        fd_inode(PARENT, FD_MAX as u64).err(),
+        Some(KernelError::Abi(Errno::EBADF))
+    );
+
+    // Console, pipe and epoll descriptors have no cacheable inode.
+    for fd in 0..2u64 {
+        assert_eq!(
+            fd_inode(PARENT, fd).err(),
+            Some(KernelError::Abi(Errno::EINVAL))
+        );
+    }
+    let (read_fd, write_fd) = fd_pipe(PARENT, false, false).unwrap();
+    let epoll_fd = fd_epoll_create(PARENT, false).unwrap();
+    for fd in [read_fd, write_fd, epoll_fd] {
+        assert_eq!(
+            fd_inode(PARENT, fd).err(),
+            Some(KernelError::Abi(Errno::EINVAL))
+        );
+    }
+
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
 fn getdents_packs_records_and_advances_the_offset() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     setup(PARENT);

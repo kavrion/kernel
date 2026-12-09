@@ -14,6 +14,7 @@ use kernel_core::mem::{PAGE_SIZE, PageFlags};
 use kernel_core::paging::IdentityPageMemory;
 use kernel_core::user_space::{self, USER_HIGH_BASE, USER_HIGH_LIMIT};
 use kernel_core::{KernelError, KernelResult};
+use kernel_fs::vfs::FileType;
 
 use crate::user::{USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP, USER_STACK_BOTTOM, page_align_up};
 
@@ -108,14 +109,27 @@ pub fn mmap(
     {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
-    if flags & MAP_SHARED != 0
-        || flags & (MAP_PRIVATE | MAP_ANONYMOUS) != (MAP_PRIVATE | MAP_ANONYMOUS)
-        || offset != 0
-    {
-        return Err(KernelError::Abi(Errno::EINVAL));
+    let anonymous = flags & MAP_ANONYMOUS != 0;
+    if anonymous {
+        if flags & MAP_PRIVATE == 0 || flags & MAP_SHARED != 0 || offset != 0 {
+            return Err(KernelError::Abi(Errno::EINVAL));
+        }
+    } else {
+        let sharing = flags & (MAP_PRIVATE | MAP_SHARED);
+        if sharing == 0 || sharing == (MAP_PRIVATE | MAP_SHARED) {
+            return Err(KernelError::Abi(Errno::EINVAL));
+        }
+        if flags & MAP_SHARED != 0 && protection & PROT_WRITE != 0 {
+            // MAP_SHARED writable needs writeback and page-cache coherence.
+            return Err(KernelError::Abi(Errno::EINVAL));
+        }
+        if !offset.is_multiple_of(PAGE) {
+            return Err(KernelError::Abi(Errno::EINVAL));
+        }
+        if fd < 0 {
+            return Err(KernelError::Abi(Errno::EBADF));
+        }
     }
-    // Anonymous mappings ignore the descriptor; Linux accepts any value.
-    let _ = fd;
     let length = page_align_up(length).ok_or(KernelError::InvalidArgument)?;
     if length == 0 {
         return Err(KernelError::Abi(Errno::EINVAL));
@@ -129,9 +143,26 @@ pub fn mmap(
             return Err(KernelError::Abi(Errno::EINVAL));
         }
     }
-    if !INIT_OK.load(Ordering::Acquire) {
-        return Err(KernelError::WouldBlock);
-    }
+    let slot = crate::process::current_index().ok_or(KernelError::WouldBlock)?;
+
+    // Resolve the file before taking the process lock where possible. The
+    // returned inode stays alive through the mapping operation.
+    let file = if anonymous {
+        None
+    } else {
+        let inode = crate::vfs::fd_inode(slot, fd as u64)?;
+        if inode.file_type() != FileType::File {
+            return Err(KernelError::Abi(Errno::EINVAL));
+        }
+        let id = inode.cache_id().ok_or(KernelError::Abi(Errno::EINVAL))?;
+        if offset >= inode.size() {
+            return Err(KernelError::Abi(Errno::EINVAL));
+        }
+        offset
+            .checked_add(length)
+            .ok_or(KernelError::InvalidArgument)?;
+        Some((inode, id))
+    };
 
     let table = PROCESSES.lock();
     let index = table.current;
@@ -163,40 +194,77 @@ pub fn mmap(
     let end = start
         .checked_add(length)
         .ok_or(KernelError::InvalidArgument)?;
-    let vma = Vma {
-        start,
-        end,
-        prot: protection as u8,
-        kind: VmaKind::Anon,
+    let vma = match &file {
+        Some((_, id)) => Vma::file(start, end, protection as u8, *id, offset),
+        None => Vma::anon(start, end, protection as u8),
     };
     with_table(index, |vmas| vmas.insert(vma)).ok_or(KernelError::WouldBlock)??;
 
+    if let Some((inode, id)) = &file {
+        // Register even for PROT_NONE: a later mprotect needs the inode to
+        // materialize file pages.
+        crate::page_cache::register_inode(*id, inode);
+    }
+
     if protection != 0 {
-        if crate::user::map_anon(root, start, end).is_none() {
-            let _ = crate::init::with_frames(|frames| {
-                let mut frames = &mut *frames;
-                user_space::unmap_user_range(&mut IdentityPageMemory, &mut frames, root, start, end)
-            });
-            with_table(index, |vmas| vmas.remove_range(start, end));
-            return Err(KernelError::NoMemory);
-        }
-        if let Err(error) = user_space::protect_user_range(
-            &mut IdentityPageMemory,
-            root,
-            start,
-            end,
-            page_flags(protection),
-        ) {
-            let _ = crate::init::with_frames(|frames| {
-                let mut frames = &mut *frames;
-                user_space::unmap_user_range(&mut IdentityPageMemory, &mut frames, root, start, end)
-            });
-            with_table(index, |vmas| vmas.remove_range(start, end));
+        let result = match &file {
+            Some((inode, id)) => materialize_file(root, start, end, offset, *id, inode, protection),
+            None => crate::user::map_anon(root, start, end)
+                .ok_or(KernelError::NoMemory)
+                .and_then(|()| {
+                    user_space::protect_user_range(
+                        &mut IdentityPageMemory,
+                        root,
+                        start,
+                        end,
+                        page_flags(protection),
+                    )
+                }),
+        };
+        if let Err(error) = result {
+            rollback_mapping(index, root, start, end);
             return Err(error);
         }
         user_space::flush_tlb_range(start, end);
     }
     Ok(start)
+}
+
+/// Copy `[start, end)` from the page cache into private user frames.
+fn materialize_file(
+    root: kernel_core::mem::Frame,
+    start: u64,
+    end: u64,
+    file_offset: u64,
+    id: (u64, u64),
+    inode: &kernel_fs::vfs::InodeRef,
+    protection: u64,
+) -> KernelResult<()> {
+    let flags = page_flags(protection);
+    let mut page = start;
+    let mut offset = file_offset;
+    while page < end {
+        let file_page = offset / PAGE;
+        let data = crate::page_cache::read_page(id, inode, file_page)?;
+        if crate::user::map_page_bytes(root, page, &data, flags).is_none() {
+            return Err(KernelError::NoMemory);
+        }
+        page += PAGE;
+        offset = offset
+            .checked_add(PAGE)
+            .ok_or(KernelError::InvalidArgument)?;
+    }
+    Ok(())
+}
+
+/// Release a partially materialized mapping after a failure.
+fn rollback_mapping(index: usize, root: kernel_core::mem::Frame, start: u64, end: u64) {
+    let _ = crate::init::with_frames(|frames| {
+        let mut frames = &mut *frames;
+        user_space::unmap_user_range(&mut IdentityPageMemory, &mut frames, root, start, end)
+    });
+    let _ = with_table(index, |vmas| vmas.remove_range(start, end));
+    user_space::flush_tlb_range(start, end);
 }
 
 /// `munmap(address, length)`.
@@ -284,24 +352,44 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> KernelResult<()> 
         return Err(KernelError::WouldBlock);
     };
     let root = process.root;
-    let unbacked = with_table(index, |vmas| range_is_prot_none(vmas, address, end))
-        .ok_or(KernelError::WouldBlock)?
-        .ok_or(KernelError::NoMemory)?;
-    if unbacked && protection != 0 && crate::user::map_anon(root, address, end).is_none() {
-        let _ = crate::init::with_frames(|frames| {
-            let mut frames = &mut *frames;
-            user_space::unmap_user_range(&mut IdentityPageMemory, &mut frames, root, address, end)
-        });
-        return Err(KernelError::NoMemory);
+
+    // A VMA that was created with PROT_NONE has no frames. Materialize each
+    // page with the new permissions before updating the VMA and the existing
+    // PTEs; a file VMA reads its contents through the page cache, an anon VMA
+    // gets a zero page.
+    if protection != 0 {
+        let flags = page_flags(protection);
+        let mut page = address;
+        while page < end {
+            let vma = with_table(index, |vmas| vma_at(vmas, page))
+                .ok_or(KernelError::WouldBlock)?
+                .ok_or(KernelError::NoMemory)?;
+            if vma.prot == 0 {
+                match (vma.kind, vma.file) {
+                    (VmaKind::File, Some(id)) => {
+                        let inode = crate::page_cache::inode(id).ok_or(KernelError::NoMemory)?;
+                        let file_page = vma
+                            .file_offset
+                            .checked_add(page - vma.start)
+                            .ok_or(KernelError::InvalidArgument)?
+                            / PAGE;
+                        let data = crate::page_cache::read_page(id, &inode, file_page)?;
+                        crate::user::map_page_bytes(root, page, &data, flags)
+                            .ok_or(KernelError::NoMemory)?;
+                    }
+                    _ => {
+                        crate::user::map_zero_page(root, page, flags)
+                            .ok_or(KernelError::NoMemory)?;
+                    }
+                }
+            }
+            page += PAGE;
+        }
     }
     with_table(index, |vmas| {
         vmas.protect_range(address, end, protection as u8)
     })
     .ok_or(KernelError::WouldBlock)??;
-    if unbacked && protection == 0 {
-        // The range never had frames; the VMA is already PROT_NONE.
-        return Ok(());
-    }
     user_space::protect_user_range(
         &mut IdentityPageMemory,
         root,
@@ -311,6 +399,15 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> KernelResult<()> 
     )?;
     user_space::flush_tlb_range(address, end);
     Ok(())
+}
+
+/// Return the VMA covering `addr`, if any.
+fn vma_at(vmas: &VmaTable, addr: u64) -> Option<Vma> {
+    vmas.as_slice()
+        .iter()
+        .flatten()
+        .find(|vma| vma.start <= addr && addr < vma.end)
+        .copied()
 }
 
 fn page_flags(protection: u64) -> PageFlags {
@@ -325,28 +422,4 @@ fn page_flags(protection: u64) -> PageFlags {
         flags = flags.union(PageFlags::EXEC);
     }
     flags
-}
-
-/// Whether the whole range is covered by VMAs and every one is `PROT_NONE`.
-///
-/// Returns `None` when the range is not fully covered.
-fn range_is_prot_none(vmas: &VmaTable, start: u64, end: u64) -> Option<bool> {
-    let mut cursor = start;
-    let mut none = true;
-    for vma in vmas.as_slice().iter().flatten() {
-        if vma.end <= cursor {
-            continue;
-        }
-        if vma.start > cursor {
-            return None;
-        }
-        if vma.prot != 0 {
-            none = false;
-        }
-        cursor = vma.end;
-        if cursor >= end {
-            return Some(none);
-        }
-    }
-    None
 }

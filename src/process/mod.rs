@@ -49,7 +49,7 @@ pub(crate) use pending::PENDING_TEST_LOCK;
 pub use pending::{Pending, clear_pending, has_pending, pending, set_pending, take_pending};
 pub(crate) use pending::{
     PipeWaiter, block_on_epoll, block_on_pipe_read, block_on_pipe_write, block_on_poll,
-    wake_pipe_waiters,
+    block_on_pty_read, block_on_pty_write, wake_pipe_waiters, wake_pty_waiters,
 };
 pub use robust::{ROBUST_LIST_HEAD_SIZE, RobustList, current_robust_list, set_current_robust_list};
 pub use sched::{on_page_fault, on_syscall_exit, on_timer, preemptions, yield_current};
@@ -60,9 +60,10 @@ pub use signal::{
     signal_mask_after, tgkill,
 };
 pub use table::{
-    Cwd, current_brk, current_cwd, current_fs_base, current_index, current_mmap_base, current_pid,
-    current_ppid, current_root, current_umask, init, set_current_brk, set_current_cwd,
-    set_current_fs_base, set_current_mmap_base, set_current_root, set_current_umask,
+    Cwd, ProcessInfo, current_brk, current_cwd, current_fs_base, current_index, current_mmap_base,
+    current_pid, current_ppid, current_root, current_umask, init, process_info, process_snapshot,
+    set_current_brk, set_current_cwd, set_current_fs_base, set_current_mmap_base, set_current_root,
+    set_current_umask,
 };
 pub use vma::{MAX_VMAS, Vma, VmaKind, VmaTable, copy_slot, reset_slot, with_table};
 pub use wait::{exit, wait4};

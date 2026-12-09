@@ -15,6 +15,7 @@ mod misc;
 mod mm;
 mod poll;
 mod process;
+mod select;
 mod signal;
 mod time;
 mod user;
@@ -37,20 +38,24 @@ use kernel_core::console::Console;
 
 use fs::{
     sys_access, sys_chdir, sys_close, sys_dup, sys_dup2, sys_dup3, sys_faccessat, sys_fstat,
-    sys_getcwd, sys_getdents, sys_getdents64, sys_mount, sys_newfstatat, sys_openat, sys_stat,
-    sys_statx, sys_umount2, sys_unlink, sys_unlinkat,
+    sys_getcwd, sys_getdents, sys_getdents64, sys_mount, sys_newfstatat, sys_openat, sys_readlink,
+    sys_readlinkat, sys_stat, sys_statx, sys_umount2, sys_unlink, sys_unlinkat,
 };
 use futex::{sys_futex, sys_get_robust_list, sys_set_robust_list};
 use io::{
-    sys_fcntl, sys_ioctl, sys_lseek, sys_pipe, sys_pipe2, sys_read, sys_readv, sys_sendfile,
-    sys_write, sys_writev,
+    sys_fcntl, sys_ioctl, sys_lseek, sys_pipe, sys_pipe2, sys_pread64, sys_read, sys_readv,
+    sys_sendfile, sys_write, sys_writev,
 };
 use misc::{sys_arch_prctl, sys_getrandom, sys_prctl, sys_uname};
-use mm::{sys_brk, sys_mmap, sys_mprotect, sys_munmap};
+use mm::{sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_munmap};
 use poll::{
     sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait, sys_epoll_wait, sys_poll, sys_ppoll,
 };
-use process::{sys_clone, sys_execve, sys_fork, sys_umask, sys_wait4};
+use process::{
+    sys_clone, sys_execve, sys_fork, sys_getrlimit, sys_prlimit64, sys_sched_getaffinity,
+    sys_umask, sys_wait4,
+};
+use select::{sys_pselect6, sys_select};
 use signal::{
     sys_kill, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigreturn,
     sys_rt_sigsuspend, sys_tgkill,
@@ -91,7 +96,9 @@ const SIGACTION_SIZE: usize = 32;
 /// `sigset_t` size accepted by the `rt_sig*` calls (kernel x86_64 ABI).
 const KERNEL_SIGSET_SIZE: u64 = 8;
 /// `clone` flag bits used to classify a call as a plain fork.
+#[cfg(test)]
 const CLONE_VM: u64 = 0x0000_0100;
+#[cfg(test)]
 const CLONE_VFORK: u64 = 0x0000_4000;
 const CLONE_THREAD: u64 = 0x0001_0000;
 
@@ -116,7 +123,11 @@ const TCSETSF: u64 = 0x5404;
 const TIOCGPGRP: u64 = 0x540f;
 const TIOCSPGRP: u64 = 0x5410;
 const TIOCGWINSZ: u64 = 0x5413;
+const TIOCSWINSZ: u64 = 0x5414;
 const TIOCNOTTY: u64 = 0x5422;
+const TIOCSCTTY: u64 = 0x540e;
+const TIOCGPTN: u64 = 0x8004_5430;
+const TIOCSPTLCK: u64 = 0x4004_5431;
 
 /// Nominal frequency of the LAPIC tick counter used by the clock syscalls.
 ///
@@ -155,7 +166,10 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
     match number {
         nr::READ => sys_read(a1, a2, a3),
         nr::WRITE => sys_write(a1, a2, a3),
+        nr::PREAD64 => sys_pread64(a1, a2, a3, a4),
         nr::POLL => sys_poll(a1, a2, a3),
+        nr::SELECT => sys_select(a1, a2, a3, a4, a5),
+        nr::PSELECT6 => sys_pselect6(a1, a2, a3, a4, a5, a6),
         nr::PPOLL => sys_ppoll(a1, a2, a3, a4),
         nr::EPOLL_CREATE1 => sys_epoll_create1(a1),
         nr::EPOLL_CTL => sys_epoll_ctl(a1, a2, a3, a4),
@@ -182,7 +196,10 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::NEWFSTATAT => sys_newfstatat(a1, a2, a3, a4),
         nr::STATX => sys_statx(a1, a2, a3, a4, a5),
         nr::FACCESSAT => sys_faccessat(a1, a2),
+        nr::READLINK => sys_readlink(a1, a2, a3),
+        nr::READLINKAT => sys_readlinkat(a1, a2, a3, a4),
         nr::MMAP => sys_mmap(a1, a2, a3, a4, a5, a6),
+        nr::MADVISE => sys_madvise(a1, a2, a3),
         nr::MPROTECT => sys_mprotect(a1, a2, a3),
         nr::MUNMAP => sys_munmap(a1, a2),
         nr::BRK => sys_brk(a1),
@@ -209,6 +226,8 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::GETCWD => sys_getcwd(a1, a2),
         nr::CHDIR => sys_chdir(a1),
         nr::UMASK => sys_umask(a1),
+        nr::GETRLIMIT => sys_getrlimit(a1, a2),
+        nr::PRLIMIT64 => sys_prlimit64(a1, a2, a3, a4),
         nr::RT_SIGACTION => sys_rt_sigaction(a1, a2, a3, a4),
         nr::RT_SIGPROCMASK => sys_rt_sigprocmask(a1, a2, a3, a4),
         nr::RT_SIGPENDING => sys_rt_sigpending(a1),
@@ -240,6 +259,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::EXECVE => sys_execve(a1, a2, a3),
         nr::WAIT4 => sys_wait4(a1, a2, a3),
         nr::SCHED_YIELD => crate::process::yield_current(),
+        nr::SCHED_GETAFFINITY => sys_sched_getaffinity(a1, a2, a3),
         nr::EXIT | nr::EXIT_GROUP => {
             crate::process::exit(a1 as i32);
             0

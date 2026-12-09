@@ -16,6 +16,7 @@
 
 use alloc::format;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use kernel_abi::Errno;
@@ -26,20 +27,21 @@ use kernel_core::sync::{Once, SpinLock};
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::block::BlockDevice;
 use kernel_fs::ext4_fs::Ext4Fs;
-use kernel_fs::mount::MountFlags;
+use kernel_fs::mount::{MountFlags, MountPoint};
 use kernel_fs::path;
 use kernel_fs::tmpfs::Tmpfs;
 #[cfg(test)]
 use kernel_fs::vfs::S_IFCHR;
-use kernel_fs::vfs::{Inode, InodeFile, S_IFDIR, S_IFMT, S_IFREG, Vfs};
-use kernel_fs::{DevFs, OverlayFs, ProcFs, SysFs};
+use kernel_fs::vfs::{FileType, Inode, InodeFile, S_IFDIR, S_IFMT, S_IFREG, Vfs};
+use kernel_fs::{CpioEntrySpec, CpioFs, DevFs, OverlayFs, ProcFs, SysFs};
+use kernel_libs::cpio::CpioArchive;
 
 #[cfg(test)]
 pub(crate) use crate::fd::{DIRENT64_ALIGN, DIRENT64_HEADER};
 pub use crate::fd::{
     FD_MAX, FdObject, FdSlot, access, close, dup, dup_min, dup2, dup3, fd_access, fd_close,
     fd_close_all, fd_close_cloexec, fd_copy, fd_dup, fd_dup2, fd_dup3, fd_get_cloexec, fd_getdents,
-    fd_getdents_classic, fd_init, fd_is_console, fd_is_tty, fd_lseek, fd_open, fd_pipe,
+    fd_getdents_classic, fd_init, fd_inode, fd_is_console, fd_is_tty, fd_lseek, fd_open, fd_pipe,
     fd_pipe_read, fd_pipe_write, fd_read, fd_set_cloexec, fd_set_status_flags, fd_stat,
     fd_status_flags, fd_write, get_cloexec, getdents, getdents64, is_console, is_open, is_tty,
     lseek, open, pipe, pipe_read_end, pipe_write_end, read, set_cloexec, set_status_flags, stat_fd,
@@ -77,6 +79,9 @@ pub fn init() -> KernelResult<()> {
         if kernel_fs::devfs::set_console_io(devfs_console_write, devfs_console_read).is_err() {
             crate::console::EARLY_CONSOLE.write(b"kernel: devfs console error\n");
         }
+        // Keep the page cache coherent with the only writable filesystem in
+        // F2; immutable cpio and ext4 never notify.
+        kernel_fs::set_modify_hook(crate::page_cache::invalidate);
         // Slot 0 gets the console descriptors first; process::init installs
         // PID 1's table again once the process exists.
         INIT_OK.store(setup().is_ok() && fd_init(0).is_ok(), Ordering::Release);
@@ -99,10 +104,13 @@ fn devfs_console_read(buffer: &mut [u8]) -> usize {
 }
 
 fn setup() -> KernelResult<()> {
+    // Install the live procfs backend before the mount target exists; a later
+    // `mount -t proc` then serves kernel state instead of the static fallback.
+    crate::proc_backend::install();
     let tmpfs = Tmpfs::new();
     let mut vfs = VFS.lock();
     vfs.mount_fs("/", &tmpfs, "tmpfs", MountFlags::empty())?;
-    for directory in ["/etc", "/tmp", "/bin", "/overlay"] {
+    for directory in ["/etc", "/tmp", "/bin", "/overlay", "/usr", "/lib", "/lib64"] {
         vfs.mkdir(directory, Mode::new(0o755))?;
     }
     // `/dev` is a tmpfs directory only as a mount target: the devtmpfs root
@@ -128,9 +136,36 @@ fn setup() -> KernelResult<()> {
         create_file(&vfs, &format!("/bin/{name}"), 0o755, &[])?;
     }
     create_file(&vfs, "/bin/echo", 0o755, &[])?;
+    match setup_cpio(&mut vfs) {
+        Ok(()) => crate::console::EARLY_CONSOLE.write_str("kernel: cpio ok\n"),
+        Err(_) => crate::console::EARLY_CONSOLE.write_str("kernel: cpio error\n"),
+    }
     match setup_overlay(&mut vfs) {
         Ok(()) => crate::console::EARLY_CONSOLE.write_str("kernel: overlay ok\n"),
         Err(_) => crate::console::EARLY_CONSOLE.write_str("kernel: overlay error\n"),
+    }
+    Ok(())
+}
+
+/// Mount the initramfs cpio as read-only views at `/usr`, `/lib` and `/lib64`.
+///
+/// The archive is parsed once; each mount indexes the subtree under its usual
+/// prefix. The initramfs also contains `/init` and `/bin`, which remain served
+/// by the raw cpio loader used by `execve` in this phase.
+fn setup_cpio(vfs: &mut Vfs) -> KernelResult<()> {
+    let bytes = crate::init::initramfs().ok_or(KernelError::NotFound)?;
+    let archive = CpioArchive::parse(bytes).map_err(|_| KernelError::Corrupted)?;
+    let mut entries = Vec::with_capacity(archive.len());
+    for entry in archive.entries() {
+        entries.push(CpioEntrySpec {
+            name: entry.name,
+            mode: entry.mode,
+            data: entry.data,
+        });
+    }
+    for (target, prefix) in [("/usr", "usr"), ("/lib", "lib"), ("/lib64", "lib64")] {
+        let filesystem = CpioFs::new(prefix, &entries)?;
+        vfs.mount_fs(target, &filesystem, "initramfs", MountFlags::RDONLY)?;
     }
     Ok(())
 }
@@ -154,6 +189,23 @@ fn setup_overlay(vfs: &mut Vfs) -> KernelResult<()> {
 
     let overlay = OverlayFs::new(lower, upper, work)?;
     vfs.mount_fs("/overlay", &overlay, "overlay", MountFlags::empty())
+}
+
+/// Mount a read-only fixture exposing `/tmp/link -> /hello.txt`.
+///
+/// The current `Inode` API has no tmpfs symlink constructor, so host tests use
+/// a tiny cpio archive mounted over `/tmp` for the duration of the readlink
+/// test and unmount it afterwards.
+#[cfg(test)]
+pub(crate) fn mount_readlink_fixture() -> KernelResult<()> {
+    const ENTRIES: [CpioEntrySpec; 1] = [CpioEntrySpec {
+        name: "link",
+        mode: 0o120777,
+        data: b"/hello.txt",
+    }];
+    let filesystem = CpioFs::new("", &ENTRIES)?;
+    VFS.lock()
+        .mount_fs("/tmp", &filesystem, "readlink-test", MountFlags::empty())
 }
 
 fn create_file(vfs: &Vfs, path: &str, mode: u32, contents: &[u8]) -> KernelResult<()> {
@@ -205,12 +257,15 @@ pub fn mount(target: &str, source: &str, fstype: &str, flags: u32) -> KernelResu
 
     let mount_flags = mount_flags_from_ms(flags);
     match fstype {
-        "proc" => VFS.lock().mount_fs(
-            &target,
-            &ProcFs::new(),
-            source,
-            mount_flags | MountFlags::RDONLY,
-        ),
+        "proc" => {
+            crate::proc_backend::install();
+            VFS.lock().mount_fs(
+                &target,
+                &ProcFs::new(),
+                source,
+                mount_flags | MountFlags::RDONLY,
+            )
+        }
         "tmpfs" => VFS
             .lock()
             .mount_fs(&target, &Tmpfs::new(), source, mount_flags),
@@ -241,6 +296,14 @@ pub fn mount_ext4(device: Arc<dyn BlockDevice>) -> KernelResult<()> {
 /// Detach the mount at `target`.
 pub fn umount(target: &str) -> KernelResult<()> {
     VFS.lock().umount(target)
+}
+
+/// Clone the live mount table for `/proc/mounts`.
+///
+/// The returned handles keep their roots alive without holding the VFS lock,
+/// so procfs can format the entries after the registry is released.
+pub fn mount_table() -> Vec<MountPoint> {
+    VFS.lock().mounts().to_vec()
 }
 
 /// Remove the file at `path`.
@@ -291,6 +354,38 @@ pub fn stat_path(path: &str) -> KernelResult<Metadata> {
     };
     let inode = kernel_fs::vfs::walk_mount(&mount, &normalized)?;
     Ok(metadata_for(&*inode))
+}
+
+/// Read the payload of the symbolic link at `path`.
+///
+/// The final component is not followed. Relative paths resolve against `/`,
+/// like [`stat_path`]; the syscall layer resolves them against the per-process
+/// cwd first and always passes an absolute path here. The inode must be a
+/// symbolic link (`EINVAL` otherwise) and the payload is bounded by
+/// `PATH_MAX` (4096 bytes). Missing paths keep `ENOENT`.
+pub fn readlink(path: &str) -> KernelResult<Vec<u8>> {
+    if path.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let absolute = path::resolve_at("/", path)?;
+    let (mount, normalized) = {
+        let vfs = VFS.lock();
+        vfs.mount_snapshot(&absolute)?
+    };
+    let inode = kernel_fs::vfs::walk_mount(&mount, &normalized)?;
+    if inode.file_type() != FileType::Symlink {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    let size = usize::try_from(inode.size().min(path::MAX_PATH_LEN as u64))
+        .map_err(|_| KernelError::NoMemory)?;
+    let mut target = Vec::new();
+    target
+        .try_reserve_exact(size)
+        .map_err(|_| KernelError::NoMemory)?;
+    target.resize(size, 0);
+    let read = inode.read(0, &mut target)?;
+    target.truncate(read);
+    Ok(target)
 }
 
 /// Existence check used by `access`; there are no real permission bits yet.

@@ -8,10 +8,14 @@
 extern crate alloc;
 
 pub mod console;
+mod dynamic;
 pub mod exec;
 pub mod fd;
 pub mod init;
+pub mod page_cache;
+pub mod proc_backend;
 pub mod process;
+pub mod pty;
 pub mod sched;
 pub mod signals;
 pub mod syscall;

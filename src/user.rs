@@ -31,18 +31,21 @@ pub const USER_STACK_PAGES: u64 = 4;
 pub const USER_STACK_SIZE: u64 = USER_STACK_PAGES * PAGE_SIZE as u64;
 /// Lowest address of the initial user stack.
 pub const USER_STACK_BOTTOM: u64 = USER_LIMIT - USER_STACK_SIZE;
-/// Size of the future dynamic stack reserved at the top of the high region.
+/// Size of the dynamic stack reserved at the top of the high region.
 pub const USER_HIGH_STACK_SIZE: u64 = 8 * 1024 * 1024;
 /// One past the top of the high stack reserve.
 pub const USER_HIGH_STACK_TOP: u64 = USER_HIGH_LIMIT;
-/// Lowest address of the high stack reserve (not mapped in F2 Bloque 1).
+/// Lowest address of the high stack reserve.
 pub const USER_HIGH_STACK_BOTTOM: u64 = USER_HIGH_LIMIT - USER_HIGH_STACK_SIZE;
 /// Highest address the anonymous high mmap region may use.
-pub const USER_HIGH_MMAP_TOP: u64 = USER_HIGH_STACK_BOTTOM;
+///
+/// One guard page is kept between the mmap ceiling and the dynamic stack so a
+/// downward-growing mapping or stack overflow cannot silently meet.
+pub const USER_HIGH_MMAP_TOP: u64 = USER_HIGH_STACK_BOTTOM - PAGE_SIZE as u64;
 /// Lowest address the anonymous high mmap region may use.
 pub const USER_HIGH_MMAP_FLOOR: u64 = USER_HIGH_BASE + 8 * 1024 * 1024;
 
-const USER_RW: PageFlags = PageFlags::READ
+pub(crate) const USER_RW: PageFlags = PageFlags::READ
     .union(PageFlags::WRITE)
     .union(PageFlags::USER);
 
@@ -188,6 +191,11 @@ pub(crate) fn page_align_up(address: u64) -> Option<u64> {
         .map(|value| value & !(PAGE_SIZE as u64 - 1))
 }
 
+/// Round `address` down to the previous 4 KiB boundary.
+pub(crate) fn page_align_down(address: u64) -> u64 {
+    address & !(PAGE_SIZE as u64 - 1)
+}
+
 /// Map a zero-filled anonymous region into an existing user address space.
 ///
 /// `start` and `end` must be 4 KiB-aligned, `start < end`, and the range must
@@ -221,15 +229,67 @@ pub fn map_anon(root: Frame, start: u64, end: u64) -> Option<()> {
     })
 }
 
-/// Out-of-line page mapping for the fixed user window.
+/// Map one 4 KiB page with caller-provided contents and permissions.
+///
+/// Used by file-backed mappings: the page cache supplies exactly one page and
+/// the kernel materializes a private copy in a fresh frame. Returns `None` for
+/// an invalid page, a short buffer, W^X or memory exhaustion.
+pub fn map_page_bytes(root: Frame, page: u64, bytes: &[u8], flags: PageFlags) -> Option<()> {
+    if bytes.len() != PAGE_SIZE
+        || !page.is_multiple_of(PAGE_SIZE as u64)
+        || flags.is_wx()
+        || !flags.contains(PageFlags::USER)
+    {
+        return None;
+    }
+    crate::init::with_frames(|frames| {
+        let mut builder = PageTableBuilder::with_root(IdentityPageMemory, frames, root).ok()?;
+        let frame = builder.frames_mut().alloc_frame()?;
+        // SAFETY: the frame was just allocated from the identity-mapped frame
+        // allocator and is dedicated to this mapping. `bytes` is a valid 4 KiB
+        // kernel buffer and the two ranges are distinct.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                frame.start().get() as *mut u8,
+                PAGE_SIZE,
+            );
+        }
+        map_page(&mut builder, page, frame.start(), flags).ok()?;
+        Some(())
+    })
+}
+
+/// Map one zero-filled 4 KiB page with explicit permissions.
+///
+/// Used when a `PROT_NONE` anonymous VMA is materialized by `mprotect`.
+pub fn map_zero_page(root: Frame, page: u64, flags: PageFlags) -> Option<()> {
+    if !page.is_multiple_of(PAGE_SIZE as u64) || flags.is_wx() || !flags.contains(PageFlags::USER) {
+        return None;
+    }
+    crate::init::with_frames(|frames| {
+        let mut builder = PageTableBuilder::with_root(IdentityPageMemory, frames, root).ok()?;
+        let frame = builder.frames_mut().alloc_frame()?;
+        // SAFETY: the frame was just allocated from the identity-mapped frame
+        // allocator and is dedicated to this mapping.
+        unsafe {
+            core::ptr::write_bytes(frame.start().get() as *mut u8, 0, PAGE_SIZE);
+        }
+        map_page(&mut builder, page, frame.start(), flags).ok()?;
+        Some(())
+    })
+}
+
+/// Out-of-line page mapping for the user windows.
 ///
 /// This is a stack-light equivalent of `PageTableBuilder::map`: it walks the
 /// same tables through [`PageTableMemory`] and [`FrameSource`], but zeroes a
 /// fresh table entry by entry instead of materializing `PageTable::new()`.
 /// The loader runs on the 16 KiB child kernel stack, and several inlined 4 KiB
-/// aligned temporaries would overflow it.
+/// aligned temporaries would overflow it. The dynamic loader in
+/// [`crate::dynamic`] reuses it for both user regions.
 #[inline(never)]
-fn map_page<M: PageTableMemory, F: FrameSource>(
+pub(crate) fn map_page<M: PageTableMemory, F: FrameSource>(
     builder: &mut PageTableBuilder<M, F>,
     page: u64,
     phys: PhysAddr,
@@ -600,6 +660,14 @@ mod tests {
         let big = String::from("x").repeat(USER_STACK_SIZE as usize);
         assert_eq!(initial_stack_size(core::slice::from_ref(&big), &[]), None);
         assert!(build_initial_stack(core::slice::from_ref(&big), &[]).is_none());
+    }
+
+    #[test]
+    fn high_mmap_ceiling_keeps_a_guard_page_below_the_dynamic_stack() {
+        assert_eq!(
+            USER_HIGH_MMAP_TOP + PAGE_SIZE as u64,
+            USER_HIGH_STACK_BOTTOM
+        );
     }
 
     #[test]

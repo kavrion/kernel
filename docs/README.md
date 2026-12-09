@@ -42,20 +42,24 @@ en `kernel-fs`, `kernel-net` y `kernel-drivers`. Las reglas de dependencia, de
   `wait4` bloqueante, futex privado, `unlink`/`unlinkat`, `poll`/`ppoll` con
   bloqueo y deadline, `epoll_create1`/`epoll_ctl`/`epoll_wait`/`epoll_pwait`
   básicos, región alta de usuario (`0x10_0000_0000`), VMAs, `mmap` de seis
-  argumentos, `munmap`/`mprotect` reales, validación por PTE y `SIGSEGV` en
-  page faults de ring 3. Quedan `/proc` dinámico, `/dev/pts`, page cache,
-  `epoll` avanzado (ET/ONESHOT/eventfd) y soporte de enlazador dinámico
-  (`PT_INTERP`, mmap de fichero).
+  argumentos, `munmap`/`mprotect` reales, validación por PTE, `SIGSEGV` en
+  page faults de ring 3, page cache read-through, `CpioFs` en
+  `/usr`/`/lib`/`/lib64` y `mmap` file-backed (copias privadas). Quedan
+  `/proc` dinámico, `/dev/pts` con bash -i y bloqueo de E/S, loader dinámico
+  (`PT_INTERP`, auxv, ld.so), bash/coreutils dinámicos y PTY básico. Quedan
+  shared page cache/refcounts, job control completo de PTY, `epoll` avanzado
+  (ET/ONESHOT/eventfd), hilos reales y `rseq`/`pselect` completos.
 - **F3 en curso**: `libs/ext4-ro` integrado read-only en `/mnt` sobre
   virtio-blk (`vfs::mount_ext4`, `VirtioBlockDevice`) y demo overlay en
   `/overlay` con lower/upper/work tmpfs, whiteouts y copy-up
-  (`kernel-fs/src/overlay.rs`, logs `kernel: overlay ok`/`kernel: overlay error`). Sin escritura
-  en ext4, journal replay, page cache ni xattrs/opaque/rename en overlay.
+  (`kernel-fs/src/overlay.rs`, logs `kernel: overlay ok`/`kernel: overlay error`).
+  Sin escritura en ext4, journal replay ni xattrs/opaque/rename en overlay;
+  el page cache ya cubre mmap file-backed y lecturas de fichero mapeado.
 
-Tests de host: **269 en este crate** (718 en el workspace a fecha de esta
+Tests de host: **328 en este crate** (794 en el workspace a fecha de esta
 revisión). Los smokes de arranque, virtio, ext4, overlay, ash, señales, poll,
-preempción, FPU y región alta viven en `kernel-tests` y no se ejecutan desde
-este repo.
+preempción, FPU, región alta, filemap, dinámico, bash y PTY viven en
+`kernel-tests` y no se ejecutan desde este repo.
 
 ## Por dónde empezar
 

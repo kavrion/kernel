@@ -1,6 +1,7 @@
 //! Filesystem, path and metadata syscalls.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::mem::size_of;
 
 use kernel_abi::Errno;
@@ -14,6 +15,15 @@ use kernel_fs::vfs::{S_IFDIR, S_IFMT};
 use crate::vfs::Metadata;
 
 use super::user::{user_cstr, user_slice_mut, write_user};
+
+/// Decode a Linux `dirfd` argument.
+///
+/// glibc passes `AT_FDCWD` (-100) as a 32-bit value in a 64-bit register, so
+/// the upper half is zero. Linux syscalls receive an `int`; emulate the same
+/// sign extension before comparing or using the low 32 bits as an fd.
+fn decode_dirfd(value: u64) -> i64 {
+    i64::from(value as u32 as i32)
+}
 
 /// Resolve a user path against the current working directory.
 pub(super) fn resolve_path(path: &str) -> KernelResult<String> {
@@ -140,6 +150,7 @@ pub(super) fn sys_unlink(ptr: u64) -> i64 {
 /// cwd-relative paths, while a real descriptor only accepts an absolute path.
 /// Any flag other than `AT_REMOVEDIR` returns `EINVAL`.
 pub(super) fn sys_unlinkat(dirfd: u64, ptr: u64, flags: u64) -> i64 {
+    let dirfd = decode_dirfd(dirfd);
     let Ok(flags) = u32::try_from(flags) else {
         return Errno::EINVAL.as_i64();
     };
@@ -151,7 +162,7 @@ pub(super) fn sys_unlinkat(dirfd: u64, ptr: u64, flags: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let absolute = if path.starts_with('/') || dirfd as i64 == i64::from(at::FDCWD) {
+    let absolute = if path.starts_with('/') || dirfd == i64::from(at::FDCWD) {
         match resolve_user_path(&path) {
             Ok(path) => path,
             Err(errno) => return errno.as_i64(),
@@ -170,8 +181,66 @@ pub(super) fn sys_unlinkat(dirfd: u64, ptr: u64, flags: u64) -> i64 {
     }
 }
 
+/// Resolve the path of `readlink`/`readlinkat` and return the link payload.
+///
+/// Resolution matches the other `*at` calls: `AT_FDCWD` accepts absolute and
+/// cwd-relative paths and an absolute path is accepted with any descriptor.
+/// A relative path tied to a real directory descriptor is not supported yet
+/// and returns `EINVAL`.
+pub(super) fn readlink_at(dirfd: i64, path: &str) -> KernelResult<Vec<u8>> {
+    let dirfd = i64::from(dirfd as u32 as i32);
+    let absolute = if path.starts_with('/') {
+        kernel_fs::path::normalize(path)?
+    } else if dirfd == i64::from(at::FDCWD) {
+        resolve_path(path)?
+    } else {
+        return Err(KernelError::InvalidArgument);
+    };
+    crate::vfs::readlink(&absolute)
+}
+
+/// `readlink(path, buf, bufsize)`: copy a symlink target without a NUL.
+///
+/// `bufsize == 0` is `EINVAL`. The returned byte count is the number of target
+/// bytes copied, capped at `bufsize`; no terminating NUL is written.
+pub(super) fn sys_readlink(ptr: u64, buf: u64, bufsize: u64) -> i64 {
+    sys_readlinkat(at::FDCWD as i64 as u64, ptr, buf, bufsize)
+}
+
+/// `readlinkat(dirfd, path, buf, bufsize)`.
+pub(super) fn sys_readlinkat(dirfd: u64, ptr: u64, buf: u64, bufsize: u64) -> i64 {
+    let dirfd = decode_dirfd(dirfd);
+    let Ok(bufsize) = usize::try_from(bufsize) else {
+        return Errno::EINVAL.as_i64();
+    };
+    if bufsize == 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let target = match readlink_at(dirfd, &path) {
+        Ok(target) => target,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    let count = target.len().min(bufsize);
+    if count == 0 {
+        return 0;
+    }
+    let Some(buffer) = user_slice_mut(buf, count) else {
+        return Errno::EFAULT.as_i64();
+    };
+    buffer.copy_from_slice(&target[..count]);
+    match i64::try_from(count) {
+        Ok(count) => count,
+        Err(_) => Errno::EOVERFLOW.as_i64(),
+    }
+}
+
 /// `openat(dirfd, path, flags, mode)`; only `AT_FDCWD`, with cwd resolution.
 pub(super) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
+    let dirfd = i64::from(dirfd as u32 as i32);
     if dirfd != i64::from(at::FDCWD) {
         return Errno::EINVAL.as_i64();
     }
@@ -233,6 +302,7 @@ pub(super) fn sys_fstat(fd: u64, buf: u64) -> i64 {
 /// Relative paths tied to a real directory descriptor are not supported yet
 /// and return `EINVAL`.
 pub(super) fn metadata_at(dirfd: i64, path: &str, flags: u32) -> KernelResult<Metadata> {
+    let dirfd = i64::from(dirfd as u32 as i32);
     if path.is_empty() {
         if flags & at::EMPTY_PATH as u32 == 0 {
             return Err(KernelError::Abi(Errno::ENOENT));
@@ -251,11 +321,12 @@ pub(super) fn metadata_at(dirfd: i64, path: &str, flags: u32) -> KernelResult<Me
 
 /// `newfstatat(dirfd, path, buf, flags)`.
 pub(super) fn sys_newfstatat(dirfd: u64, ptr: u64, buf: u64, flags: u64) -> i64 {
+    let dirfd = decode_dirfd(dirfd);
     let path = match user_cstr(ptr, MAX_PATH_LEN) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let metadata = match metadata_at(dirfd as i64, &path, flags as u32) {
+    let metadata = match metadata_at(dirfd, &path, flags as u32) {
         Ok(metadata) => metadata,
         Err(error) => return error.as_errno().as_i64(),
     };
@@ -271,6 +342,7 @@ pub(super) fn sys_newfstatat(dirfd: u64, ptr: u64, buf: u64, flags: u64) -> i64 
 /// has no symlinks and only basic attributes; the call always reports
 /// `STATX_BASIC_STATS` into the 256-byte `struct statx`.
 pub(super) fn sys_statx(dirfd: u64, ptr: u64, flags: u64, _mask: u64, buf: u64) -> i64 {
+    let dirfd = decode_dirfd(dirfd);
     // Validate the output buffer before walking the path so a bad pointer is
     // EFAULT even when the path is missing.
     if user_slice_mut(buf, size_of::<Statx>()).is_none() {
@@ -280,7 +352,7 @@ pub(super) fn sys_statx(dirfd: u64, ptr: u64, flags: u64, _mask: u64, buf: u64) 
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let metadata = match metadata_at(dirfd as i64, &path, flags as u32) {
+    let metadata = match metadata_at(dirfd, &path, flags as u32) {
         Ok(metadata) => metadata,
         Err(error) => return error.as_errno().as_i64(),
     };
@@ -308,11 +380,12 @@ pub(super) fn sys_access(ptr: u64) -> i64 {
 /// The plain syscall carries no flags, so empty paths are not resolved through
 /// `AT_EMPTY_PATH`; `faccessat2` will add that.
 pub(super) fn sys_faccessat(dirfd: u64, ptr: u64) -> i64 {
+    let dirfd = decode_dirfd(dirfd);
     let path = match user_cstr(ptr, MAX_PATH_LEN) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    match metadata_at(dirfd as i64, &path, 0) {
+    match metadata_at(dirfd, &path, 0) {
         Ok(_) => 0,
         Err(error) => error.as_errno().as_i64(),
     }

@@ -33,6 +33,7 @@ use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::fd::{EpollState, Pipe, PipeReadEnd, PipeWriteEnd};
+use crate::pty::{PtyPair, PtySide};
 
 use super::MAX_PROCESSES;
 use super::futex::FutexKey;
@@ -68,6 +69,20 @@ pub enum Pending {
     /// A pipe write blocked because the buffer was full and a reader existed.
     PipeWrite {
         end: Arc<PipeWriteEnd>,
+        ptr: u64,
+        len: u64,
+    },
+    /// A PTY read blocked because its input queue was empty.
+    PtyRead {
+        pair: Arc<PtyPair>,
+        side: PtySide,
+        ptr: u64,
+        len: u64,
+    },
+    /// A PTY write blocked because its output queue was full.
+    PtyWrite {
+        pair: Arc<PtyPair>,
+        side: PtySide,
         ptr: u64,
         len: u64,
     },
@@ -133,6 +148,44 @@ impl PartialEq for Pending {
                 },
             ) => {
                 Arc::ptr_eq(left_end.pipe_arc(), right_end.pipe_arc())
+                    && left_ptr == right_ptr
+                    && left_len == right_len
+            }
+            (
+                Self::PtyRead {
+                    pair: left_pair,
+                    side: left_side,
+                    ptr: left_ptr,
+                    len: left_len,
+                },
+                Self::PtyRead {
+                    pair: right_pair,
+                    side: right_side,
+                    ptr: right_ptr,
+                    len: right_len,
+                },
+            ) => {
+                Arc::ptr_eq(left_pair, right_pair)
+                    && left_side == right_side
+                    && left_ptr == right_ptr
+                    && left_len == right_len
+            }
+            (
+                Self::PtyWrite {
+                    pair: left_pair,
+                    side: left_side,
+                    ptr: left_ptr,
+                    len: left_len,
+                },
+                Self::PtyWrite {
+                    pair: right_pair,
+                    side: right_side,
+                    ptr: right_ptr,
+                    len: right_len,
+                },
+            ) => {
+                Arc::ptr_eq(left_pair, right_pair)
+                    && left_side == right_side
                     && left_ptr == right_ptr
                     && left_len == right_len
             }
@@ -258,6 +311,36 @@ pub(crate) fn block_on_pipe_write(end: Arc<PipeWriteEnd>, ptr: u64, len: u64) ->
     block_on_io(Pending::PipeWrite { end, ptr, len })
 }
 
+/// Block the current process on a PTY read.
+pub(crate) fn block_on_pty_read(
+    pair: Arc<PtyPair>,
+    side: PtySide,
+    ptr: u64,
+    len: u64,
+) -> KernelResult<()> {
+    block_on_io(Pending::PtyRead {
+        pair,
+        side,
+        ptr,
+        len,
+    })
+}
+
+/// Block the current process on a PTY write.
+pub(crate) fn block_on_pty_write(
+    pair: Arc<PtyPair>,
+    side: PtySide,
+    ptr: u64,
+    len: u64,
+) -> KernelResult<()> {
+    block_on_io(Pending::PtyWrite {
+        pair,
+        side,
+        ptr,
+        len,
+    })
+}
+
 /// Block the current process on `poll`/`ppoll`.
 pub(crate) fn block_on_poll(fds_ptr: u64, nfds: u64, deadline: Option<u64>) -> KernelResult<()> {
     block_on_io(Pending::Poll {
@@ -333,6 +416,41 @@ fn wake_pipe_waiters_locked(table: &mut ProcessTable, pipe: &Arc<Pipe>, waiter: 
             // of them is cheap at MAX_PROCESSES and their completion
             // re-evaluates readiness before deciding to block again.
             (_, Some(Pending::Poll { .. } | Pending::Epoll { .. })) => true,
+            _ => false,
+        };
+        if !matches {
+            continue;
+        }
+        if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
+            && process.state == TaskState::Blocked
+        {
+            process.state = TaskState::Runnable;
+        }
+    }
+}
+
+/// Wake every blocked PTY waiter of `pair`.
+///
+/// PTY activity can satisfy a read, a write or any `poll`/`epoll` watching the
+/// terminal, so pollers are woken too and re-evaluate readiness. The pending
+/// entries stay in place; completion retries with CR3 active.
+pub(crate) fn wake_pty_waiters(pair: &Arc<PtyPair>) {
+    let mut table = PROCESSES.lock();
+    wake_pty_waiters_locked(&mut table, pair);
+}
+
+/// [`wake_pty_waiters`] for callers that already hold `PROCESSES`.
+pub(super) fn wake_pty_waiters_locked(table: &mut ProcessTable, pair: &Arc<PtyPair>) {
+    let pending = PENDING.lock();
+    for (slot, entry) in pending.iter().enumerate() {
+        let matches = match entry {
+            Some(Pending::PtyRead {
+                pair: entry_pair, ..
+            })
+            | Some(Pending::PtyWrite {
+                pair: entry_pair, ..
+            }) => Arc::ptr_eq(entry_pair, pair),
+            Some(Pending::Poll { .. } | Pending::Epoll { .. }) => true,
             _ => false,
         };
         if !matches {

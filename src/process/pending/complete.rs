@@ -16,6 +16,7 @@ use kernel_core::mem::Frame;
 use kernel_core::task::TaskState;
 
 use crate::fd::EpollState;
+use crate::pty::{PtyPair, PtySide};
 use crate::signals::SIGPIPE;
 
 use super::{Pending, PendingOutcome, set_pending, take_pending};
@@ -49,6 +50,18 @@ pub(crate) fn complete_pending(
         Pending::PipeWrite { end, ptr, len } => {
             complete_pipe_write(table, slot, frame, &end, ptr, len)
         }
+        Pending::PtyRead {
+            pair,
+            side,
+            ptr,
+            len,
+        } => complete_pty_read(table, slot, frame, &pair, side, ptr, len),
+        Pending::PtyWrite {
+            pair,
+            side,
+            ptr,
+            len,
+        } => complete_pty_write(table, slot, frame, &pair, side, ptr, len),
         Pending::Poll {
             fds_ptr,
             nfds,
@@ -221,6 +234,122 @@ fn complete_pipe_write(
                 set_slot_state(table, slot, TaskState::Blocked);
                 PendingOutcome::Blocked
             }
+        }
+        Err(error) => {
+            set_frame_result(frame, error.as_errno().as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+    }
+}
+
+/// Retry a blocked PTY read in the target address space.
+fn complete_pty_read(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    pair: &Arc<PtyPair>,
+    side: PtySide,
+    ptr: u64,
+    len: u64,
+) -> PendingOutcome {
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let root = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(Frame::default(), |process| process.root);
+    let Ok(len) = usize::try_from(len) else {
+        set_frame_result(frame, Errno::EINVAL.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    if len == 0 {
+        set_frame_result(frame, 0);
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let Some(buffer) = crate::syscall::user_slice_mut_for(root, ptr, len) else {
+        set_frame_result(frame, Errno::EFAULT.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    let result = match side {
+        PtySide::Master => pair.read_master(buffer),
+        PtySide::Slave => pair.read_slave(buffer),
+    };
+    match result {
+        Ok(read) => {
+            set_frame_result(frame, read as i64);
+            set_slot_state(table, slot, TaskState::Running);
+            super::wake_pty_waiters_locked(table, pair);
+            PendingOutcome::Ready
+        }
+        Err(KernelError::WouldBlock) => {
+            set_slot_state(table, slot, TaskState::Blocked);
+            PendingOutcome::Blocked
+        }
+        Err(error) => {
+            set_frame_result(frame, error.as_errno().as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+    }
+}
+
+/// Retry a blocked PTY write in the target address space.
+fn complete_pty_write(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    pair: &Arc<PtyPair>,
+    side: PtySide,
+    ptr: u64,
+    len: u64,
+) -> PendingOutcome {
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let root = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(Frame::default(), |process| process.root);
+    let Ok(len) = usize::try_from(len) else {
+        set_frame_result(frame, Errno::EINVAL.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    if len == 0 {
+        set_frame_result(frame, 0);
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let Some(bytes) = crate::syscall::user_slice_for(root, ptr, len) else {
+        set_frame_result(frame, Errno::EFAULT.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    let result = match side {
+        PtySide::Master => pair.write_master(bytes),
+        PtySide::Slave => pair.write_slave(bytes),
+    };
+    match result {
+        Ok(written) => {
+            set_frame_result(frame, written as i64);
+            set_slot_state(table, slot, TaskState::Running);
+            super::wake_pty_waiters_locked(table, pair);
+            PendingOutcome::Ready
+        }
+        Err(KernelError::WouldBlock) => {
+            set_slot_state(table, slot, TaskState::Blocked);
+            PendingOutcome::Blocked
         }
         Err(error) => {
             set_frame_result(frame, error.as_errno().as_i64());

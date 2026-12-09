@@ -87,7 +87,7 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `sendfile` (40) | `in_fd` y `out_fd` deben estar abiertos; copia en trozos de 4 KiB con `fd_read`/`fd_write` (consola o fichero según el objeto); `count` limitado a 1 MiB; si `offset != NULL` lee en esa posición, restaura el cursor del descriptor y escribe la nueva posición en `*offset` (i64 LE); si es nulo usa y avanza el cursor; `-EBADF`/`-EFAULT`/`-EINVAL`; tras transferencia parcial devuelve el total |
 | `mount` (165) | `(source, target, fstype, flags, data)`: `source` nulo -> `""`, `data` ignorado; copia strings con `user_cstr`; `vfs::mount` exige `target` absoluto y directorio existente; drivers `proc` (fuerza `RDONLY`), `tmpfs`, `devtmpfs` y `sysfs`; otro `-ENODEV`; mapea `MS_RDONLY`(1)/`MS_NOSUID`(2)/`MS_NODEV`(4)/`MS_NOEXEC`(8); target ya montado `-EEXIST` |
 | `umount2` (166) | `(target, flags)`: `vfs::umount`; flags ignorados; `/` `-EBUSY`, target sin montaje `-ENOENT` |
-| `mmap` (9) | anónimo privado en la región alta (`0x10_0000_0000..+64 MiB`); `MAP_FIXED` solo dentro de la región alta; `MAP_SHARED`/no anónimo/`len == 0` `-EINVAL`; crece hacia abajo desde `USER_HIGH_MMAP_TOP` con guard page; registra VMA; sin hueco/frames `-ENOMEM` |
+| `mmap` (9) | anónimo privado o fichero en la región alta (`0x10_0000_0000..+64 MiB`); `MAP_FIXED` solo ahí; anónimo exige `MAP_PRIVATE|MAP_ANONYMOUS`; fichero admite `MAP_PRIVATE` RO/RX/RW y `MAP_SHARED` RO, rechaza `MAP_SHARED` escribible; crece hacia abajo con guard page; usa page cache y VMA; `len == 0`/offset mal alineado `-EINVAL`, sin hueco/frames `-ENOMEM` |
 | `mprotect` (10) | valida VMA y PTEs en la región alta, rechaza W^X, materializa `PROT_NONE` si hace falta y divide VMAs; el rango bajo sigue siendo no-op |
 | `munmap` (11) | desmapea la región alta, libera frames y recorta/dividide VMAs; el rango bajo sigue siendo no-op |
 | `brk` (12) | `0` devuelve el break actual; crece con páginas zeroed RW\|USER\|NX; sin hueco devuelve el break actual sin error; decrecer solo actualiza el puntero |
@@ -837,7 +837,7 @@ las tablas con `PageTableMemory`/`FrameSource` y zeroa las tablas nuevas entrada
 a entrada. La pila de kernel por proceso es de 64 KiB y varios
 `PageTable::new()` de 4 KiB alineados en el mismo frame la desbordaban.
 
-### Memoria de usuario (brk y mmap alto)
+### Memoria de usuario (brk, mmap anónimo y file-backed)
 
 `user::LoadedUser` incluye `brk`, calculado al cargar el ELF como el fin del
 mayor segmento `LOAD` (`max(p_vaddr + p_memsz)`) redondeado a 4 KiB, o
@@ -845,46 +845,107 @@ mayor segmento `LOAD` (`max(p_vaddr + p_memsz)`) redondeado a 4 KiB, o
 resultante supera `USER_STACK_BOTTOM`.
 
 Cada `Process` conserva `brk` y `mmap_base` para la ventana baja. El break
-sigue creciendo hacia arriba en `USER_BASE..USER_STACK_BOTTOM`; el `mmap`
-anónimo nuevo vive en la región alta:
+sigue creciendo hacia arriba en `USER_BASE..USER_STACK_BOTTOM`; los mappings
+nuevos viven en la región alta:
 
 ```text
 USER_HIGH_BASE 0x0000_0010_0000_0000
-  8 MiB reservados para intérprete/reserva (sin usar en Bloque 1)
-  mmap anónimo y MAP_FIXED -> crece hacia abajo con guard page
+  8 MiB reservados para intérprete/reserva
+  mmap anónimo, de fichero y MAP_FIXED -> crece hacia abajo con guard page
 USER_HIGH_MMAP_TOP = USER_HIGH_LIMIT - 8 MiB (pila dinámica futura)
 USER_HIGH_LIMIT 0x0000_0010_0400_0000
 ```
 
-`process::mmap(fd, ...)` implementa la ABI de seis argumentos:
+`process::mmap(address, length, protection, flags, fd, offset)` implementa la
+ABI de seis argumentos:
 
-- Solo `MAP_PRIVATE|MAP_ANONYMOUS`; `MAP_SHARED`, `offset != 0`, `len == 0`,
-  bits de protección desconocidos o `PROT_WRITE|PROT_EXEC` devuelven `EINVAL`.
+- Anónimo: exige `MAP_PRIVATE|MAP_ANONYMOUS`, `offset == 0`; rechaza
+  `MAP_SHARED`. Inserta una `Vma::anon` y materializa páginas zeroed.
+- Fichero: `fd` se resuelve con `vfs::fd_inode`, debe ser un fichero regular
+  con `cache_id` y `offset` alineado a 4 KiB y menor que el tamaño. Se admiten
+  `MAP_PRIVATE` RO/RX/RW y `MAP_SHARED` RO; `MAP_SHARED` escribible devuelve
+  `EINVAL`. Inserta una `Vma::file` con `(fs_id, ino)` y `file_offset`.
 - Sin `MAP_FIXED` busca el hueco más alto en
-  `[USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP]` con una guard page; la dirección
-  es un hint y se ignora. Inserta una `Vma` anónima (máximo 64 por proceso).
-- `MAP_FIXED` exige dirección alineada dentro de la región alta, desmapea lo
-  anterior, recorta VMAs y vuelve a mapear.
-- `PROT_NONE` crea la VMA sin frames; un `mprotect` posterior materializa las
-  páginas. Los permisos normales se aplican sobre el mapping RW inicial con
-  `user_space::protect_user_range`.
-- Si la asignación o la protección fallan, se liberan las páginas parciales y
-  se retira la VMA. Al terminar se ejecuta `flush_tlb_range`.
+  `[USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP]` con guard page. `MAP_FIXED`
+  exige dirección alineada dentro de la región alta, desmapea lo anterior y
+  recorta las VMAs.
+- `PROT_NONE` crea la VMA sin frames. `mprotect` posterior materializa cada
+  página según el kind: zero para anónimo, contenido desde el page cache para
+  fichero.
+- Cada página de fichero se copia desde `page_cache::read_page` a un frame
+  privado con `user::map_page_bytes`; no se comparten PTEs. El page cache
+  sigue evitando relecturas del FS, pero cada proceso tiene su copia (deuda
+  F2.1: refcounts y compartición de páginas de solo lectura).
+- Si la asignación o la protección fallan, se liberan las páginas parciales
+  (si están presentes) y se retira la VMA. Al terminar se ejecuta
+  `flush_tlb_range`.
 
 `process::munmap` y `process::mprotect` trabajan sobre las VMAs altas:
-`munmap` limpia PTEs, libera frames y parte/elimina VMAs; `mprotect` exige
-cobertura completa, actualiza VMA y PTEs, rechaza W^X y puede volver desde
-`PROT_NONE`. Los rangos de la ventana baja conservan el comportamiento no-op
-anterior para no romper ash/busybox.
+`munmap` limpia PTEs, libera frames privados y parte/elimina VMAs; `mprotect`
+exige cobertura completa, actualiza VMA y PTEs, rechaza W^X, materializa
+`PROT_NONE` y conserva `kind/file/file_offset` al dividir. Los rangos de la
+ventana baja conservan el comportamiento no-op anterior para no romper
+ash/busybox.
 
-`user::map_anon(root, start, end)` acepta la ventana baja y el área alta hasta
-`USER_HIGH_STACK_BOTTOM`; por cada página asigna un frame, lo zeroa y lo mapea
-RW|USER|NX. Los frames liberados por `munmap`, `exec` o el reaping vuelven al
-`BitmapFrameAllocator`.
+`user::map_anon`/`map_zero_page`/`map_page_bytes` asignan un frame por página,
+lo zeroan o copian el contenido, y lo mapean con los flags pedidos. Los frames
+liberados por `munmap`, `exec` o el reaping vuelven al `BitmapFrameAllocator`.
 
-Límites: 64 VMAs por proceso, sin `MAP_SHARED` escribible, sin page cache, sin
-`mmap` file-backed y sin COW/demand paging; la pila dinámica de la región alta
-llega con `PT_INTERP`/ld.so.
+### Page cache
+
+`page_cache` (en `kernel`) indexa páginas de 4 KiB por `(fs_id, ino,
+page_index)` y las guarda como `Arc<[u8]>` en heap. Capacidad por defecto 2048
+páginas (8 MiB) con LRU; `read_page` rellena desde `Inode::read` sin mantener
+el lock durante el I/O, y `tmpfs` invalida por el hook `set_modify_hook`.
+`PROT_NONE` registra el inodo para que `mprotect` pueda materializarlo. No hay
+páginas sucias, writeback, `Loading` ni refcounts de mapeo: las páginas se
+copian a frames privados y pueden desalojarse en cualquier momento. El detalle
+de la compartición de page cache queda para F2.1.
+
+Límites: 64 VMAs por proceso, sin página compartida entre procesos, sin COW ni
+demand paging; la pila dinámica de la región alta llega con `PT_INTERP`/ld.so.
+
+### Loader dinámico
+
+`dynamic` extiende el loader con `PT_INTERP`. El ejecutable principal puede ser
+`ET_EXEC` (bias 0) o `ET_DYN` (bias `USER_BASE - align_down(min_vaddr)`); sus
+`PT_LOAD` se mapean con permisos finales y el BSS se zeroa. El intérprete se
+resuelve por VFS (`/lib64/ld-linux-x86-64.so.2`), debe ser `ET_DYN` sin
+`PT_INTERP` propio y se mapea en `USER_HIGH_BASE`, por debajo del área de mmap.
+La entrada es `interp_bias + e_entry`.
+
+El stack dinámico ocupa 8 MiB en `USER_HIGH_STACK_BOTTOM..TOP`, con guard page
+bajo `USER_HIGH_MMAP_TOP`. El auxv incluye `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`,
+`AT_PAGESZ`, `AT_BASE`, `AT_FLAGS`, `AT_ENTRY`, credenciales, `AT_HWCAP`
+conservador (FPU/TSC/CMOV/FXSR/SSE/SSE2), `AT_SECURE=0`, `AT_RANDOM` (16 bytes
+de virtio-rng con fallback), `AT_EXECFN`, `AT_CLKTCK=100` y `AT_NULL`. El main
+conserva el break bajo y las VMAs de intérprete/pila se registran para que
+`ld.so` pueda aplicar RELRO con `mprotect`.
+
+Syscalls añadidas para glibc/ld.so: `pread64`, `madvise`, `readlink`/
+`readlinkat`, `getrlimit`/`prlimit64`, `sched_getaffinity`, `select`/`pselect6`.
+`rseq` sigue devolviendo `ENOSYS` (glibc lo tolera).
+
+### PTY y /dev/pts
+
+`pty` implementa pares maestros/esclavos con `/dev/ptmx` y `/dev/pts/N`
+(interceptados en `fd_open`). Cada par tiene buffers de 4 KiB, `termios`,
+`winsize`, `pgrp`/`sid`, modo canónico con eco, `ISIG` (Ctrl-C/Ctrl-\), EOF y
+poll readiness. La E/S bloqueante usa `Pending::PtyRead/PtyWrite`; el wake
+marca también `Poll`/`Epoll`, que reevalúan readiness. Un `select`/`pselect6`
+traduce `fd_set` a `fd_poll` (no bloquea; `poll`/PTY blocking cubren la espera).
+
+Límites: job control completo (`SIGSTOP`/`SIGCONT`, `fg`), `/dev/tty` ligado al
+PTY de control y `SIGWINCH` quedan pendientes; `/dev/pts/N` no aparece
+dinámicamente en readdir.
+
+### /proc dinámico
+
+`ProcFs` consulta un `ProcBackend` registrado por el kernel para uptime,
+meminfo, mounts, procesos, VMA, fds, cmdline, `exe` y `fd/N`; `/proc/self` es
+un alias de directorio al pid actual. Sin backend mantiene el árbol estático de
+fallback. `meminfo` usa frames libres y page cache; algunos contadores
+(`PageTables`, `Buffers`, `starttime`, RSS) son aproximados o cero.
 
 ### exit y wait4
 
@@ -1170,6 +1231,7 @@ solo se registra `kernel: vfs error` y el arranque continúa.
 | `/motd` | fichero | 0o644 | `welcome to kavrion\n` |
 | `/etc`, `/tmp` | directorio | 0o755 | vacíos |
 | `/bin` | directorio | 0o755 | metadatos ejecutables vacíos de busybox y sus applets; el ELF real se carga del initramfs |
+| `/usr`, `/lib`, `/lib64` | cpio | 0o755 | initramfs read-only (`CpioFs`); incluye la closure dinámica mínima si `cache/rootfs` está disponible |
 | `/dev` | devtmpfs | 0o755 | `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty` |
 | `/proc` | directorio | 0o555 | target de montaje; el `ProcFs` se adjunta con `mount` |
 | `/mnt` | directorio | 0o555 | target del ext4 read-only sobre virtio-blk (`vfs::mount_ext4`) |

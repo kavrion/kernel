@@ -8,8 +8,9 @@ use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::{Mode, Off, seek};
 use kernel_core::console::Console;
 use kernel_core::{KernelError, KernelResult};
-use kernel_fs::vfs::{DirEntry, FileType, S_IFCHR, S_IFIFO, S_IFMT};
+use kernel_fs::vfs::{DirEntry, FileType, InodeRef, S_IFCHR, S_IFIFO, S_IFMT};
 
+use crate::pty::{self, PtyEnd, PtyPath, PtySide};
 use crate::signals::SIGPIPE;
 use crate::vfs::Metadata;
 
@@ -125,6 +126,23 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
     if access == 0o3 {
         return Err(KernelError::InvalidArgument);
     }
+    // PTY nodes are served by the descriptor layer, not by devtmpfs: opening
+    // /dev/ptmx must allocate a fresh pair and /dev/pts/N needs the slave of an
+    // existing unlocked pair. Character-device I/O through InodeFile cannot
+    // express either operation.
+    if let Some(node) = pty::classify_path(path) {
+        let object = match node {
+            PtyPath::Master => {
+                let pair = pty::open_master()?;
+                FdObject::PtyMaster(PtyEnd::master(pair, flags))
+            }
+            PtyPath::Slave(number) => {
+                let pair = pty::open_slave(number)?;
+                FdObject::PtySlave(PtyEnd::slave(pair, flags))
+            }
+        };
+        return fd_insert(slot, object, flags.contains(OpenFlags::CLOEXEC));
+    }
     let file = crate::vfs::open_file(path, flags, mode)?;
     fd_insert(
         slot,
@@ -173,6 +191,59 @@ pub fn fd_is_open(slot: usize, fd: u64) -> bool {
     fd_object(slot, fd).is_ok()
 }
 
+/// Return the inode behind a file descriptor.
+///
+/// File-backed `mmap` uses this to resolve the inode and its cache id, so
+/// mappings created through different descriptors or `dup` aliases of the same
+/// open file share one page cache. Only [`FdObject::File`] descriptors have an
+/// inode; console, pipe and epoll descriptors are not cacheable and report
+/// `EINVAL`. Invalid slots keep `EINVAL` and closed or out-of-range descriptors
+/// keep `EBADF` from [`fd_object`]; those errors are not rewritten here.
+///
+/// Lock order: `FD_TABLES` is taken and released inside [`fd_object`], then the
+/// per-object lock is taken only long enough to clone the [`InodeRef`]. It is
+/// released before the inode is returned, so callers never run with a
+/// descriptor object lock held.
+pub fn fd_inode(slot: usize, fd: u64) -> KernelResult<InodeRef> {
+    let object = fd_object(slot, fd)?;
+    let entry = object.lock();
+    let inode = match &*entry {
+        FdObject::File(file) => Arc::clone(file.inode()),
+        FdObject::Console { .. }
+        | FdObject::PipeRead(_)
+        | FdObject::PipeWrite(_)
+        | FdObject::Epoll(_)
+        | FdObject::PtyMaster(_)
+        | FdObject::PtySlave(_) => return Err(KernelError::Abi(Errno::EINVAL)),
+    };
+    drop(entry);
+    Ok(inode)
+}
+
+/// Clone the PTY pair behind `fd` together with the endpoint side.
+///
+/// Returns `None` for every non-PTY descriptor, including closed ones. The
+/// caller keeps the returned `Arc` only for the duration of one operation.
+pub fn fd_pty(slot: usize, fd: u64) -> Option<(Arc<crate::pty::PtyPair>, PtySide)> {
+    let object = fd_object(slot, fd).ok()?;
+    let entry = object.lock();
+    match &*entry {
+        FdObject::PtyMaster(end) => Some((Arc::clone(end.pair()), PtySide::Master)),
+        FdObject::PtySlave(end) => Some((Arc::clone(end.pair()), PtySide::Slave)),
+        _ => None,
+    }
+}
+
+/// Whether the PTY descriptor behind `fd` is non-blocking.
+pub fn fd_pty_nonblock(slot: usize, fd: u64) -> Option<bool> {
+    let object = fd_object(slot, fd).ok()?;
+    let entry = object.lock();
+    match &*entry {
+        FdObject::PtyMaster(end) | FdObject::PtySlave(end) => Some(end.nonblock()),
+        _ => None,
+    }
+}
+
 /// Clone the read end behind `fd`, if it is a pipe read descriptor.
 pub fn fd_pipe_read(slot: usize, fd: u64) -> Option<Arc<PipeReadEnd>> {
     let object = fd_object(slot, fd).ok()?;
@@ -213,6 +284,27 @@ pub fn fd_read(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
         }
         FdObject::PipeWrite(_) => Err(KernelError::Abi(Errno::EBADF)),
         FdObject::Epoll(_) => Err(KernelError::Abi(Errno::EINVAL)),
+        FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.read(buffer),
+    }
+}
+
+/// Read from `fd` at an explicit offset without moving the descriptor cursor.
+///
+/// Only regular files support positional reads. Console and pipe descriptors
+/// are streams and report `ESPIPE`; epoll descriptors are not readable files
+/// and report `EINVAL`. Invalid slots and closed descriptors keep the errors
+/// from [`fd_object`], so a missing descriptor stays `EBADF`.
+pub fn fd_pread(slot: usize, fd: u64, buffer: &mut [u8], offset: u64) -> KernelResult<usize> {
+    let object = fd_object(slot, fd)?;
+    let entry = object.lock();
+    match &*entry {
+        FdObject::File(file) => file.inode().read(offset, buffer),
+        FdObject::Console { .. }
+        | FdObject::PipeRead(_)
+        | FdObject::PipeWrite(_)
+        | FdObject::PtyMaster(_)
+        | FdObject::PtySlave(_) => Err(KernelError::Abi(Errno::ESPIPE)),
+        FdObject::Epoll(_) => Err(KernelError::Abi(Errno::EINVAL)),
     }
 }
 
@@ -245,10 +337,12 @@ pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
         }
         FdObject::PipeRead(_) => Err(KernelError::Abi(Errno::EBADF)),
         FdObject::Epoll(_) => Err(KernelError::Abi(Errno::EINVAL)),
+        FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.write(data),
     }
 }
 
-/// Reposition a file descriptor. Console and pipe descriptors report `ESPIPE`.
+/// Reposition a file descriptor. Console, pipe and PTY descriptors report
+/// `ESPIPE`.
 pub fn fd_lseek(slot: usize, fd: u64, offset: i64, whence: i32) -> KernelResult<u64> {
     let object = fd_object(slot, fd)?;
     let mut entry = object.lock();
@@ -256,7 +350,9 @@ pub fn fd_lseek(slot: usize, fd: u64, offset: i64, whence: i32) -> KernelResult<
         FdObject::Console { .. }
         | FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
-        | FdObject::Epoll(_) => Err(KernelError::Abi(Errno::ESPIPE)),
+        | FdObject::Epoll(_)
+        | FdObject::PtyMaster(_)
+        | FdObject::PtySlave(_) => Err(KernelError::Abi(Errno::ESPIPE)),
         FdObject::File(file) => file.seek(Off::new(offset), whence),
     }
 }
@@ -338,6 +434,11 @@ pub fn fd_stat(slot: usize, fd: u64) -> KernelResult<Metadata> {
     match &*entry {
         FdObject::Console { .. } => Ok(Metadata {
             ino: fd + 1,
+            mode: S_IFCHR | 0o620,
+            size: 0,
+        }),
+        FdObject::PtyMaster(end) | FdObject::PtySlave(end) => Ok(Metadata {
+            ino: end.pair().number() as u64 + 1,
             mode: S_IFCHR | 0o620,
             size: 0,
         }),
@@ -464,6 +565,7 @@ pub fn fd_status_flags(slot: usize, fd: u64) -> KernelResult<u32> {
     let nonblock = match &*entry {
         FdObject::PipeRead(end) => end.nonblock(),
         FdObject::PipeWrite(end) => end.nonblock(),
+        FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.nonblock(),
         _ => false,
     };
     Ok(if nonblock {
@@ -484,6 +586,7 @@ pub fn fd_set_status_flags(slot: usize, fd: u64, flags: u32) -> KernelResult<()>
     match &*entry {
         FdObject::PipeRead(end) => end.set_nonblock(nonblock),
         FdObject::PipeWrite(end) => end.set_nonblock(nonblock),
+        FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.set_nonblock(nonblock),
         _ => {}
     }
     Ok(())
@@ -509,6 +612,7 @@ pub fn fd_is_tty(slot: usize, fd: u64) -> Option<bool> {
     let entry = object.lock();
     Some(match &*entry {
         FdObject::Console { .. } => true,
+        FdObject::PtyMaster(_) | FdObject::PtySlave(_) => true,
         FdObject::File(file) => {
             let mode = file.inode().mode().get();
             mode & S_IFMT == S_IFCHR && mode & 0o777 == 0o600
@@ -527,6 +631,9 @@ pub fn fd_access(slot: usize, fd: u64) -> Option<(bool, bool)> {
         FdObject::PipeRead(_) => Some((true, false)),
         FdObject::PipeWrite(_) => Some((false, true)),
         FdObject::Epoll(_) => Some((false, false)),
+        FdObject::PtyMaster(end) | FdObject::PtySlave(end) => {
+            Some((end.readable(), end.writable()))
+        }
     }
 }
 
@@ -553,6 +660,11 @@ pub fn is_open(fd: u64) -> bool {
 /// Slot-less [`fd_read`] using the running process.
 pub fn read(fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
     fd_read(active_slot(), fd, buffer)
+}
+
+/// Slot-less [`fd_pread`] using the running process.
+pub fn pread(fd: u64, buffer: &mut [u8], offset: u64) -> KernelResult<usize> {
+    fd_pread(active_slot(), fd, buffer, offset)
 }
 
 /// Slot-less [`fd_write`] using the running process.

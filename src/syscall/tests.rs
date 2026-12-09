@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use kernel_abi::Errno;
 use kernel_abi::flags::{OpenFlags, StatxMask};
 use kernel_abi::signal::sig;
-use kernel_abi::structs::{Statx, StatxTimestamp, Timespec};
+use kernel_abi::structs::{Rlimit, Statx, StatxTimestamp, Timespec};
 use kernel_abi::syscall::nr;
 use kernel_abi::time::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW,
@@ -21,8 +21,8 @@ use kernel_fs::path::MAX_PATH_LEN;
 use crate::console::{B38400, ECHO, ECHOE, ECHOK, ICANON, ICRNL, IEXTEN, ISIG, OPOST, VMIN, VTIME};
 use crate::vfs::Metadata;
 
-use super::fs::{metadata_at, resolve_path, resolve_user_path};
-use super::process::clone_is_fork;
+use super::fs::{metadata_at, readlink_at, resolve_path, resolve_user_path};
+use super::process::{CPU_AFFINITY_MASK, RLIMIT_NOFILE, RLIMIT_STACK, clone_is_fork, rlimit_for};
 use super::time::nominal_timespec;
 use super::user::{user_cstr, user_string_array};
 use super::*;
@@ -91,9 +91,10 @@ fn mmap_validates_length_flags_and_the_process_table() {
         dispatch(nr::MMAP, 0, 0x1000, 0o3, MAP_SHARED | MAP_ANONYMOUS, 0, 0),
         Errno::EINVAL.as_i64()
     );
+    // A file mapping needs a live process table to resolve fd 0.
     assert_eq!(
         dispatch(nr::MMAP, 0, 0x1000, 0o3, MAP_PRIVATE, 0, 0),
-        Errno::EINVAL.as_i64()
+        Errno::EAGAIN.as_i64()
     );
     // The address hint is not dereferenced: no process table yet.
     assert_eq!(
@@ -1299,7 +1300,7 @@ fn clone_classifies_fork_like_flags() {
     assert!(clone_is_fork(CLONE_VM));
     assert!(clone_is_fork(CLONE_VFORK));
     assert!(clone_is_fork(CLONE_VM | CLONE_VFORK));
-    assert!(!clone_is_fork(0));
+    assert!(clone_is_fork(0));
     assert!(!clone_is_fork(CLONE_VM | CLONE_THREAD));
     assert!(!clone_is_fork(CLONE_THREAD));
 
@@ -1315,7 +1316,7 @@ fn clone_classifies_fork_like_flags() {
     );
     assert_eq!(
         dispatch(nr::CLONE, 0, 0, 0, 0, 0, 0),
-        Errno::ENOSYS.as_i64()
+        Errno::EAGAIN.as_i64()
     );
     assert_eq!(
         dispatch(nr::CLONE, CLONE_VM | CLONE_THREAD, 0, 0, 0, 0, 0),
@@ -1507,4 +1508,261 @@ fn mount_syscalls_reject_invalid_pointers() {
         dispatch(nr::UMOUNT2, u64::MAX, 0, 0, 0, 0, 0),
         Errno::EFAULT.as_i64()
     );
+}
+
+#[test]
+fn pread_reads_at_an_explicit_offset_and_keeps_the_cursor() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let fd = crate::vfs::open("/hello.txt", OpenFlags::RDONLY, Mode::new(0)).unwrap();
+    let mut buffer = [0u8; 16];
+    let read = crate::fd::fd_pread(0, fd, &mut buffer, 6).unwrap();
+    assert_eq!(&buffer[..read], b"from tmpfs\n");
+    // Positional reads never move the descriptor cursor.
+    assert_eq!(crate::vfs::lseek(fd, 0, seek::CUR).unwrap(), 0);
+    // An offset past EOF reads zero bytes instead of failing.
+    assert_eq!(crate::fd::fd_pread(0, fd, &mut buffer, 4096).unwrap(), 0);
+    crate::vfs::close(fd).unwrap();
+}
+
+#[test]
+fn pread_reports_espipe_for_streams_and_ebadf_for_closed_fds() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let mut buffer = [0u8; 4];
+    for fd in [0, 1, 2] {
+        assert_eq!(
+            crate::fd::fd_pread(0, fd, &mut buffer, 0)
+                .unwrap_err()
+                .as_errno(),
+            Errno::ESPIPE
+        );
+    }
+    assert_eq!(
+        crate::fd::fd_pread(0, 64, &mut buffer, 0)
+            .unwrap_err()
+            .as_errno(),
+        Errno::EBADF
+    );
+    let (read, write) = crate::vfs::pipe(false, false).unwrap();
+    for fd in [read, write] {
+        assert_eq!(
+            crate::fd::fd_pread(0, fd, &mut buffer, 0)
+                .unwrap_err()
+                .as_errno(),
+            Errno::ESPIPE
+        );
+    }
+    crate::vfs::close(read).unwrap();
+    crate::vfs::close(write).unwrap();
+
+    let epfd = crate::fd::fd_epoll_create(0, false).unwrap();
+    assert_eq!(
+        crate::fd::fd_pread(0, epfd, &mut buffer, 0)
+            .unwrap_err()
+            .as_errno(),
+        Errno::EINVAL
+    );
+    crate::vfs::close(epfd).unwrap();
+}
+
+#[test]
+fn pread64_validates_buffer_offset_and_descriptor() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    assert_eq!(
+        dispatch(nr::PREAD64, 0, 0, 4, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PREAD64, 0, USER_LIMIT, 4, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    // A negative off_t arrives as a large unsigned value.
+    assert_eq!(
+        dispatch(nr::PREAD64, 0, USER_BASE, 4, u64::MAX, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    // A zero count still validates the descriptor without touching the buffer.
+    assert_eq!(
+        dispatch(nr::PREAD64, 0, 0, 0, 0, 0, 0),
+        Errno::ESPIPE.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PREAD64, 64, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+}
+
+#[test]
+fn madvise_accepts_known_advice_and_rejects_unknown_values() {
+    for advice in [
+        0u64, 1, 2, 3, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 100, 101,
+        102, 103,
+    ] {
+        assert_eq!(dispatch(nr::MADVISE, USER_BASE, 0x1000, advice, 0, 0, 0), 0);
+    }
+    // Linux accepts a zero length and this no-op does not inspect the address.
+    assert_eq!(dispatch(nr::MADVISE, 0, 0, 0, 0, 0, 0), 0);
+    for advice in [5u64, 6, 7, 24, u64::MAX] {
+        assert_eq!(
+            dispatch(nr::MADVISE, USER_BASE, 1, advice, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+    }
+}
+
+#[test]
+fn readlink_returns_the_symlink_target_and_rejects_non_links() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    crate::vfs::mount_readlink_fixture().unwrap();
+
+    let target = crate::vfs::readlink("/tmp/link").unwrap();
+    assert_eq!(target.as_slice(), b"/hello.txt");
+    // Relative paths resolve against the test cwd ("/").
+    let target = readlink_at(i64::from(at::FDCWD), "tmp/link").unwrap();
+    assert_eq!(target.as_slice(), b"/hello.txt");
+    // An absolute path is accepted with any descriptor.
+    let target = readlink_at(123, "/tmp/link").unwrap();
+    assert_eq!(target.as_slice(), b"/hello.txt");
+    assert_eq!(
+        readlink_at(123, "tmp/link").unwrap_err().as_errno(),
+        Errno::EINVAL
+    );
+    assert_eq!(
+        crate::vfs::readlink("/hello.txt").unwrap_err().as_errno(),
+        Errno::EINVAL
+    );
+    assert_eq!(
+        crate::vfs::readlink("/tmp/missing").unwrap_err().as_errno(),
+        Errno::ENOENT
+    );
+
+    crate::vfs::umount("/tmp").unwrap();
+}
+
+#[test]
+fn readlink_syscalls_require_a_positive_size_and_valid_paths() {
+    assert_eq!(
+        dispatch(nr::READLINK, 0, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::READLINK, 0, USER_BASE, 1, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::READLINKAT, 0, 0, USER_BASE, 1, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::READLINKAT, 0, USER_LIMIT, USER_BASE, 1, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn rlimit_defaults_cover_the_dynamic_fixture() {
+    assert_eq!(
+        rlimit_for(RLIMIT_STACK).unwrap(),
+        Rlimit {
+            rlim_cur: 8 * 1024 * 1024,
+            rlim_max: 8 * 1024 * 1024,
+        }
+    );
+    assert_eq!(
+        rlimit_for(RLIMIT_NOFILE).unwrap(),
+        Rlimit {
+            rlim_cur: 64,
+            rlim_max: 64,
+        }
+    );
+    // Data, process count and address space are unlimited.
+    for resource in [2u64, 6, 9] {
+        let limit = rlimit_for(resource).unwrap();
+        assert_eq!(limit.rlim_cur, u64::MAX);
+        assert_eq!(limit.rlim_max, u64::MAX);
+    }
+    // Core dumps and file size are disabled; unknown resources are EINVAL.
+    for resource in [1u64, 4] {
+        assert_eq!(
+            rlimit_for(resource).unwrap(),
+            Rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            }
+        );
+    }
+    for resource in [16u64, u64::MAX] {
+        assert_eq!(rlimit_for(resource).unwrap_err(), Errno::EINVAL);
+    }
+}
+
+#[test]
+fn getrlimit_and_prlimit64_validate_arguments() {
+    assert_eq!(
+        dispatch(nr::GETRLIMIT, 16, USER_BASE, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETRLIMIT, RLIMIT_STACK, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETRLIMIT, RLIMIT_STACK, USER_LIMIT, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+
+    // Only pid 0 and the calling process are accepted.
+    assert_eq!(
+        dispatch(nr::PRLIMIT64, 7, RLIMIT_STACK, 0, 0, 0, 0),
+        Errno::ESRCH.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PRLIMIT64, u64::MAX, RLIMIT_STACK, 0, 0, 0, 0),
+        Errno::ESRCH.as_i64()
+    );
+    // A null new/old pair is a successful query of the global defaults.
+    assert_eq!(dispatch(nr::PRLIMIT64, 0, RLIMIT_STACK, 0, 0, 0, 0), 0);
+    let current_pid = crate::process::current_pid();
+    assert_eq!(
+        dispatch(nr::PRLIMIT64, current_pid, RLIMIT_STACK, 0, 0, 0, 0),
+        0
+    );
+    assert_eq!(
+        dispatch(nr::PRLIMIT64, 0, 16, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PRLIMIT64, 0, RLIMIT_STACK, USER_LIMIT, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PRLIMIT64, 0, RLIMIT_STACK, 0, USER_LIMIT, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn sched_getaffinity_reports_one_cpu_and_checks_arguments() {
+    assert_eq!(CPU_AFFINITY_MASK.to_le_bytes(), [1, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        dispatch(nr::SCHED_GETAFFINITY, 0, 8, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SCHED_GETAFFINITY, 0, 7, USER_BASE, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    // Foreign or negative pids are ESRCH before the buffer is inspected.
+    for pid in [7u64, u64::MAX] {
+        assert_eq!(
+            dispatch(nr::SCHED_GETAFFINITY, pid, 8, USER_BASE, 0, 0, 0),
+            Errno::ESRCH.as_i64()
+        );
+    }
 }
