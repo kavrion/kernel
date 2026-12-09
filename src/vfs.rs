@@ -25,9 +25,10 @@ use kernel_abi::types::Mode;
 use kernel_core::console::Console;
 use kernel_core::sync::{Once, SpinLock};
 use kernel_core::{KernelError, KernelResult};
-use kernel_fs::block::BlockDevice;
+use kernel_fs::block::{BlockDevice, PartitionDevice};
 use kernel_fs::ext4_fs::Ext4Fs;
 use kernel_fs::mount::{MountFlags, MountPoint};
+use kernel_fs::partition::read_partitions_with_capacity;
 use kernel_fs::path;
 use kernel_fs::tmpfs::Tmpfs;
 #[cfg(test)]
@@ -291,6 +292,37 @@ pub fn mount_ext4(device: Arc<dyn BlockDevice>) -> KernelResult<()> {
         .mount_fs("/mnt", &filesystem, "virtio-blk", MountFlags::RDONLY)?;
     crate::console::EARLY_CONSOLE.write_str("kernel: ext4 mounted\n");
     Ok(())
+}
+
+/// Mount the ext4 filesystem of a partitioned virtio-blk disk at `/mnt`.
+///
+/// The MBR/GPT primary table is scanned first; each partition is tried as an
+/// independent read-only block device. A disk without a partition table (for
+/// example the small whole-disk ext4 smoke image) falls back to the current
+/// whole-device path. Success logs the partition number when one was used.
+pub fn mount_ext4_disk(device: Arc<dyn BlockDevice>, capacity_sectors: u64) -> KernelResult<()> {
+    let partitions = read_partitions_with_capacity(&*device, Some(capacity_sectors))?;
+    for partition in partitions {
+        let partition_device =
+            match PartitionDevice::new(Arc::clone(&device), partition.start_lba, partition.sectors)
+            {
+                Ok(device) => device,
+                Err(_) => continue,
+            };
+        let block_device: Arc<dyn BlockDevice> = Arc::new(partition_device);
+        let Ok(filesystem) = Ext4Fs::new(block_device) else {
+            continue;
+        };
+        VFS.lock()
+            .mount_fs("/mnt", &filesystem, "virtio-blk", MountFlags::RDONLY)?;
+        crate::console::EARLY_CONSOLE.write_str("kernel: ext4 mounted partition=");
+        crate::console::write_u64(u64::from(partition.index));
+        crate::console::EARLY_CONSOLE.write_str("\n");
+        return Ok(());
+    }
+    // No partition table or no ext4 partition: preserve the existing
+    // whole-disk behavior used by the ext4 smoke fixture.
+    mount_ext4(device)
 }
 
 /// Detach the mount at `target`.

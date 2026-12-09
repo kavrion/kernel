@@ -58,9 +58,9 @@ en `kernel-fs`, `kernel-net` y `kernel-drivers`. Las reglas de dependencia, de
   Sin escritura en ext4, journal replay ni xattrs/opaque/rename en overlay;
   el page cache ya cubre mmap file-backed y lecturas de fichero mapeado.
 
-Tests de host: **334 en este crate** (800 en el workspace a fecha de esta
+Tests de host: **334 en este crate** (819 en el workspace a fecha de esta
 revisión). Los smokes de arranque, virtio, ext4, overlay, ash, señales, poll,
-preempción, FPU, región alta, filemap, dinámico, bash, PTY y pthread viven en
+preempción, FPU, región alta, filemap, dinámico, bash, PTY, pthread y particiones viven en
 `kernel-tests` y no se ejecutan desde este repo.
 
 ## Por dónde empezar

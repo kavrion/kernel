@@ -931,12 +931,14 @@ IRQ (polling), una sola petición en vuelo (el `SpinLock` global serializa),
 sin reutilización concurrente de la cola, sin CSPRNG certificado y el
 `DmaBuffer` de 2 páginas no se libera (no hay API de free de frames todavía).
 
-F3 integra ext4 read-only sobre virtio-blk en `/mnt` y una demo overlay en
-`/overlay` con whiteouts y copy-up; quedan para F3 el block layer genérico
-(MBR/GPT), 9p y la escritura/journal replay del ext4. El overlay no tiene
+F3 integra ext4 read-only sobre virtio-blk en `/mnt`, con escaneo de
+particiones MBR/GPT (`PartitionDevice`) y fallback whole-disk, y una demo
+overlay en `/overlay` con whiteouts y copy-up; quedan para F3 9p/virtio-fs,
+red, ext4 RW y journal replay. El overlay no tiene
 xattrs, directorios opacos ni `rename`, y el workdir se valida pero no se usa.
 F2 ya cubre `poll`/`ppoll`, la familia `epoll` básica, región alta, VMAs,
 `mmap`/`munmap`/`mprotect`, page cache, `CpioFs` en `/usr`/`/lib`/`/lib64`,
+block layer MBR/GPT con `PartitionDevice` y montaje ext4 por partición,
 `mmap` file-backed con copias privadas, loader dinámico (`PT_INTERP`,
 `AT_PHDR`/`AT_BASE`, pila alta de 8 MiB), bash/coreutils dinámicos, `/proc`
 dinámico, PTY/`/dev/pts` con bloqueo de E/S y pthreads básicos. Quedan la
@@ -952,7 +954,7 @@ solo desde el líder y robust list sin procesar.
 ```bash
 source scripts/env.sh
 
-# Host (lib + tests, 334 tests de host)
+# Host (lib + tests, 334 tests de host; 819 en el workspace)
 cargo test -p kernel
 
 # Kernel bare-metal (librería)
@@ -974,7 +976,7 @@ en `python3 ../kernel-tests/qemu/poll-smoke.py ../../esp`, el de overlay en
 en `python3 ../kernel-tests/qemu/high-smoke.py ../../esp`, el de ficheros
 mapeados en `python3 ../kernel-tests/qemu/filemap-smoke.py ../../esp`, el
 dinámico en `dyn-smoke.py`, bash en `bash-smoke.py`, PTY en `pty-smoke.py` y
-pthread en `pthread-smoke.py`.
+pthread en `pthread-smoke.py` y particiones MBR/GPT en `partition-smoke.py`.
 
 ## Documentación
 

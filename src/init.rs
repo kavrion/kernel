@@ -403,13 +403,13 @@ fn page_flags(
 /// valid ext4 superblock. I/O, timeout and memory failures are reported as
 /// `kernel: ext4 error`; none of them stop the boot.
 fn mount_ext4(console: &impl Console) {
-    if crate::virtio_blk::capacity_sectors().is_err() {
+    let Ok(capacity) = crate::virtio_blk::capacity_sectors() else {
         console.write_str("kernel: ext4 none\n");
         return;
-    }
+    };
     let device: alloc::sync::Arc<dyn kernel_fs::block::BlockDevice> =
         alloc::sync::Arc::new(crate::virtio_blk::VirtioBlockDevice);
-    match crate::vfs::mount_ext4(device) {
+    match crate::vfs::mount_ext4_disk(device, capacity) {
         Ok(()) => {}
         Err(
             kernel_core::KernelError::Corrupted
