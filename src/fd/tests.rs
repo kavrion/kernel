@@ -8,7 +8,7 @@ use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::{Mode, seek};
 use kernel_core::KernelError;
-use kernel_fs::vfs::{DirEntry, FileType, S_IFCHR, S_IFIFO};
+use kernel_fs::vfs::{DirEntry, FileType, S_IFCHR, S_IFIFO, S_IFSOCK};
 
 use crate::process::MAX_PROCESSES;
 
@@ -744,6 +744,36 @@ fn pipe_cloexec_closes_both_ends() {
 }
 
 #[test]
+fn tcp_socket_descriptor_stat_and_io_without_stack() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let fd = fd_tcp_socket_alloc(PARENT, true).unwrap();
+    let metadata = fd_stat(PARENT, fd).unwrap();
+    assert_eq!(metadata.mode, S_IFSOCK | 0o600);
+    assert_eq!(metadata.ino, fd + 1);
+    assert_eq!(metadata.size, 0);
+    assert!(fd_get_cloexec(PARENT, fd).unwrap());
+    assert_eq!(fd_is_tty(PARENT, fd), Some(false));
+    assert_eq!(
+        fd_inode(PARENT, fd).err(),
+        Some(KernelError::Abi(Errno::EINVAL))
+    );
+    assert_eq!(fd_access(PARENT, fd), Some((false, false)));
+    assert_eq!(fd_poll(PARENT, fd, POLLIN | POLLOUT), 0);
+    assert_eq!(
+        fd_read(PARENT, fd, &mut [0u8; 4]).unwrap_err(),
+        KernelError::Abi(Errno::ENETDOWN)
+    );
+    assert_eq!(
+        fd_write(PARENT, fd, b"ping").unwrap_err(),
+        KernelError::Abi(Errno::ENETDOWN)
+    );
+    fd_close(PARENT, fd).unwrap();
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
 fn pipe_rolls_back_when_only_one_descriptor_fits() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     setup(PARENT);
@@ -761,5 +791,57 @@ fn pipe_rolls_back_when_only_one_descriptor_fits() {
     assert!(!fd_is_open(PARENT, 63));
 
     fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn socket_descriptor_stat_io_and_poll_without_stack() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let fd = fd_socket_alloc(PARENT, false).unwrap();
+    let metadata = fd_stat(PARENT, fd).unwrap();
+    assert_eq!(metadata.mode, S_IFSOCK | 0o600);
+    assert_eq!(metadata.ino, fd + 1);
+    assert_eq!(metadata.size, 0);
+
+    // Sin pila de red, las operaciones de datos fallan con ENETDOWN; un
+    // buffer vacío no toca la cola y devuelve 0.
+    let mut buffer = [0u8; 8];
+    assert_eq!(
+        fd_read(PARENT, fd, &mut buffer).unwrap_err(),
+        KernelError::Abi(Errno::ENETDOWN)
+    );
+    assert_eq!(fd_read(PARENT, fd, &mut []).unwrap(), 0);
+    assert_eq!(
+        fd_write(PARENT, fd, b"ping").unwrap_err(),
+        KernelError::Abi(Errno::ENETDOWN)
+    );
+
+    // Los sockets son streams: no hay cursor ni lectura posicional, y el
+    // descriptor no se considera terminal ni inode cacheable.
+    assert_eq!(
+        fd_lseek(PARENT, fd, 0, seek::SET).unwrap_err(),
+        KernelError::Abi(Errno::ESPIPE)
+    );
+    assert_eq!(
+        fd_pread(PARENT, fd, &mut buffer, 0).unwrap_err(),
+        KernelError::Abi(Errno::ESPIPE)
+    );
+    assert_eq!(fd_is_tty(PARENT, fd), Some(false));
+    assert_eq!(fd_is_console(PARENT, fd), Some(false));
+    assert_eq!(
+        fd_inode(PARENT, fd).err(),
+        Some(KernelError::Abi(Errno::EINVAL))
+    );
+    assert_eq!(fd_access(PARENT, fd), Some((false, false)));
+    assert_eq!(fd_poll(PARENT, fd, POLLIN | POLLOUT), 0);
+
+    // Cerrar libera el puerto (aunque no hubiera pila) y reutiliza el slot.
+    fd_close(PARENT, fd).unwrap();
+    assert_eq!(
+        fd_read(PARENT, fd, &mut buffer).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
     fd_init(PARENT).unwrap();
 }

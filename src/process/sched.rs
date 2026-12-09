@@ -18,7 +18,8 @@ use crate::signals::{self, SIGKILL, SIGSEGV, valid_user_context};
 
 use super::MAX_PROCESSES;
 use super::pending::{
-    PendingOutcome, complete_pending, has_pending, next_io_deadline, wake_expired_io,
+    PendingOutcome, complete_pending, has_net_waiters, has_pending, next_io_deadline,
+    wake_expired_io,
 };
 use super::signal::{DeliveryOutcome, deliver_pending};
 use super::table::{INIT_OK, PROCESSES, Process, ProcessTable, current_process_mut};
@@ -253,6 +254,11 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         return frame;
     };
 
+    // Drain the NIC before taking PROCESSES: an arriving packet can wake
+    // NetRead/Poll/Epoll waiters, and the scheduler then picks them. The stack
+    // lock is released before wake_net_waiters takes PROCESSES.
+    crate::net::poll();
+
     let mut table = PROCESSES.lock();
     // Expired poll/epoll deadlines become runnable before the scheduler picks
     // the next task; their completion then returns 0 (or the ready events).
@@ -485,13 +491,17 @@ pub(super) fn note_preemption(from: u64, to: u64) {
 ///
 /// The returned frame always belongs to the process left running, never null.
 /// When no process is runnable but a `poll`/`epoll` timeout is pending, the
-/// hook idles with interrupts enabled until the earliest deadline and retries;
-/// otherwise the CPU halts instead of returning to userland.
+/// hook idles with interrupts enabled until the earliest deadline and retries.
+/// If a socket reader or poller is blocked, it also drains the NIC every tick
+/// while idling, because timer IRQs taken in ring 0 do not run the process
+/// hook. With neither a deadline nor network waiters the CPU halts.
 pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     if frame.is_null() {
         halt_forever();
     }
     super::wait::drain_deferred_reap();
+    // Same order as the timer hook: network first, process table afterwards.
+    crate::net::poll();
     let mut table = PROCESSES.lock();
     let initial = table.current;
 
@@ -502,7 +512,13 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     if let Some(process) = table.slots.get_mut(initial).and_then(|slot| slot.as_mut()) {
         // The entry stub saved the live user state in the scratch image before
         // any Rust code ran; persist it before choosing the next task.
-        if matches!(process.state, TaskState::Running | TaskState::Blocked) {
+        // `Runnable` is included because a blocking path can observe readiness
+        // immediately after installing its pending entry (the socket recheck)
+        // and mark the caller runnable before this hook saves the frame.
+        if matches!(
+            process.state,
+            TaskState::Running | TaskState::Blocked | TaskState::Runnable
+        ) {
             fpu::save_scratch_to(&mut process.fpu);
         }
         match process.state {
@@ -510,7 +526,7 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
                 process.state = TaskState::Runnable;
                 process.user = saved;
             }
-            TaskState::Blocked => {
+            TaskState::Blocked | TaskState::Runnable => {
                 process.user = saved;
             }
             _ => {}
@@ -521,19 +537,29 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     loop {
         let current = table.current;
         let Some(next) = next_runnable(&table) else {
-            // A lone process blocked on a timeout still needs the timer. Drop
-            // the process lock, idle with interrupts enabled until the
-            // earliest deadline, then let completion return 0.
-            if let Some(deadline) = next_io_deadline(&table) {
+            // A lone process blocked on a timeout still needs the timer. With
+            // network waiters it also needs the NIC drained: timer IRQs taken
+            // in ring 0 do not run the process hook, so idle one tick at a
+            // time and poll explicitly until traffic wakes a waiter or the
+            // deadline expires.
+            let deadline = next_io_deadline(&table);
+            let network = has_net_waiters(&table);
+            if deadline.is_none() && !network {
                 drop(table);
-                wait_until(deadline);
-                table = PROCESSES.lock();
-                wake_expired_io(&mut table);
-                continue;
+                close_slot_fds(dead);
+                halt_forever();
             }
             drop(table);
-            close_slot_fds(dead);
-            halt_forever();
+            if network {
+                if !crate::net::poll() {
+                    wait_until(timer::ticks().saturating_add(1));
+                }
+            } else if let Some(deadline) = deadline {
+                wait_until(deadline);
+            }
+            table = PROCESSES.lock();
+            wake_expired_io(&mut table);
+            continue;
         };
 
         if next == current {

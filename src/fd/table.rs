@@ -14,6 +14,7 @@ use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::vfs::File;
 
+use crate::net::NetSocket;
 use crate::process::MAX_PROCESSES;
 use crate::pty::PtyEnd;
 
@@ -101,6 +102,8 @@ pub enum FdObject {
     PtyMaster(PtyEnd),
     /// Slave end of a pseudo-terminal.
     PtySlave(PtyEnd),
+    /// Socket UDP/TCP compartido por cada duplicado de este descriptor.
+    Socket(Arc<NetSocket>),
 }
 
 /// One descriptor table entry.

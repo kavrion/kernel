@@ -17,6 +17,7 @@ FdSlot { object: Arc<SpinLock<FdObject>>, cloexec: bool }
 FdObject = Console { read, write } | File(FileObject)
          | PipeRead(Arc<PipeReadEnd>) | PipeWrite(Arc<PipeWriteEnd>)
          | PtyMaster(PtyEnd) | PtySlave(PtyEnd) | Epoll(Arc<EpollState>)
+         | Socket(Arc<NetSocket>)
 FileObject { file: Box<dyn File>, path: Option<String>, flock_owner: Option<u64> }
 ```
 
@@ -233,7 +234,7 @@ Orden estricto, sin anidarlos:
 | Rango | Uso |
 |---|---|
 | 0..=2 | consola inicial (0 lectura, 1/2 escritura); cerrables y duplicables |
-| 3..=63 | ficheros, pipes y duplicados; se asigna el menor fd libre, incluidos 0..=2 |
+| 3..=63 | ficheros, pipes, sockets y duplicados; se asigna el menor fd libre, incluidos 0..=2 |
 | >= 64 | inválido (`-EBADF`) |
 
 `fd_init(slot)` instala 0..=2; `fd_copy(parent, child)` clona Arcs y CLOEXEC en
@@ -252,6 +253,41 @@ libera su owner de `flock`.
 La semántica de bloqueo, wake y completado de los pipes está en
 `04-ipc-terminal-proc.md`; aquí solo se describe su representación como
 descriptor.
+
+## Sockets de red como descriptores
+
+`fd_socket_alloc` y `fd_tcp_socket_alloc` instalan un
+`FdObject::Socket(Arc<NetSocket>)` en el menor fd libre; `NetSocket` es
+`Udp(UdpSocket)` o `Tcp(TcpSocket)`. `socket` (41) es el único creador:
+`AF_INET` + `SOCK_DGRAM` produce UDP y `AF_INET` + `SOCK_STREAM` produce TCP.
+`fd_socket(slot, fd)` clona el `Arc` y devuelve `-EBADF` para un fd cerrado o
+`-ENOTSOCK` si el objeto no es un socket.
+
+`UdpSocket` y `TcpSocket` guardan `{ port: Option<u16>, peer:
+Option<(Ipv4Addr, u16)> }` bajo su propio `SpinLock`. El puerto se reserva con
+`bind` (0 elige uno efímero) o de forma automática en el primer `send`/`connect`;
+`Drop` lo libera con `udp_unbind`/`tcp_unbind`. `dup`/`dup2`/`dup3`/`fork`
+comparten el mismo `Arc`, así que comparten puerto, peer y cola; cerrar el
+último duplicado libera el puerto. Un `bind` doble devuelve `-EINVAL`, un
+puerto ocupado `-EADDRINUSE` y una IP distinta de `0.0.0.0`/`10.0.2.15`
+`-EADDRNOTAVAIL`.
+
+Operaciones sobre el descriptor:
+
+| Operación | Comportamiento |
+|---|---|
+| `read`/`write` | `fd_read`/`fd_write` delegan en `NetSocket::read`/`write`; `read` sin datos duerme con `Pending::NetRead`, TCP devuelve 0 tras FIN/RST y `write` TCP acepta un MSS; UDP `write` usa el peer conectado |
+| `recvfrom`/`sendto` | solo UDP; el primero devuelve el origen y el segundo exige `sockaddr`; `flags != 0` `-EINVAL` |
+| `lseek` | `-ESPIPE` (no hay cursor) |
+| `ioctl` | `-ENOTTY` (no es tty) |
+| `getdents` | `-ENOTDIR` |
+| `fstat` | `S_IFSOCK \| 0o600`, tamaño 0, metadata sintética |
+| `poll`/`epoll` | `NetSocket::readable`/`writable`: UDP con datagramas/pila, TCP con datos/EOF y `Established` |
+| `fcntl`/`flock` | `F_GETFD`/`F_SETFD` y `F_DUPFD*` funcionan; `F_GETFL` devuelve 0 y `F_SETFL` es no-op (no hay `O_NONBLOCK`); `flock` devuelve `-EINVAL` porque no es `File` |
+
+La semántica de bloqueo y wake de `NetRead` está en
+`04-ipc-terminal-proc.md`; la pila y el driver, en `06-virtio.md` y en la
+documentación de `kernel-net`.
 
 ## FIFOs con nombre
 
@@ -290,7 +326,8 @@ no es `FdObject::File`.
 `stat_fd(fd)` no toma el lock del VFS: resuelve el fd en la tabla del proceso
 actual. Consola/PTY devuelven un caracter ficticio `S_IFCHR | 0o620` con ino
 `fd + 1` (o el número de par) y metadata por defecto; pipe/epoll y una FIFO
-abierta devuelven FIFO `S_IFIFO | 0o600`; un fichero usa
+abierta devuelven FIFO `S_IFIFO | 0o600`; un socket devuelve
+`S_IFSOCK | 0o600`; un fichero usa
 `metadata_for(&**file.inode())`, con uid/gid/nlink/timestamps reales en tmpfs y
 overlay; un fd cerrado o fuera de rango devuelve `-EBADF`. La resolución de
 rutas, `Metadata` y `statx` se detallan en `01-arranque-y-abi.md`.
@@ -319,8 +356,11 @@ socket 12, desconocido 0. El registro clásico omite `d_type`: `d_ino @0`,
 Límites actuales: 64 descriptores por proceso, sin fds > 63. `fcntl` modela
 `FD_CLOEXEC`, `F_DUPFD*` y `O_NONBLOCK` de pipes; `flock` cubre
 `SH`/`EX`/`UN`/`NB` con bloqueo real, pero no hay locks POSIX
-(`F_SETLK`/`F_SETLKW`/`F_GETLK`), leases ni flags avanzados. No se aplican
-permisos ni umask, y el page cache solo se usa en mappings file-backed. tmpfs
+(`F_SETLK`/`F_SETLKW`/`F_GETLK`), leases ni flags avanzados. Los sockets son
+descriptores sin cursor: una sola interfaz virtio-net, `recv` bloquea con
+`Pending::NetRead`, `send` no bloquea y TCP acepta un MSS; no hay
+`listen`/`accept` ni `O_NONBLOCK`. No se aplican permisos ni umask, y el page
+cache solo se usa en mappings file-backed. tmpfs
 crea symlinks, hard links, xattrs `user.*`, ficheros regulares y FIFOs con
 `mknod`; overlay implementa symlink, hard links, rename de ficheros y xattrs
 con copy-up, pero el rename de directorios devuelve `-EXDEV` y los alias lower

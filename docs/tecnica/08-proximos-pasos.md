@@ -1,7 +1,9 @@
 # 08 — Próximos pasos
 
-Hoja de ruta técnica pendiente tras F2.1 y el estado actual de F3. Agrupa las
-tareas por dominio; los límites vigentes están en los archivos 01 a 07.
+Hoja de ruta técnica tras F2.1 y estado de F3. F3.1 (metadatos, enlaces,
+`dirfd`, xattrs, `flock`, `mknod`/FIFOs y overlay) y F3.2 (virtio-net, pila
+IPv4/ARP/ICMP/UDP/TCP cliente y sockets) están cerrados; el siguiente bloque es
+F3.3. Los límites vigentes están en los archivos 01 a 07.
 
 ## Syscalls y userland
 
@@ -9,28 +11,48 @@ tareas por dominio; los límites vigentes están en los archivos 01 a 07.
    `readlink`, `chmod`/`chown`/`utimensat` y los metadatos de `stat`/`statx`.
    F3.1-b añade `dirfd` real en las variantes `*at`, xattrs `user.*` en tmpfs
    (188-199) y `flock` advisory con bloqueo real. F3.1-c cierra
-   `mknod`/`mknodat` (133/259) y los FIFOs con nombre: tmpfs crea ficheros
-   regulares vacíos y FIFOs, el VFS aplica el guard `RDONLY` y `fd/fifo.rs`
-   comparte un `Pipe` por inodo con `O_RDONLY`/`O_WRONLY` y `O_NONBLOCK`.
-   Overlay añade hard links con copy-up, rename de ficheros con whiteouts y
-   xattrs; el rename de directorios sigue en `-EXDEV`.
-2. Quedan `fchdir` (81), `statfs` (137), `faccessat2` (439), `openat2` (437) y
+   `mknod`/`mknodat` (133/259) y los FIFOs con nombre. El overlay añade hard
+   links con copy-up, rename de ficheros con whiteouts y xattrs; el rename de
+   directorios sigue en `-EXDEV`.
+2. F3.2-a/b/c cierran la red: virtio-net legacy, `NetStack` con ARP, IPv4,
+   ICMP echo reply, UDP y TCP cliente; la pila global con configuración fija de
+   QEMU user-mode (`10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`); y los
+   sockets 41-53 (`socket`, `bind`, `connect`, `sendto`, `recvfrom`,
+   `shutdown`, `getsockname`, `getpeername`) sobre `FdObject::Socket`.
+   `recv`/`read` bloquean con `Pending::NetRead`; `send`/`write` no bloquean.
+3. Quedan `fchdir` (81), `statfs` (137), `faccessat2` (439), `openat2` (437) y
    `fchmodat2` (452); los locks POSIX de `fcntl` (`F_SETLK`/`F_SETLKW`/
    `F_GETLK`); `O_RDWR` de FIFO y `mknod` de char/block/socket; el rename de
    directorios en overlay, la unificación de los alias lower no copiados y el
-   workdir transaccional. El `dirfd` actual guarda la ruta absoluta al abrir;
-   un rename de directorio o un cambio de montaje puede dejarla obsoleta, y no
-   hay resolución por dentry.
-3. `fcntl` completo (locks, flags) y pipes avanzados (`splice`/`tee`,
+   workdir transaccional. El `dirfd` actual guarda la ruta absoluta al abrir; un
+   rename de directorio o un cambio de montaje puede dejarla obsoleta, y no hay
+   resolución por dentry.
+4. `fcntl` completo (locks, flags) y pipes avanzados (`splice`/`tee`,
    `F_SETPIPE_SZ`); la tabla por proceso, los pipes básicos, los FIFOs con
-   nombre y `flock` ya están.
-4. Resolución de symlinks en el path walk (`MAX_SYMLINKS`), permisos POSIX
+   nombre, `flock` y los sockets ya están.
+5. Resolución de symlinks en el path walk (`MAX_SYMLINKS`), permisos POSIX
    reales, aplicación del `umask`, `siginfo`/`sigaltstack` y señales síncronas
    de hardware. En overlay faltan ACLs/opaque dirs/redirect, rename de
-   directorios y workdir transaccional; symlink, copy-up de datos/metadatos/
-   xattrs, hard links y rename de ficheros ya están.
-5. `copy_from_user`/`copy_to_user` con tratamiento de fallos de página.
-6. Inicialización ordenada de servicios (initcalls).
+   directorios y workdir transaccional.
+6. `copy_from_user`/`copy_to_user` con tratamiento de fallos de página.
+7. Inicialización ordenada de servicios (initcalls).
+
+## Red (deuda de F3.2)
+
+- TCP completo: retransmisión con RTO/backoff, temporizadores, ventana
+  dinámica y reensamblado de segmentos fuera de orden. Hoy un segmento futuro
+  solo provoca un ACK con `rcv_nxt` y no se reensambla.
+- Servidor TCP: `listen`/`accept` con backlog y sockets pasivos; hoy `accept` y
+  `listen` devuelven `EOPNOTSUPP`.
+- `O_NONBLOCK` y `MSG_DONTWAIT` por descriptor, `sendmsg`/`recvmsg` con
+  `iovec` y `socketpair`; hoy `recv` siempre duerme y los vectores de socket no
+  existen.
+- Checksum UDP de salida, reensamblado de fragmentos IPv4 y errores ICMP.
+- IPv6, DHCP, resolución DNS en kernel, rutas múltiples, `setsockopt`/
+  `getsockopt` y varias interfaces. La pila actual tiene una sola interfaz y
+  configuración estática.
+- netlink con `KOBJECT_UEVENT`/`ROUTE` y fuzzing de los parsers
+  ARP/IPv4/TCP/pila.
 
 ## Memoria y page cache
 
@@ -45,9 +67,9 @@ tareas por dominio; los límites vigentes están en los archivos 01 a 07.
   list en `exit`.
 - `epoll` avanzado (`EPOLLET`, `EPOLLONESHOT`, `eventfd`, anidamiento),
   `rseq`/`pselect` completos y calibración del tick para timeouts reales.
-- El bloqueo de `wait4`, pipes, PTY, futex privado, `poll`/`epoll` y `flock` ya
-  está implementado; `flock` usa `Pending::Flock` y libera el owner al cerrar
-  el último duplicado.
+- El bloqueo de `wait4`, pipes, PTY, futex privado, `poll`/`epoll`, `flock` y
+  `NetRead` ya está implementado; `flock` usa `Pending::Flock` y libera el
+  owner al cerrar el último duplicado.
 
 ## Scheduler
 
@@ -55,22 +77,28 @@ tareas por dominio; los límites vigentes están en los archivos 01 a 07.
 - Syscall `nice`/`setpriority` y pesos por proceso.
 - Runqueue por CPU, balanceo SMP e IPI de reschedule.
 - Tickless y medición del tiempo real de CPU (no 1 tick = 1 unidad).
-- Quantum configurable; el bloqueo de `wait4`, pipes, PTY y futex privado ya
-  usa `Pending`.
+- Quantum configurable; el bloqueo de `wait4`, pipes, PTY, futex privado y red
+  ya usa `Pending`.
 - Scheduler fair y SMP como cierre de la línea de planificación.
 
-## Virtio, block layer y F3
+## Virtio, block layer y F3.3
 
-1. F3.1-a (metadatos y enlaces locales), F3.1-b (`dirfd` real, xattrs y
-   `flock`) y F3.1-c (`mknod`/FIFOs y overlay con hard links, rename de
-   ficheros y xattrs) están cerrados. El siguiente bloque es F3.2 red; para F3
-   quedan además 9p/virtio-fs, ext4 RW con journal replay, nodos de block
-   device en el VFS y la integración `xpm`/`xpm-aur`. En block layer faltan
-   IRQ/MSI-X, transporte moderno, writeback/flush y liberación de los frames
-   DMA; la page cache compartida ya cubre mmap RO/RX y `MAP_SHARED` RO.
+1. F3.3 debe cerrar 9p/virtio-fs, los nodos de block device en el VFS, ext4 RW
+   con journal replay y la integración `xpm`/`xpm-aur`. F3.2 ya dejó la red y
+   los sockets sobre los que `xpm` puede construir HTTP/TLS en userland; aún
+   necesita el filesystem de host y la escritura real.
 2. El overlay actual soporta whiteouts, copy-up de datos/metadatos/xattrs,
    symlink, hard links, rename de ficheros y `chmod`/`chown`/`utimensat`; no
    tiene ACLs, opaque dirs, redirect, rename de directorios ni workdir
    transaccional.
 3. Los drivers virtio siguen limitados al transporte legacy 0.9, polling, una
-   petición en vuelo y DMA sin liberación (ver `06-virtio.md`).
+   petición en vuelo y DMA sin liberación (ver `06-virtio.md`). virtio-net
+   comparte esas limitaciones y añade una sola cola RX/TX, MTU 1500 y una sola
+   interfaz.
+4. El block layer no tiene IRQ/MSI-X, transporte moderno, writeback/flush ni
+   liberación de los frames DMA; la page cache compartida ya cubre mmap RO/RX y
+   `MAP_SHARED` RO.
+5. 9p/virtio-fs requiere un transporte virtio nuevo (no hay `virtio::fs` en
+   `kernel-drivers`) y la integración con el VFS; los nodos de block device
+   necesitan números de dispositivo reales en `Metadata`/`Stat` (`st_dev`/
+   `st_rdev` siguen siendo 0).

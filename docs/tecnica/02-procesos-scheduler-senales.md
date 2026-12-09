@@ -541,8 +541,9 @@ queda nadie, el CPU se detiene.
 - Sin hijos devuelve `ECHILD`. `rusage` se ignora.
 
 La tabla `Pending` (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`) contiene
-`Wait`, `PipeRead`, `PipeWrite`, `PtyRead`, `PtyWrite`, `Poll`, `Epoll`,
-`Futex` y `Flock`. Se vacía al reapear, en `exit`/muerte por señal y al reutilizar un
+`Wait`, `PipeRead`, `PipeWrite`, `PtyRead`, `PtyWrite`, `NetRead`, `Poll`,
+`Epoll`, `Futex` y `Flock`. Se vacía al reapear, en `exit`/muerte por señal y
+al reutilizar un
 slot en `fork`, para que un slot reutilizado no herede una espera.
 `complete_pending(slot, frame)` se llama después de `activate_target`
 (CR3/FS/GS del destino ya activos) y antes de `deliver_pending`. Para `Wait`:

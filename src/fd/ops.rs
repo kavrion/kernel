@@ -9,8 +9,9 @@ use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::{Mode, Off, seek};
 use kernel_core::console::Console;
 use kernel_core::{KernelError, KernelResult};
-use kernel_fs::vfs::{CacheId, DirEntry, FileType, InodeRef, S_IFCHR, S_IFIFO, S_IFMT};
+use kernel_fs::vfs::{CacheId, DirEntry, FileType, InodeRef, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK};
 
+use crate::net::{NetSocket, TcpSocket, UdpSocket};
 use crate::pty::{self, PtyEnd, PtyPath, PtySide};
 use crate::signals::SIGPIPE;
 use crate::vfs::Metadata;
@@ -249,6 +250,38 @@ pub fn fd_pipe(slot: usize, nonblock: bool, cloexec: bool) -> KernelResult<(u64,
     }
 }
 
+/// Instala un socket UDP nuevo en el primer descriptor libre de `slot`.
+pub fn fd_socket_alloc(slot: usize, cloexec: bool) -> KernelResult<u64> {
+    fd_insert(
+        slot,
+        FdObject::Socket(Arc::new(NetSocket::Udp(UdpSocket::new()))),
+        cloexec,
+    )
+}
+
+/// Instala un socket TCP cliente nuevo en el primer descriptor libre.
+pub fn fd_tcp_socket_alloc(slot: usize, cloexec: bool) -> KernelResult<u64> {
+    fd_insert(
+        slot,
+        FdObject::Socket(Arc::new(NetSocket::Tcp(TcpSocket::new()))),
+        cloexec,
+    )
+}
+
+/// Clona el socket (UDP o TCP) que hay detrás de `fd`.
+///
+/// Un descriptor cerrado o fuera de rango conserva el `EBADF` de
+/// [`fd_object`]; un descriptor abierto que no es un socket devuelve
+/// `ENOTSOCK`.
+pub fn fd_socket(slot: usize, fd: u64) -> KernelResult<Arc<NetSocket>> {
+    let object = fd_object(slot, fd)?;
+    let entry = object.lock();
+    match &*entry {
+        FdObject::Socket(socket) => Ok(Arc::clone(socket)),
+        _ => Err(KernelError::Abi(Errno::ENOTSOCK)),
+    }
+}
+
 /// Close `fd`. Console and pipe descriptors may be closed like any other.
 pub fn fd_close(slot: usize, fd: u64) -> KernelResult<()> {
     let index = fd_index(fd)?;
@@ -295,7 +328,8 @@ pub fn fd_inode(slot: usize, fd: u64) -> KernelResult<InodeRef> {
         | FdObject::PipeWrite(_)
         | FdObject::Epoll(_)
         | FdObject::PtyMaster(_)
-        | FdObject::PtySlave(_) => return Err(KernelError::Abi(Errno::EINVAL)),
+        | FdObject::PtySlave(_)
+        | FdObject::Socket(_) => return Err(KernelError::Abi(Errno::EINVAL)),
     };
     drop(entry);
     Ok(inode)
@@ -366,6 +400,11 @@ pub fn fd_read(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
         FdObject::PipeWrite(_) => Err(KernelError::Abi(Errno::EBADF)),
         FdObject::Epoll(_) => Err(KernelError::Abi(Errno::EINVAL)),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.read(buffer),
+        FdObject::Socket(socket) => {
+            let socket = Arc::clone(socket);
+            drop(entry);
+            socket.read(buffer)
+        }
     }
 }
 
@@ -384,7 +423,8 @@ pub fn fd_pread(slot: usize, fd: u64, buffer: &mut [u8], offset: u64) -> KernelR
         | FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
         | FdObject::PtyMaster(_)
-        | FdObject::PtySlave(_) => Err(KernelError::Abi(Errno::ESPIPE)),
+        | FdObject::PtySlave(_)
+        | FdObject::Socket(_) => Err(KernelError::Abi(Errno::ESPIPE)),
         FdObject::Epoll(_) => Err(KernelError::Abi(Errno::EINVAL)),
     }
 }
@@ -419,6 +459,11 @@ pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
         FdObject::PipeRead(_) => Err(KernelError::Abi(Errno::EBADF)),
         FdObject::Epoll(_) => Err(KernelError::Abi(Errno::EINVAL)),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.write(data),
+        FdObject::Socket(socket) => {
+            let socket = Arc::clone(socket);
+            drop(entry);
+            socket.write(data)
+        }
     }
 }
 
@@ -433,7 +478,8 @@ pub fn fd_lseek(slot: usize, fd: u64, offset: i64, whence: i32) -> KernelResult<
         | FdObject::PipeWrite(_)
         | FdObject::Epoll(_)
         | FdObject::PtyMaster(_)
-        | FdObject::PtySlave(_) => Err(KernelError::Abi(Errno::ESPIPE)),
+        | FdObject::PtySlave(_)
+        | FdObject::Socket(_) => Err(KernelError::Abi(Errno::ESPIPE)),
         FdObject::File(file) => file.seek(Off::new(offset), whence),
     }
 }
@@ -528,6 +574,12 @@ pub fn fd_stat(slot: usize, fd: u64) -> KernelResult<Metadata> {
         FdObject::PipeRead(_) | FdObject::PipeWrite(_) | FdObject::Epoll(_) => Ok(Metadata {
             ino: fd + 1,
             mode: S_IFIFO | 0o600,
+            size: 0,
+            ..Metadata::default()
+        }),
+        FdObject::Socket(_) => Ok(Metadata {
+            ino: fd + 1,
+            mode: S_IFSOCK | 0o600,
             size: 0,
             ..Metadata::default()
         }),
@@ -701,7 +753,10 @@ pub fn fd_is_tty(slot: usize, fd: u64) -> Option<bool> {
             let mode = file.inode().mode().get();
             mode & S_IFMT == S_IFCHR && mode & 0o777 == 0o600
         }
-        FdObject::PipeRead(_) | FdObject::PipeWrite(_) | FdObject::Epoll(_) => false,
+        FdObject::PipeRead(_)
+        | FdObject::PipeWrite(_)
+        | FdObject::Epoll(_)
+        | FdObject::Socket(_) => false,
     })
 }
 
@@ -718,6 +773,7 @@ pub fn fd_access(slot: usize, fd: u64) -> Option<(bool, bool)> {
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => {
             Some((end.readable(), end.writable()))
         }
+        FdObject::Socket(socket) => Some((socket.readable(), socket.writable())),
     }
 }
 

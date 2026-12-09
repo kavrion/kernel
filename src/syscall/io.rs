@@ -108,6 +108,20 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
             let Some(slot) = crate::process::current_index() else {
                 return Errno::EAGAIN.as_i64();
             };
+            // Every socket is blocking in this phase (there is no O_NONBLOCK
+            // or MSG_DONTWAIT). The user buffer is stored in Pending::NetRead
+            // and retried with CR3 active; completion overwrites rax.
+            if let Ok(socket) =
+                crate::fd::fd_socket(crate::process::current_resource_slot().unwrap_or(slot), fd)
+            {
+                let Ok(len) = u64::try_from(len) else {
+                    return Errno::EINVAL.as_i64();
+                };
+                return match crate::process::block_on_net_read(socket, ptr, len, None) {
+                    Ok(()) => 0,
+                    Err(error) => error.as_errno().as_i64(),
+                };
+            }
             let Some((pair, side)) = crate::fd::fd_pty(slot, fd) else {
                 return Errno::EAGAIN.as_i64();
             };

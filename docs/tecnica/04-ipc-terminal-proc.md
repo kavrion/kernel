@@ -1,7 +1,7 @@
 # 04 — IPC, terminal y /proc
 
-Multiplexación de descriptores, futex privado, pipes bloqueantes, PTY con job
-control, `/dev/tty` y `/proc` dinámico.
+Multiplexación de descriptores, wake de red, futex privado, pipes bloqueantes,
+PTY con job control, `/dev/tty` y `/proc` dinámico.
 
 ## poll, ppoll y epoll
 
@@ -18,6 +18,8 @@ Readiness por objeto:
 | fichero/directorio/dispositivo de carácter | los bits `POLLIN`/`POLLOUT` solicitados: nunca bloquean |
 | pipe de lectura | `POLLIN` si hay datos o EOF (sin writers) y `POLLHUP` si no quedan writers |
 | pipe de escritura | `POLLOUT` si hay espacio y readers, `POLLERR`/`POLLHUP` si no quedan readers |
+| socket UDP | `POLLIN` si hay datagramas en la cola; `POLLOUT` si la pila existe |
+| socket TCP | `POLLIN` con datos o EOF (FIN/RST); `POLLOUT` solo en `Established` |
 | fd cerrado | `POLLNVAL` |
 | fd negativo | se ignora (`revents = 0`) |
 | epoll anidado | no reporta readiness propia |
@@ -43,6 +45,56 @@ mientras se planificaba, se devuelven; si no, el deadline vencido devuelve 0 y
 un wake espurio vuelve a `Blocked`. Cualquier señal entregable, incluidas las
 que llegan mientras el proceso duerme en `poll`/`epoll`, cancela con `-EINTR`
 antes de ejecutar el handler.
+
+## Red y multiplexación
+
+Los sockets viven en `kernel/src/net.rs` y `kernel/src/net/tcp_socket.rs`; la
+pila (`kernel-net::NetStack`) no conoce procesos. El puente es
+`Pending::NetRead`:
+
+- `read` sobre `FdObject::Socket` llama a `NetSocket::read`. UDP intenta extraer
+  un datagrama (filtrando por peer si el socket está conectado); TCP devuelve
+  bytes, 0 tras FIN/RST o `WouldBlock` si aún no hay datos. Sin datos, el
+  syscall guarda `Pending::NetRead { socket, ptr, len, from }`, marca el proceso
+  `Blocked` y devuelve 0. El `Arc<NetSocket>` mantiene vivo el socket aunque se
+  cierre el descriptor o se haga `fork` durante la espera.
+- `recvfrom` valida antes de dormir el buffer y el `sockaddr_in` de salida; el
+  completion escribe los datos, el origen y `addrlen = 16`. Un `sockaddr` nulo
+  solo descarta el origen. `read`/`recv` sobre TCP no devuelven origen;
+  `recvfrom` sobre TCP es `-EOPNOTSUPP`.
+- El completion de `NetRead` corre con `PROCESSES` tomado y el CR3 del destino
+  activo. Reintenta la lectura sin drenar la NIC (`completion_active` evita un
+  `net::poll` anidado); si sigue vacío, vuelve a `Blocked`, y una señal
+  entregable cancela con `-EINTR`.
+- `send`/`sendto`/`write` no duermen: UDP reintenta un ARP pendiente con un
+  número acotado de drenajes y devuelve `-EAGAIN` si no se resuelve; TCP envía
+  como mucho un MSS y devuelve los bytes aceptados. `sendto` exige
+  `flags == 0`; `MSG_DONTWAIT` no está soportado.
+
+`kernel::net::poll` drena la NIC una vez (consulta el used ring RX, procesa las
+tramas y encola datagramas o datos TCP). Devuelve `true` si procesó al menos
+una trama; en ese caso, tras soltar el lock de la pila, llama a
+`wake_net_waiters`, que marca `Runnable` los `Pending::NetRead`, `Poll` y
+`Epoll` afectados. Se invoca desde:
+
+- `on_timer`, antes de tomar `PROCESSES`, para que un paquete que llega durante
+  la preempción pueda despertar a un lector;
+- `on_syscall_exit`, antes de la selección de tarea;
+- el idle del scheduler cuando no hay tareas `Runnable` pero sí waiters de red:
+  drena cada tick (las IRQ de timer en ring 0 no ejecutan el hook de proceso)
+  hasta que llega tráfico o vence un deadline de `poll`/`epoll`.
+
+`fd_poll` consulta `NetSocket::readable`/`writable` para `poll`/`ppoll` y
+`epoll_wait`: UDP informa de datagramas y de pila disponible; TCP de datos/EOF
+y de `Established`. La consulta de readiness drena la NIC fuera del completion,
+de modo que un `poll` del usuario ve los paquetes ya recibidos. Un
+`Pending::NetRead` no tiene deadline propio: espera hasta datos, EOF o señal.
+`ppoll`/`epoll_pwait` siguen ignorando la máscara de señales.
+
+Limitaciones: la configuración es estática (`10.0.2.15/24`, gw `10.0.2.2`, DNS
+`10.0.2.3`), no hay `O_NONBLOCK`/`MSG_DONTWAIT`, `listen`/`accept`,
+`sendmsg`/`recvmsg` ni `socketpair`; TCP no retransmite, no estima RTT y usa
+una ventana fija. `recv` bloquea siempre y `send` no bloquea.
 
 ## futex privado y robust list
 
@@ -175,7 +227,7 @@ fallback. `meminfo` usa frames libres y page cache (`PageCachePages`,
 `PageCachePinned`, `PageCacheRefs`); algunos contadores (`PageTables`, `Buffers`,
 `starttime`, RSS) son aproximados o cero.
 
-## Límites de IPC y terminal
+## Límites de IPC, red y terminal
 
 - `futex` solo cubre `WAIT`/`WAKE` y bitsets privados: sin futex compartido,
   `REQUEUE`, `WAKE_OP`, prioridad heredada ni timeouts (no hay hrtimers). La
@@ -187,6 +239,13 @@ fallback. `meminfo` usa frames libres y page cache (`PageCachePages`,
   máscara de señales. La familia `epoll` es básica: sin `epoll_create` (213),
   `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE`, `eventfd` ni anidamiento; solo
   `epoll_create1`, `epoll_ctl` y `epoll_wait`/`epoll_pwait`.
+- La red está limitada a una interfaz virtio-net legacy con configuración
+  estática de QEMU. `recv`/`read` bloquean con `Pending::NetRead` sin
+  `O_NONBLOCK` ni `MSG_DONTWAIT`; `send`/`write` no duermen y TCP acepta como
+  mucho un MSS. No hay `listen`/`accept`, retransmisión/RTO/ventana dinámica,
+  IPv6, DHCP, DNS en kernel, `setsockopt`/`getsockopt`, `sendmsg`/`recvmsg` ni
+  `socketpair`. La pila descarta fragmentos IPv4 y no calcula checksum UDP de
+  salida.
 - Los pipes usan un buffer único de 4 KiB (no `PIPE_BUF` atómico por
   escritor), contadores de extremos, `Pending::PipeRead`/`PipeWrite` y
   escrituras parciales; `readv`/`writev` no duermen sobre pipes, mientras que

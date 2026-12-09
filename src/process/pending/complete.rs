@@ -37,6 +37,7 @@ pub(crate) fn complete_pending(
     let Some(pending) = take_pending(slot) else {
         return PendingOutcome::Ready;
     };
+    let previous = super::enter_completion();
     let outcome = match pending.clone() {
         Pending::Wait {
             status_ptr,
@@ -62,6 +63,12 @@ pub(crate) fn complete_pending(
             ptr,
             len,
         } => complete_pty_write(table, slot, frame, &pair, side, ptr, len),
+        Pending::NetRead {
+            socket,
+            ptr,
+            len,
+            from,
+        } => complete_net_read(table, slot, frame, &socket, ptr, len, from),
         Pending::Poll {
             fds_ptr,
             nfds,
@@ -79,10 +86,13 @@ pub(crate) fn complete_pending(
             exclusive,
         } => complete_flock(table, slot, frame, key, owner, exclusive),
     };
-    if outcome == PendingOutcome::Blocked && !set_pending(slot, pending) {
+    let outcome = if outcome == PendingOutcome::Blocked && !set_pending(slot, pending) {
         // The slot vanished while blocked; nothing can wait for it anymore.
-        return PendingOutcome::Ready;
-    }
+        PendingOutcome::Ready
+    } else {
+        outcome
+    };
+    super::leave_completion(previous);
     outcome
 }
 
@@ -394,6 +404,120 @@ fn complete_pty_write(
             PendingOutcome::Ready
         }
     }
+}
+
+/// Finish a woken socket read in the target address space.
+///
+/// The completion runs with `PROCESSES` held, so the socket helpers only
+/// consume data already queued by the drain that woke the process. A
+/// `WouldBlock` means the wake was spurious (activity on another socket) and
+/// the task blocks again. `from` writes the UDP source address and its
+/// `socklen_t` before returning the byte count.
+fn complete_net_read(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    socket: &Arc<crate::net::NetSocket>,
+    ptr: u64,
+    len: u64,
+    from: Option<(u64, u64)>,
+) -> PendingOutcome {
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let root = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(Frame::default(), |process| process.root);
+    let Ok(len) = usize::try_from(len) else {
+        set_frame_result(frame, Errno::EINVAL.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    let mut empty = [];
+    let buffer: &mut [u8] = if len == 0 {
+        &mut empty
+    } else {
+        let Some(buffer) = crate::syscall::user_slice_mut_for(root, ptr, len) else {
+            set_frame_result(frame, Errno::EFAULT.as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            return PendingOutcome::Ready;
+        };
+        buffer
+    };
+
+    let received = match from {
+        Some((addr, addrlen_ptr)) => match socket.recv_from(buffer) {
+            Ok(Some((src, src_port, read))) => {
+                if store_sockaddr_for(root, addr, addrlen_ptr, src, src_port).is_err() {
+                    set_frame_result(frame, Errno::EFAULT.as_i64());
+                    set_slot_state(table, slot, TaskState::Running);
+                    return PendingOutcome::Ready;
+                }
+                read
+            }
+            Ok(None) => {
+                set_slot_state(table, slot, TaskState::Blocked);
+                return PendingOutcome::Blocked;
+            }
+            Err(error) => {
+                set_frame_result(frame, error.as_errno().as_i64());
+                set_slot_state(table, slot, TaskState::Running);
+                return PendingOutcome::Ready;
+            }
+        },
+        None => match socket.read(buffer) {
+            Ok(read) => read,
+            Err(KernelError::WouldBlock) => {
+                set_slot_state(table, slot, TaskState::Blocked);
+                return PendingOutcome::Blocked;
+            }
+            Err(error) => {
+                set_frame_result(frame, error.as_errno().as_i64());
+                set_slot_state(table, slot, TaskState::Running);
+                return PendingOutcome::Ready;
+            }
+        },
+    };
+    set_frame_result(frame, received as i64);
+    set_slot_state(table, slot, TaskState::Running);
+    PendingOutcome::Ready
+}
+
+/// Write a `sockaddr_in` and its length for a completed `recvfrom`.
+///
+/// The syscall validated both pointers before blocking; user pages can still
+/// be unmapped, so the completion revalidates and reports `EFAULT` instead of
+/// trusting the earlier check.
+fn store_sockaddr_for(
+    root: Frame,
+    addr: u64,
+    addrlen_ptr: u64,
+    ip: crate::net::Ipv4Addr,
+    port: u16,
+) -> Result<(), Errno> {
+    if addr == 0 {
+        return Ok(());
+    }
+    let mut bytes = [0u8; 16];
+    bytes[0..2].copy_from_slice(&2u16.to_ne_bytes());
+    bytes[2..4].copy_from_slice(&port.to_be_bytes());
+    bytes[4..8].copy_from_slice(&ip.octets());
+    let Some(buffer) = crate::syscall::user_slice_mut_for(root, addr, bytes.len()) else {
+        return Err(Errno::EFAULT);
+    };
+    buffer.copy_from_slice(&bytes);
+    if addrlen_ptr == 0 {
+        return Err(Errno::EFAULT);
+    }
+    let Some(length) = crate::syscall::user_slice_mut_for(root, addrlen_ptr, 4) else {
+        return Err(Errno::EFAULT);
+    };
+    length.copy_from_slice(&(bytes.len() as u32).to_ne_bytes());
+    Ok(())
 }
 
 /// Retry a blocked `poll` in the target address space.

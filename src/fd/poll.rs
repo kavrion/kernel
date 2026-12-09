@@ -3,10 +3,11 @@
 //! The returned bits use the Linux `poll`/`epoll` shared numbering. Console
 //! input is always readable, console output is always writable, regular files
 //! are ready in both directions, pipes expose buffered data, free space, EOF
-//! and broken-peer conditions, and PTY endpoints report queue readiness plus
-//! `POLLHUP`/`POLLERR` once the peer closes. Negative descriptors are handled
-//! by the syscall layer (they are ignored) and a closed descriptor reports
-//! [`POLLNVAL`].
+//! and broken-peer conditions, PTY endpoints report queue readiness plus
+//! `POLLHUP`/`POLLERR` once the peer closes, and UDP/TCP sockets report queued data or EOF (`POLLIN`) and stream/stack
+//! readiness (`POLLOUT`). Los descriptores
+//! negativos los trata la capa de syscalls (se ignoran) y un descriptor
+//! cerrado informa [`POLLNVAL`].
 
 use crate::pty::PtyReady;
 
@@ -73,6 +74,16 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
         // readiness on their own.
         FdObject::Epoll(_) => 0,
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => pty_revents(end.ready(), events),
+        FdObject::Socket(socket) => {
+            let mut revents = 0;
+            if socket.readable() && events & POLLIN != 0 {
+                revents |= POLLIN;
+            }
+            if socket.writable() && events & POLLOUT != 0 {
+                revents |= POLLOUT;
+            }
+            revents
+        }
     }
 }
 

@@ -12,6 +12,7 @@ mod dynamic;
 pub mod exec;
 pub mod fd;
 pub mod init;
+pub mod net;
 pub mod page_cache;
 pub mod proc_backend;
 pub mod process;
@@ -22,6 +23,7 @@ pub mod syscall;
 pub mod user;
 pub mod vfs;
 pub mod virtio_blk;
+pub mod virtio_net;
 pub mod virtio_rng;
 
 #[cfg(target_os = "none")]
@@ -33,7 +35,7 @@ pub use init::kernel_main;
 pub use kernel_drivers as drivers;
 pub use kernel_fs as fs;
 pub use kernel_gfx as gfx;
-pub use kernel_net as net;
+pub use kernel_net as net_api;
 
 /// Kernel identity reported by `uname`.
 pub const KERNEL_NAME: &str = "kernel";

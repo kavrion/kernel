@@ -1932,3 +1932,113 @@ fn sched_getaffinity_reports_one_cpu_and_checks_arguments() {
         );
     }
 }
+
+#[test]
+fn socket_syscalls_validate_arguments_and_report_no_stack() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    // Dominio, tipo y protocolo se validan antes de tocar descriptores.
+    assert_eq!(
+        dispatch(nr::SOCKET, 1, 2, 0, 0, 0, 0),
+        Errno::EAFNOSUPPORT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SOCKET, 2, 2, 1, 0, 0, 0),
+        Errno::EPROTONOSUPPORT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SOCKET, 2, 99, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+
+    // Un socket UDP válido se instala como descriptor y las direcciones
+    // cortas no llegan a leer memoria de usuario.
+    let udp = dispatch(nr::SOCKET, 2, 2, 0, 0, 0, 0);
+    assert!(udp >= 0, "socket UDP: {udp}");
+    let udp = udp as u64;
+    assert_eq!(
+        dispatch(nr::BIND, udp, 0, 8, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::CONNECT, udp, 0, 8, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SENDTO, udp, 0, 0, 1, 0, 16),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SENDTO, udp, 0, 0, 0, 0, 16),
+        Errno::ENOTCONN.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::RECVFROM, udp, 0, 0, 1, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETSOCKNAME, udp, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SHUTDOWN, udp, 3, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(dispatch(nr::SHUTDOWN, udp, 0, 0, 0, 0, 0), 0);
+
+    // SOCK_STREAM crea un descriptor TCP; sendto/recvfrom no aplican al
+    // stream y shutdown/read/write sin pila no bloquean.
+    let tcp = dispatch(nr::SOCKET, 2, 1, 0, 0, 0, 0);
+    assert!(tcp >= 0, "socket TCP: {tcp}");
+    let tcp = tcp as u64;
+    assert_eq!(
+        crate::fd::fd_stat(0, tcp).unwrap().mode,
+        kernel_fs::vfs::S_IFSOCK | 0o600
+    );
+    assert_eq!(
+        dispatch(nr::CONNECT, tcp, 0, 8, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SENDTO, tcp, 0, 0, 0, 0, 16),
+        Errno::EOPNOTSUPP.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::RECVFROM, tcp, 0, 0, 0, 0, 0),
+        Errno::EOPNOTSUPP.as_i64()
+    );
+    // Sin pila ambos shutdown son no-ops: no hay puerto que cerrar.
+    assert_eq!(dispatch(nr::SHUTDOWN, tcp, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::SHUTDOWN, tcp, 1, 0, 0, 0, 0), 0);
+
+    // Las llamadas de servidor/vectores no soportados no son ENOSYS.
+    for number in [
+        nr::ACCEPT,
+        nr::LISTEN,
+        nr::SENDMSG,
+        nr::RECVMSG,
+        nr::SOCKETPAIR,
+    ] {
+        assert_eq!(
+            dispatch(number, 0, 0, 0, 0, 0, 0),
+            Errno::EOPNOTSUPP.as_i64(),
+            "syscall {number}"
+        );
+    }
+
+    // Sin pila de red, leer/escribir los sockets es ENETDOWN y no bloquea.
+    let mut buffer = [0u8; 4];
+    for fd in [udp, tcp] {
+        assert_eq!(
+            crate::fd::fd_read(0, fd, &mut buffer).unwrap_err(),
+            KernelError::Abi(Errno::ENETDOWN)
+        );
+        assert_eq!(
+            crate::fd::fd_write(0, fd, b"x").unwrap_err(),
+            KernelError::Abi(Errno::ENETDOWN)
+        );
+        dispatch(nr::CLOSE, fd, 0, 0, 0, 0, 0);
+    }
+    setup_vfs();
+}

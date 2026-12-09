@@ -10,16 +10,18 @@ no se compila el handler (evita conflicto con `std`).
 
 ## Tests de host
 
-**365 tests de host en este crate** (890 en el workspace a fecha de
-2026-12-09). Unit tests de scheduler, dispatcher, procesos, page cache y VFS
-en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
+**391 tests de host en este crate** (950 en el workspace a fecha de
+2026-12-10). Unit tests de scheduler, dispatcher, procesos, page cache, VFS y
+red en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
 punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 (`-ECHILD`), `wait4` bloqueante/espurio/EINTR/SIGKILL y la tabla `Pending`,
 `stat_to_abi`, la resolución `AT_FDCWD`/absoluta/`AT_EMPTY_PATH`, el rechazo
 de punteros inválidos de `stat`/`fstat`/`newfstatat`/`access`/`faccessat`,
 los valores nominales de los relojes y sus errores (`-EINVAL`/`-EFAULT`), y
-número desconocido (`-ENOSYS`).
+número desconocido (`-ENOSYS`). Los tests propios de `kernel-net` (49
+unitarios + 34 de integración, 83 en total) se ejecutan aparte con
+`cargo test -p kernel-net` y no forman parte de los 391 de este crate.
 
 ### Scheduler y procesos
 
@@ -226,6 +228,29 @@ número desconocido (`-ENOSYS`).
   de 16 bits, límite de 256 bytes por petición y troceado del buffer, y
   `fill_random` sin dispositivo (`NotFound`) o con buffer vacío (`Ok`).
 
+### Red
+
+- Tests de `net` (el módulo global): `poll` sin pila devuelve `false`;
+  `next_hop` elige IP local, enlace directo, gateway y broadcast; un
+  `UdpSocket`/`TcpSocket` sin pila devuelve `ENETDOWN`, no tiene dirección
+  local/peer y no reporta readiness; `bind` de una IP ajena da
+  `EADDRNOTAVAIL`; `TcpSocket::connect` sin pila da `ENETDOWN`; `shutdown(0)`
+  es no-op.
+- Tests de `virtio_net`: constantes PCI (`1AF4:1000`, moderno `1041`),
+  cabecera de 10 bytes y layout little-endian, MAC desde los dos dwords de
+  configuración y `format_mac`, layout de anillo para 8/16/32/64/128/256 con
+  alineaciones y offsets exactos, rechazo de tamaños inválidos, selección de
+  Queue Size, límites de trama (MTU 1500, `MAX_FRAME_SIZE` 1514), longitudes
+  del used ring, wrap de slots y flags RX/TX. Sin I/O ni DMA reales.
+- Tests de `syscall/net`: roundtrip de `sockaddr_in` con puerto e IP en orden
+  de red, `sin_family` en orden de host, rechazo de longitudes cortas y
+  familias distintas, y layout de `SockaddrIn` de 16 bytes.
+- Tests de `fd`: un socket TCP y un socket UDP se crean, `fstat` devuelve
+  `S_IFSOCK | 0o600`, `lseek` da `-ESPIPE`, `getdents` `-ENOTDIR` y
+  `read`/`write`/`poll` devuelven `ENETDOWN`/sin readiness sin pila.
+- Tests de `process::pending`: `NetRead` compara socket/ptr/len/from y el wake
+  de red marca `NetRead`, `Poll` y `Epoll`.
+
 ## Smokes de guest y matriz
 
 ### Boot, virtio y filesystems
@@ -238,6 +263,13 @@ número desconocido (`-ENOSYS`).
   `kernel: virtio-blk capacity=2048`,
   `kernel: virtio-blk sector0=0x000000004e52454b` y
   `kernel: virtio-rng ok`, y verifica que el disco no cambió.
+- Smoke UDP sobre virtio-net (`net-smoke.py`): arranca QEMU/OVMF con
+  `-device virtio-net-pci,disable-modern=on` y `-netdev user`, levanta un
+  servidor UDP en `10.0.2.2:45678`, ejecuta el builtin `net` (bind efímero,
+  `ping`) y exige `net: ok` y `net: status=0`. No necesita busybox.
+- Smoke TCP cliente (`tcp-smoke.py`): mismo dispositivo y user-mode networking,
+  servidor TCP de eco en `10.0.2.2:45679`; el fixture conecta, escribe `ping`,
+  lee `pong` y exige `tcp: ok` y `tcp: status=0`. No necesita busybox.
 - Adapter/ext4 en host: `block::BlockDevice` se prueba con un dispositivo de
   ceros (tamaño de bloque y forwarding) y `Ext4Fs::new` sobre una imagen no
   ext4 devuelve `Corrupted`; el mapeo `ext4_ro::Error -> KernelError` cubre
@@ -366,6 +398,8 @@ número desconocido (`-ENOSYS`).
 | `ptyjob-smoke.py` | Job control PTY con `bash -i`, Ctrl-Z, `jobs`, `bg`, `fg`, Ctrl-C y `SIGWINCH` | `ptyjob: ok`, `ptyjob: status=0` |
 | `pthread-smoke.py` | `pthread_create`/join, mutex y condición con glibc | Código de salida 0 |
 | `virtio-smoke.py` | virtio-blk legacy de lectura y virtio-rng | `kernel: virtio-blk capacity=2048`, `kernel: virtio-blk sector0=0x000000004e52454b`, `kernel: virtio-rng ok` |
+| `net-smoke.py` | virtio-net legacy, pila ARP/IPv4/UDP y socket UDP contra QEMU user-mode | `net: ok`, `net: status=0` |
+| `tcp-smoke.py` | cliente TCP (handshake, datos y FIN/RST) contra un servidor de eco de QEMU user-mode | `tcp: ok`, `tcp: status=0` |
 | `ext4-smoke.py` | ext4 read-only real en `/mnt` | `kernel: ext4 mounted`, `ls /mnt`, `cat /mnt/hello.txt`, `kernel: userland exit status=0` |
 | `partition-smoke.py` | MBR/GPT, `PartitionDevice` y ext4 en la primera partición | Código de salida 0 |
 | `overlay-smoke.py` | Overlay en `/overlay`: copy-up, edición, symlink, chmod/chown/touch, xattrs, hard links/`nlink`, rename de ficheros y whiteout | `ls /overlay`, `cat /overlay/hello.txt`, `symbolic link`, `640`, `1000:1000`, `xattr-ok`, `2`/`1` (`%h`), `rename-ok`, `bb: status=0`, `kernel: userland exit status=0` |
@@ -375,9 +409,9 @@ número desconocido (`-ENOSYS`).
 | `xattrflock-smoke.py` | xattrs `user.*` y `flock` con `LOCK_NB`, `dup` y wake padre/hijo | `xattrflock: ok`, `xattrflock: status=0` |
 | `matrix-smoke.sh` | Orquesta todos los anteriores (TCG, KVM si existe, screenshot opcional) | Resultado agregado de la matriz |
 
-La matriz completa de scripts, variables (`EXT4`, `PARTITION`, `DYN`, `BASH`,
-`PTY`, `PTYJOB`, `PTHREAD`, `FSMETA`, `FSAT`, `XATTRFLOCK`, `MKNOD`, etc.),
-fixtures y requisitos de QEMU/OVMF vive en
+La matriz completa de scripts, variables (`NET`, `TCP`, `EXT4`, `PARTITION`,
+`DYN`, `BASH`, `PTY`, `PTYJOB`, `PTHREAD`, `FSMETA`, `FSAT`, `XATTRFLOCK`,
+`MKNOD`, etc.), fixtures y requisitos de QEMU/OVMF vive en
 [`kernel-tests/qemu/README.md`](../../../kernel-tests/qemu/README.md).
 
 ## Criterios de aceptación
@@ -386,13 +420,16 @@ fixtures y requisitos de QEMU/OVMF vive en
   `kernel-core` para `clone`/`clear` con hojas `SHARED` y `PROT_NONE` altas.
 - El boot test encuentra `kernel: boot ok`, `kernel: syscall ok`,
   `kernel: processes ok` y `kernel: entering userland`; sin disco exige
-  `kernel: virtio-blk none` y `kernel: virtio-rng none`.
+  `kernel: virtio-blk none` y `kernel: virtio-rng none`, y sin NIC
+  `kernel: virtio-net none` y `kernel: net none`.
+- `net-smoke.py` exige `net: ok`/`net: status=0` y `tcp-smoke.py`
+  `tcp: ok`/`tcp: status=0`, con los puertos 45678/45679 libres en el host.
 - Los smokes de cada dominio exigen sus marcadores explícitos; la matriz
   omite con aviso los pasos cuyo fixture opcional falta (`pthread`,
   `mkfs.ext4`, `sfdisk`/`sgdisk`, etc.). Sin busybox, `overlay` se omite pero
-  `fsmeta` falla. `fsmeta`, `fsat`, `xattrflock` y `mknod` se ejecutan por
-  defecto (`FSMETA=1`, `FSAT=1`, `XATTRFLOCK=1`, `MKNOD=1`) y se omiten con el
-  valor `0`.
+  `fsmeta` falla. `net`, `tcp`, `fsmeta`, `fsat`, `xattrflock` y `mknod` se
+  ejecutan por defecto (`NET=1`, `TCP=1`, `FSMETA=1`, `FSAT=1`, `XATTRFLOCK=1`,
+  `MKNOD=1`) y se omiten con el valor `0`.
 - `dyn`, `bash`, `pty` y `ptyjob` fallan con un mensaje claro si la imagen no
   lleva la closure dinámica.
 - Los tests de host no tocan UART, CR3 ni frames reales; los smokes se

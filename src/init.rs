@@ -183,6 +183,33 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
             }
             Err(_) => console.write_str("kernel: virtio-rng error\n"),
         }
+        // Legacy virtio-net: probe the NIC and log its MAC. The IPv4/UDP stack
+        // is attached right below; a missing or failed device never blocks
+        // boot.
+        match crate::virtio_net::init() {
+            Ok(Some(device)) => {
+                console.write_str("kernel: virtio-net mac=");
+                let mut mac = [0u8; 17];
+                crate::virtio_net::format_mac(
+                    kernel_net::NetDevice::mac(device.as_ref()),
+                    &mut mac,
+                );
+                if let Ok(text) = core::str::from_utf8(&mac) {
+                    console.write_str(text);
+                }
+                console.write_str("\n");
+            }
+            Ok(None) => console.write_str("kernel: virtio-net none\n"),
+            Err(_) => console.write_str("kernel: virtio-net error\n"),
+        }
+        // Pila IPv4/UDP sobre el mismo dispositivo. No publica nada si el NIC
+        // falta y nunca detiene el arranque: los fallos se registran y el
+        // userland sigue sin red.
+        match crate::net::init() {
+            Ok(()) if crate::net::is_up() => console.write_str("kernel: net ok\n"),
+            Ok(()) => console.write_str("kernel: net none\n"),
+            Err(_) => console.write_str("kernel: net error\n"),
+        }
         if let Some(user) = setup.user {
             match crate::process::init(setup.root, kernel_core::arch::syscall_stack_top(), user.brk)
             {

@@ -353,3 +353,170 @@ fn next_io_deadline_picks_the_earliest_blocked_timeout() {
     assert_eq!(next_io_deadline(&table), Some(30));
     clear_all();
 }
+
+fn net_socket() -> Arc<crate::net::NetSocket> {
+    Arc::new(crate::net::NetSocket::Udp(crate::net::UdpSocket::new()))
+}
+
+#[test]
+fn net_read_pending_compares_socket_pointer_and_fields() {
+    let _guard = PENDING_TEST_LOCK.lock();
+    clear_all();
+
+    let socket = net_socket();
+    let other = net_socket();
+    let pending = Pending::NetRead {
+        socket: Arc::clone(&socket),
+        ptr: 0x0040_1000,
+        len: 32,
+        from: Some((0x0040_2000, 0x0040_3000)),
+    };
+    assert!(set_pending(1, pending.clone()));
+    assert_eq!(take_pending(1), Some(pending.clone()));
+
+    let mut different = pending.clone();
+    if let Pending::NetRead { from, .. } = &mut different {
+        *from = None;
+    }
+    assert_ne!(pending, different);
+    let different = Pending::NetRead {
+        socket: other,
+        ptr: 0x0040_1000,
+        len: 32,
+        from: Some((0x0040_2000, 0x0040_3000)),
+    };
+    assert_ne!(pending, different);
+    clear_all();
+}
+
+#[test]
+fn network_activity_wakes_socket_readers_and_pollers() {
+    let _table_guard = TABLE_TEST_LOCK.lock();
+    let _pending_guard = PENDING_TEST_LOCK.lock();
+    clear_all();
+    test_support::clear();
+
+    test_support::install(1, 70, TaskState::Blocked);
+    test_support::install(2, 71, TaskState::Blocked);
+    test_support::install(3, 72, TaskState::Blocked);
+    test_support::install(4, 76, TaskState::Blocked);
+    assert!(set_pending(
+        1,
+        Pending::NetRead {
+            socket: net_socket(),
+            ptr: 0x0040_1000,
+            len: 8,
+            from: None,
+        }
+    ));
+    assert!(set_pending(
+        2,
+        Pending::Poll {
+            fds_ptr: 0,
+            nfds: 0,
+            deadline: None,
+        }
+    ));
+    assert!(set_pending(3, wait(0, -1)));
+    assert!(set_pending(
+        4,
+        Pending::Epoll {
+            state: Arc::new(EpollState::new()),
+            events_ptr: 0,
+            maxevents: 1,
+            deadline: None,
+        }
+    ));
+
+    wake_net_waiters();
+    assert_eq!(test_support::state(1), Some(TaskState::Runnable));
+    assert_eq!(test_support::state(2), Some(TaskState::Runnable));
+    assert_eq!(test_support::state(3), Some(TaskState::Blocked));
+    assert_eq!(test_support::state(4), Some(TaskState::Runnable));
+
+    clear_all();
+    test_support::clear();
+}
+
+#[test]
+fn net_read_completion_cancels_with_eintr_before_copying() {
+    let _table_guard = TABLE_TEST_LOCK.lock();
+    let _pending_guard = PENDING_TEST_LOCK.lock();
+    clear_all();
+    test_support::clear();
+    let bit = crate::signals::signal_bit(crate::signals::SIGTERM);
+
+    test_support::install(0, 73, TaskState::Blocked);
+    test_support::set_sig_pending(0, bit);
+    assert!(set_pending(
+        0,
+        Pending::NetRead {
+            socket: net_socket(),
+            ptr: 0x0040_1000,
+            len: 4,
+            from: None,
+        }
+    ));
+    let mut frame = InterruptFrame::zeroed();
+    assert!(test_support::complete(0, &mut frame));
+    assert_eq!(frame.rax as i64, kernel_abi::Errno::EINTR.as_i64());
+    assert_eq!(test_support::state(0), Some(TaskState::Running));
+    assert!(!has_pending(0));
+
+    clear_all();
+    test_support::clear();
+}
+
+#[test]
+fn net_read_completion_validates_the_user_buffer() {
+    let _table_guard = TABLE_TEST_LOCK.lock();
+    let _pending_guard = PENDING_TEST_LOCK.lock();
+    clear_all();
+    test_support::clear();
+
+    test_support::install(1, 74, TaskState::Blocked);
+    assert!(set_pending(
+        1,
+        Pending::NetRead {
+            socket: net_socket(),
+            ptr: 0,
+            len: 4,
+            from: Some((0, 0)),
+        }
+    ));
+    let mut frame = InterruptFrame::zeroed();
+    assert!(test_support::complete(1, &mut frame));
+    assert_eq!(frame.rax as i64, kernel_abi::Errno::EFAULT.as_i64());
+    assert_eq!(test_support::state(1), Some(TaskState::Running));
+    assert!(!has_pending(1));
+
+    clear_all();
+    test_support::clear();
+}
+
+#[test]
+fn net_read_completion_reports_a_missing_stack() {
+    let _table_guard = TABLE_TEST_LOCK.lock();
+    let _pending_guard = PENDING_TEST_LOCK.lock();
+    clear_all();
+    test_support::clear();
+
+    test_support::install(1, 75, TaskState::Blocked);
+    assert!(set_pending(
+        1,
+        Pending::NetRead {
+            socket: net_socket(),
+            ptr: 0x0040_1000,
+            len: 4,
+            from: None,
+        }
+    ));
+    let mut frame = InterruptFrame::zeroed();
+    assert!(test_support::complete(1, &mut frame));
+    assert_eq!(frame.rax as i64, kernel_abi::Errno::ENETDOWN.as_i64());
+    assert_eq!(test_support::state(1), Some(TaskState::Running));
+    assert!(!has_pending(1));
+
+    clear_all();
+    test_support::clear();
+}

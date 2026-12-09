@@ -7,25 +7,28 @@
 //! module keeps the arguments needed to finish the syscall once the task is
 //! selected again with its address space active.
 //!
-//! Four families exist: `wait4` (a child exit wakes the parent), anonymous
+//! Several families exist: `wait4` (a child exit wakes the parent), anonymous
 //! pipes (data or EOF wakes readers, free space or `EPIPE` wakes writers),
-//! `poll`/`ppoll` (pipe activity or a tick deadline wakes the caller) and
-//! `epoll_wait`/`epoll_pwait` (same wake-ups over a shared interest list).
-//! Private futexes use the same mechanism: a `FUTEX_WAIT` stores
-//! [`Pending::Futex`] and `FUTEX_WAKE` marks matching slots `Runnable`.
+//! `poll`/`ppoll` (pipe, PTY, socket activity or a tick deadline wakes the
+//! caller), `epoll_wait`/`epoll_pwait` (same wake-ups over a shared interest
+//! list) and blocking socket reads (a processed network frame wakes them and
+//! completion retries the receive). Private futexes use the same mechanism: a
+//! `FUTEX_WAIT` stores [`Pending::Futex`] and `FUTEX_WAKE` marks matching
+//! slots `Runnable`.
 //! Completion is dispatched by [`complete_pending`] after `activate_target`
 //! switched CR3, so user-memory reads/writes and wait-status writes run in the
 //! right address space.
 //!
-//! Lock order: `PROCESSES -> PENDING -> pipe state`. Wake-ups run from pipe
-//! state transitions only after the pipe lock is released. A pending pipe
-//! operation always keeps an `Arc` to its end alive; the descriptor table keeps
-//! another one for the blocked process, so clearing a pending entry does not
-//! normally run the end `Drop` under `PROCESSES`. A pending epoll operation
-//! keeps its shared [`EpollState`] alive even if every epoll descriptor is
-//! closed while the task sleeps.
+//! Lock order: `PROCESSES -> PENDING -> pipe/PTY/socket state`. Wake-ups run
+//! from state transitions only after the object lock is released. A pending
+//! pipe or socket operation always keeps an `Arc` to its object alive; the
+//! descriptor table keeps another one for the blocked process, so clearing a
+//! pending entry does not normally run its `Drop` under `PROCESSES`. A pending
+//! epoll operation keeps its shared [`EpollState`] alive even if every epoll
+//! descriptor is closed while the task sleeps.
 
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use kernel_core::arch::x86_64::timer;
 use kernel_core::sync::SpinLock;
@@ -33,6 +36,7 @@ use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::fd::{EpollState, Pipe, PipeReadEnd, PipeWriteEnd};
+use crate::net::NetSocket;
 use crate::pty::{PtyPair, PtySide};
 use kernel_fs::vfs::CacheId;
 
@@ -86,6 +90,17 @@ pub enum Pending {
         side: PtySide,
         ptr: u64,
         len: u64,
+    },
+    /// A socket read blocked until the next frame with data (or a signal).
+    ///
+    /// `from` carries `(sockaddr_ptr, addrlen_ptr)` for UDP `recvfrom`;
+    /// `None` is `read`/`recv`. The socket `Arc` keeps the descriptor object
+    /// alive across `close`/`fork`, like a pending pipe end.
+    NetRead {
+        socket: Arc<NetSocket>,
+        ptr: u64,
+        len: u64,
+        from: Option<(u64, u64)>,
     },
     /// `poll`/`ppoll` blocked with a validated user `pollfd` array.
     ///
@@ -197,6 +212,25 @@ impl PartialEq for Pending {
                     && left_len == right_len
             }
             (
+                Self::NetRead {
+                    socket: left_socket,
+                    ptr: left_ptr,
+                    len: left_len,
+                    from: left_from,
+                },
+                Self::NetRead {
+                    socket: right_socket,
+                    ptr: right_ptr,
+                    len: right_len,
+                    from: right_from,
+                },
+            ) => {
+                Arc::ptr_eq(left_socket, right_socket)
+                    && left_ptr == right_ptr
+                    && left_len == right_len
+                    && left_from == right_from
+            }
+            (
                 Self::Poll {
                     fds_ptr: left_ptr,
                     nfds: left_nfds,
@@ -249,6 +283,30 @@ pub(crate) enum PipeWaiter {
 /// tables and the signal actions.
 pub(super) static PENDING: SpinLock<[Option<Pending>; MAX_PROCESSES]> =
     SpinLock::new([const { None }; MAX_PROCESSES]);
+
+/// Set while [`complete_pending`](complete::complete_pending) holds
+/// `PROCESSES`.
+///
+/// Socket reads and readiness checks normally drain the NIC, which can wake
+/// waiters and take `PROCESSES`. Completion already holds that lock, so it
+/// must only consume data queued by the drain that woke the process.
+static IN_COMPLETION: AtomicBool = AtomicBool::new(false);
+
+/// Whether the scheduler is running a pending completion.
+///
+/// Network helpers use it to skip a nested `net::poll()` that would otherwise
+/// try to take `PROCESSES` a second time.
+pub(crate) fn completion_active() -> bool {
+    IN_COMPLETION.load(Ordering::Relaxed)
+}
+
+pub(super) fn enter_completion() -> bool {
+    IN_COMPLETION.swap(true, Ordering::Relaxed)
+}
+
+pub(super) fn leave_completion(previous: bool) {
+    IN_COMPLETION.store(previous, Ordering::Relaxed);
+}
 
 /// Outcome of completing a pending syscall before returning to ring 3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,6 +404,30 @@ pub(crate) fn block_on_pty_write(
         ptr,
         len,
     })
+}
+
+/// Block the current process on a socket read.
+///
+/// The syscall already tried the read and got `WouldBlock`; the user pointer
+/// is only stored, never dereferenced. After the pending entry is installed
+/// the socket is checked once more, closing the race with a drain that queued
+/// data between the failed read and the block.
+pub(crate) fn block_on_net_read(
+    socket: Arc<NetSocket>,
+    ptr: u64,
+    len: u64,
+    from: Option<(u64, u64)>,
+) -> KernelResult<()> {
+    let result = block_on_io(Pending::NetRead {
+        socket: Arc::clone(&socket),
+        ptr,
+        len,
+        from,
+    });
+    if result.is_ok() && socket.readable() {
+        wake_net_waiters();
+    }
+    result
 }
 
 /// Block the current process on a conflicting `flock`.
@@ -459,6 +541,50 @@ fn wake_pipe_waiters_locked(table: &mut ProcessTable, pipe: &Arc<Pipe>, waiter: 
             process.state = TaskState::Runnable;
         }
     }
+}
+
+/// Wake every blocked socket reader and every `poll`/`epoll` waiter.
+///
+/// A processed frame can satisfy any socket (`NetRead`) and any readiness set
+/// that includes one, so all pollers are woken; their completion re-evaluates
+/// `fd_poll` and filters spurious wake-ups. Pending entries stay in place.
+pub(crate) fn wake_net_waiters() {
+    let mut table = PROCESSES.lock();
+    let pending = PENDING.lock();
+    for (slot, entry) in pending.iter().enumerate() {
+        let matches = matches!(
+            entry,
+            Some(Pending::NetRead { .. } | Pending::Poll { .. } | Pending::Epoll { .. })
+        );
+        if !matches {
+            continue;
+        }
+        if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
+            && process.state == TaskState::Blocked
+        {
+            process.state = TaskState::Runnable;
+        }
+    }
+}
+
+/// Whether a blocked slot could be satisfied by network readiness.
+///
+/// The scheduler uses this when no task is runnable: instead of halting with
+/// network waiters asleep, it idles one tick at a time, polls the NIC and
+/// retries completion. `Poll`/`Epoll` are included because they may watch a
+/// socket even when their own timeout is absent.
+pub(crate) fn has_net_waiters(table: &ProcessTable) -> bool {
+    let pending = PENDING.lock();
+    pending.iter().enumerate().any(|(slot, entry)| {
+        matches!(
+            entry,
+            Some(Pending::NetRead { .. } | Pending::Poll { .. } | Pending::Epoll { .. })
+        ) && table
+            .slots
+            .get(slot)
+            .and_then(|slot| slot.as_ref())
+            .is_some_and(|process| process.state == TaskState::Blocked)
+    })
 }
 
 /// Wake every blocked PTY waiter of `pair`.

@@ -14,6 +14,7 @@ mod futex;
 mod io;
 mod misc;
 mod mm;
+mod net;
 mod poll;
 mod process;
 mod select;
@@ -54,6 +55,10 @@ use io::{
 };
 use misc::{sys_arch_prctl, sys_getrandom, sys_prctl, sys_uname};
 use mm::{sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_munmap};
+use net::{
+    sys_accept, sys_bind, sys_connect, sys_getpeername, sys_getsockname, sys_listen, sys_recvfrom,
+    sys_recvmsg, sys_sendmsg, sys_sendto, sys_shutdown, sys_socket, sys_socketpair,
+};
 use poll::{
     sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait, sys_epoll_wait, sys_poll, sys_ppoll,
 };
@@ -225,6 +230,19 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::GETPPID => crate::process::current_ppid() as i64,
         nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0,
         nr::SENDFILE => sys_sendfile(a1, a2, a3, a4),
+        nr::SOCKET => sys_socket(a1, a2, a3),
+        nr::CONNECT => sys_connect(a1, a2, a3),
+        nr::ACCEPT => sys_accept(),
+        nr::SENDTO => sys_sendto(a1, a2, a3, a4, a5, a6),
+        nr::RECVFROM => sys_recvfrom(a1, a2, a3, a4, a5, a6),
+        nr::SENDMSG => sys_sendmsg(),
+        nr::RECVMSG => sys_recvmsg(),
+        nr::SHUTDOWN => sys_shutdown(a1, a2),
+        nr::BIND => sys_bind(a1, a2, a3),
+        nr::LISTEN => sys_listen(),
+        nr::GETSOCKNAME => sys_getsockname(a1, a2, a3),
+        nr::GETPEERNAME => sys_getpeername(a1, a2, a3),
+        nr::SOCKETPAIR => sys_socketpair(),
         nr::MOUNT => sys_mount(a1, a2, a3, a4),
         nr::UMOUNT2 => sys_umount2(a1, a2),
         nr::UNLINK => sys_unlink(a1),

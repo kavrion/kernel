@@ -9,14 +9,14 @@ lectura y enlaza cada bloque. El mapa de código está en
 
 | Archivo | Contenido | Cuándo usarlo |
 |---|---|---|
-| [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md) | Propósito, arranque UEFI/initramfs/ring 3, entrada nativa, tabla y semántica de syscalls (`*at` con `dirfd`, `mknod`/FIFOs, xattrs, `flock`), mutaciones locales, `ioctl`/`termios2`, `Metadata`/`stat`/`statx` y relojes | Arranque, ABI, flags, errores o relojes |
+| [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md) | Propósito, arranque UEFI/initramfs/ring 3, entrada nativa, tabla y semántica de syscalls (`*at` con `dirfd`, `mknod`/FIFOs, xattrs, `flock`, sockets 41-53), mutaciones locales, `ioctl`/`termios2`, `Metadata`/`stat`/`statx` y relojes | Arranque, ABI, flags, errores o relojes |
 | [`tecnica/02-procesos-scheduler-senales.md`](tecnica/02-procesos-scheduler-senales.md) | Tabla de procesos, scheduler y preempción, CFS-like, FPU, `fork`/`clone`/hilos, cwd, señales y stop/continue, grupos y sesiones, `execve`, TLS, stack SysV y `exit`/`wait4` | Procesos, planificación, señales o `execve` |
 | [`tecnica/03-memoria-y-page-cache.md`](tecnica/03-memoria-y-page-cache.md) | Ventanas de usuario, `brk`, `mmap`/VMAs, `munmap`/`mprotect`, `PROT_NONE`, page cache compartida con pins y PTEs `SHARED`, loader dinámico | Memoria de usuario, mapeos o page cache |
-| [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md) | `poll`/`ppoll`/`epoll`, futex privado, pipes, PTY y job control, `/dev/tty`, `/proc` dinámico y límites de IPC/terminal | Espera, IPC, terminal o `/proc` |
-| [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md) | VFS, montajes, metadatos/`Metadata`, enlaces y mutaciones locales, `dirfd` real, FIFOs y capa de descriptores, xattrs, `flock`, overlay escribible (hard links, rename de ficheros y xattrs), tabla de descriptores, `fstat`/`getdents`, límites y deuda de modularización | VFS, enlaces, metadatos, FIFOs, xattrs, locks o descriptores |
-| [`tecnica/06-virtio.md`](tecnica/06-virtio.md) | virtio-blk y virtio-rng legacy, colas, peticiones, API, integración ext4/VFS y límites | Drivers virtio o block layer |
-| [`tecnica/07-testing-y-panic.md`](tecnica/07-testing-y-panic.md) | Panic handler, tests de host, smokes QEMU (`mknod`, `fsat`, `xattrflock`, overlay), matriz y criterios de aceptación | Añadir tests o validar un cambio |
-| [`tecnica/08-proximos-pasos.md`](tecnica/08-proximos-pasos.md) | Hoja de ruta por dominio tras F2.1, estado de F3 y cierre de F3.1-a/F3.1-b/F3.1-c; siguiente F3.2 red | Planificar el siguiente bloque |
+| [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md) | `poll`/`ppoll`/`epoll`, `Pending::NetRead`, wake de red, futex privado, pipes, PTY y job control, `/dev/tty`, `/proc` dinámico y límites de IPC/terminal | Espera, red, IPC, terminal o `/proc` |
+| [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md) | VFS, montajes, metadatos/`Metadata`, enlaces y mutaciones locales, `dirfd` real, FIFOs y capa de descriptores, `FdObject::Socket`, xattrs, `flock`, overlay escribible (hard links, rename de ficheros y xattrs), tabla de descriptores, `fstat`/`getdents`, límites y deuda de modularización | VFS, enlaces, metadatos, FIFOs, sockets, xattrs, locks o descriptores |
+| [`tecnica/06-virtio.md`](tecnica/06-virtio.md) | virtio-blk, virtio-rng y virtio-net legacy, colas, peticiones, API, integración con ext4/VFS, pila de red y límites | Drivers virtio, block layer o red |
+| [`tecnica/07-testing-y-panic.md`](tecnica/07-testing-y-panic.md) | Panic handler, tests de host, smokes QEMU (`net`, `tcp`, `mknod`, `fsat`, `xattrflock`, overlay), matriz y criterios de aceptación | Añadir tests o validar un cambio |
+| [`tecnica/08-proximos-pasos.md`](tecnica/08-proximos-pasos.md) | Hoja de ruta por dominio tras F2.1, estado de F3 y cierre de F3.1-a/b/c y F3.2-a/b/c; siguiente F3.3 (9p/virtio-fs, block device nodes, ext4 RW y `xpm`) | Planificar el siguiente bloque |
 
 ## Orden de lectura
 
@@ -29,7 +29,7 @@ lectura y enlaza cada bloque. El mapa de código está en
    espera, IPC y terminal.
 4. [`05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md): ficheros,
    montajes y descriptores.
-5. [`06-virtio.md`](tecnica/06-virtio.md): drivers y block layer.
+5. [`06-virtio.md`](tecnica/06-virtio.md): drivers, block layer y red.
 6. [`07-testing-y-panic.md`](tecnica/07-testing-y-panic.md): verificación.
 7. [`08-proximos-pasos.md`](tecnica/08-proximos-pasos.md): deuda y hoja de
    ruta.

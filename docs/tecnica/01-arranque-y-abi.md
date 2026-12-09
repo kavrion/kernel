@@ -7,9 +7,11 @@ Propósito, flujo de arranque y contrato de syscalls Linux x86_64 del crate
 
 Ser el punto de composición: inicializa el core, conecta los servicios y expone
 la entrada de syscalls. Compone `kernel-fs` (VFS + tmpfs), `kernel-net` y
-`kernel-drivers`; no implementa el filesystem ni la red. Como excepción
-histórica, este crate mantiene los drivers legacy virtio-blk y virtio-rng que
-necesita el arranque, además de la consola serie. El estado del VFS del kernel
+`kernel-drivers`; no implementa el filesystem ni los protocolos de red. Como
+excepción histórica, este crate mantiene los drivers legacy virtio-blk,
+virtio-rng y virtio-net que necesita el arranque, además de la consola serie y
+la pila global de red (`net`) que conecta los sockets con `kernel-net`. El
+estado del VFS del kernel
 (raíz montada y tabla de descriptores) vive en el módulo `vfs`; la tabla de
 procesos, `fork`/`exit`/`wait4` bloqueante sobre una tabla `Pending` por slot,
 el subconjunto POSIX de señales y el scheduler fair tipo CFS por `vruntime` con
@@ -34,6 +36,8 @@ loader → kernel_main(BootInfo)
   → virtio_blk::init() (I/O BAR legacy + self-test de sector 0, tras CR3)
   → vfs::mount_ext4() (ext4 read-only en /mnt si hay imagen válida)
   → virtio_rng::init() (I/O BAR legacy, alimenta getrandom)
+  → virtio_net::init() (I/O BAR legacy, colas RX/TX y MAC)
+  → net::init() (NetStack con la configuración de QEMU user-mode)
   → process::init(root, syscall_stack_top) (PID 1 + exit hook)
   → enter ring 3 (/init)
   → idle
@@ -44,7 +48,8 @@ GDT/TSS/IDT y la entrada de syscalls, dibuja un patrón de bandas en el
 framebuffer GOP, inicializa el frame allocator bitmap, parsea FADT/MADT/MCFG,
 construye las page tables, monta el tmpfs y la demo overlay, activa CR3,
 inicializa virtio-blk, intenta montar su imagen ext4 read-only en `/mnt`,
-inicializa virtio-rng (si existen), crea PID 1 y entra en ring 3. El stub UEFI
+inicializa virtio-rng y virtio-net (si existen), publica la pila de red con
+`net::init` y crea PID 1 antes de entrar en ring 3. El stub UEFI
 (`src/bin/uefi.rs`, feature `uefi`) produce el `BootInfo` a partir del mapa de
 memoria, GOP y RSDP de UEFI, y llama `ExitBootServices`.
 
@@ -101,6 +106,19 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `fchdir` (81) | `-ENOSYS` por ahora |
 | `lseek` (8) | `lseek(fd, offset i64, whence)`; `SET`/`CUR`/`END`; fichero VFS; consola y pipes `-ESPIPE`; posición negativa `-EINVAL` |
 | `sendfile` (40) | `in_fd` y `out_fd` deben estar abiertos; copia en trozos de 4 KiB con `fd_read`/`fd_write` (consola o fichero según el objeto); `count` limitado a 1 MiB; si `offset != NULL` lee en esa posición, restaura el cursor del descriptor y escribe la nueva posición en `*offset` (i64 LE); si es nulo usa y avanza el cursor; `-EBADF`/`-EFAULT`/`-EINVAL`; tras transferencia parcial devuelve el total |
+| `socket` (41) | `AF_INET` (2) y `protocol == 0`; `SOCK_DGRAM` (2) instala un `UdpSocket` y `SOCK_STREAM` (1) un `TcpSocket` en `FdObject::Socket`; otra familia `-EAFNOSUPPORT`, otro protocolo `-EPROTONOSUPPORT`, otro tipo `-EINVAL`; devuelve el fd |
+| `connect` (42) | `sockaddr_in` de 16 bytes (`sin_family` en orden de host, `sin_port`/`sin_addr` en red); UDP fija el peer y enlaza un puerto efímero si hace falta; TCP hace apertura activa y drena la pila hasta el handshake con un límite acotado (`-EAGAIN`/`-ECONNREFUSED`); longitud corta `-EINVAL`, puntero nulo `-EFAULT`, familia distinta `-EAFNOSUPPORT`, fd no socket `-ENOTSOCK` |
+| `accept` (43) | `-EOPNOTSUPP`: no hay servidor TCP |
+| `sendto` (44) | solo UDP; `flags != 0` (incluido `MSG_DONTWAIT`) `-EINVAL`; TCP `-EOPNOTSUPP`; `sockaddr` nulo `-ENOTCONN`; valida el buffer y envía, reintentando un ARP pendiente de forma acotada; devuelve los bytes enviados o `-EAGAIN` si el ARP no se resuelve |
+| `recvfrom` (45) | solo UDP; `flags != 0` `-EINVAL`; TCP `-EOPNOTSUPP`; valida buf y `sockaddr_in` antes de dormir; sin datagrama registra `Pending::NetRead` y el completion escribe datos, origen y `addrlen = 16`; un `sockaddr` nulo se acepta y una capacidad `< 16` devuelve `-EINVAL` |
+| `sendmsg` (46) | `-EOPNOTSUPP`: vectores de socket todavía no soportados |
+| `recvmsg` (47) | `-EOPNOTSUPP`: vectores de socket todavía no soportados |
+| `shutdown` (48) | `how` 0 (`SHUT_RD`) es no-op; 1/2 (`SHUT_WR`/`SHUT_RDWR`) envían FIN en TCP y son no-op en UDP; `how > 2` `-EINVAL` |
+| `bind` (49) | solo `0.0.0.0` o `10.0.2.15`; otra IP `-EADDRNOTAVAIL`; puerto 0 reserva uno efímero; un socket ya enlazado `-EINVAL`; puerto ocupado `-EADDRINUSE` |
+| `listen` (50) | `-EOPNOTSUPP`: no hay servidor TCP |
+| `getsockname` (51) | escribe `sockaddr_in` local y `addrlen = 16`; sin puerto devuelve `0.0.0.0:0`; `sockaddr` nulo, `addrlen_ptr` nulo o buffer inválido `-EFAULT`; capacidad `< 16` `-EINVAL` |
+| `getpeername` (52) | escribe el peer fijado por `connect`; sin peer `-ENOTCONN`; mismos errores de buffer que `getsockname` |
+| `socketpair` (53) | `-EOPNOTSUPP`: pares de sockets todavía no soportados |
 | `mount` (165) | `(source, target, fstype, flags, data)`: `source` nulo -> `""`, `data` ignorado; copia strings con `user_cstr`; `vfs::mount` exige `target` absoluto y directorio existente; drivers `proc` (fuerza `RDONLY`), `tmpfs`, `devtmpfs` y `sysfs`; otro `-ENODEV`; mapea `MS_RDONLY`(1)/`MS_NOSUID`(2)/`MS_NODEV`(4)/`MS_NOEXEC`(8); target ya montado `-EEXIST` |
 | `umount2` (166) | `(target, flags)`: `vfs::umount`; flags ignorados; `/` `-EBUSY`, target sin montaje `-ENOENT` |
 | `mmap` (9) | anónimo privado o fichero en la región alta (`0x10_0000_0000..+64 MiB`); `MAP_FIXED` solo ahí; anónimo exige `MAP_PRIVATE\|MAP_ANONYMOUS`; fichero admite `MAP_PRIVATE` RO/RX/RW (copia privada) y `MAP_SHARED` RO, rechaza `MAP_SHARED` escribible; RO/RX de un inodo con `cache_sharable` comparte página y pin por PTE; crece hacia abajo con guard page; `len == 0`/offset no alineado o fuera del fichero `-EINVAL`, sin hueco/frames `-ENOMEM` |
@@ -167,6 +185,12 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
   (`0x10_0000_0000..+64 MiB`), sin overflow en `ptr + len`, con puntero no nulo
   y page walk por PTE (`USER` presente y escritura si aplica). Huecos
   supervisores, huge pages y cruces entre regiones devuelven `-EFAULT`.
+- Los sockets usan `sockaddr_in` de 16 bytes: `sin_family` en orden de host,
+  `sin_port` y `sin_addr` en orden de red. Solo se acepta `AF_INET`; una
+  longitud menor que 16 es `-EINVAL`, un puntero nulo `-EFAULT` y una familia
+  distinta `-EAFNOSUPPORT`. `sendto`/`recvfrom` exigen `flags == 0`
+  (`MSG_DONTWAIT` incluido devuelve `-EINVAL`); `recvfrom` acepta un
+  `sockaddr` de salida nulo, pero `getsockname`/`getpeername` no.
 - Las cadenas de usuario (`user_cstr`) se copian con límite explícito: se exige
   NUL dentro de la ventana, se rechaza un cruce de `USER_LIMIT` (`-EFAULT`) y
   una cadena sin NUL en el límite (`-ENAMETOOLONG`). UTF-8 inválido devuelve
