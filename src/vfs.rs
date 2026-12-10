@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
 use kernel_abi::structs::Timespec;
-use kernel_abi::types::Mode;
+use kernel_abi::types::{Ino, Mode};
 use kernel_core::console::Console;
 use kernel_core::sync::{Once, SpinLock};
 use kernel_core::{KernelError, KernelResult};
@@ -35,7 +35,9 @@ use kernel_fs::path;
 use kernel_fs::tmpfs::Tmpfs;
 #[cfg(test)]
 use kernel_fs::vfs::S_IFCHR;
-use kernel_fs::vfs::{FileType, Inode, InodeFile, InodeRef, S_IFDIR, S_IFMT, S_IFREG, Vfs};
+use kernel_fs::vfs::{
+    DirEntry, FileType, Inode, InodeFile, InodeRef, S_IFDIR, S_IFMT, S_IFREG, Vfs,
+};
 use kernel_fs::{CpioEntrySpec, CpioFs, DevFs, OverlayFs, ProcFs, SysFs};
 use kernel_libs::cpio::CpioArchive;
 
@@ -136,7 +138,7 @@ fn setup() -> KernelResult<()> {
     let mut vfs = VFS.lock();
     vfs.mount_fs("/", &tmpfs, "tmpfs", MountFlags::empty())?;
     for directory in [
-        "/etc", "/tmp", "/bin", "/overlay", "/usr", "/lib", "/lib64", "/host",
+        "/etc", "/tmp", "/bin", "/overlay", "/persist", "/usr", "/lib", "/lib64", "/host",
     ] {
         vfs.mkdir(directory, Mode::new(0o755))?;
     }
@@ -400,6 +402,118 @@ pub fn mount_9p(
     VFS.lock()
         .mount_fs("/host", &filesystem, tag, MountFlags::empty())?;
     Ok(())
+}
+
+/// Mount the persistent overlay at `/persist` over the 9P share at `/host`.
+///
+/// Creates `/host/root/{lower,upper,work}` (ignoring `EEXIST`) and stacks an
+/// [`OverlayFs`]; returns `NotFound` when `/host` is not a mounted 9P share.
+pub fn mount_persistent_overlay() -> KernelResult<()> {
+    let host_mounted = mount_table()
+        .iter()
+        .any(|mount| mount.target() == "/host" && mount.fs_name() == "9p");
+    if !host_mounted {
+        return Err(KernelError::NotFound);
+    }
+    for directory in [
+        "/host/root",
+        "/host/root/lower",
+        "/host/root/upper",
+        "/host/root/work",
+    ] {
+        match mkdir(directory, Mode::new(0o755)) {
+            Ok(()) => {}
+            Err(error) if error.as_errno() == Errno::EEXIST => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let lower = OverlayBackingInode::wrap(inode_at("/host/root/lower")?);
+    let upper = OverlayBackingInode::wrap(inode_at("/host/root/upper")?);
+    let work = OverlayBackingInode::wrap(inode_at("/host/root/work")?);
+    let overlay = OverlayFs::new(lower, upper, work)?;
+    VFS.lock()
+        .mount_fs("/persist", &overlay, "overlay", MountFlags::empty())
+}
+
+/// Normalizes overlay control-flow errnos on a 9P backing (`Abi(ENOENT)`/`Abi(EEXIST)`).
+struct OverlayBackingInode {
+    inner: InodeRef,
+}
+
+impl OverlayBackingInode {
+    fn wrap(inner: InodeRef) -> InodeRef {
+        Arc::new(Self { inner })
+    }
+
+    fn map<T>(result: KernelResult<T>) -> KernelResult<T> {
+        result.map_err(|error| match error {
+            KernelError::Abi(Errno::ENOENT) => KernelError::NotFound,
+            KernelError::Abi(Errno::EEXIST) => KernelError::AlreadyExists,
+            other => other,
+        })
+    }
+}
+
+macro_rules! delegate_plain {
+    ($($name:ident() -> $ret:ty;)*) => {
+        $(fn $name(&self) -> $ret { self.inner.$name() })*
+    };
+}
+macro_rules! delegate_result {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        $(fn $name(&self $(, $arg: $ty)*) -> $ret { Self::map(self.inner.$name($($arg),*)) })*
+    };
+}
+macro_rules! delegate_child {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> KernelResult<InodeRef>;)*) => {
+        $(fn $name(&self $(, $arg: $ty)*) -> KernelResult<InodeRef> {
+            Self::map(self.inner.$name($($arg),*)).map(Self::wrap)
+        })*
+    };
+}
+
+impl Inode for OverlayBackingInode {
+    delegate_plain! {
+        ino() -> Ino;
+        mode() -> Mode;
+        size() -> u64;
+        filesystem_id() -> Option<u64>;
+        relative_path() -> Option<&str>;
+        uid() -> u32;
+        gid() -> u32;
+        nlink() -> u32;
+        atime() -> Timespec;
+        mtime() -> Timespec;
+        ctime() -> Timespec;
+    }
+    delegate_child! {
+        lookup(name: &str) -> KernelResult<InodeRef>;
+        create(name: &str, mode: Mode) -> KernelResult<InodeRef>;
+        mkdir(name: &str, mode: Mode) -> KernelResult<InodeRef>;
+        symlink(name: &str, target: &str) -> KernelResult<InodeRef>;
+    }
+    delegate_result! {
+        readdir() -> KernelResult<Vec<DirEntry>>;
+        unlink(name: &str) -> KernelResult<()>;
+        rmdir(name: &str) -> KernelResult<()>;
+        hard_link(name: &str, target: &InodeRef) -> KernelResult<()>;
+        set_mode(mode: Mode) -> KernelResult<()>;
+        set_owner(uid: u32, gid: u32) -> KernelResult<()>;
+        set_times(atime: Option<Timespec>, mtime: Option<Timespec>) -> KernelResult<()>;
+        read(offset: u64, buffer: &mut [u8]) -> KernelResult<usize>;
+        write(offset: u64, data: &[u8]) -> KernelResult<usize>;
+        truncate(size: u64) -> KernelResult<()>;
+    }
+
+    fn list_xattrs(&self) -> KernelResult<Vec<String>> {
+        match Self::map(self.inner.list_xattrs()) {
+            Ok(names) => Ok(names),
+            Err(KernelError::NotSupported) | Err(KernelError::Abi(Errno::EOPNOTSUPP)) => {
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// Detach the mount at `target`.

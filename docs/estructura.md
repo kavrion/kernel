@@ -34,7 +34,7 @@ kernel/
     ├── net.rs              # pila IPv4 global, sockets UDP y poll/wake
     ├── net/
     │   └── tcp_socket.rs   # TcpSocket, NetSocket y contrato de descriptor
-    ├── dynamic.rs          # loader ELF dinamico, PT_INTERP, auxv y stack alto
+    ├── dynamic.rs          # loader ELF dinámico, PT_INTERP, main alto, auxv y stack alto
     ├── proc_backend.rs     # backend real de /proc
     ├── exec.rs             # execve desde el initramfs
     ├── user.rs             # loader cpio/ELF, stack SysV y mapeo de usuario
@@ -117,14 +117,14 @@ kernel/
 | Archivo | Responsabilidad | Notas |
 |---|---|---|
 | `src/exec.rs` | `execve`: resuelve la ruta y los symlinks del initramfs, detecta `PT_INTERP`, lee el intérprete por VFS, clona el address space, carga ELF principal/intérprete y activa el nuevo root/frame. | Un fallo antes de activar destruye el root nuevo y deja la imagen vieja intacta; tras el cambio de CR3 libera el root viejo y `reset_slot` suelta los pins de las VMAs antiguas. |
-| `src/dynamic.rs` | Loader dinámico: bias `ET_DYN`/`ET_EXEC`, `PT_INTERP`, `AT_PHDR`/`AT_BASE`/`AT_ENTRY`, pila alta de 8 MiB, auxv completo, `AT_RANDOM`/`AT_EXECFN` y VMAs de intérprete/pila. | Sin COW/demand paging; el main sigue en la ventana baja y el intérprete bajo `USER_HIGH_MMAP_FLOOR`. |
+| `src/dynamic.rs` | Loader dinámico: bias `ET_DYN`/`ET_EXEC`, `PT_INTERP`, `MainPlan.high` para un `ET_DYN` grande entre `USER_HIGH_MAIN_BASE` y `USER_HIGH_MAIN_LIMIT`, `AT_PHDR`/`AT_BASE`/`AT_ENTRY`, pila alta de 8 MiB, auxv completo, `AT_RANDOM`/`AT_EXECFN` y VMAs de los `PT_LOAD` altos, intérprete y pila. | Sin COW/demand paging; un `ET_DYN` pequeño sigue en la ventana baja, el main grande (por ejemplo `xpm`) usa la ventana alta y conserva `brk = USER_BASE`, y el intérprete ocupa los 8 MiB de `USER_HIGH_BASE`. |
 | `src/page_cache.rs` | Page cache global por `(fs_id, ino, página)`: `PageBuf` alineado a 4 KiB, LRU de 2048 páginas, `read_page`/`pin_page`/`pin_existing`/`unpin(_range)`/`invalidate`, registro de inodos y `CacheStats`. | La evicción y la invalidación saltan entradas pinned; los inodos compartibles (CpioFs/ext4 RO) mapean la página física con `PageFlags::SHARED`; sin writeback ni estado `Loading`. |
 | `src/pty.rs` | Pares PTY para `/dev/ptmx` y `/dev/pts/N`: buffers, termios/termios2/winsize/pgrp/sesión, canónico, eco, ISIG/EOF, `TOSTOP`, `SIGTTIN`/`SIGTTOU`, `SIGWINCH` y poll readiness. | El bloqueo se completa con `Pending::PtyRead/PtyWrite`; el terminal de control se resuelve en `process/tty.rs` y `/dev/tty` en `fd/ops.rs`. |
 | `src/proc_backend.rs` | Backend de `/proc`: uptime, meminfo, mounts, procesos, VMA, fds, cmdline y readlink. | Snapshots cortos bajo `PROCESSES`; `meminfo` incluye `PageCachePages`/`PageCachePinned`/`PageCacheRefs`; datos aproximados donde el kernel no lleva contador. |
 | `src/net.rs` | Pila IPv4 global sobre `VirtioNet`: `NET_IP`/`NET_PREFIX_LEN`/`NET_GATEWAY`/`NET_DNS`, `NetStack` bajo `SpinLock`, `UdpSocket`, `poll` que drena la NIC y `wake_net_waiters`, y re-export de `kernel_net::*`. | Configuración estática de QEMU user-mode; `poll` se llama desde los hooks; `recv` devuelve `WouldBlock` para que `fd` instale `Pending::NetRead`. Tests host propios. |
 | `src/net/tcp_socket.rs` | `TcpSocket` (connect TCP acotado, send de un MSS, read, shutdown), `NetSocket` (unión UDP/TCP para `FdObject::Socket`), auto-bind y `Drop` que libera el puerto. | `TCP_CONNECT_POLL_LIMIT = 20_000`; un ARP pendiente se tolera con `ARP_POLL_LIMIT`; `listen`/`accept` no existen. |
 | `src/user.rs` | Loader de userland: parsea cpio, valida y carga ELF64, construye el stack SysV (`argc/argv/envp/auxv`), mapea ventana baja y región alta y expone `map_anon`, `map_zero_page`, `map_page_bytes`, `map_page_phys`, `page_align_up` y `USER_*`. | Usa `kernel_libs::cpio`/`elf`; contiene `unsafe` de mapeo con `FrameSource`/`PageTableMemory` documentado como deuda del TCB. `map_page_phys` materializa páginas `SHARED` del page cache. |
-| `src/vfs.rs` | Estado global del VFS: monta el tmpfs raíz, `/dev` devtmpfs, `CpioFs` en `/usr`/`/lib`/`/lib64`, crea `/proc`, `/mnt`, `/host` y `/overlay`, monta la demo overlay, instala el hook de invalidación del page cache y expone `mount` (ext4 por `/dev/vda1` o `vda1`), `mount_ext4`/`mount_ext4_disk` (escaneo MBR/GPT y fallback whole-disk) y `mount_9p` (9P2000.L read-write en `/host` con `MountFlags::empty`). También compone `mkdir`/`rmdir`/`unlink`, `symlink`/`link`/`rename` (delegado al driver), `readlink`, `chmod`/`chown`/`set_times`, `inode_at`/`target_for_mutation`, `Metadata`, el guard `RDONLY` de las mutaciones de ruta y `open_file` con `O_CREAT`. | Re-exporta las operaciones de `fd`; el filesystem real vive en `kernel-fs`. La invalidación de tmpfs respeta las páginas pinned. `block_device_from_source` resuelve el registro de devfs. `link` compara `filesystem_id` y `rename` llama a `Inode::rename`. Logs `kernel: ext4 mounted [partition=N]`, `kernel: 9p mounted rw tag=...`, `kernel: cpio ok/error` y `kernel: overlay ok/error`. |
+| `src/vfs.rs` | Estado global del VFS: monta el tmpfs raíz, `/dev` devtmpfs, `CpioFs` en `/usr`/`/lib`/`/lib64`, crea `/proc`, `/mnt`, `/host`, `/persist` y `/overlay`, monta la demo overlay, instala el hook de invalidación del page cache y expone `mount` (ext4 por `/dev/vda1` o `vda1`), `mount_ext4`/`mount_ext4_disk` (escaneo MBR/GPT y fallback whole-disk), `mount_9p` (9P2000.L read-write en `/host` con `MountFlags::empty`) y `mount_persistent_overlay` (overlay en `/persist` sobre `/host/root/{lower,upper,work}`, con el adaptador que normaliza `ENOENT`/`EEXIST` y trata el listado de xattrs no soportado como vacío). También compone `mkdir`/`rmdir`/`unlink`, `symlink`/`link`/`rename` (delegado al driver), `readlink`, `chmod`/`chown`/`set_times`, `inode_at`/`target_for_mutation`, `Metadata`, el guard `RDONLY` de las mutaciones de ruta y `open_file` con `O_CREAT`. | Re-exporta las operaciones de `fd`; el filesystem real vive en `kernel-fs`. La invalidación de tmpfs respeta las páginas pinned. `block_device_from_source` resuelve el registro de devfs. `link` compara `filesystem_id` y `rename` llama a `Inode::rename`. Logs `kernel: ext4 mounted [partition=N]`, `kernel: 9p mounted rw tag=...`, `kernel: cpio ok/error`, `kernel: overlay ok/error` y `kernel: persist overlay ok/error/none`. |
 | `src/vfs/tests.rs` | Tests de host del VFS: init, open/read, metadatos, devtmpfs, nodos de bloque registrados, montaje ext4 por fuente, montajes, `unlink`/`rmdir`, demo `/overlay` (lower, copy-up y whiteout) y `symlink`/`link`/`rename`/`chmod`/`chown`/`set_times` sobre tmpfs. | Usa `TEST_LOCK`, un registro de bloque mock y no toca hardware ni CR3. |
 | `src/console.rs` | Consola serie COM1 y estado global de terminal: `Termios`, `WinSize`, pgrp de consola, `ISIG` y helpers de escritura. | El estado es único para todos los descriptores de consola y nodos devtmpfs `console`/`tty`. |
 | `src/signals.rs` | Modelo POSIX: `SigAction`, clasificación por defecto (incluido `Stop`), máscaras de 64 bits, frame de señal de 200 bytes, `deliver` (con root explícito), `sigreturn`, `valid_user_context` y wait status de stop/continue. | Las acciones por proceso viven en `process`; `deliver` y `sigreturn` aceptan pila baja o región alta y validan las PTEs del root recibido para no recursar `PROCESSES`. |
@@ -316,11 +316,11 @@ Checklist rápida para una syscall:
   `syscall`) serializan con `TEST_LOCK`/`TABLE_TEST_LOCK`; no tocan UART, CR3
   ni memoria física real.
 - **Smokes de guest**: en `kernel-tests` (boot TCG/KVM, virtio, net, tcp, ext4,
-  partition, 9p, overlay, fsmeta, fsat, xattrflock, mknod, interactive, ash,
-  signal, poll, preempt, fpu, filemap, job, ptyjob, screenshot). No se ejecutan
-  aquí.
+  partition, 9p, overlay, fsmeta, fsat, xattrflock, mknod, xpm, persist,
+  interactive, ash, signal, poll, preempt, fpu, filemap, job, ptyjob,
+  screenshot). No se ejecutan aquí.
 
-El crate suma 403 tests de host (989 en el workspace). La distribución por
+El crate suma 408 tests de host (994 en el workspace). La distribución por
 archivo cambia al añadir casos; los grupos actuales son:
 
 | Dominio | Archivos principales |
@@ -366,12 +366,13 @@ se ejecutan en el workspace, no con `cargo test -p kernel`.
 
 ## 8. Notas de mantenimiento
 
-- Tamaños aproximados tras F3.3: `syscall/tests.rs` ~1.9k, `process/tests.rs`
-  1360, `page_cache.rs` 1082, `signals.rs` 894, `fd/ops.rs` 949,
-  `syscall/io.rs` 855, `syscall/fs.rs` 887, `virtio_net.rs` 805,
-  `virtio_blk.rs` 801, `process/vma/tests.rs` 803, `pty.rs` 772,
-  `process/signal.rs` 750, `process/mm.rs` 705, `virtio_9p.rs` 687,
-  `process/table.rs` 665, `process/wait.rs` 558, `process/vma.rs` 500,
+- Tamaños aproximados tras el cierre local de `xpm`: `syscall/tests.rs` ~1.9k, `process/tests.rs`
+  1360, `page_cache.rs` 1082, `fd/ops.rs` 949, `syscall/fs.rs` 918,
+  `exec.rs` 904, `signals.rs` 894, `syscall/io.rs` 855, `virtio_net.rs` 805,
+  `virtio_blk.rs` 801, `process/vma/tests.rs` 803, `dynamic.rs` 803,
+  `pty.rs` 772, `process/signal.rs` 750, `process/mm.rs` 711,
+  `virtio_9p.rs` 687, `process/table.rs` 665, `process/wait.rs` 558,
+  `process/vma.rs` 500,
   `net.rs` 477, `net/tcp_socket.rs` 462, `process/exit.rs` 444,
   `syscall/net.rs` 412, `process/fork.rs` 346, `syscall/xattr.rs` 306,
   `fd/table.rs` 194, `process/session.rs` 171, `fd/fifo.rs` 130,
@@ -382,11 +383,11 @@ se ejecutan en el workspace, no con `cargo test -p kernel`.
   excepciones de `unsafe` en este crate; cualquier cambio ahí requiere revisar
   `// SAFETY:` y la frontera usuario/kernel.
 - Superan el límite duro de 800 líneas `syscall/tests.rs` (~1.9k),
-  `process/tests.rs` (~1.36k), `page_cache.rs` (~1.08k), `signals.rs` (~894),
-  `fd/ops.rs` (~949), `syscall/io.rs` (~855), `syscall/fs.rs` (~887),
-  `virtio_net.rs` (~805), `virtio_blk.rs` (~801) y `process/vma/tests.rs`
-  (~803); `exec.rs` está en el límite. Al tocarlos, divide por subdominio
-  (`io/fs/xattr/flock/process/signal`, `table/wait/sched/signal`,
+  `process/tests.rs` (~1.36k), `page_cache.rs` (~1.08k), `fd/ops.rs` (~949),
+  `syscall/fs.rs` (~918), `exec.rs` (~904), `signals.rs` (~894),
+  `syscall/io.rs` (~855), `virtio_net.rs` (~805), `virtio_blk.rs` (~801),
+  `process/vma/tests.rs` (~803) y `dynamic.rs` (~803). Al tocarlos, divide por
+  subdominio (`io/fs/xattr/flock/process/signal`, `table/wait/sched/signal`,
   `page_cache/{buf,pin,stats}`) según el estándar. `virtio_net.rs` puede
   separar `layout`/`queue`/`driver`; `virtio_blk.rs` puede separar
   `layout`/`pci`/`registry`; `net.rs`, `net/tcp_socket.rs` y `virtio_9p.rs`

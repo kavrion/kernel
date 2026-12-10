@@ -175,7 +175,16 @@ pub fn mmap(
         };
         (process.root, index)
     };
-    let start = if fixed {
+    let share_pages = file.as_ref().is_some_and(|(inode, _)| {
+        protection != 0 && protection & PROT_WRITE == 0 && inode.cache_sharable()
+    });
+    let make_vma = |start: u64, end: u64| match &file {
+        Some((_, id)) => Vma::file(start, end, protection as u8, *id, offset)
+            .with_pinned(share_pages)
+            .with_shared(flags & MAP_SHARED != 0),
+        None => Vma::anon(start, end, protection as u8),
+    };
+    let (start, end) = if fixed {
         let end = address
             .checked_add(length)
             .ok_or(KernelError::InvalidArgument)?;
@@ -189,27 +198,24 @@ pub fn mmap(
         // The old leaves may still be cached even with no new mapping.
         user_space::flush_tlb_range(address, end);
         unpin_removed(&removed);
-        address
+        with_table(index, |vmas| vmas.insert(make_vma(address, end)))
+            .ok_or(KernelError::WouldBlock)??;
+        (address, end)
     } else {
-        with_table(index, |vmas| {
-            vmas.place_top_down(USER_HIGH_MMAP_TOP, USER_HIGH_MMAP_FLOOR, length, PAGE)
+        // Placement and insertion must share one table lock: two concurrent
+        // `mmap` calls would otherwise reserve the same gap and overlap.
+        with_table(index, |vmas| -> KernelResult<(u64, u64)> {
+            let start = vmas
+                .place_top_down(USER_HIGH_MMAP_TOP, USER_HIGH_MMAP_FLOOR, length, PAGE)
+                .ok_or(KernelError::NoMemory)?;
+            let end = start
+                .checked_add(length)
+                .ok_or(KernelError::InvalidArgument)?;
+            vmas.insert(make_vma(start, end))?;
+            Ok((start, end))
         })
-        .ok_or(KernelError::WouldBlock)?
-        .ok_or(KernelError::NoMemory)?
+        .ok_or(KernelError::WouldBlock)??
     };
-    let end = start
-        .checked_add(length)
-        .ok_or(KernelError::InvalidArgument)?;
-    let share_pages = file.as_ref().is_some_and(|(inode, _)| {
-        protection != 0 && protection & PROT_WRITE == 0 && inode.cache_sharable()
-    });
-    let vma = match &file {
-        Some((_, id)) => Vma::file(start, end, protection as u8, *id, offset)
-            .with_pinned(share_pages)
-            .with_shared(flags & MAP_SHARED != 0),
-        None => Vma::anon(start, end, protection as u8),
-    };
-    with_table(index, |vmas| vmas.insert(vma)).ok_or(KernelError::WouldBlock)??;
 
     if let Some((inode, id)) = &file {
         // Register even for PROT_NONE: a later mprotect needs the inode to

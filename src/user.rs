@@ -9,6 +9,19 @@
 //! The loader also builds the SysV x86_64 initial stack (argc/argv/envp/auxv
 //! plus the strings) so `execve` can hand a normal userland ABI to the new
 //! image.
+//!
+//! High-region layout (all windows 4 KiB aligned):
+//!
+//! ```text
+//! USER_HIGH_BASE          interpreter window start (ld.so)
+//! USER_HIGH_INTERP_LIMIT  interpreter window end (8 MiB)
+//! USER_HIGH_MAIN_BASE     large ET_DYN main start (+16 MiB)
+//! USER_HIGH_MAIN_LIMIT    large ET_DYN main end (+32 MiB)
+//! USER_HIGH_MMAP_FLOOR    anonymous mmap floor (= main limit)
+//! USER_HIGH_MMAP_TOP      anonymous mmap ceiling (guard page below stack)
+//! USER_HIGH_STACK_BOTTOM  8 MiB dynamic stack reserve start
+//! USER_HIGH_STACK_TOP     stack top (= USER_HIGH_LIMIT)
+//! ```
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -37,13 +50,32 @@ pub const USER_HIGH_STACK_SIZE: u64 = 8 * 1024 * 1024;
 pub const USER_HIGH_STACK_TOP: u64 = USER_HIGH_LIMIT;
 /// Lowest address of the high stack reserve.
 pub const USER_HIGH_STACK_BOTTOM: u64 = USER_HIGH_LIMIT - USER_HIGH_STACK_SIZE;
+/// One past the top of the interpreter window.
+///
+/// The dynamic interpreter (`ld.so`) is biased to [`USER_HIGH_BASE`] and must
+/// stay below this limit, which is also the maximum interpreter file size.
+pub const USER_HIGH_INTERP_LIMIT: u64 = USER_HIGH_BASE + 8 * 1024 * 1024;
+/// Base of the high main-image window.
+///
+/// A large `ET_DYN` image that does not fit in the 4 MiB low window is biased
+/// here so its lowest `PT_LOAD` starts at this page. The low brk (and therefore
+/// `malloc`) stays at [`USER_BASE`].
+pub const USER_HIGH_MAIN_BASE: u64 = USER_HIGH_BASE + 16 * 1024 * 1024;
+/// One past the top of the high main-image window.
+///
+/// Large PIE binaries such as `xpm`/`xpkg` need up to 16 MiB; the window is
+/// disjoint from the interpreter below and from anonymous `mmap` above.
+pub const USER_HIGH_MAIN_LIMIT: u64 = USER_HIGH_BASE + 32 * 1024 * 1024;
 /// Highest address the anonymous high mmap region may use.
 ///
 /// One guard page is kept between the mmap ceiling and the dynamic stack so a
 /// downward-growing mapping or stack overflow cannot silently meet.
 pub const USER_HIGH_MMAP_TOP: u64 = USER_HIGH_STACK_BOTTOM - PAGE_SIZE as u64;
 /// Lowest address the anonymous high mmap region may use.
-pub const USER_HIGH_MMAP_FLOOR: u64 = USER_HIGH_BASE + 8 * 1024 * 1024;
+///
+/// The mmap allocator grows down from [`USER_HIGH_MMAP_TOP`] and never places a
+/// mapping below this floor, which starts right above the large main window.
+pub const USER_HIGH_MMAP_FLOOR: u64 = USER_HIGH_MAIN_LIMIT;
 
 pub(crate) const USER_RW: PageFlags = PageFlags::READ
     .union(PageFlags::WRITE)
@@ -200,9 +232,13 @@ pub(crate) fn page_align_down(address: u64) -> u64 {
 ///
 /// `start` and `end` must be 4 KiB-aligned, `start < end`, and the range must
 /// fit inside the low window (`USER_BASE..USER_STACK_BOTTOM`) or inside the
-/// high mapping area (`USER_HIGH_BASE..USER_HIGH_STACK_BOTTOM`). Every page
-/// gets a fresh zeroed frame mapped RW|USER and NX. Returns `None` for an
-/// invalid range or when memory is exhausted.
+/// high mapping area (`USER_HIGH_BASE..USER_HIGH_STACK_BOTTOM`). The broad high
+/// acceptance keeps the loader free to materialize the main image and the
+/// interpreter there; the `mmap` syscall itself only allocates anonymous
+/// mappings from `USER_HIGH_MMAP_FLOOR..USER_HIGH_MMAP_TOP` because the VMA
+/// placement picks the address. Every page gets a fresh zeroed frame mapped
+/// RW|USER and NX. Returns `None` for an invalid range or when memory is
+/// exhausted.
 pub fn map_anon(root: Frame, start: u64, end: u64) -> Option<()> {
     let page = PAGE_SIZE as u64;
     let low = start >= USER_BASE && end <= USER_STACK_BOTTOM;
@@ -691,6 +727,32 @@ mod tests {
         assert_eq!(
             USER_HIGH_MMAP_TOP + PAGE_SIZE as u64,
             USER_HIGH_STACK_BOTTOM
+        );
+    }
+
+    #[test]
+    fn high_layout_keeps_interp_main_mmap_and_stack_disjoint() {
+        use kernel_core::user_space::USER_HIGH_BASE;
+
+        assert_eq!(USER_HIGH_INTERP_LIMIT, USER_HIGH_BASE + 8 * 1024 * 1024);
+        assert_eq!(USER_HIGH_MAIN_BASE, USER_HIGH_BASE + 16 * 1024 * 1024);
+        assert_eq!(USER_HIGH_MAIN_LIMIT, USER_HIGH_BASE + 32 * 1024 * 1024);
+        assert_eq!(USER_HIGH_MMAP_FLOOR, USER_HIGH_MAIN_LIMIT);
+
+        assert_eq!(USER_HIGH_INTERP_LIMIT - USER_HIGH_BASE, 8 * 1024 * 1024);
+        assert_eq!(
+            USER_HIGH_MAIN_BASE - USER_HIGH_INTERP_LIMIT,
+            8 * 1024 * 1024
+        );
+        assert_eq!(USER_HIGH_MAIN_LIMIT - USER_HIGH_MAIN_BASE, 16 * 1024 * 1024);
+        assert_eq!(USER_HIGH_MMAP_FLOOR - USER_HIGH_MAIN_BASE, 16 * 1024 * 1024);
+        assert_eq!(
+            USER_HIGH_STACK_BOTTOM - USER_HIGH_MMAP_TOP,
+            PAGE_SIZE as u64
+        );
+        assert_eq!(
+            USER_HIGH_STACK_TOP - USER_HIGH_STACK_BOTTOM,
+            USER_HIGH_STACK_SIZE
         );
     }
 

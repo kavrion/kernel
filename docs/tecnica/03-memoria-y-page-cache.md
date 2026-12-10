@@ -12,19 +12,26 @@ resultante supera `USER_STACK_BOTTOM`.
 
 Cada `Process` conserva `brk` y `mmap_base` para la ventana baja. El break
 sigue creciendo hacia arriba en `USER_BASE..USER_STACK_BOTTOM`; los mappings
-nuevos viven en la región alta:
+nuevos y los mains `ET_DYN` grandes viven en la región alta:
 
 ```text
 USER_HIGH_BASE 0x0000_0010_0000_0000
-  8 MiB para intérprete dinámico y suelo de mmap
+  ventana del intérprete dinámico (8 MiB)
+USER_HIGH_INTERP_LIMIT 0x0000_0010_0080_0000
+USER_HIGH_MAIN_BASE 0x0000_0010_0100_0000
+  ventana del main ET_DYN grande (16 MiB)
+USER_HIGH_MAIN_LIMIT / USER_HIGH_MMAP_FLOOR 0x0000_0010_0200_0000
   mmap anónimo, de fichero y MAP_FIXED -> crece hacia abajo con guard page
 USER_HIGH_MMAP_TOP 0x0000_0010_037F_F000
 USER_HIGH_STACK_BOTTOM 0x0000_0010_0380_0000 (pila dinámica de 8 MiB)
 USER_HIGH_LIMIT 0x0000_0010_0400_0000
 ```
 
-La ventana baja es de 4 MiB (imagen y `brk`) y la región de mmap de 64 MiB,
-con una guard page bajo la pila dinámica.
+La ventana baja es de 4 MiB (imagen pequeña y `brk`); la región alta de 64 MiB
+reparte 8 MiB de intérprete, un hueco de 8 MiB, 16 MiB de main grande, el tramo
+de `mmap` hasta `USER_HIGH_MMAP_TOP`, una guard page y 8 MiB de pila dinámica.
+Un `ET_DYN` que no cabe en la ventana baja se sesga a `USER_HIGH_MAIN_BASE` y
+conserva `brk = USER_BASE` para que `malloc`/`brk` sigan creciendo abajo.
 
 ## brk, mmap, munmap y mprotect
 
@@ -45,9 +52,11 @@ ABI de seis argumentos:
   `MAP_PRIVATE` RO/RX/RW y `MAP_SHARED` RO; `MAP_SHARED` escribible devuelve
   `EINVAL`. La VMA guarda `(fs_id, ino)`, `file_offset`, `pinned` y `shared`.
 - Sin `MAP_FIXED` busca el hueco más alto en
-  `[USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP]` con guard page. `MAP_FIXED`
-  exige dirección alineada dentro de la región alta, desmapea lo anterior,
-  suelta los pins de las VMAs retiradas y recorta las VMAs.
+  `[USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP]` con guard page y lo inserta en la
+  misma sección crítica de `VMA_TABLES`, de modo que dos `mmap` concurrentes no
+  reservan el mismo hueco; la materialización posterior ocurre fuera del lock.
+  `MAP_FIXED` exige dirección alineada dentro de la región alta, desmapea lo
+  anterior, suelta los pins de las VMAs retiradas y recorta las VMAs.
 - `PROT_NONE` crea la VMA sin frames (y sin pin). `mprotect` posterior
   materializa cada página según el kind: zero para anónimo, contenido desde el
   page cache para fichero.
@@ -138,27 +147,35 @@ escribible; la pila dinámica de la región alta llega con `PT_INTERP`/ld.so.
 ## Loader dinámico
 
 `dynamic` extiende el loader con `PT_INTERP`. El ejecutable principal puede ser
-`ET_EXEC` (bias 0) o `ET_DYN` (bias `USER_BASE - align_down(min_vaddr)`); sus
-`PT_LOAD` se mapean con permisos finales y el BSS se zeroa. El intérprete se
-resuelve por VFS (`/lib64/ld-linux-x86-64.so.2`), debe ser `ET_DYN` sin
-`PT_INTERP` propio y se mapea en `USER_HIGH_BASE`, por debajo del área de mmap.
-La entrada es `interp_bias + e_entry`.
+`ET_EXEC` (bias 0) o `ET_DYN`. Un `ET_DYN` intenta primero el sesgo bajo
+`USER_BASE - align_down(min_vaddr)`; si el rango no cabe bajo
+`USER_STACK_BOTTOM`, usa `USER_HIGH_MAIN_BASE - align_down(min_vaddr)`, exige
+que todos los `PT_LOAD` queden en
+`USER_HIGH_MAIN_BASE..USER_HIGH_MAIN_LIMIT` y marca `MainPlan.high`. Es la vía
+del binario `xpm` 0.1.1 de 8.5 MiB; un `ET_DYN` pequeño mantiene el camino bajo.
+Los `PT_LOAD` se mapean con permisos finales y el BSS se zeroa. Un main alto
+conserva `brk = USER_BASE` para que `malloc`/`brk` sigan creciendo en la ventana
+baja. El intérprete se resuelve por VFS (`/lib64/ld-linux-x86-64.so.2`), debe
+ser `ET_DYN` sin `PT_INTERP` propio y se mapea en
+`USER_HIGH_BASE..USER_HIGH_INTERP_LIMIT` (8 MiB), por debajo del main y del área
+de mmap. La entrada es `interp_bias + e_entry`.
 
 El stack dinámico ocupa 8 MiB en `USER_HIGH_STACK_BOTTOM..TOP`, con guard page
 bajo `USER_HIGH_MMAP_TOP`. El auxv incluye `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`,
 `AT_PAGESZ`, `AT_BASE`, `AT_FLAGS`, `AT_ENTRY`, credenciales, `AT_HWCAP`
 conservador (FPU/TSC/CMOV/FXSR/SSE/SSE2), `AT_SECURE=0`, `AT_RANDOM` (16 bytes
-de virtio-rng con fallback), `AT_EXECFN`, `AT_CLKTCK=100` y `AT_NULL`. El main
-conserva el break bajo y las VMAs de intérprete/pila se registran para que
-`ld.so` pueda aplicar RELRO con `mprotect`.
+de virtio-rng con fallback), `AT_EXECFN`, `AT_CLKTCK=100` y `AT_NULL`. Las VMAs
+de los `PT_LOAD` del main alto, el intérprete y la pila se registran para que
+`ld.so` pueda aplicar RELRO con `mprotect`; el main bajo conserva el break.
 
 Syscalls añadidas para glibc/ld.so: `pread64`, `madvise`, `readlink`/
 `readlinkat`, `getrlimit`/`prlimit64`, `sched_getaffinity`, `select`/`pselect6`.
 `rseq` sigue devolviendo `ENOSYS` (glibc lo tolera).
 
 El ELF se valida con `Elf64Header::validate_image`; los segmentos deben quedar
-dentro de la ventana y no solapar la pila. Se cargan con un `UserSink` que
-asigna frames, los zeroa y los mapea primero RW|USER; después se aplican los
+dentro de la ventana elegida (baja o main alta) y no solapar la pila. Se cargan
+con un `UserSink` que asigna frames, los zeroa y los mapea primero RW|USER;
+después se aplican los
 permisos finales (W^X: RW y EX no pueden coexistir). El mapeo usa
 `user::map_page`, una versión out-of-line de `PageTableBuilder::map` que recorre
 las tablas con `PageTableMemory`/`FrameSource` y zeroa las tablas nuevas entrada
@@ -170,8 +187,9 @@ a entrada. La pila de kernel por proceso es de 64 KiB y varios
 - `munmap`/`mprotect` son reales en la región alta; `brk` al decrecer no libera
   frames. Sin COW, sin writeback, sin `MAP_SHARED` escribible y sin page faults
   de demanda.
-- `execve` carga ELF estáticos y dinámicos (`PT_INTERP`); los segmentos
-  principales deben caer en `USER_BASE..USER_LIMIT` y no hay COW.
+- `execve` carga ELF estáticos y dinámicos (`PT_INTERP`); un `ET_DYN` que no
+  cabe en la ventana baja usa la ventana alta de main de 16 MiB (`xpm`), el
+  intérprete dispone de 8 MiB y no hay COW.
 - `envp` se copia a la pila; la shell pasa `NULL`, pero la closure dinámica
   construye un entorno mínimo.
 - La página de page cache se comparte solo con inodos inmutables

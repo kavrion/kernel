@@ -12,13 +12,17 @@
 //! Layout summary:
 //!
 //! ```text
-//! low window:   main image (ET_EXEC at its link address, ET_DYN biased to
-//!               USER_BASE) plus the low brk
-//! high region:  interpreter at USER_HIGH_BASE..USER_HIGH_MMAP_FLOOR
-//!               mmap floor..USER_HIGH_MMAP_TOP
+//! low window:   small main image (ET_EXEC at its link address, ET_DYN biased
+//!               to USER_BASE) plus the low brk
+//! high region:  interpreter at USER_HIGH_BASE..USER_HIGH_INTERP_LIMIT
+//!               large ET_DYN main at USER_HIGH_MAIN_BASE..USER_HIGH_MAIN_LIMIT
+//!               mmap floor (= main limit)..USER_HIGH_MMAP_TOP
 //!               guard page
 //!               dynamic stack (8 MiB) up to USER_HIGH_STACK_TOP
 //! ```
+//!
+//! A large `ET_DYN` main keeps its break at `USER_BASE`: the image lives in the
+//! high window but `malloc`/`brk` still grow in the low window.
 
 use alloc::collections::BTreeMap;
 use alloc::collections::btree_map::Entry;
@@ -35,14 +39,14 @@ use kernel_libs::elf::{
 };
 
 use crate::user::{
-    self, LoadedUser, USER_HIGH_MMAP_FLOOR, USER_HIGH_STACK_BOTTOM, USER_HIGH_STACK_TOP, USER_RW,
-    USER_STACK_BOTTOM,
+    self, LoadedUser, USER_HIGH_INTERP_LIMIT, USER_HIGH_MAIN_BASE, USER_HIGH_MAIN_LIMIT,
+    USER_HIGH_STACK_BOTTOM, USER_HIGH_STACK_TOP, USER_RW, USER_STACK_BOTTOM,
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
 
-/// Maximum interpreter file size, equal to the interpreter window.
-pub(crate) const MAX_INTERP_BYTES: u64 = USER_HIGH_MMAP_FLOOR - USER_HIGH_BASE;
+/// Maximum interpreter file size, equal to the 8 MiB interpreter window.
+pub(crate) const MAX_INTERP_BYTES: u64 = USER_HIGH_INTERP_LIMIT - USER_HIGH_BASE;
 
 /// `AT_*` auxiliary vector tags used by the initial stack.
 const AT_NULL: u64 = 0;
@@ -74,16 +78,21 @@ const AUX_PAIRS: u64 = 18;
 /// Program-header address, entry and break for the main image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MainPlan {
-    /// ELF load bias: zero for `ET_EXEC`, `USER_BASE - min_vaddr` for `ET_DYN`.
+    /// ELF load bias: zero for `ET_EXEC`, `USER_BASE - min_vaddr` or
+    /// `USER_HIGH_MAIN_BASE - min_vaddr` for `ET_DYN`.
     pub bias: u64,
     /// Final entry point (`bias + e_entry`).
     pub entry: u64,
-    /// Page-aligned end of the highest `PT_LOAD`.
+    /// Page-aligned end of the highest `PT_LOAD` when the image lives in the
+    /// low window, or `USER_BASE` for a high main image so `brk` keeps growing
+    /// in the low window.
     pub brk: u64,
     /// `AT_PHDR`: final address of the program-header table.
     pub phdr: u64,
     /// `e_phnum`.
     pub phnum: u64,
+    /// Whether the image was placed in the high main window.
+    pub high: bool,
 }
 
 /// Placement of the dynamic interpreter in the high region.
@@ -149,39 +158,61 @@ pub(crate) fn interpreter_path(header: &Elf64Header, elf: &[u8]) -> Option<Optio
 /// `AT_PHDR`.
 ///
 /// `ET_EXEC` images keep bias zero and must lie inside
-/// `USER_BASE..USER_STACK_BOTTOM`. `ET_DYN` images are biased so the lowest
-/// page-aligned `PT_LOAD` starts at `USER_BASE`; the result must still fit
-/// below the low stack. Every `PT_LOAD` must be W^X and an executable
-/// `PT_GNU_STACK` is rejected.
+/// `USER_BASE..USER_STACK_BOTTOM`. `ET_DYN` images first try the low bias so
+/// the lowest page-aligned `PT_LOAD` starts at `USER_BASE`; if the image does
+/// not fit below the low stack it is biased to `USER_HIGH_MAIN_BASE` and must
+/// stay inside `USER_HIGH_MAIN_BASE..USER_HIGH_MAIN_LIMIT` with `high = true`.
+/// A high main keeps `brk = USER_BASE` so `malloc`/`brk` still grow in the low
+/// window. Every `PT_LOAD` must be W^X and an executable `PT_GNU_STACK` is
+/// rejected.
 pub(crate) fn plan_main(header: &Elf64Header, elf: &[u8]) -> Option<MainPlan> {
     let (min_page, max_end) = load_window(header, elf)?;
-    let bias = match header.e_type {
+    let (bias, brk, high, end) = match header.e_type {
         ET_EXEC => {
             if min_page < USER_BASE || max_end > USER_STACK_BOTTOM {
                 return None;
             }
-            0
+            let brk = user::page_align_up(max_end)?;
+            if brk > USER_STACK_BOTTOM {
+                return None;
+            }
+            (0, brk, false, max_end)
         }
         ET_DYN => {
-            if min_page > USER_BASE {
-                return None;
+            let low = USER_BASE.checked_sub(min_page).and_then(|bias| {
+                let end = bias.checked_add(max_end)?;
+                (end <= USER_STACK_BOTTOM).then_some((bias, end))
+            });
+            match low {
+                Some((bias, end)) => {
+                    let brk = user::page_align_up(end)?;
+                    if brk > USER_STACK_BOTTOM {
+                        return None;
+                    }
+                    (bias, brk, false, end)
+                }
+                None => {
+                    if min_page > USER_HIGH_MAIN_BASE {
+                        return None;
+                    }
+                    let bias = USER_HIGH_MAIN_BASE.checked_sub(min_page)?;
+                    let end = bias.checked_add(max_end)?;
+                    if end > USER_HIGH_MAIN_LIMIT {
+                        return None;
+                    }
+                    (bias, USER_BASE, true, end)
+                }
             }
-            let bias = USER_BASE.checked_sub(min_page)?;
-            let end = bias.checked_add(max_end)?;
-            if end > USER_STACK_BOTTOM {
-                return None;
-            }
-            bias
         }
         _ => return None,
     };
 
     let entry = bias.checked_add(header.e_entry)?;
-    if !(USER_BASE..USER_STACK_BOTTOM).contains(&entry) {
-        return None;
-    }
-    let brk = user::page_align_up(bias.checked_add(max_end)?)?;
-    if brk > USER_STACK_BOTTOM {
+    if high {
+        if !(USER_HIGH_MAIN_BASE..USER_HIGH_MAIN_LIMIT).contains(&entry) || entry >= end {
+            return None;
+        }
+    } else if !(USER_BASE..USER_STACK_BOTTOM).contains(&entry) || entry >= end {
         return None;
     }
     let phdr = program_header_address(header, elf, bias)?;
@@ -192,13 +223,15 @@ pub(crate) fn plan_main(header: &Elf64Header, elf: &[u8]) -> Option<MainPlan> {
         brk,
         phdr,
         phnum: u64::from(header.e_phnum),
+        high,
     })
 }
 
 /// Validate the interpreter and place it in the high region.
 ///
 /// The image must be `ET_DYN`, have at least one `PT_LOAD`, carry no nested
-/// `PT_INTERP` and fit between `USER_HIGH_BASE` and `USER_HIGH_MMAP_FLOOR`.
+/// `PT_INTERP` and fit between `USER_HIGH_BASE` and
+/// `USER_HIGH_INTERP_LIMIT` (8 MiB).
 pub(crate) fn plan_interp(header: &Elf64Header, elf: &[u8]) -> Option<InterpPlan> {
     if header.e_type != ET_DYN {
         return None;
@@ -216,7 +249,7 @@ pub(crate) fn plan_interp(header: &Elf64Header, elf: &[u8]) -> Option<InterpPlan
     }
     let bias = USER_HIGH_BASE.checked_sub(min_page)?;
     let end = bias.checked_add(max_end)?;
-    if end > USER_HIGH_MMAP_FLOOR {
+    if end > USER_HIGH_INTERP_LIMIT {
         return None;
     }
     let entry = bias.checked_add(header.e_entry)?;
@@ -392,10 +425,11 @@ pub(crate) fn stack_size(argv: &[String], envp: &[String], execfn: &str) -> Opti
 
 /// Materialize the main image, the optional interpreter and the high stack.
 ///
-/// Runs inside the caller's `with_frames` scope. The main image always lands
-/// in the low window, the interpreter in the high region below the mmap floor
-/// and the stack occupies the full 8 MiB reserve at the top. Returns the
-/// interpreter entry point when present.
+/// Runs inside the caller's `with_frames` scope. A low main image lands in the
+/// low window; a large `ET_DYN` main lands in
+/// `USER_HIGH_MAIN_BASE..USER_HIGH_MAIN_LIMIT`. The interpreter stays in its
+/// 8 MiB window below the main window and the stack occupies the full 8 MiB
+/// reserve at the top. Returns the interpreter entry point when present.
 pub(crate) fn load<M: PageTableMemory, F: FrameSource>(
     builder: &mut PageTableBuilder<M, F>,
     main_elf: &[u8],
@@ -404,13 +438,12 @@ pub(crate) fn load<M: PageTableMemory, F: FrameSource>(
     stack: &HighStack,
 ) -> Option<LoadedUser> {
     let mut pages = BTreeMap::new();
-    load_image(
-        builder,
-        main_elf,
-        main.bias,
-        (USER_BASE, USER_STACK_BOTTOM),
-        &mut pages,
-    )?;
+    let main_bounds = if main.high {
+        (USER_HIGH_MAIN_BASE, USER_HIGH_MAIN_LIMIT)
+    } else {
+        (USER_BASE, USER_STACK_BOTTOM)
+    };
+    load_image(builder, main_elf, main.bias, main_bounds, &mut pages)?;
 
     let entry = match interpreter {
         Some((elf, plan)) => {
@@ -418,7 +451,7 @@ pub(crate) fn load<M: PageTableMemory, F: FrameSource>(
                 builder,
                 elf,
                 plan.bias,
-                (USER_HIGH_BASE, USER_HIGH_MMAP_FLOOR),
+                (USER_HIGH_BASE, USER_HIGH_INTERP_LIMIT),
                 &mut pages,
             )?;
             plan.entry
@@ -548,59 +581,71 @@ fn segment_flags(phase: &ProgramHeader) -> Option<PageFlags> {
     Some(flags)
 }
 
-/// Register high-region VMAs for the interpreter and the dynamic stack.
+/// Register high-region VMAs for the main image, interpreter and stack.
 ///
 /// The loader maps the pages directly, but ld.so later calls `mprotect` on its
-/// own `PT_GNU_RELRO` range and the generic high-region path requires a
-/// covering VMA. Segments that share a page or a full table are tolerated: the
-/// first covering entry is enough for a later `mprotect`.
-pub(crate) fn register_vmas(slot: usize, interp_elf: &[u8], plan: &InterpPlan) {
-    let Ok(header) = Elf64Header::parse(interp_elf) else {
-        return;
-    };
+/// own and the main image's `PT_GNU_RELRO` ranges, and the generic high-region
+/// path requires a covering VMA. A high main registers every `PT_LOAD`; the
+/// interpreter and the dynamic stack are registered for the same reason.
+/// Segments that share a page or a full table are tolerated: the first
+/// covering entry is enough for a later `mprotect`.
+pub(crate) fn register_vmas(
+    slot: usize,
+    main_elf: &[u8],
+    main: &MainPlan,
+    interp_elf: &[u8],
+    interp: &InterpPlan,
+) {
     let _ = crate::process::with_table(slot, |vmas| {
-        for index in 0..usize::from(header.e_phnum) {
-            let Ok(phase) = header.program_header(interp_elf, index) else {
-                return;
-            };
-            if !phase.is_load() || phase.p_memsz == 0 {
-                continue;
-            }
-            let Some(start) = phase
-                .p_vaddr
-                .checked_add(plan.bias)
-                .map(user::page_align_down)
-            else {
-                continue;
-            };
-            let Some(end) = phase
-                .p_vaddr
-                .checked_add(phase.p_memsz)
-                .and_then(|value| value.checked_add(plan.bias))
-                .and_then(user::page_align_up)
-            else {
-                continue;
-            };
-            let mut prot = 0u8;
-            if phase.is_readable() {
-                prot |= 1;
-            }
-            if phase.is_writable() {
-                prot |= 2;
-            }
-            if phase.is_executable() {
-                prot |= 4;
-            }
-            if prot != 0 {
-                let _ = vmas.insert(crate::process::Vma::anon(start, end, prot));
-            }
+        if main.high {
+            register_image_vmas(vmas, main_elf, main.bias);
         }
+        register_image_vmas(vmas, interp_elf, interp.bias);
         let _ = vmas.insert(crate::process::Vma::anon(
             USER_HIGH_STACK_BOTTOM,
             USER_HIGH_STACK_TOP,
             3,
         ));
     });
+}
+
+/// Register one anonymous VMA per `PT_LOAD` of an image loaded at `bias`.
+fn register_image_vmas(vmas: &mut crate::process::VmaTable, elf: &[u8], bias: u64) {
+    let Ok(header) = Elf64Header::parse(elf) else {
+        return;
+    };
+    for index in 0..usize::from(header.e_phnum) {
+        let Ok(phase) = header.program_header(elf, index) else {
+            return;
+        };
+        if !phase.is_load() || phase.p_memsz == 0 {
+            continue;
+        }
+        let Some(start) = phase.p_vaddr.checked_add(bias).map(user::page_align_down) else {
+            continue;
+        };
+        let Some(end) = phase
+            .p_vaddr
+            .checked_add(phase.p_memsz)
+            .and_then(|value| value.checked_add(bias))
+            .and_then(user::page_align_up)
+        else {
+            continue;
+        };
+        let mut prot = 0u8;
+        if phase.is_readable() {
+            prot |= 1;
+        }
+        if phase.is_writable() {
+            prot |= 2;
+        }
+        if phase.is_executable() {
+            prot |= 4;
+        }
+        if prot != 0 {
+            let _ = vmas.insert(crate::process::Vma::anon(start, end, prot));
+        }
+    }
 }
 
 /// Map the complete high stack and copy the SysV frame into its top.

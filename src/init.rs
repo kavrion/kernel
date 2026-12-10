@@ -221,7 +221,9 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
             Ok(()) => console.write_str("kernel: net none\n"),
             Err(_) => console.write_str("kernel: net error\n"),
         }
-        // Legacy virtio-9p: mount the host share at /host when present.
+        // Legacy virtio-9p: mount the host share at /host when present and
+        // stack the persistent overlay on it. A missing share or a failed
+        // overlay mount is logged and never blocks the boot path.
         match crate::virtio_9p::init() {
             Ok(Some(device)) => {
                 let tag = alloc::string::String::from(device.mount_tag());
@@ -230,12 +232,25 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
                         console.write_str("kernel: 9p mounted rw tag=");
                         console.write_str(tag.as_str());
                         console.write_str("\n");
+                        match crate::vfs::mount_persistent_overlay() {
+                            Ok(()) => console.write_str("kernel: persist overlay ok\n"),
+                            Err(_) => console.write_str("kernel: persist overlay error\n"),
+                        }
                     }
-                    Err(_) => console.write_str("kernel: 9p mount error\n"),
+                    Err(_) => {
+                        console.write_str("kernel: 9p mount error\n");
+                        console.write_str("kernel: persist overlay error\n");
+                    }
                 }
             }
-            Ok(None) => console.write_str("kernel: 9p none\n"),
-            Err(_) => console.write_str("kernel: 9p error\n"),
+            Ok(None) => {
+                console.write_str("kernel: 9p none\n");
+                console.write_str("kernel: persist overlay none\n");
+            }
+            Err(_) => {
+                console.write_str("kernel: 9p error\n");
+                console.write_str("kernel: persist overlay none\n");
+            }
         }
         if let Some(user) = setup.user {
             match crate::process::init(setup.root, kernel_core::arch::syscall_stack_top(), user.brk)

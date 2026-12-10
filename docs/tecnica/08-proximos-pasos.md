@@ -3,9 +3,10 @@
 Hoja de ruta técnica tras F2.1 y estado de F3. F3.1 (metadatos, enlaces,
 `dirfd`, xattrs, `flock`, `mknod`/FIFOs y overlay), F3.2 (virtio-net, pila
 IPv4/ARP/ICMP/UDP/TCP cliente y sockets) y F3.3-a/b/c (nodos de bloque, 9p RO y
-9p RW) están cerrados; el siguiente bloque es ext4 RW, virtio-fs,
-`xpm`/`xpm-aur` y la deuda de red/servidor TCP. Los límites vigentes están en
-los archivos 01 a 07.
+9p RW) están cerrados; el camino local de `xpm` y el overlay persistente
+`/persist` también quedaron cerrados. El siguiente bloque es ext4 RW,
+virtio-fs, `xpm-aur`/sincronización remota y la deuda de red/servidor TCP
+(DHCP, `listen`/`accept`). Los límites vigentes están en los archivos 01 a 07.
 
 ## Syscalls y userland
 
@@ -34,9 +35,13 @@ los archivos 01 a 07.
    overlay, la unificación de los alias lower no copiados y el workdir
    transaccional. El `dirfd` actual guarda la ruta absoluta al abrir; un rename
    de directorio o un cambio de montaje puede dejarla obsoleta, y no hay
-   resolución por dentry. En 9p faltan xattrs, `mknod` de char/block/socket,
-   `fsync` desde el VFS y la ruta de los wrappers anteriores a un rename queda
-   obsoleta.
+   resolución por dentry. En 9p faltan xattrs nativos (el adaptador del overlay
+   persistente ve lista vacía), `mknod` de char/block/socket y los wrappers
+   creados antes de un rename; `fsync`/`fdatasync` validan el fd y devuelven 0
+   sin enviar `Tfsync`. El camino local de `xpm` está cerrado con el main
+   `ET_DYN` alto, `fsync`/`futimens`, `getrandom` y el lock de colocación e
+   inserción de VMAs; el smoke `xpm` instala un paquete en `/tmp/xpmsmoke/root`.
+   Quedan `xpm-aur`/sincronización remota.
 4. `fcntl` completo (locks, flags) y pipes avanzados (`splice`/`tee`,
    `F_SETPIPE_SZ`); la tabla por proceso, los pipes básicos, los FIFOs con
    nombre, `flock` y los sockets ya están.
@@ -66,6 +71,10 @@ los archivos 01 a 07.
 
 ## Memoria y page cache
 
+- Ventana alta: 8 MiB de intérprete, 16 MiB de main `ET_DYN` grande, `mmap`
+  hasta `USER_HIGH_MMAP_TOP` y 8 MiB de pila dinámica. Un main alto conserva
+  `brk = USER_BASE`; la colocación y la inserción de la VMA comparten lock para
+  que dos `mmap` concurrentes no reserven el mismo hueco.
 - Contabilidad del heap: arena fija de 64 MiB con free-list (sin crecimiento
   ni compactación de fragmentos).
 - Page cache: sin writeback, sin páginas sucias y sin `MAP_SHARED` escribible;
@@ -108,14 +117,19 @@ los archivos 01 a 07.
    hard_link/rename/write/truncate/set_mode/set_owner/set_times; el VFS monta
    `/host` con `MountFlags::empty`, `open_file` acepta `O_CREAT` y `rename`
    delega en `Trenameat` con `EXDEV` por `filesystem_id`. El módulo se reparte
-   en `ninep.rs`, `ninep/proto.rs`, `ninep/inode.rs` y `ninep/tests.rs`. Faltan
-   xattrs, `mknod` de char/block/socket, `fsync` desde el VFS y los wrappers
-   anteriores a un rename quedan obsoletos.
+   en `ninep.rs`, `ninep/proto.rs`, `ninep/inode.rs` y `ninep/tests.rs`. Tras el
+   montaje RW, `mount_persistent_overlay` crea `/host/root/{lower,upper,work}` y
+   monta `/persist`; el adaptador normaliza `ENOENT`/`EEXIST` y trata el listado
+   de xattrs no soportado como vacío, y `persist-smoke` valida la escritura y la
+   lectura tras un reinicio. Faltan xattrs nativos, `mknod` de
+   char/block/socket y los wrappers anteriores a un rename; `fsync`/`fdatasync`
+   validan el fd y devuelven 0 sin enviar `Tfsync`.
 2. El siguiente bloque es ext4 RW con journal replay y caché; después,
-   virtio-fs y la integración `xpm`/`xpm-aur`. F3.2 ya dejó la red y los
-   sockets sobre los que `xpm` puede construir HTTP/TLS en userland; aún
-   necesita escritura real y el filesystem de host, además de servidor TCP y la
-   deuda de red (retransmisión, `listen`/`accept`, IPv6/DHCP/DNS).
+   virtio-fs y `xpm-aur`/sincronización remota. El camino local de `xpm` ya está
+   cerrado con el main `ET_DYN` alto, `fsync`/`futimens`, `getrandom` y el lock
+   de VMAs; `xpm-aur` aún necesita escritura real (ext4 RW o virtio-fs) y
+   servidor TCP, además de la deuda de red (retransmisión, `listen`/`accept`,
+   IPv6/DHCP/DNS).
 3. El overlay actual soporta whiteouts, copy-up de datos/metadatos/xattrs,
    symlink, hard links, rename de ficheros y `chmod`/`chown`/`utimensat`; no
    tiene ACLs, opaque dirs, redirect, rename de directorios ni workdir

@@ -10,7 +10,7 @@ no se compila el handler (evita conflicto con `std`).
 
 ## Tests de host
 
-**403 tests de host en este crate** (989 en el workspace a fecha de
+**408 tests de host en este crate** (994 en el workspace a fecha de
 2026-12-10). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
 red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
@@ -19,9 +19,11 @@ punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 `stat_to_abi`, la resolución `AT_FDCWD`/absoluta/`AT_EMPTY_PATH`, el rechazo
 de punteros inválidos de `stat`/`fstat`/`newfstatat`/`access`/`faccessat`,
 los valores nominales de los relojes y sus errores (`-EINVAL`/`-EFAULT`), y
-número desconocido (`-ENOSYS`). Los tests propios de `kernel-net` (49
-unitarios + 34 de integración, 83 en total) se ejecutan aparte con
-`cargo test -p kernel-net` y no forman parte de los 403 de este crate.
+número desconocido (`-ENOSYS`). El total de 994 incluye 408 tests en `kernel`,
+156 en `kernel-fs`, 83 en `kernel-net` (49 unitarios + 34 de integración) y 63
+en `ext4-ro` (55 unitarios + 8 de integración); el resto de crates no cambia.
+Los tests de `kernel-net`, `kernel-fs` y `ext4-ro` se ejecutan aparte y no
+forman parte de los 408 de este crate.
 
 ### Scheduler y procesos
 
@@ -93,7 +95,8 @@ unitarios + 34 de integración, 83 en total) se ejecutan aparte con
   con rutas inválidas (`-EFAULT`) sin ejecutar nada real, `arch_prctl` con
   códigos inválidos/GS (`-EINVAL`), `ARCH_GET_FS` con punteros inválidos
   (`-EFAULT`) y `ARCH_SET_FS` sin tabla de procesos (`-EAGAIN`), `uname` y
-  `getrandom` con punteros inválidos (`-EFAULT`) y flags no nulos (`-EINVAL`),
+  `getrandom` con punteros inválidos (`-EFAULT`) y bits de flags desconocidos
+  (`-EINVAL`),
   `prctl` desconocido (`-EINVAL`), `set_tid_address` (PID 1 de fallback),
   `set_robust_list` con longitud inválida (`-EINVAL`) y punteros fuera de
   ventana (`-EFAULT`), y `get_robust_list` con punteros nulos (`-EFAULT`). El
@@ -361,6 +364,25 @@ unitarios + 34 de integración, 83 en total) se ejecutan aparte con
   `mknod: ok` y `mknod: status=0`; se ejecuta por defecto en la matriz
   (`MKNOD=1`) y no necesita busybox.
 
+### xpm y overlay persistente
+
+- Smoke local de `xpm` (`xpm-smoke.py`): ejecuta
+  `bb sh /usr/opt/xpm/xpm-local.sh`, que instala un paquete `.xp` pequeño
+  generado por xpkq en `/tmp/xpmsmoke/root` y exige `xpm 0.1.1`,
+  `XPM-VERSION=0`, `XPM-INSTALL=0`, el symlink
+  `xaudit-link -> xaudit-hello` y el payload. Usa el binario `xpm` 0.1.1 prístino
+  (8.5 MiB, `ET_DYN` PIE) y valida el camino de `fsync`; el binario, las libs y
+  el paquete viven en la caché externa del workspace (`cache/xpm/xpm-local`), no
+  se versionan. Se ejecuta por defecto (`XPM=1`) y se omite con aviso si falta la
+  caché.
+- Smoke de overlay persistente (`persist-smoke.py`): arranca QEMU dos veces
+  contra el mismo directorio exportado por virtio-9p; la primera sesión escribe
+  `persist-ok` en `/persist/file.txt` con `bb sh` y la segunda lo lee de vuelta.
+  Entre ambas, el host comprueba `root/upper/file.txt` y que `root/lower` no
+  cambió. Exige `kernel: persist overlay ok`, `persist-ok` y `ls /persist`;
+  necesita busybox y se ejecuta por defecto (`PERSIST=1`), omitiéndose con aviso
+  si falta el fixture.
+
 ### Multiplexación, memoria y job control
 
 - Smoke `poll`/`epoll` en QEMU/OVMF (`poll-smoke.py`): ejecuta el fixture
@@ -443,11 +465,13 @@ unitarios + 34 de integración, 83 en total) se ejecutan aparte con
 | `mknod-smoke.py` | `mknod`/`mknodat` y FIFOs: fichero regular vacío, FIFO, `newfstatat` e I/O no bloqueante | `mknod: ok`, `mknod: status=0` |
 | `fsat-smoke.py` | `dirfd` real: `openat`/`newfstatat`/`mkdirat`/`symlinkat`/`readlinkat`/`linkat`/`renameat`/`fchmodat`/`fchownat`/`utimensat`/`unlinkat` | `fsat: ok`, `fsat: status=0` |
 | `xattrflock-smoke.py` | xattrs `user.*` y `flock` con `LOCK_NB`, `dup` y wake padre/hijo | `xattrflock: ok`, `xattrflock: status=0` |
-| `matrix-smoke.sh` | Orquesta todos los anteriores (TCG, KVM si existe, screenshot opcional) | Resultado agregado de la matriz |
+| `xpm-smoke.py` | Instalación local con el binario `xpm` 0.1.1 en `/tmp/xpmsmoke/root`: versión, `install`, symlink y payload | `xpm 0.1.1`, `XPM-VERSION=0`, `XPM-INSTALL=0`, `xaudit-link -> xaudit-hello`, `payload` |
+| `persist-smoke.py` | Overlay persistente `/persist` sobre 9p RW: escritura en el primer arranque, comprobación en `root/upper/file.txt` y lectura tras el reinicio | `kernel: persist overlay ok`, `persist-ok`, `ls /persist` |
+| `matrix-smoke.sh` | Orquesta todos los anteriores (TCG, KVM si existe; la captura de pantalla se valida aparte) | Resultado agregado de la matriz |
 
 La matriz completa de scripts, variables (`NET`, `TCP`, `EXT4`, `PARTITION`,
 `DYN`, `BASH`, `PTY`, `PTYJOB`, `PTHREAD`, `FSMETA`, `FSAT`, `XATTRFLOCK`,
-`MKNOD`, `NINEP`, etc.), fixtures y requisitos de QEMU/OVMF vive en
+`MKNOD`, `NINEP`, `XPM`, `PERSIST`, etc.), fixtures y requisitos de QEMU/OVMF vive en
 [`kernel-tests/qemu/README.md`](../../../kernel-tests/qemu/README.md).
 
 ## Criterios de aceptación
@@ -465,12 +489,17 @@ La matriz completa de scripts, variables (`NET`, `TCP`, `EXT4`, `PARTITION`,
   busybox, `block special file`.
 - Los smokes de cada dominio exigen sus marcadores explícitos; la matriz
   omite con aviso los pasos cuyo fixture opcional falta (`pthread`,
-  `mkfs.ext4`, `sfdisk`/`sgdisk`, etc.). Sin busybox, `overlay` se omite pero
-  `fsmeta` y `9p` fallan; `partition` omite solo los checks de `/dev/vda1`.
-  `net`, `tcp`, `fsmeta`, `fsat`, `xattrflock`, `mknod`, `partition` y `9p` se
-  ejecutan por defecto (`NET=1`, `TCP=1`, `FSMETA=1`,
-  `FSAT=1`, `XATTRFLOCK=1`, `MKNOD=1`, `PARTITION=1`, `NINEP=1`) y se omiten
-  con el valor `0`.
+  `mkfs.ext4`, `sfdisk`/`sgdisk`, `cache/xpm`, etc.). Sin busybox, `overlay` y
+  `persist` se omiten pero `fsmeta` y `9p` fallan; `partition` omite solo los
+  checks de `/dev/vda1`. `net`, `tcp`, `fsmeta`, `fsat`, `xattrflock`, `mknod`,
+  `partition`, `9p`, `xpm` y `persist` se ejecutan por defecto (`NET=1`,
+  `TCP=1`, `FSMETA=1`, `FSAT=1`, `XATTRFLOCK=1`, `MKNOD=1`, `PARTITION=1`,
+  `NINEP=1`, `XPM=1`, `PERSIST=1`) y se omiten con el valor `0`.
+- `xpm-smoke.py` exige los marcadores de versión, instalación, symlink y
+  payload; `persist-smoke.py` exige `kernel: persist overlay ok` y la lectura del
+  fichero tras el segundo arranque. La última matriz funcional completa (TCG y
+  arranque KVM, incluidos `xpm` y `persist`, más `NET`/`TCP`/`NINEP`) quedó en
+  verde; la captura de pantalla se valida aparte.
 - `dyn`, `bash`, `pty` y `ptyjob` fallan con un mensaje claro si la imagen no
   lleva la closure dinámica.
 - Los tests de host no tocan UART, CR3 ni frames reales; los smokes se

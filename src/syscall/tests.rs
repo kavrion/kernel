@@ -188,6 +188,14 @@ fn uname_and_getrandom_reject_invalid_pointers() {
     assert_eq!(dispatch(nr::GETRANDOM, 0, 0, 0, 0, 0, 0), 0);
     assert_eq!(
         dispatch(nr::GETRANDOM, 0, 8, 1, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETRANDOM, 0, 8, 7, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETRANDOM, 0, 8, 8, 0, 0, 0),
         Errno::EINVAL.as_i64()
     );
     assert_eq!(
@@ -468,6 +476,31 @@ fn openat_validates_flags_and_paths_before_resolving_dirfd() {
     assert_eq!(
         dispatch(nr::OPEN, USER_BASE, 0o3, 0, 0, 0, 0),
         Errno::EINVAL.as_i64()
+    );
+}
+
+#[test]
+fn utimensat_null_path_updates_an_open_file_descriptor() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let fd = crate::vfs::open("/hello.txt", OpenFlags::RDONLY, Mode::new(0)).unwrap();
+    let stamp = Timespec {
+        tv_sec: 1234567890,
+        tv_nsec: 0,
+    };
+    crate::vfs::set_times("/hello.txt", Some(stamp), Some(stamp)).unwrap();
+    assert_eq!(crate::fd::fd_stat(0, fd).unwrap().mtime, stamp);
+
+    assert_eq!(dispatch(nr::UTIMENSAT, fd, 0, 0, 0, 0, 0), 0);
+    assert_eq!(crate::fd::fd_stat(0, fd).unwrap().mtime, Timespec::ZERO);
+    assert_eq!(
+        dispatch(nr::UTIMENSAT, fd, 0, 0, 1, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::UTIMENSAT, u64::MAX, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
     );
 }
 

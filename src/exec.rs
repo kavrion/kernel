@@ -132,9 +132,10 @@ pub fn execve(path: &str, argv: &[String], envp: &[String]) -> KernelResult<()> 
     crate::init::destroy_address_space(old_root);
     if let Some(slot) = crate::process::current_index() {
         crate::process::reset_slot(slot);
-        // ld.so mprotects its RELRO range; register loader-created VMAs.
-        if let Some((image, plan)) = &interpreter {
-            dynamic::register_vmas(slot, image, plan);
+        // ld.so mprotects the main and interpreter RELRO ranges; register the
+        // loader-created high VMAs.
+        if let (Some(main), Some((image, plan))) = (main_plan.as_ref(), interpreter.as_ref()) {
+            dynamic::register_vmas(slot, data, main, image, plan);
         }
     }
     // The new image starts with the loader break, an empty anonymous mmap
@@ -458,6 +459,7 @@ mod tests {
 
     use crate::dynamic::{self, AuxvValues};
     use crate::user::{
+        USER_HIGH_INTERP_LIMIT, USER_HIGH_MAIN_BASE, USER_HIGH_MAIN_LIMIT, USER_HIGH_MMAP_FLOOR,
         USER_HIGH_STACK_BOTTOM, USER_HIGH_STACK_SIZE, USER_HIGH_STACK_TOP, USER_STACK_BOTTOM,
     };
 
@@ -584,7 +586,104 @@ mod tests {
         assert_eq!(plan.brk, USER_BASE + 0x1000);
         assert_eq!(plan.phdr, USER_BASE + EHDR_SIZE as u64);
         assert_eq!(plan.phnum, 1);
+        assert!(!plan.high);
         assert_eq!(dynamic::interpreter_path(&header, &image), Some(None));
+    }
+
+    #[test]
+    fn et_dyn_prefers_the_low_window_when_it_fits() {
+        let size = 2 * 1024 * 1024;
+        let image = build_image(
+            ET_DYN,
+            0x1000,
+            &[Segment {
+                kind: PT_LOAD,
+                flags: PF_R | PF_X,
+                offset: 0,
+                vaddr: 0,
+                filesz: 0x1000,
+                memsz: size,
+            }],
+            0x1000,
+        );
+        let header = Elf64Header::parse(&image).expect("header");
+        let plan = dynamic::plan_main(&header, &image).expect("low plan");
+
+        assert!(!plan.high);
+        assert_eq!(plan.bias, USER_BASE);
+        assert_eq!(plan.entry, USER_BASE + 0x1000);
+        assert_eq!(plan.brk, USER_BASE + size);
+        assert_eq!(plan.phdr, USER_BASE + EHDR_SIZE as u64);
+    }
+
+    #[test]
+    fn large_et_dyn_is_biased_to_the_high_main_window() {
+        // 6 MiB does not fit in the 4 MiB low window but fits the 16 MiB high
+        // main window; the break must stay at USER_BASE for malloc/brk.
+        let image = build_image(
+            ET_DYN,
+            0x2000,
+            &[Segment {
+                kind: PT_LOAD,
+                flags: PF_R | PF_X,
+                offset: 0,
+                vaddr: 0,
+                filesz: 0x1000,
+                memsz: 6 * 1024 * 1024,
+            }],
+            0x1000,
+        );
+        let header = Elf64Header::parse(&image).expect("header");
+        let plan = dynamic::plan_main(&header, &image).expect("high plan");
+
+        assert!(plan.high);
+        assert_eq!(plan.bias, USER_HIGH_MAIN_BASE);
+        assert_eq!(plan.entry, USER_HIGH_MAIN_BASE + 0x2000);
+        assert!(plan.entry >= USER_HIGH_MAIN_BASE);
+        assert!(plan.entry < USER_HIGH_MAIN_LIMIT);
+        assert_eq!(plan.brk, USER_BASE);
+        assert_eq!(plan.phdr, USER_HIGH_MAIN_BASE + EHDR_SIZE as u64);
+        assert_eq!(plan.phnum, 1);
+        assert_eq!(USER_HIGH_MMAP_FLOOR - USER_HIGH_MAIN_BASE, 16 * 1024 * 1024);
+        assert_eq!(USER_HIGH_MMAP_FLOOR, USER_HIGH_MAIN_LIMIT);
+    }
+
+    #[test]
+    fn high_main_window_is_enforced() {
+        let window = USER_HIGH_MAIN_LIMIT - USER_HIGH_MAIN_BASE;
+        let fits = build_image(
+            ET_DYN,
+            0x1000,
+            &[Segment {
+                kind: PT_LOAD,
+                flags: PF_R | PF_X,
+                offset: 0,
+                vaddr: 0,
+                filesz: 0x1000,
+                memsz: window,
+            }],
+            0x1000,
+        );
+        let header = Elf64Header::parse(&fits).expect("header");
+        let plan = dynamic::plan_main(&header, &fits).expect("window edge");
+        assert!(plan.high);
+        assert_eq!(plan.brk, USER_BASE);
+
+        let too_big = build_image(
+            ET_DYN,
+            0x1000,
+            &[Segment {
+                kind: PT_LOAD,
+                flags: PF_R | PF_X,
+                offset: 0,
+                vaddr: 0,
+                filesz: 0x1000,
+                memsz: window + 0x1000,
+            }],
+            0x1000,
+        );
+        let header = Elf64Header::parse(&too_big).expect("header");
+        assert!(dynamic::plan_main(&header, &too_big).is_none());
     }
 
     #[test]
@@ -599,6 +698,7 @@ mod tests {
         let plan = dynamic::plan_main(&header, &image).expect("plan");
         assert_eq!(plan.bias, 0);
         assert_eq!(plan.entry, USER_BASE);
+        assert!(!plan.high);
 
         for start in [USER_BASE - 0x1000, USER_STACK_BOTTOM] {
             let image = build_image(
@@ -685,6 +785,10 @@ mod tests {
         let plan = dynamic::plan_interp(&header, &image).expect("plan");
         assert_eq!(plan.bias, USER_HIGH_BASE);
         assert_eq!(plan.entry, USER_HIGH_BASE);
+        assert_eq!(
+            dynamic::MAX_INTERP_BYTES,
+            USER_HIGH_INTERP_LIMIT - USER_HIGH_BASE
+        );
 
         let too_big = build_image(
             ET_DYN,

@@ -763,14 +763,6 @@ pub(super) fn sys_utimensat(dirfd: u64, ptr: u64, times_ptr: u64, flags: u64) ->
     if flags & !u64::from(at::SYMLINK_NOFOLLOW as u32) != 0 {
         return Errno::EINVAL.as_i64();
     }
-    let path = match read_path(ptr) {
-        Ok(path) => path,
-        Err(errno) => return errno.as_i64(),
-    };
-    let absolute = match resolve_dirfd(decode_dirfd(dirfd), &path) {
-        Ok(path) => path,
-        Err(errno) => return errno.as_i64(),
-    };
     const UTIME_NOW: i64 = (1 << 30) - 1;
     const UTIME_OMIT: i64 = (1 << 30) - 2;
     let (atime, mtime) = if times_ptr == 0 {
@@ -790,6 +782,33 @@ pub(super) fn sys_utimensat(dirfd: u64, ptr: u64, times_ptr: u64, flags: u64) ->
             _ => Some(time),
         };
         (convert(atime), convert(mtime))
+    };
+    // `futimens` reaches the kernel as `utimensat(fd, NULL, times, 0)`.
+    if ptr == 0 {
+        if flags != 0 {
+            return Errno::EINVAL.as_i64();
+        }
+        let fd = decode_dirfd(dirfd);
+        if fd < 0 {
+            return Errno::EBADF.as_i64();
+        }
+        let slot = crate::process::current_index().unwrap_or(0);
+        let inode = match crate::vfs::fd_inode(slot, fd as u64) {
+            Ok(inode) => inode,
+            Err(error) => return error.as_errno().as_i64(),
+        };
+        return match inode.set_times(atime, mtime) {
+            Ok(()) => 0,
+            Err(error) => error.as_errno().as_i64(),
+        };
+    }
+    let path = match read_path(ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_dirfd(decode_dirfd(dirfd), &path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
     };
     match crate::vfs::set_times(&absolute, atime, mtime) {
         Ok(()) => 0,
@@ -882,6 +901,18 @@ pub(super) fn sys_rmdir(ptr: u64) -> i64 {
     };
     match crate::vfs::rmdir(&absolute) {
         Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `fsync(fd)` / `fdatasync(fd)`.
+///
+/// The kernel writes through to the underlying filesystem synchronously, so a
+/// successful file flush is a no-op after validating the descriptor.
+pub(super) fn sys_fsync(fd: u64) -> i64 {
+    let slot = crate::process::current_index().unwrap_or(0);
+    match crate::vfs::fd_inode(slot, fd) {
+        Ok(_) => 0,
         Err(error) => error.as_errno().as_i64(),
     }
 }

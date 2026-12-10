@@ -33,7 +33,7 @@ loader → kernel_main(BootInfo)
   → console
   → mm (frames, page tables, heap)
   → irq/timers
-  → vfs::init() (tmpfs raíz + contenido demo + targets /proc, /mnt y /host + demo overlay /overlay)
+  → vfs::init() (tmpfs raíz + contenido demo + targets /proc, /mnt, /host y /persist + demo overlay /overlay)
   → virtio_blk::init() (I/O BAR legacy + self-test de sector 0, tras CR3)
   → virtio_blk::register_block_devices() (vda/vdaN en /dev desde MBR/GPT)
   → vfs::mount_ext4_disk() (ext4 read-only en /mnt si hay imagen válida)
@@ -41,6 +41,7 @@ loader → kernel_main(BootInfo)
   → virtio_net::init() (I/O BAR legacy, colas RX/TX y MAC)
   → net::init() (NetStack con la configuración de QEMU user-mode)
   → virtio_9p::init() + vfs::mount_9p() (9P2000.L RW en /host si hay share)
+  → vfs::mount_persistent_overlay() (overlay RW en /persist sobre /host/root)
   → process::init(root, syscall_stack_top) (PID 1 + exit hook)
   → enter ring 3 (/init)
   → idle
@@ -52,8 +53,9 @@ framebuffer GOP, inicializa el frame allocator bitmap, parsea FADT/MADT/MCFG,
 construye las page tables, monta el tmpfs y la demo overlay, activa CR3,
 inicializa virtio-blk, registra `vda`/`vdaN` en `/dev`, intenta montar su imagen
 ext4 read-only en `/mnt`, inicializa virtio-rng y virtio-net (si existen),
-publica la pila de red con `net::init`, monta el share 9p en `/host` y crea
-PID 1 antes de entrar en ring 3. El stub UEFI
+publica la pila de red con `net::init`, monta el share 9p en `/host` y el
+overlay persistente en `/persist`, y crea PID 1 antes de entrar en ring 3. El
+stub UEFI
 (`src/bin/uefi.rs`, feature `uefi`) produce el `BootInfo` a partir del mapa de
 memoria, GOP y RSDP de UEFI, y llama `ExitBootServices`.
 
@@ -98,7 +100,7 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `rename` (82), `renameat` (264) | rename con `take_child`/`put_child`: mismo path o dos enlaces al mismo inodo son no-op, destino no directorio se `unlink`a y directorio vacío se `rmdir`a; el origen se restaura si falla la inserción; `renameat` acepta `dirfd` reales; sin ciclos ni validación completa de tipos; tmpfs y overlay de ficheros (el overlay hace copy-up del origen lower-only y deja whiteout del nombre anterior); el rename de directorios en overlay devuelve `-EXDEV`; cruce de filesystems `-EXDEV` cuando ambos `cache_id` están disponibles |
 | `chmod` (90), `fchmod` (91), `fchmodat` (268) | fija los bits `mode & 0o7777` conservando el tipo; sin comprobación de permisos; ruta en montaje `RDONLY` `-EROFS`; `fchmodat` acepta `dirfd` real y una ruta absoluta ignora el descriptor; overlay hace copy-up del fichero, symlink o directorio; `fchmod` usa el inodo del fd y no pasa por el guard de montaje |
 | `chown` (92), `lchown` (94), `fchown` (93), `fchownat` (260) | fija uid/gid; `-1` deja el campo intacto; `lchown` es igual que `chown` porque no se siguen symlinks; `fchownat` acepta `AT_SYMLINK_NOFOLLOW` y `dirfd` real; overlay hace copy-up con los mismos metadatos; sin privilegios; ruta en montaje `RDONLY` `-EROFS`, `fchown` va directo al inodo |
-| `utimensat` (280) | fija `atime`/`mtime` desde dos `Timespec`; `UTIME_OMIT` deja el campo, `UTIME_NOW` y `times == NULL` se guardan como `{0,0}` en esta fase; los valores explícitos no validan `tv_nsec`; solo `AT_SYMLINK_NOFOLLOW`; `dirfd` real y ruta absoluta ignora el descriptor; overlay hace copy-up preservando el campo omitido; sin `AT_EMPTY_PATH`; montaje `RDONLY` `-EROFS` |
+| `utimensat` (280) | fija `atime`/`mtime` desde dos `Timespec`; `UTIME_OMIT` deja el campo y `times == NULL` guarda `{0,0}`; en la forma de ruta `UTIME_NOW` también se guarda como `{0,0}` en esta fase, mientras que `utimensat(fd, NULL, times, 0)` (`futimens`) aplica los tiempos explícitos al inodo abierto; los valores explícitos no validan `tv_nsec`; solo `AT_SYMLINK_NOFOLLOW`; en la forma de ruta, `dirfd` real y ruta absoluta ignora el descriptor; overlay hace copy-up preservando el campo omitido; sin `AT_EMPTY_PATH`; montaje `RDONLY` `-EROFS` |
 | `setxattr` (188)…`fremovexattr` (199) | xattrs de inodo; las variantes `l*` equivalen a las de ruta porque el path walk no sigue el symlink final y `f*` usan el inodo del fd; nombres vacíos `-EINVAL` y mayores que `NAME_MAX` (255) `-ERANGE`; valor o lista por encima de 64 KiB `-E2BIG`; `XATTR_CREATE`/`XATTR_REPLACE` (ambos o desconocidos `-EINVAL`); `size == 0` consulta la longitud, buffer corto `-ERANGE`, puntero inválido `-EFAULT`; atributo ausente `-ENODATA`; tmpfs (`user.*`, presupuesto de 64 KiB por inodo) y overlay (get/list del backing efectivo; set/remove con copy-up y copia de los xattrs lower en ficheros y symlinks); ext4/cpio/devfs/procfs/sysfs `-EOPNOTSUPP`; `set*`/`remove*` de ruta en montaje `RDONLY` `-EROFS` |
 | `stat` (4), `lstat` (6) | resuelven la ruta contra el cwd y escriben `struct stat` (144 bytes); el VFS no sigue symlinks, así que ambos reportan el inodo del enlace; ruta vacía `-EINVAL`, inexistente `-ENOENT`, buffer inválido `-EFAULT` |
 | `fstat` (5) | consola/PTY: caracter ficticio `S_IFCHR\|0o620` con ino `fd+1` o número de par, tamaño 0 y metadata por defecto; pipe/epoll y FIFO abierta: FIFO `S_IFIFO\|0o600`, tamaño 0; fichero: `metadata_for(inode)` con uid/gid/nlink/timestamps reales en tmpfs y overlay; fd cerrado `-EBADF` |
@@ -110,6 +112,7 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `fchdir` (81) | `-ENOSYS` por ahora |
 | `lseek` (8) | `lseek(fd, offset i64, whence)`; `SET`/`CUR`/`END`; fichero VFS; consola y pipes `-ESPIPE`; posición negativa `-EINVAL` |
 | `sendfile` (40) | `in_fd` y `out_fd` deben estar abiertos; copia en trozos de 4 KiB con `fd_read`/`fd_write` (consola o fichero según el objeto); `count` limitado a 1 MiB; si `offset != NULL` lee en esa posición, restaura el cursor del descriptor y escribe la nueva posición en `*offset` (i64 LE); si es nulo usa y avanza el cursor; `-EBADF`/`-EFAULT`/`-EINVAL`; tras transferencia parcial devuelve el total |
+| `fsync` (74), `fdatasync` (75) | validan el fd con `fd_inode`: un fichero devuelve 0, un fd cerrado `-EBADF` y un descriptor sin inodo (consola, pipe, PTY o socket) `-EINVAL`; no hay flush explícito porque el VFS escribe de forma síncrona y no se envía `Tfsync` al 9p |
 | `socket` (41) | `AF_INET` (2) y `protocol == 0`; `SOCK_DGRAM` (2) instala un `UdpSocket` y `SOCK_STREAM` (1) un `TcpSocket` en `FdObject::Socket`; otra familia `-EAFNOSUPPORT`, otro protocolo `-EPROTONOSUPPORT`, otro tipo `-EINVAL`; devuelve el fd |
 | `connect` (42) | `sockaddr_in` de 16 bytes (`sin_family` en orden de host, `sin_port`/`sin_addr` en red); UDP fija el peer y enlaza un puerto efímero si hace falta; TCP hace apertura activa y drena la pila hasta el handshake con un límite acotado (`-EAGAIN`/`-ECONNREFUSED`); longitud corta `-EINVAL`, puntero nulo `-EFAULT`, familia distinta `-EAFNOSUPPORT`, fd no socket `-ENOTSOCK` |
 | `accept` (43) | `-EOPNOTSUPP`: no hay servidor TCP |
@@ -170,7 +173,7 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `set_robust_list` (273) | valida `len == 24` (`-EINVAL`), `head == 0` o dentro de la ventana de usuario (`-EFAULT`) y guarda `head`/`len` en el proceso; no recorre la lista al salir |
 | `get_robust_list` (274) | `(pid, head_ptr, len_ptr)`: solo `pid == 0` o el PID actual (`-ESRCH` para otro); valida ambos punteros de salida antes de escribir y devuelve los dos `u64` LE guardados (`-EFAULT`/`-EAGAIN`) |
 | `futex` (202) | `(uaddr, op, val, timeout, uaddr2, val3)`: `FUTEX_WAIT`/`WAKE` y `WAIT_BITSET`/`WAKE_BITSET`, con `FUTEX_PRIVATE_FLAG` (0x80) opcional. `WAIT` lee el `u32` de `uaddr` (`-EFAULT`); si no vale `val`, `-EAGAIN`; si vale, bloquea con `Pending::Futex` y devuelve 0 al despertar. `WAIT_BITSET` exige `val3 != 0` (`-EINVAL`) e ignora el deadline. `WAKE`/`WAKE_BITSET` no leen `uaddr`: despiertan hasta `val` waiters `Blocked` de la clave `(tgid, uaddr)` (`val == 0` no despierta), los marcan `Runnable` y devuelven la cuenta. `timeout != 0` en `WAIT`, `REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/`FD`/PI y flags desconocidos son `-ENOSYS`; `uaddr2` se ignora; no hay futex compartido entre procesos |
-| `getrandom` (318) | `flags != 0` `-EINVAL`, `len == 0` 0, buffer inválido `-EFAULT`; intenta `virtio_rng::fill_random` y, si no hay dispositivo o falla, rellena con xorshift64*; devuelve `len` |
+| `getrandom` (318) | acepta `GRND_NONBLOCK` (1), `GRND_RANDOM` (2) y `GRND_INSECURE` (4) porque el PRNG de respaldo siempre tiene entropía; bits desconocidos `-EINVAL`, `len == 0` 0 y buffer inválido `-EFAULT`; intenta `virtio_rng::fill_random` y, si no hay dispositivo o falla, rellena con xorshift64*; devuelve `len` |
 | `fork` (57) | clona la ventana de usuario y la pila de kernel; 0 en el hijo, PID en el padre |
 | `execve` (59) | `(path, argv, envp)`: busca el programa en el initramfs, reemplaza la imagen y reinicia el frame; ver `02-procesos-scheduler-senales.md` |
 | `wait4` (61) | `(pid, status, options, rusage)`: `pid > 0` exacto, `pid == -1` cualquiera, `pid == 0` el pgrp del llamador y `pid < -1` el grupo `-pid`; cosecha un zombie y copia el wait status POSIX crudo (exit `(code & 0xff) << 8`, señal `sig`/`sig\|0x80`); `WUNTRACED` reporta una parada (`sig << 8 \| 0x7f`) y `WCONTINUED` una reanudación (`0xffff`) sin cosechar; con hijos vivos y `WNOHANG` devuelve 0, sin `WNOHANG` bloquea con `Pending::Wait` y devuelve 0 (el hook completa con el PID y el estado), `-ECHILD` sin hijos, `-EFAULT` con puntero de estado inválido; `rusage` se ignora |
@@ -202,7 +205,9 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
   4096 bytes por cadena.
 - `user_string_array` lee un array de punteros `u64` terminado en NULL; un
   puntero nulo es un array vacío y más de 32 entradas devuelve `-E2BIG`.
-- `getrandom` prefiere el dispositivo virtio-rng (ver
+- `getrandom` acepta `GRND_NONBLOCK`/`GRND_RANDOM`/`GRND_INSECURE` (1/2/4)
+  porque ambos caminos pueden surtir la petición; solo los bits desconocidos
+  devuelven `-EINVAL`. Prefiere el dispositivo virtio-rng (ver
   `06-virtio.md`); sin él mantiene un estado xorshift64* estático
   (`AtomicU64`) sembrado una vez con `rdtsc() ^ current_pid() ^ puntero` y una
   semilla de reserva no nula. Ninguno de los dos caminos usa `RDRAND`; el

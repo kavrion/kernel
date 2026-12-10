@@ -80,7 +80,9 @@ pub(super) fn sys_arch_prctl(code: u64, addr: u64) -> i64 {
 
 /// `getrandom(buf, len, flags)`: fill the buffer from a lazily seeded PRNG.
 pub(super) fn sys_getrandom(ptr: u64, len: u64, flags: u64) -> i64 {
-    if flags != 0 {
+    // GRND_NONBLOCK=1, GRND_RANDOM=2, GRND_INSECURE=4. The fallback PRNG is
+    // always available, so every accepted flag combination can be satisfied.
+    if flags & !0x7 != 0 {
         return Errno::EINVAL.as_i64();
     }
     let Ok(len) = usize::try_from(len) else {

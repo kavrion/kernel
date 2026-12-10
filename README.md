@@ -9,17 +9,17 @@ stub UEFI.
 |---|---|
 | `init` | `kernel_main(BootInfo)`: valida el handoff, construye page tables, inicializa virtio, registra los nodos de bloque, monta ext4/9p, crea PID 1 y entra en ring 3; guarda el initramfs y presta el frame allocator |
 | `exec` | `execve`: resuelve el programa y sus symlinks en el initramfs, clona el address space, carga el ELF y activa el nuevo root |
-| `user` | loader de ELF/cpio, stack inicial SysV y mapeo de la ventana de usuario |
+| `user` | loader de ELF/cpio, stack inicial SysV y ventanas de usuario: baja, intérprete dinámico, main `ET_DYN` grande, mmap y pila alta |
 | `process` | tabla de procesos con hilos (`tgid`/`group_leader`/`clear_child_tid`), `fork`/`clone(CLONE_THREAD)`/`exit`/`exit_group`/`wait4` bloqueante, tabla global de operaciones pendientes por slot (`Pending` en `pending.rs`, con `pending/complete.rs` y `pending/tests.rs`) para syscalls dormidas (`wait4`, pipes, PTY, red con `NetRead`, futex privado, `poll`/`ppoll` y `epoll_wait`/`epoll_pwait` con deadline por tick), robust list guardada en `Process`, `current_root`/`set_current_root`, FS base y estado FPU/SSE (`FpuState`) por proceso, memoria de usuario (`brk` bajo, `mmap` anónimo y file-backed alto con tabla de VMAs y `munmap`/`mprotect`), terminal de control por sesión (`tty.rs`), estado `Stopped` con stop/reanudación de grupos, tabla global de acciones por slot, `sig_pending`/`sig_blocked`, `kill`/`tgkill`/pgrp, hooks de salida de syscall, timer y page fault, y scheduler fair por `vruntime` con preempción |
 | `sched` | helpers CFS-like puros: `NICE_0_LOAD`, `weight_for_nice` (tabla Linux `prio_to_weight`), `vruntime_delta`, `advance` y `pick_next`; sin deadline/EEVDF todavía |
 | `signals` | subconjunto POSIX: `SigAction`, clasificación `SIG_DFL`/`SIG_IGN`/handler, máscaras de 64 bits, frame de 200 bytes (contexto de 22 u64) en la pila de usuario baja o alta, restorer de musl y `sigreturn`; stop/reanudación por grupo y helpers puros de bits, disposición y wait status |
-| `syscall` | `dispatch(nr, args) -> i64` Linux x86_64; I/O, VFS con `dirfd` real, `mknod`/FIFOs, xattrs (188-199), `flock`, procesos, memoria, señales, futex privado, `poll`/`ppoll` y familia `epoll` básica, sockets `AF_INET` (41-53), relojes e identidad; `-ENOSYS` por defecto con log único `kernel: enosys <nr>` |
+| `syscall` | `dispatch(nr, args) -> i64` Linux x86_64; I/O, VFS con `dirfd` real, `mknod`/FIFOs, xattrs (188-199), `flock`, `fsync`/`fdatasync` (74/75), `futimens` vía `utimensat`, procesos, memoria, señales, futex privado, `poll`/`ppoll` y familia `epoll` básica, sockets `AF_INET` (41-53), relojes, `getrandom` con flags `GRND_*` e identidad; `-ENOSYS` por defecto con log único `kernel: enosys <nr>` |
 | `page_cache` | cache read-through global por `(fs_id, ino, página)`: `PageBuf` alineado a 4 KiB, LRU de 2048 páginas con evicción solo de entradas sin pin, `read_page`/`pin_page`/`pin_existing`/`unpin(_range)`/`invalidate`, registro de inodos para materializar `PROT_NONE` y stats de hits/misses/fills/evictions/pins |
-| `dynamic` | loader ELF dinámico: `PT_INTERP`, bias `ET_DYN`/`ET_EXEC`, `AT_PHDR`/`AT_BASE`/`AT_ENTRY`, pila alta de 8 MiB, auxv completo, `AT_RANDOM`/`AT_EXECFN` y registro de VMAs del intérprete/pila |
+| `dynamic` | loader ELF dinámico: `PT_INTERP`, bias `ET_DYN`/`ET_EXEC`, `MainPlan.high` para un `ET_DYN` grande en `USER_HIGH_MAIN_BASE..USER_HIGH_MAIN_LIMIT`, `AT_PHDR`/`AT_BASE`/`AT_ENTRY`, pila alta de 8 MiB, auxv completo, `AT_RANDOM`/`AT_EXECFN` y VMAs de los `PT_LOAD` altos, del intérprete y de la pila |
 | `pty` | pares PTY (`/dev/ptmx`, `/dev/pts/N`): buffers, termios/termios2/winsize/pgrp/sesión por par, línea canónica, eco, ISIG, EOF, reglas de fondo (`SIGTTIN`/`SIGTTOU`/`TOSTOP`), `SIGWINCH`, poll y clasificación de paths |
 | `proc_backend` | backend real de `/proc`: uptime, meminfo (incluye `PageCachePages`/`PageCachePinned`/`PageCacheRefs`), mounts, procesos/VMA/fds, cmdline y alias `/proc/self` |
 | `fd` | tablas de descriptores por proceso (`FD_MAX = 64`, índice = slot de `process`), divididas en `fd/{table,ops,pipe,fifo,poll,epoll,flock,tests}.rs`: objetos consola/fichero/pipe/socket/`Epoll` compartidos por `Arc`; `FileObject` envuelve cada fichero con su ruta absoluta y su owner de `flock`; `FdObject::Socket(Arc<NetSocket>)` unifica UDP y TCP; `fifo.rs` mantiene el registro de FIFOs por `CacheId` con referencias débiles y traduce cada apertura a `PipeRead`/`PipeWrite`; `fd_dir_path` alimenta la resolución `*at`; tabla de advisory locks por open-file-description en `flock.rs`; `dup`/`dup2`/`dup3`, close-on-exec, `O_NONBLOCK` por extremo de pipe, readiness de descriptores y wrappers sin slot para el proceso actual |
-| `vfs` | estado global del VFS: tmpfs raíz, devtmpfs en `/dev` con callbacks de consola y nodos de bloque del registro global, initramfs read-only como `CpioFs` en `/usr`, `/lib` y `/lib64`, targets `/proc`, `/mnt` y `/host` 0555/0755, demo overlay en `/overlay` (lower/upper/work tmpfs) con logs `kernel: cpio ok/error` y `kernel: overlay ok/error`, montajes `mount`/`umount` (incluido `ext4` resuelto por `/dev/vda1` o `vda1`), `mount_ext4`/`mount_ext4_disk` (ext4 read-only sobre virtio-blk y particiones), `mount_9p` (9P2000.L read-write en `/host` con `MountFlags::empty`), `mkdir`/`rmdir`/`mknod`/`unlink`, `symlink`/`link`/`rename` (delegado al driver), `readlink`, `chmod`/`chown`/`set_times`, metadatos `stat_path`/`access_path` (`Metadata` con uid/gid/nlink/atime/mtime/ctime), comprobación de `MountFlags::RDONLY` en las mutaciones de ruta nuevas y `open_file` para `fd` (con `O_CREAT` sobre `ENOENT`) |
+| `vfs` | estado global del VFS: tmpfs raíz, devtmpfs en `/dev` con callbacks de consola y nodos de bloque del registro global, initramfs read-only como `CpioFs` en `/usr`, `/lib` y `/lib64`, targets `/proc`, `/mnt`, `/host` y `/persist` 0555/0755, demo overlay en `/overlay` (lower/upper/work tmpfs) con logs `kernel: cpio ok/error` y `kernel: overlay ok/error`, montajes `mount`/`umount` (incluido `ext4` resuelto por `/dev/vda1` o `vda1`), `mount_ext4`/`mount_ext4_disk` (ext4 read-only sobre virtio-blk y particiones), `mount_9p` (9P2000.L read-write en `/host` con `MountFlags::empty`), `mount_persistent_overlay` (crea `/host/root/{lower,upper,work}` y monta un overlay en `/persist`, con un adaptador que normaliza `ENOENT`/`EEXIST` y trata el listado de xattrs no soportado como vacío), `mkdir`/`rmdir`/`mknod`/`unlink`, `symlink`/`link`/`rename` (delegado al driver), `readlink`, `chmod`/`chown`/`set_times`, metadatos `stat_path`/`access_path` (`Metadata` con uid/gid/nlink/atime/mtime/ctime), comprobación de `MountFlags::RDONLY` en las mutaciones de ruta nuevas y `open_file` para `fd` (con `O_CREAT` sobre `ENOENT`) |
 | `virtio_blk` | driver legacy virtio-blk 0.9 sobre I/O BAR (`1AF4:1001`): scan del bus 0, cola split en un `DmaBuffer` contiguo de 4 páginas, `read_sectors`/`write_sectors` síncronos por polling, self-test de sector 0, API global idempotente, `VirtioBlockDevice` (adaptador a `kernel_fs::block::BlockDevice`) y `register_block_devices`, que publica `vda` y `vdaN` desde MBR/GPT en devfs |
 | `virtio_9p` | driver legacy virtio-9p 0.9 sobre I/O BAR (`1AF4:1009`): una cola split de 7 páginas DMA, dos descriptores (request/response), polling, lectura del mount tag y `NinePChannel` para el cliente 9P2000.L de `kernel-fs`; monta el share en `/host` |
 | `virtio_rng` | driver legacy virtio-rng 0.9 sobre I/O BAR (`1AF4:1005`): scan del bus 0, cola split en un `DmaBuffer` de 2 páginas, peticiones de hasta 256 bytes por polling y `fill_random` preferente para `getrandom` con fallback al PRNG |
@@ -41,10 +41,14 @@ módulo local que integra la pila global y los sockets. Dependencia opcional
 ## Estado
 
 **F0 completo; F1 funcionalmente cerrado; F2 y F2.1 cerrados; F3 en curso con
-F3.1-a/b/c, F3.2-a/b/c y F3.3-a/b/c cerrados. El siguiente bloque es ext4 RW,
-virtio-fs, `xpm`/`xpm-aur` y la deuda de red/servidor TCP**: el stub compila
-como PE32+ y arranca en OVMF. F3.1 cerró metadatos, enlaces, `dirfd`, xattrs,
-`flock`, `mknod`/FIFOs y
+F3.1-a/b/c, F3.2-a/b/c y F3.3-a/b/c cerrados. El camino local de `xpm` quedó
+cerrado: el binario 0.1.1 (8.5 MiB, `ET_DYN` PIE) carga en la ventana alta de
+main, `fsync`/`fdatasync` y `futimens` funcionan, `getrandom` acepta los flags
+estándar y el overlay persistente `/persist` sobrevive a un reinicio; los smokes
+`xpm` local y `persist` están en verde. El siguiente bloque es ext4 RW,
+virtio-fs, `xpm-aur`/sincronización remota y la deuda de red/servidor TCP
+(DHCP, `listen`/`accept`)**: el stub compila como PE32+ y arranca en OVMF.
+F3.1 cerró metadatos, enlaces, `dirfd`, xattrs, `flock`, `mknod`/FIFOs y
 overlay escribible; F3.2 cerró virtio-net, la pila IPv4/ARP/ICMP/UDP con TCP
 cliente y los sockets `AF_INET` con smokes `net` y `tcp`; F3.3-a cerró los nodos
 de bloque, F3.3-b el 9p RO y F3.3-c el 9p RW. Serial:
@@ -76,6 +80,7 @@ kernel: virtio-rng none
 kernel: virtio-net none
 kernel: net none
 kernel: 9p none
+kernel: persist overlay none
 kernel: processes ok
 kernel: entering userland
 kernel>
@@ -88,16 +93,18 @@ stack/framebuffer RW, direct map, parsea FADT/MADT/MCFG, activa CR3, inicializa
 el LAPIC/timer, monta el tmpfs raíz, inicializa virtio-blk, registra `vda` y
 `vdaN` en `/dev` y, si hay imagen ext4, la monta read-only en `/mnt`, inicializa
 virtio-rng, prueba virtio-net, publica la pila de red si hay NIC, monta el share
-9p en `/host` si existe, crea PID 1 en la tabla de procesos con una pila de
-kernel de 64 KiB en el heap y entra en ring 3 a una shell interactiva.
+9p en `/host` y el overlay persistente en `/persist` si existe, crea PID 1 en la
+tabla de procesos con una pila de kernel de 64 KiB en el heap y entra en ring 3
+a una shell interactiva.
 La aceptación F1
 (busybox/ash, señales, scheduler preemptivo, VFS/fds y virtio legacy) está
 cubierta por los smokes de `kernel-tests`; F2 cubre terminal, metadatos,
 `poll`/`ppoll`, la familia `epoll` básica, la región alta de usuario
 (`0x10_0000_0000`), `mmap`/`munmap`/`mprotect` con VMAs, validación por PTE y
 `SIGSEGV` en page faults de ring 3, page cache, `CpioFs`, `mmap` file-backed,
-carga `PT_INTERP`/`ET_DYN` con auxv y pila alta, `ld.so`/`hello-dyn`, bash y
-coreutils dinámicos, `/proc` dinámico y PTY/`/dev/pts` básicos. F2.1 cierra la
+carga `PT_INTERP`/`ET_DYN` con auxv y pila alta (incluidos `ET_DYN` grandes en
+la ventana alta de main), `ld.so`/`hello-dyn`, bash y coreutils dinámicos,
+`/proc` dinámico y PTY/`/dev/pts` básicos. F2.1 cierra la
 page cache compartida con pins por PTE, el ciclo fork/exec/exit/mprotect de las
 hojas `SHARED` y el job control completo de PTY: stop/reanudación con
 `SIGSTOP`/`SIGCONT`, `wait4(WUNTRACED|WCONTINUED)`, terminal de control por
@@ -138,10 +145,19 @@ hard_link, rename, write, truncate, set_mode, set_owner y set_times, con
 `MountFlags::empty` y registra `kernel: 9p mounted rw tag=<tag>`; `open_file`
 acepta `O_CREAT` cuando el walk devuelve `ENOENT`, `rename` delega en el driver
 y `link` usa `filesystem_id`. El smoke `9p` añade una fase RW real y verifica el
-share en el host tras QEMU. Quedan ext4 RW con journal, la integración
-`xpm`/`xpm-aur` y virtio-fs; en 9p no hay xattrs, `mknod` solo crea REG/FIFO,
-cada operación usa un fid temporal, `UTIME_NOW` fija la época (limitación del
-VFS), no hay `fsync` desde el VFS y los wrappers creados antes de un rename
+share en el host tras QEMU. Sobre `/host`, `mount_persistent_overlay` crea
+`/host/root/{lower,upper,work}` (ignora `EEXIST`) y monta un overlay en
+`/persist`; un adaptador normaliza `Abi(ENOENT)`/`Abi(EEXIST)` y trata el
+listado de xattrs no soportado como vacío. El smoke `persist` arranca QEMU dos
+veces y verifica `root/upper/file.txt` en el host y su lectura tras el reinicio.
+El camino local de `xpm` queda cerrado con el main `ET_DYN` alto, `fsync`,
+`futimens`, `getrandom` y el lock de colocación/inserción de VMAs; el smoke
+`xpm` instala un paquete pequeño en `/tmp/xpmsmoke/root` y valida versión,
+salida de instalación, symlink y payload. Quedan ext4 RW con journal,
+`xpm-aur`/sincronización remota y virtio-fs; en 9p no hay xattrs nativos,
+`mknod` solo crea REG/FIFO, cada operación usa un fid temporal, `UTIME_NOW` fija
+la época (limitación del VFS), `fsync`/`fdatasync` validan el fd y devuelven 0
+sin enviar `Tfsync` al servidor, y los wrappers creados antes de un rename
 quedan obsoletos. En la superficie local siguen `O_RDWR` de FIFO, `mknod` de
 char/block/socket, el rename de directorios overlay, la unificación de alias
 lower no copiados, el `dirfd` con ruta obsoleta tras rename de directorio, los
@@ -172,7 +188,8 @@ absolutas o relativas al cwd), `close` (incluye 0..=2),
 ficheros regulares y FIFOs), `readlink`/`readlinkat` (89/267),
 `symlink`/`symlinkat` (88/266), `link`/`linkat` (86/265), `rename`/`renameat`
 (82/264), `chmod`/`fchmod`/`fchmodat` (90/91/268), `chown`/`lchown`/`fchown`/
-`fchownat` (92/94/93/260), `utimensat` (280) y las doce syscalls de xattrs
+`fchownat` (92/94/93/260), `utimensat` (280, incluida la forma `futimens`
+`utimensat(fd, NULL, times, 0)`) y las doce syscalls de xattrs
 (188-199, tmpfs `user.*` y overlay con copy-up); las variantes `*at` resuelven
 una ruta relativa contra el `dirfd` abierto (una ruta absoluta lo ignora), con
 `-EBADF` si el descriptor está cerrado y `-ENOTDIR` si no es un directorio. `lseek`,
@@ -182,7 +199,8 @@ cambio de tarea), `getpid`/`gettid` (PID actual), `getppid` (PPID actual),
 `getuid`/`geteuid`/`getgid`/`getegid` (0), `uname` (63), `prctl` (157, solo
 `PR_SET_NAME`/`PR_SET_DUMPABLE`/`PR_SET_NO_NEW_PRIVS`), `arch_prctl` (158, FS
 base), `set_tid_address` (218), `set_robust_list`/`get_robust_list` (273/274),
-`futex` (202, `WAIT`/`WAKE` y bitsets privados), `getrandom` (318),
+`futex` (202, `WAIT`/`WAKE` y bitsets privados), `getrandom` (318, acepta
+`GRND_NONBLOCK`/`GRND_RANDOM`/`GRND_INSECURE`),
 `brk` (12), `mmap` (9, anónimo y file-backed con `MAP_PRIVATE` o `MAP_SHARED`
 RO), `munmap` (11) y `mprotect` (10) reales en la región alta,
 `stat`/`lstat`/`fstat`/`newfstatat` y `access`/`faccessat`
@@ -196,6 +214,8 @@ proceso hasta una señal entregable), `rt_sigreturn` (15), `kill` (62) y
 `clock_gettime`/`clock_getres`/`gettimeofday`/`time` (relojes nominales),
 `nanosleep`/`clock_nanosleep` (validan y devuelven 0 sin dormir),
 `sendfile` (40, descriptor a descriptor, 1 MiB por llamada),
+`fsync`/`fdatasync` (74/75, validan el fd y devuelven 0 porque el VFS escribe
+de forma síncrona),
 `socket`/`connect`/`accept`/`sendto`/`recvfrom`/`sendmsg`/`recvmsg`/`shutdown`/
 `bind`/`listen`/`getsockname`/`getpeername`/`socketpair` (41-53, `AF_INET`
 `SOCK_DGRAM`/`SOCK_STREAM`; `accept`/`listen`/`sendmsg`/`recvmsg`/`socketpair`
@@ -233,7 +253,7 @@ cambia el valor de retorno.
 | `rename`/`renameat` | 82/264 | rename con `take_child`/`put_child`: mismo path o dos enlaces al mismo inodo son no-op, el destino no directorio se `unlink`a y el directorio vacío se `rmdir`a; el origen se restaura si falla la inserción; `renameat` acepta `dirfd` reales; sin ciclos ni validación completa de tipos; tmpfs y overlay de ficheros (el overlay hace copy-up del origen lower-only y deja whiteout del nombre anterior); el rename de directorios en overlay devuelve `-EXDEV`; cruce de filesystems `-EXDEV` cuando ambos `cache_id` están disponibles |
 | `chmod`/`fchmod`/`fchmodat` | 90/91/268 | cambia los bits `mode & 0o7777` conservando el tipo; sin comprobación de permisos; ruta en montaje `RDONLY` `-EROFS`; `fchmodat` acepta `dirfd` real y una ruta absoluta ignora el descriptor; overlay hace copy-up del fichero, symlink o directorio; `fchmod` opera sobre el inodo del fd y no pasa por el guard de montaje |
 | `chown`/`lchown`/`fchown`/`fchownat` | 92/94/93/260 | fija uid/gid; `-1` (`u32::MAX`) deja el campo intacto; `lchown` se comporta como `chown` porque no se siguen symlinks; `fchownat` acepta `AT_SYMLINK_NOFOLLOW` y `dirfd` real; overlay hace copy-up con los mismos metadatos; sin comprobación de privilegios; ruta en montaje `RDONLY` `-EROFS`, `fchown` va directo al inodo |
-| `utimensat` | 280 | fija `atime`/`mtime` desde dos `Timespec`; `UTIME_OMIT` deja el campo, `UTIME_NOW` y `times == NULL` se guardan como `{0,0}` en esta fase; los tiempos explícitos se copian sin validar `tv_nsec`; solo `AT_SYMLINK_NOFOLLOW`; `dirfd` real y ruta absoluta ignora el descriptor; overlay hace copy-up preservando el campo omitido; ruta en montaje `RDONLY` `-EROFS`; sin `AT_EMPTY_PATH` |
+| `utimensat` | 280 | fija `atime`/`mtime` desde dos `Timespec`; `UTIME_OMIT` deja el campo y `times == NULL` guarda `{0,0}`; en la forma de ruta `UTIME_NOW` también se guarda como `{0,0}` en esta fase, mientras que `utimensat(fd, NULL, times, 0)` (`futimens`) aplica los tiempos explícitos al inodo abierto; los tiempos explícitos se copian sin validar `tv_nsec`; solo `AT_SYMLINK_NOFOLLOW`; en la forma de ruta, `dirfd` real y ruta absoluta ignora el descriptor; overlay hace copy-up preservando el campo omitido; ruta en montaje `RDONLY` `-EROFS`; sin `AT_EMPTY_PATH` |
 | `setxattr`…`fremovexattr` | 188-199 | xattrs de inodo; `l*` equivalen a las variantes de ruta porque el path walk no sigue el symlink final y `f*` usan el inodo del fd; nombres vacíos `-EINVAL` y mayores que `xattr::NAME_MAX` (255) `-ERANGE`; valor o lista por encima de 64 KiB `-E2BIG`; `XATTR_CREATE`/`XATTR_REPLACE` (ambos o desconocidos `-EINVAL`); `size == 0` consulta la longitud, buffer corto `-ERANGE` y puntero inválido `-EFAULT`; atributo ausente `-ENODATA`; tmpfs (`user.*`, presupuesto de 64 KiB por inodo) y overlay (get/list del backing efectivo; set/remove con copy-up y copia de los xattrs lower en ficheros y symlinks); ext4/cpio/devfs/procfs/sysfs `-EOPNOTSUPP`; `set*`/`remove*` de ruta en montaje `RDONLY` `-EROFS` |
 | `stat`/`lstat` | 4/6 | resuelve contra el cwd, escribe `struct stat`; el VFS no sigue symlinks, así que ambos reportan el inodo del enlace; ruta vacía `-EINVAL`, inexistente `-ENOENT`, buffer inválido `-EFAULT` |
 | `fstat` | 5 | consola/PTY: caracter ficticio `S_IFCHR\|0o620` (ino `fd+1` o número de par, tamaño 0, metadata por defecto); pipe/epoll y FIFO abierta: FIFO `S_IFIFO\|0o600` (tamaño 0); fichero: inodo del descriptor con uid/gid/nlink/timestamps reales en tmpfs y overlay; fd cerrado `-EBADF` |
@@ -246,6 +266,7 @@ cambia el valor de retorno.
 | `fchdir` | 81 | `-ENOSYS` todavía |
 | `lseek` | 8 | `SET`/`CUR`/`END`; fichero VFS; consola y pipes `-ESPIPE`; posición negativa `-EINVAL` |
 | `sendfile` | 40 | `in_fd` y `out_fd` deben estar abiertos; copia en trozos de 4 KiB con `fd_read`/`fd_write`, `count` limitado a 1 MiB; `offset` no nulo lee en esa posición, restaura el cursor y actualiza `*offset`; `-EBADF`/`-EFAULT`/`-EINVAL` |
+| `fsync`/`fdatasync` | 74/75 | validan el descriptor con `fd_inode`; un fichero devuelve 0, un fd cerrado `-EBADF` y un descriptor sin inodo (consola, pipe, PTY o socket) `-EINVAL`; no hay flush explícito porque el VFS escribe de forma síncrona y no se envía `Tfsync` al 9p |
 | `socket` | 41 | `AF_INET` (2), `protocol == 0`; `SOCK_DGRAM` (2) instala un `UdpSocket` y `SOCK_STREAM` (1) un `TcpSocket` en un `FdObject::Socket`; otra familia `-EAFNOSUPPORT`, otro protocolo `-EPROTONOSUPPORT`, otro tipo `-EINVAL`; devuelve el fd |
 | `connect` | 42 | `sockaddr_in` de 16 bytes (`sin_family` host, `sin_port`/`sin_addr` red); UDP fija el peer y enlaza un puerto efímero si hace falta; TCP hace apertura activa y drena la pila hasta el handshake con un límite acotado, devolviendo `-EAGAIN`/`-ECONNREFUSED`; longitud corta `-EINVAL`, puntero nulo `-EFAULT`, familia no `AF_INET` `-EAFNOSUPPORT`, fd no socket `-ENOTSOCK` |
 | `accept` | 43 | `-EOPNOTSUPP`: no hay servidor TCP |
@@ -289,7 +310,7 @@ cambia el valor de retorno.
 | `set_tid_address` | 218 | PID actual (no lee el puntero) |
 | `set_robust_list` | 273 | guarda `head`/`len` en el proceso; `len` debe ser 24 (si no `-EINVAL`), `head == 0` permitido y un `head` no nulo debe caber en la ventana de usuario (`-EFAULT`); no recorre la lista al salir |
 | `get_robust_list` | 274 | devuelve `head`/`len` del proceso actual (`pid == 0` o su PID); cualquier otro PID `-ESRCH`; escribe dos `u64` LE y valida ambos punteros antes de escribir (`-EFAULT`) |
-| `getrandom` | 318 | usa `virtio_rng::fill_random` si el dispositivo está disponible y, si no, xorshift64* sembrado con TSC/PID/puntero; `len == 0` 0; flags != 0 `-EINVAL`; buffer inválido `-EFAULT` |
+| `getrandom` | 318 | usa `virtio_rng::fill_random` si el dispositivo está disponible y, si no, xorshift64* sembrado con TSC/PID/puntero; `len == 0` 0; acepta `GRND_NONBLOCK` (1), `GRND_RANDOM` (2) y `GRND_INSECURE` (4) porque el PRNG de respaldo siempre tiene entropía; bits desconocidos `-EINVAL`; buffer inválido `-EFAULT` |
 | `umask` | 95 | guarda la máscara u32 del proceso (inicial `0o022`) y devuelve la anterior |
 | `rt_sigaction` | 13 | `sig` 1..=64 y `sigsetsize == 8`; lee el `struct sigaction` kernel de 32 bytes (`handler`@0, `flags`@8, `restorer`@16, `mask`@24), escribe el anterior en `oldact` y guarda la acción por proceso/slot; `SIGKILL`/`SIGSTOP` no capturables (`-EINVAL` si `handler > SIG_IGN`); `-EFAULT`/`-EAGAIN` |
 | `rt_sigprocmask` | 14 | `how` 0/1/2 (BLOCK/UNBLOCK/SETMASK) y `sigsetsize == 8`; aplica `set` u64, escribe `oldset` y devuelve la máscara anterior; `SIGKILL` no se puede bloquear (se limpia el bit); `-EINVAL`/`-EFAULT` |
@@ -753,27 +774,42 @@ padre imprime el wait status.
 
 ### Memoria de usuario: brk, mmap y page cache compartida
 
-Cada proceso conserva el `brk` bajo y usa la región alta para `mmap`:
+Cada proceso conserva el `brk` bajo y usa la región alta para `mmap` e imágenes
+dinámicas grandes:
 
 ```text
 0x0040_0000  USER_BASE
-             imagen ELF (segmentos LOAD) y brk -> crece hacia arriba
+             imagen ELF pequeña (ET_EXEC o ET_DYN) y brk -> crece hacia arriba
 0x007F_C000  USER_STACK_BOTTOM / pila SysV
 0x0080_0000  USER_LIMIT
 
-0x0010_0000_0000  USER_HIGH_BASE (intérprete dinámico)
-                  mmap anónimo/file-backed -> crece hacia abajo
+0x0010_0000_0000  USER_HIGH_BASE (intérprete dinámico, ventana de 8 MiB)
+0x0010_0080_0000  USER_HIGH_INTERP_LIMIT
+0x0010_0100_0000  USER_HIGH_MAIN_BASE (main ET_DYN grande, ventana de 16 MiB)
+0x0010_0200_0000  USER_HIGH_MAIN_LIMIT / USER_HIGH_MMAP_FLOOR
+                  mmap anónimo/file-backed -> crece hacia abajo desde MMAP_TOP
 0x0010_037F_F000  USER_HIGH_MMAP_TOP (guard page bajo la pila)
 0x0010_0380_0000  USER_HIGH_STACK_BOTTOM (pila dinámica de 8 MiB)
 0x0010_0400_0000  USER_HIGH_LIMIT
 ```
+
+Un `ET_DYN` que no cabe en la ventana baja se coloca con bias
+`USER_HIGH_MAIN_BASE - align_down(min_vaddr)` y todos sus `PT_LOAD` deben quedar
+en la ventana de main; es el caso del binario `xpm` 0.1.1 de 8.5 MiB. El main
+alto conserva `brk = USER_BASE` para que `malloc`/`brk` sigan creciendo en la
+ventana baja; un `ET_DYN` pequeño mantiene el camino bajo. `MainPlan.high`
+transporta la decisión y `register_vmas` registra los `PT_LOAD` del main alto,
+el intérprete y la pila para que `ld.so` pueda aplicar RELRO con `mprotect`.
 
 `brk(12)` mantiene el comportamiento Linux: `0` consulta, crecer mapea páginas
 zeroed RW|USER|NX, decrecer solo mueve el puntero y una petición que no cabe
 devuelve el break actual. `mmap(9)` admite anónimo privado y fichero en la
 región alta, con `MAP_FIXED` y offset alineado; `munmap` y `mprotect` son reales
 allí y los rangos bajos siguen siendo no-op. W^X se rechaza en `mmap` y
-`mprotect`.
+`mprotect`. La colocación top-down y la inserción de la VMA ocurren bajo el
+mismo lock de la tabla (`with_table`), así que dos `mmap` concurrentes no
+reservan el mismo hueco; la materialización posterior queda fuera del lock y
+revierte la VMA si falla.
 
 Para ficheros, `CpioFs` y ext4 read-only declaran `Inode::cache_sharable`:
 los mapeos RO/RX y `MAP_SHARED` RO comparten la página física del page cache y
@@ -790,9 +826,11 @@ residente (fork), `unpin`/`unpin_range` sueltan referencias; la invalidación
 también respeta los pins. `/proc/meminfo` expone `PageCachePages`,
 `PageCachePinned` y `PageCacheRefs` además de `Cached`.
 
-Límites: sin COW, sin writeback ni páginas sucias, sin `MAP_SHARED` escribible,
-sin crecimiento fuera de las dos ventanas (4 MiB bajas y 64 MiB altas) y una
-guard page entre `brk` y la región de mmap.
+Límites: sin COW, sin writeback ni páginas sucias y sin `MAP_SHARED` escribible;
+la ventana baja es de 4 MiB, el intérprete tiene 8 MiB, el main alto 16 MiB y
+`mmap` crece desde `USER_HIGH_MMAP_FLOOR` hasta `USER_HIGH_MMAP_TOP` (~24 MiB),
+con una guard page bajo la pila dinámica. El crecimiento de `brk` sigue limitado
+a la ventana baja.
 
 ### I/O vectorizado y terminal
 
@@ -933,9 +971,9 @@ Limitaciones actuales:
   `Pending::NetRead`. TCP no tiene retransmisión, RTO, ventana dinámica ni
   reensamblado fuera de orden, y `send` acepta como mucho un MSS. La pila
   descarta fragmentos IPv4 y no implementa checksum UDP de salida.
-- `execve` soporta ELF estáticos y dinámicos (`PT_INTERP`), pero los segmentos
-  principales siguen limitados a las ventanas de usuario y no hay COW/demand
-  paging.
+- `execve` soporta ELF estáticos y dinámicos (`PT_INTERP`); un `ET_DYN` que no
+  cabe en la ventana baja usa la ventana alta de main de 16 MiB (`xpm`), el
+  intérprete dispone de 8 MiB y no hay COW/demand paging.
 - `envp` se copia a la pila; la shell pasa `NULL`, pero bash/ld.so reciben un
   entorno mínimo cuando el fixture lo construye.
 - Cada proceso tiene 64 descriptores como máximo (`FD_MAX`); no hay fds > 63.
@@ -965,8 +1003,9 @@ Limitaciones actuales:
   frames privados; las hojas `SHARED` las posee el page cache y solo se
   desenlazan.
 - `munmap`/`mprotect` son reales en la región alta y `brk` al decrecer sigue sin
-  liberar frames. La ventana baja es de 4 MiB y la región de mmap de 64 MiB;
-  sin COW, sin writeback ni `MAP_SHARED` escribible.
+  liberar frames. La ventana baja es de 4 MiB, el intérprete de 8 MiB, el main
+  alto de 16 MiB y `mmap` cubre el tramo hasta `USER_HIGH_MMAP_TOP`; sin COW,
+  sin writeback ni `MAP_SHARED` escribible.
 - `fchdir` (81), `statfs` (137), `faccessat2` (439), `openat2` (437) y
   `fchmodat2` (452) siguen devolviendo `-ENOSYS`.
   `statx` (332), `readlink`/`readlinkat` (89/267), `mkdir`/`rmdir`,
@@ -982,13 +1021,16 @@ Limitaciones actuales:
   `FileObject` y puede quedar obsoleto si el directorio se renombra o cambia el
   montaje. `sendfile` (40), `writev`, `fcntl`, `ioctl`, `getcwd`, `chdir`,
   `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`,
-  `rt_sigreturn`, `kill` y `tgkill` ya están cubiertos.
+  `rt_sigreturn`, `kill`, `tgkill`, `fsync`/`fdatasync` y la forma `futimens`
+  de `utimensat` ya están cubiertos.
 - tmpfs, overlay y 9p reportan uid/gid/nlink/atime/mtime/ctime reales (overlay
   delega en upper o lower; 9p los lee con `Tgetattr`); cpio, ext4, devfs y
   procfs conservan los defaults (`0/0/1/cero`). Los timestamps de tmpfs se
   inicializan a cero y no se actualizan en `write`/`truncate`: solo cambian con
-  `utimensat`/`set_times`, y `utimensat` con `NULL`/`UTIME_NOW` los deja a cero
-  en esta fase (la misma limitación alcanza a 9p, que recibe la época). Los
+  `utimensat`/`set_times`; la forma de ruta con `times == NULL`/`UTIME_NOW` los
+  deja a cero en esta fase (la misma limitación alcanza a 9p, que recibe la
+  época), mientras que `futimens` (`utimensat(fd, NULL, times, 0)`) aplica los
+  tiempos explícitos al inodo abierto. Los
   xattrs existen en tmpfs (`user.*`, nombres de hasta 255 bytes, valor y lista
   de hasta 64 KiB, presupuesto de 64 KiB por inodo, `ENODATA` si falta) y en
   overlay (get/list del backing efectivo, set/remove con copy-up y copia de los
@@ -1107,7 +1149,13 @@ las mutaciones `Tlcreate`, `Tsymlink`, `Tmknod`, `Treadlink`, `Tsetattr`,
 máximo 8192, fids temporales y errores `Rlerror`. Cada `Twrite` se trocea a
 `msize - 23` bytes y cada `Tread` a `msize - 11`. El kernel monta la raíz en
 `/host` con `MountFlags::empty`, de modo que el VFS reenvía creates, writes,
-metadatos y rename al share.
+metadatos y rename al share. Sobre `/host`, `mount_persistent_overlay()` crea
+`/host/root/{lower,upper,work}` (ignora `EEXIST`) y monta un `OverlayFs` en
+`/persist`; el adaptador `OverlayBackingInode` normaliza `Abi(ENOENT)`/
+`Abi(EEXIST)` a `NotFound`/`AlreadyExists` y trata `list_xattrs` no soportado
+como lista vacía. El smoke `persist` arranca QEMU dos veces con el mismo share:
+la primera escritura de `/persist/file.txt` aparece en `root/upper/file.txt` del
+host y el segundo arranque la lee de vuelta.
 
 `NinePInode` implementa `create`, `mkdir`, `mknod` (solo `S_IFREG` y `S_IFIFO`),
 `unlink`, `rmdir`, `symlink`/`readlink`, `hard_link`, `rename`, `write`,
@@ -1119,11 +1167,14 @@ reescribe los handles anteriores, que a partir de ahí fallan con `ENOENT` o
 alcanzan el nombre nuevo si el servidor lo reutiliza (no hay dentry cache).
 
 Logs: `kernel: 9p mounted rw tag=<tag>`, `kernel: 9p none` (sin dispositivo),
-`kernel: 9p mount error` y `kernel: 9p error`. Nunca bloquea el arranque.
-Límites: sin xattrs, `mknod` solo REG/FIFO, un fid por operación (sin caché de
-fids), `UTIME_NOW` fija la época porque el VFS lo traduce a `{0,0}`, no hay
-`fsync` desde el VFS (solo `NinePFs::sync` con `Tfsync` sobre la raíz), sin page
-cache (`cache_id = None`, `cache_sharable = false`) y sin virtio-fs. El smoke
+`kernel: 9p mount error`, `kernel: 9p error`, `kernel: persist overlay ok`,
+`kernel: persist overlay error` y `kernel: persist overlay none`. Nunca bloquea
+el arranque. Límites: sin xattrs nativos (el listado no soportado se ve como
+vacío), `mknod` solo REG/FIFO, un fid por operación (sin caché de fids),
+`UTIME_NOW` fija la época porque el VFS lo traduce a `{0,0}`, `fsync`/`fdatasync`
+validan el fd y devuelven 0 sin enviar `Tfsync` al servidor (solo
+`NinePFs::sync` lo hace sobre la raíz), sin page cache (`cache_id = None`,
+`cache_sharable = false`) y sin virtio-fs. El smoke
 `repos/kernel-tests/qemu/9p-smoke.py` primero lista y lee el share y después
 entra en ash para crear `rw.txt`, `rwdir`, un symlink, un hard link, una FIFO y
 `trunc.txt`, renombrar, aplicar `chmod 600` y `touch -d @1234567890`; al cerrar
@@ -1233,8 +1284,10 @@ sobre `FdObject::Socket` y los smokes `net` (UDP echo) y `tcp` (TCP echo) con
 `-netdev user` y virtio-net. F3.3-a cierra los nodos de bloque en el VFS
 (`S_IFBLK | 0o660`, `vda`/`vdaN` y montaje ext4 por fuente), F3.3-b el 9p RO y
 F3.3-c el 9p RW (`/host`, cliente 9P2000.L con create/write/rename y virtio-9p
-legacy); quedan ext4 RW con journal, virtio-fs y la integración `xpm`/`xpm-aur`.
-El overlay mantiene `EXDEV`
+legacy); después se cerró el camino local de `xpm` (main `ET_DYN` alto,
+`fsync`/`futimens`, `getrandom` y lock de VMAs) y el overlay persistente
+`/persist`. Quedan ext4 RW con journal, virtio-fs, `xpm-aur`/sincronización
+remota y el servidor TCP/DHCP/`listen`. El overlay mantiene `EXDEV`
 al renombrar directorios, no unifica alias lower que nunca se copiaron y no usa
 el workdir; los FIFOs no admiten `O_RDWR` y `mknod` solo crea ficheros regulares
 y FIFOs.
@@ -1243,7 +1296,8 @@ F2 y F2.1 cubren `poll`/`ppoll`, la familia `epoll` básica, región alta, VMAs,
 `mmap`/`munmap`/`mprotect` reales, page cache compartida con pins por PTE,
 `CpioFs` en `/usr`/`/lib`/`/lib64`, block layer MBR/GPT, `mmap` file-backed
 compartido o con copia privada, loader dinámico (`PT_INTERP`, `AT_PHDR`/
-`AT_BASE`, pila alta de 8 MiB), bash/coreutils dinámicos, `/proc` dinámico,
+`AT_BASE`, ventana alta de main y pila alta de 8 MiB), bash/coreutils
+dinámicos, `/proc` dinámico,
 PTY/`/dev/pts` con bloqueo de E/S, job control completo de PTY y pthreads
 básicos. Quedan `epoll` avanzado, `rseq`/`pselect` completos, robust list sin
 procesar y `clone3`. Límites de hilos: máximo 8 slots, exec solo desde el
@@ -1255,7 +1309,7 @@ y el reaping/exec liberan address spaces.
 ```bash
 source scripts/env.sh
 
-# Host (lib + tests, 403 tests de host; 989 en el workspace)
+# Host (lib + tests, 408 tests de host; 994 en el workspace)
 cargo test -p kernel
 
 # Kernel bare-metal (librería)
@@ -1290,10 +1344,18 @@ dinámico en `dyn-smoke.py`, bash en `bash-smoke.py`, PTY en `pty-smoke.py`, job
 control en `job-smoke.py` y `ptyjob-smoke.py`, pthread en `pthread-smoke.py`,
 particiones MBR/GPT en `partition-smoke.py` y 9p RW en `9p-smoke.py` (fase de
 lectura más create/mkdir/symlink/hard link/FIFO/rename/chmod/truncate y
-verificación del share en el host). La matriz ejecuta `net`, `tcp`, `fsmeta`,
-`fsat`, `xattrflock`, `mknod` y `9p` por defecto (`NET=1`, `TCP=1`,
-`FSMETA=1`, `FSAT=1`, `XATTRFLOCK=1`, `MKNOD=1`, `NINEP=1`); el valor `0`
-omite cada uno.
+verificación del share en el host). El smoke local de `xpm` (`xpm-smoke.py`)
+instala un paquete pequeño en `/tmp/xpmsmoke/root` y exige `xpm 0.1.1`,
+`XPM-VERSION=0`, `XPM-INSTALL=0`, el symlink y el payload; el binario, las libs
+y el paquete viven en la caché externa del workspace, no en este repo. El de
+persistencia (`persist-smoke.py`) arranca QEMU dos veces sobre el mismo share 9p
+y verifica `root/upper/file.txt` en el host y su lectura tras el reinicio. La
+matriz ejecuta `net`, `tcp`, `fsmeta`, `fsat`, `xattrflock`, `mknod`, `9p`,
+`xpm` y `persist` por defecto (`NET=1`, `TCP=1`, `FSMETA=1`, `FSAT=1`,
+`XATTRFLOCK=1`, `MKNOD=1`, `NINEP=1`, `XPM=1`, `PERSIST=1`); el valor `0`
+omite cada uno. La última matriz funcional completa (TCG y arranque KVM,
+incluidos `xpm` y `persist`) quedó en verde; la captura de pantalla se valida
+aparte.
 
 ## Documentación
 

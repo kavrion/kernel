@@ -478,12 +478,22 @@ resuelve cada operación con fids temporales: `Twalk`/`Tlopen`/`Tread`/
 `Tread` a `msize - 11`; los detalles del protocolo están en la documentación de
 `kernel-fs`.
 
+Si el montaje RW termina bien, `kernel_main` llama a
+`vfs::mount_persistent_overlay`: crea `/host/root/{lower,upper,work}` (ignorando
+`EEXIST`) y monta un `OverlayFs` en `/persist`. El adaptador
+`OverlayBackingInode` normaliza `Abi(ENOENT)`/`Abi(EEXIST)` a
+`NotFound`/`AlreadyExists` y trata el listado de xattrs no soportado como lista
+vacía. El smoke `persist` arranca dos veces sobre el mismo share y verifica que
+`root/upper/file.txt` del host contiene `persist-ok` y que el segundo arranque
+lo lee por `/persist`.
+
 Logs del arranque:
 
 - `kernel: 9p mounted rw tag=<tag>` si el montaje termina bien;
 - `kernel: 9p none` si no hay dispositivo legacy (`Ok(None)`);
 - `kernel: 9p mount error` si `NinePFs::new` o `mount_9p` fallan;
-- `kernel: 9p error` para moderno/BAR/cola/tag inválidos o falta de memoria.
+- `kernel: 9p error` para moderno/BAR/cola/tag inválidos o falta de memoria;
+- `kernel: persist overlay ok`/`error`/`none` para el overlay de `/persist`.
 
 Ningún fallo bloquea el boot.
 
@@ -496,15 +506,17 @@ Ningún fallo bloquea el boot.
 - El cliente es read-write para datos y namespace: cubre create/mkdir/mknod
   (solo REG/FIFO), unlink/rmdir, symlink/readlink, hard links, rename,
   write/truncate y `set_mode`/`set_owner`/`set_times`; los xattrs siguen
-  devolviendo `NotSupported`/`EOPNOTSUPP` y `mknod` de char/block/socket
-  `EOPNOTSUPP`.
+  devolviendo `NotSupported`/`EOPNOTSUPP` (el adaptador del overlay persistente
+  ve una lista vacía) y `mknod` de char/block/socket `EOPNOTSUPP`.
 - `msize` máximo 8192 y `Twalk` limitado a 16 componentes por mensaje; cada
   operación abre un fid temporal y no hay caché de fids entre llamadas.
 - `rename` usa `Trenameat` y `EXDEV` por `filesystem_id`; los wrappers creados
   antes del rename conservan la ruta antigua y fallan con `ENOENT` (o actúan
   sobre el nombre nuevo si el servidor lo reutiliza).
-- `UTIME_NOW` llega como época porque el VFS lo traduce a `{0,0}`; no hay
-  `fsync`/`fdatasync` desde el VFS (solo `NinePFs::sync`, que envía `Tfsync`
-  sobre la raíz) ni page cache (`cache_id = None`, `cache_sharable = false`).
+- `UTIME_NOW` de la forma de ruta llega como época porque el VFS lo traduce a
+  `{0,0}`; `futimens` aplica tiempos explícitos al inodo del descriptor.
+  `fsync`/`fdatasync` validan el fd y devuelven 0 sin enviar `Tfsync` (solo
+  `NinePFs::sync` lo hace sobre la raíz), y no hay page cache
+  (`cache_id = None`, `cache_sharable = false`).
 - Sin números de dispositivo ni hotplug.
 - El `DmaBuffer` de 7 páginas no se libera.

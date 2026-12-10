@@ -31,10 +31,11 @@ de xattrs y `flock` viven en `syscall/xattr.rs` y `syscall/flock.rs`; la
 resolución `*at` en `syscall/fs.rs`.
 
 `vfs::init()` es idempotente (`kernel_core::sync::Once`): monta un `Tmpfs` en
-`/`, crea `/etc`, `/tmp`, `/bin` y `/overlay`, monta el devtmpfs estático en
-`/dev`, deja `/proc` y `/mnt` como targets para los montajes bajo demanda y
-monta la demo overlay de `/overlay` (lower tmpfs con `hello.txt` y `dir/a`,
-upper/work tmpfs) con `OverlayFs::new`; el resultado se registra como
+`/`, crea `/etc`, `/tmp`, `/bin`, `/overlay`, `/persist` y `/host`, monta el
+devtmpfs estático en `/dev`, deja `/proc` y `/mnt` como targets para los
+montajes bajo demanda y monta la demo overlay de `/overlay` (lower tmpfs con
+`hello.txt` y `dir/a`, upper/work tmpfs) con `OverlayFs::new`; el resultado se
+registra como
 `kernel: overlay ok` o `kernel: overlay error`. Antes del primer montaje
 instala los callbacks de consola de devtmpfs (`write` hacia
 `EARLY_CONSOLE`, `read` hacia `syscall::console_read`, que envuelve
@@ -55,6 +56,7 @@ solo se registra `kernel: vfs error` y el arranque continúa.
 | `/proc` | directorio | 0o555 | target de montaje; el `ProcFs` se adjunta con `mount` |
 | `/mnt` | directorio | 0o555 | target del ext4 read-only sobre virtio-blk (`vfs::mount_ext4`/`mount_ext4_disk`) |
 | `/host` | directorio | 0o755 | target del share 9P2000.L read-write (`vfs::mount_9p` con `MountFlags::empty`), montado al arrancar si hay virtio-9p |
+| `/persist` | overlay | 0o755 | overlay persistente sobre `/host/root/{lower,upper,work}`, montado por `vfs::mount_persistent_overlay` cuando `/host` es 9p RW |
 | `/overlay` | overlay | 0o755 | demo read/write (`lower` + `upper` + `work` tmpfs) con `hello.txt` y `dir/a` en lower |
 
 `/dev` es primero un directorio tmpfs que sirve de target; el devtmpfs lo
@@ -101,11 +103,16 @@ siempre `RDONLY` y devuelve `-ENODEV` si la fuente está vacía, tiene component
 extra o no está registrada. `vfs::mount_9p(channel, tag)` construye `NinePFs` y
 monta la raíz 9P en `/host` con `MountFlags::empty`, de modo que el VFS reenvía
 las mutaciones al share; es una ruta de arranque, no una opción de `mount(2)`. El
-log de éxito es `kernel: 9p mounted rw tag=<tag>`. `vfs::umount(target)` delega
-en `Vfs::umount`. El montaje de `proc` adjunta el backend real de `/proc` cuando
-está instalado y
-conserva el árbol estático de respaldo en caso contrario (ver documentación de
-`kernel-fs`). Un target ya montado devuelve `-EEXIST` y `/` no se puede
+log de éxito es `kernel: 9p mounted rw tag=<tag>`. Sobre ese montaje,
+`vfs::mount_persistent_overlay` crea `/host/root/{lower,upper,work}` (ignorando
+`EEXIST`) y monta un `OverlayFs` en `/persist`; si `/host` no es un montaje 9p
+devuelve `NotFound`. El adaptador `OverlayBackingInode` normaliza
+`Abi(ENOENT)`/`Abi(EEXIST)` a `NotFound`/`AlreadyExists` y trata el listado de
+xattrs no soportado como lista vacía. Los logs son `kernel: persist overlay ok`,
+`kernel: persist overlay error` o `kernel: persist overlay none`.
+`vfs::umount(target)` delega en `Vfs::umount`. El montaje de `proc` adjunta el
+backend real de `/proc` cuando está instalado y conserva el árbol estático de
+respaldo en caso contrario (ver documentación de `kernel-fs`). Un target ya montado devuelve `-EEXIST` y `/` no se puede
 desmontar (`-EBUSY`).
 
 `vfs::unlink`/`vfs::rmdir` resuelven la ruta contra `/` y delegan en
@@ -155,9 +162,11 @@ cuando el walk devuelve `ENOENT` y crea el inodo en el filesystem (tmpfs y 9p);
 transacción nativa (`Trenameat` en 9p).
 
 tmpfs inicializa los timestamps a cero, no los actualiza en `write`/`truncate`
-y solo los cambia `utimensat`/`set_times`; `utimensat` con `NULL`/`UTIME_NOW`
-los deja a cero en esta fase (el VFS convierte `UTIME_NOW` en `{0,0}` antes de
-llamar al driver, así que 9p también fija la época). Overlay copia al upper el modo, owner y `atime`/`mtime`
+y solo los cambia `utimensat`/`set_times`; la forma de ruta con
+`times == NULL`/`UTIME_NOW` los deja a cero en esta fase (el VFS convierte
+`UTIME_NOW` en `{0,0}` antes de llamar al driver, así que 9p también fija la
+época). La forma `futimens` (`utimensat(fd, NULL, times, 0)`) aplica los tiempos
+explícitos al inodo del descriptor sin pasar por el path walk. Overlay copia al upper el modo, owner y `atime`/`mtime`
 del lower y conserva el campo omitido por `UTIME_OMIT`; `ctime` es el que genera
 la operación en upper. El copy-up también copia los xattrs del lower y, si esa
 copia falla, retira la entrada superior para no dejar metadatos a medias. No hay
@@ -186,7 +195,7 @@ si el descriptor es un fichero y su inodo es un directorio; un fd cerrado da
 `decode_dirfd` sign-extiende el argumento de 32 bits antes de compararlo, porque
 glibc pasa `AT_FDCWD` con la mitad alta a cero. `openat`, `newfstatat`, `statx`,
 `faccessat`, `unlinkat`, `readlinkat`, `mkdirat`, `symlinkat`, `linkat`,
-`renameat`, `fchmodat`, `fchownat` y `utimensat` usan esta resolución. La ruta
+`renameat`, `fchmodat`, `fchownat` y `utimensat` de ruta usan esta resolución. La ruta
 se guarda al abrir: si el directorio se renombra o se mueve el montaje después,
 la resolución relativa puede quedar obsoleta. No hay `openat2`, `faccessat2`,
 `fchmodat2` ni resolución por dentry.
@@ -414,7 +423,9 @@ crea nodos char/block/socket; los nodos de bloque solo llegan por
 `register_block_device`, son de solo lectura y no tienen major/minor real ni
 hotplug. 9p se monta únicamente en `/host` al arrancar y es read-write; cubre
 create/mkdir/mknod (REG/FIFO), unlink/rmdir, symlink/readlink, hard links,
-rename, write/truncate y metadatos, pero no xattrs ni `fsync` desde el VFS. Cada
+rename, write/truncate y metadatos, pero no tiene xattrs nativos (el adaptador
+del overlay persistente trata el listado no soportado como vacío) ni envía
+`Tfsync`: `fsync`/`fdatasync` validan el fd y devuelven 0. Cada
 operación usa un fid temporal, `UTIME_NOW` fija la época y la ruta de los
 wrappers creados antes de un rename queda obsoleta. Tampoco hay `openat2`,
 `faccessat2` ni `fchmodat2`. Los límites de pipes, terminal e IPC están en
@@ -435,20 +446,23 @@ soporta symlink, hard links, rename de ficheros y
 `set_mode`/`set_owner`/`set_times`; el rename de directorios devuelve `-EXDEV`
 y siguen sin soporte opaque dirs, `redirect_dir`, ACLs y el workdir
 transaccional. La implementación vive en `kernel-fs/src/overlay.rs` con los
-módulos `overlay/copy.rs`, `overlay/links.rs` y `overlay/xattr.rs`. Los límites
-de terminal y de IPC están en `04-ipc-terminal-proc.md`.
+módulos `overlay/copy.rs`, `overlay/links.rs` y `overlay/xattr.rs`. El overlay
+persistente de `/persist` reutiliza `OverlayFs` sobre inodos 9p a través de
+`OverlayBackingInode`, que normaliza `ENOENT`/`EEXIST` y el listado de xattrs no
+soportado. Los límites de terminal y de IPC están en
+`04-ipc-terminal-proc.md`.
 
 ## Deuda de modularización
 
 `fd/` está dividido en `table`, `ops`, `pipe`, `fifo`, `poll`, `epoll`, `flock`
 y `tests`; `kernel-fs` dividió el overlay en `overlay/{copy,links,xattr}.rs`.
-`ops.rs` ronda las 889 líneas y `syscall/fs.rs` las 846, ambos por
+`fd/ops.rs` ronda las 949 líneas y `syscall/fs.rs` las 918, ambos por
 encima del límite duro de 800; los cortes naturales siguen siendo un
 `dirent.rs`/`wrappers.rs` para `fd/ops.rs` y
 `syscall/fs/{path,stat,meta}.rs` para el dispatcher. `syscall/xattr.rs` (~306)
 y `syscall/flock.rs` (~42) ya están separados por dominio. `process/pending.rs`
 separó `pending/complete.rs` y `pending/tests.rs`. Siguen por encima del límite
-duro `syscall/tests.rs` (~1.8k), `process/tests.rs` (~1.36k),
+duro `syscall/tests.rs` (~1.9k), `process/tests.rs` (~1.36k),
 `page_cache.rs` (~1.08k), `signals.rs` (~894), `syscall/io.rs` (~855) y
 `process/vma/tests.rs` (~803); se dividirán al tocarlos en
 `process/tests/{table,wait,sched,signal}.rs`,
