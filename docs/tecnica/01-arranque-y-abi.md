@@ -9,8 +9,9 @@ Ser el punto de composición: inicializa el core, conecta los servicios y expone
 la entrada de syscalls. Compone `kernel-fs` (VFS + tmpfs), `kernel-net` y
 `kernel-drivers`; no implementa el filesystem ni los protocolos de red. Como
 excepción histórica, este crate mantiene los drivers legacy virtio-blk,
-virtio-rng y virtio-net que necesita el arranque, además de la consola serie y
-la pila global de red (`net`) que conecta los sockets con `kernel-net`. El
+virtio-rng, virtio-net y virtio-9p que necesita el arranque, además de la
+consola serie y la pila global de red (`net`) que conecta los sockets con
+`kernel-net`. El
 estado del VFS del kernel
 (raíz montada y tabla de descriptores) vive en el módulo `vfs`; la tabla de
 procesos, `fork`/`exit`/`wait4` bloqueante sobre una tabla `Pending` por slot,
@@ -32,12 +33,14 @@ loader → kernel_main(BootInfo)
   → console
   → mm (frames, page tables, heap)
   → irq/timers
-  → vfs::init() (tmpfs raíz + contenido demo + targets /proc y /mnt + demo overlay /overlay)
+  → vfs::init() (tmpfs raíz + contenido demo + targets /proc, /mnt y /host + demo overlay /overlay)
   → virtio_blk::init() (I/O BAR legacy + self-test de sector 0, tras CR3)
-  → vfs::mount_ext4() (ext4 read-only en /mnt si hay imagen válida)
+  → virtio_blk::register_block_devices() (vda/vdaN en /dev desde MBR/GPT)
+  → vfs::mount_ext4_disk() (ext4 read-only en /mnt si hay imagen válida)
   → virtio_rng::init() (I/O BAR legacy, alimenta getrandom)
   → virtio_net::init() (I/O BAR legacy, colas RX/TX y MAC)
   → net::init() (NetStack con la configuración de QEMU user-mode)
+  → virtio_9p::init() + vfs::mount_9p() (9P2000.L RO en /host si hay share)
   → process::init(root, syscall_stack_top) (PID 1 + exit hook)
   → enter ring 3 (/init)
   → idle
@@ -47,9 +50,10 @@ Hoy `kernel_main` valida el `BootInfo`, imprime `kernel: boot ok`, inicializa
 GDT/TSS/IDT y la entrada de syscalls, dibuja un patrón de bandas en el
 framebuffer GOP, inicializa el frame allocator bitmap, parsea FADT/MADT/MCFG,
 construye las page tables, monta el tmpfs y la demo overlay, activa CR3,
-inicializa virtio-blk, intenta montar su imagen ext4 read-only en `/mnt`,
-inicializa virtio-rng y virtio-net (si existen), publica la pila de red con
-`net::init` y crea PID 1 antes de entrar en ring 3. El stub UEFI
+inicializa virtio-blk, registra `vda`/`vdaN` en `/dev`, intenta montar su imagen
+ext4 read-only en `/mnt`, inicializa virtio-rng y virtio-net (si existen),
+publica la pila de red con `net::init`, monta el share 9p en `/host` y crea
+PID 1 antes de entrar en ring 3. El stub UEFI
 (`src/bin/uefi.rs`, feature `uefi`) produce el `BootInfo` a partir del mapa de
 memoria, GOP y RSDP de UEFI, y llama `ExitBootServices`.
 
@@ -119,7 +123,7 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `getsockname` (51) | escribe `sockaddr_in` local y `addrlen = 16`; sin puerto devuelve `0.0.0.0:0`; `sockaddr` nulo, `addrlen_ptr` nulo o buffer inválido `-EFAULT`; capacidad `< 16` `-EINVAL` |
 | `getpeername` (52) | escribe el peer fijado por `connect`; sin peer `-ENOTCONN`; mismos errores de buffer que `getsockname` |
 | `socketpair` (53) | `-EOPNOTSUPP`: pares de sockets todavía no soportados |
-| `mount` (165) | `(source, target, fstype, flags, data)`: `source` nulo -> `""`, `data` ignorado; copia strings con `user_cstr`; `vfs::mount` exige `target` absoluto y directorio existente; drivers `proc` (fuerza `RDONLY`), `tmpfs`, `devtmpfs` y `sysfs`; otro `-ENODEV`; mapea `MS_RDONLY`(1)/`MS_NOSUID`(2)/`MS_NODEV`(4)/`MS_NOEXEC`(8); target ya montado `-EEXIST` |
+| `mount` (165) | `(source, target, fstype, flags, data)`: `source` nulo -> `""`, `data` ignorado; copia strings con `user_cstr`; `vfs::mount` exige `target` absoluto y directorio existente; drivers `proc` (fuerza `RDONLY`), `tmpfs`, `devtmpfs`, `sysfs` y `ext4`; en `ext4` la fuente es `/dev/vda1` o `vda1`, se resuelve en el registro de devfs y se monta siempre `RDONLY` (fuente vacía, con componentes extra o no registrada `-ENODEV`); otro `fstype` `-ENODEV`; mapea `MS_RDONLY`(1)/`MS_NOSUID`(2)/`MS_NODEV`(4)/`MS_NOEXEC`(8); target ya montado `-EEXIST` |
 | `umount2` (166) | `(target, flags)`: `vfs::umount`; flags ignorados; `/` `-EBUSY`, target sin montaje `-ENOENT` |
 | `mmap` (9) | anónimo privado o fichero en la región alta (`0x10_0000_0000..+64 MiB`); `MAP_FIXED` solo ahí; anónimo exige `MAP_PRIVATE\|MAP_ANONYMOUS`; fichero admite `MAP_PRIVATE` RO/RX/RW (copia privada) y `MAP_SHARED` RO, rechaza `MAP_SHARED` escribible; RO/RX de un inodo con `cache_sharable` comparte página y pin por PTE; crece hacia abajo con guard page; `len == 0`/offset no alineado o fuera del fichero `-EINVAL`, sin hueco/frames `-ENOMEM` |
 | `mprotect` (10) | valida VMA y PTEs en la región alta, rechaza W^X, materializa `PROT_NONE` si hace falta y divide VMAs; un mapeo privado pinned que pasa a RW se privatiza (copia y unpin); un `MAP_SHARED` a RW `-EINVAL`; el rango bajo sigue siendo no-op |

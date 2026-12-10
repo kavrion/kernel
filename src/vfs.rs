@@ -135,7 +135,9 @@ fn setup() -> KernelResult<()> {
     let tmpfs = Tmpfs::new();
     let mut vfs = VFS.lock();
     vfs.mount_fs("/", &tmpfs, "tmpfs", MountFlags::empty())?;
-    for directory in ["/etc", "/tmp", "/bin", "/overlay", "/usr", "/lib", "/lib64"] {
+    for directory in [
+        "/etc", "/tmp", "/bin", "/overlay", "/usr", "/lib", "/lib64", "/host",
+    ] {
         vfs.mkdir(directory, Mode::new(0o755))?;
     }
     // `/dev` is a tmpfs directory only as a mount target: the devtmpfs root
@@ -263,14 +265,22 @@ fn mount_flags_from_ms(flags: u32) -> MountFlags {
     mount_flags
 }
 
-/// Mount `fstype` on `target`.
+/// Monta `fstype` sobre `target`.
 ///
-/// The target must be an absolute path to an existing directory. Supported
-/// drivers are `proc` (always read-only), `tmpfs`, `devtmpfs` (static character
-/// device nodes) and `sysfs` (still a placeholder); anything else returns
-/// `ENODEV`. `flags` uses the Linux `MS_*` bits and
-/// unsupported bits are ignored. A target that already has a mount returns
+/// El destino debe ser una ruta absoluta a un directorio existente. Los
+/// drivers soportados son `proc` (siempre de solo lectura), `tmpfs`,
+/// `devtmpfs` (nodos de caracteres fijos más dispositivos de bloque
+/// registrados), `sysfs` (todavía un marcador de posición) y `ext4`
+/// (dispositivo de bloque de solo lectura resuelto por el registro de devfs);
+/// cualquier otro devuelve `ENODEV`. `flags` usa los bits Linux `MS_*`; los
+/// bits no soportados se ignoran. Un destino que ya tiene un montaje devuelve
 /// `AlreadyExists` (`EEXIST`).
+///
+/// Para `ext4`, `source` acepta `/dev/vda1` o el nombre desnudo del registro
+/// `vda1`. Una fuente vacía o no registrada devuelve `ENODEV`; el sistema de
+/// ficheros siempre se adjunta de solo lectura. El montaje automático de disco
+/// completo o partición en `/mnt` durante el arranque es independiente de esta
+/// ruta.
 pub fn mount(target: &str, source: &str, fstype: &str, flags: u32) -> KernelResult<()> {
     let target = path::normalize(target)?;
     if !path::is_absolute(&target) {
@@ -301,8 +311,34 @@ pub fn mount(target: &str, source: &str, fstype: &str, flags: u32) -> KernelResu
         "sysfs" => VFS
             .lock()
             .mount_fs(&target, &SysFs::new(), source, mount_flags),
+        "ext4" => {
+            let device = block_device_from_source(source)?;
+            // Construye la instancia ext4 antes de tomar el candado del VFS:
+            // las lecturas del superbloque y descriptores no deben ejecutarse
+            // bajo el candado del registro.
+            let filesystem = Ext4Fs::new(device)?;
+            VFS.lock().mount_fs(
+                &target,
+                &filesystem,
+                source,
+                mount_flags | MountFlags::RDONLY,
+            )
+        }
         _ => Err(KernelError::Abi(Errno::ENODEV)),
     }
+}
+
+/// Resuelve una `source` ext4 mediante el registro de bloque de devfs.
+///
+/// Se aceptan tanto `/dev/vda1` como `vda1`. Un nombre desconocido o una ruta
+/// con componentes extra se reporta como `ENODEV`, igual que el contrato de
+/// `mount` del kernel.
+fn block_device_from_source(source: &str) -> KernelResult<Arc<dyn BlockDevice>> {
+    let name = source.strip_prefix("/dev/").unwrap_or(source);
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(KernelError::Abi(Errno::ENODEV));
+    }
+    kernel_fs::devfs::block_device(name).map_err(|_| KernelError::Abi(Errno::ENODEV))
 }
 
 /// Mount a read-only ext4 filesystem at `/mnt`.
@@ -348,6 +384,17 @@ pub fn mount_ext4_disk(device: Arc<dyn BlockDevice>, capacity_sectors: u64) -> K
     // No partition table or no ext4 partition: preserve the existing
     // whole-disk behavior used by the ext4 smoke fixture.
     mount_ext4(device)
+}
+
+/// Mount a read-only 9P share at `/host`.
+pub fn mount_9p(
+    channel: alloc::sync::Arc<dyn kernel_fs::NinePChannel>,
+    tag: &str,
+) -> KernelResult<()> {
+    let filesystem = kernel_fs::NinePFs::new(channel, tag)?;
+    VFS.lock()
+        .mount_fs("/host", &filesystem, tag, MountFlags::RDONLY)?;
+    Ok(())
 }
 
 /// Detach the mount at `target`.

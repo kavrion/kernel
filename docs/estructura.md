@@ -44,9 +44,10 @@ kernel/
     ├── vfs.rs              # estado VFS: tmpfs raíz, mounts, demo overlay y wrappers
     ├── vfs/
     │   └── tests.rs        # tests de host del VFS y de la demo overlay
-    ├── virtio_blk.rs       # driver legacy virtio-blk 0.9
+    ├── virtio_blk.rs       # driver legacy virtio-blk 0.9 y registro vda/vdaN
     ├── virtio_rng.rs       # driver legacy virtio-rng 0.9
     ├── virtio_net.rs       # driver legacy virtio-net 0.9 y NetDevice
+    ├── virtio_9p.rs        # driver legacy virtio-9p 0.9 y NinePChannel
     ├── bin/
     │   └── uefi.rs         # stub UEFI: BootInfo, initramfs y handoff
     ├── fd/                 # tabla de descriptores, pipes, FIFOs, PTY, sockets, poll y flock
@@ -109,7 +110,7 @@ kernel/
 | `src/lib.rs` | Declara los módulos públicos, re-exporta `kernel_drivers`, `kernel_fs`, `kernel_gfx` y `kernel_net`, y define `KERNEL_NAME`/`KERNEL_RELEASE`. | Punto de entrada de la API del crate; no debe contener lógica. |
 | `src/panic.rs` | `#[panic_handler]` de bare metal: escribe `kernel: panic: ...` y detiene la CPU. | Solo se compila en `target_os = "none"`; en host usa el panic de `std`. |
 | `src/bin/uefi.rs` | Stub UEFI: `ExitBootServices`, mapa de memoria, GOP, RSDP, rango de imagen, initramfs desde `EFI\BOOT\initramfs.cpio` y salto a `kernel_main`. | Usa el crate externo `uefi = "=0.42.0"` (vendorizado) y una arena estática de 64 MiB con el allocator free-list de `libs/free-list-alloc` (lazy init y `GlobalAlloc` con spinlock). Es la única dependencia externa permitida. |
-| `src/init.rs` | `kernel_main`: valida `BootInfo`, inicializa arch/syscall, framebuffer, frame allocator, ACPI, page tables, VFS, timer, virtio y procesos; entra en ring 3 o queda en `idle`. También expone `with_frames`, `initramfs` y `clone_address_space`. | Orquesta el arranque; no implementa políticas de servicio. Contiene `unsafe` acotado con `// SAFETY:` para el mapa de memoria, CR3 y la entrada a ring 3. |
+| `src/init.rs` | `kernel_main`: valida `BootInfo`, inicializa arch/syscall, framebuffer, frame allocator, ACPI, page tables, VFS, timer, virtio (blk/rng/net/9p) y procesos; registra `vda`/`vdaN`, monta ext4 y 9p, y entra en ring 3 o queda en `idle`. También expone `with_frames`, `initramfs` y `clone_address_space`. | Orquesta el arranque; no implementa políticas de servicio. Contiene `unsafe` acotado con `// SAFETY:` para el mapa de memoria, CR3 y la entrada a ring 3. |
 
 ### Userland, VFS, memoria y consola
 
@@ -123,8 +124,8 @@ kernel/
 | `src/net.rs` | Pila IPv4 global sobre `VirtioNet`: `NET_IP`/`NET_PREFIX_LEN`/`NET_GATEWAY`/`NET_DNS`, `NetStack` bajo `SpinLock`, `UdpSocket`, `poll` que drena la NIC y `wake_net_waiters`, y re-export de `kernel_net::*`. | Configuración estática de QEMU user-mode; `poll` se llama desde los hooks; `recv` devuelve `WouldBlock` para que `fd` instale `Pending::NetRead`. Tests host propios. |
 | `src/net/tcp_socket.rs` | `TcpSocket` (connect TCP acotado, send de un MSS, read, shutdown), `NetSocket` (unión UDP/TCP para `FdObject::Socket`), auto-bind y `Drop` que libera el puerto. | `TCP_CONNECT_POLL_LIMIT = 20_000`; un ARP pendiente se tolera con `ARP_POLL_LIMIT`; `listen`/`accept` no existen. |
 | `src/user.rs` | Loader de userland: parsea cpio, valida y carga ELF64, construye el stack SysV (`argc/argv/envp/auxv`), mapea ventana baja y región alta y expone `map_anon`, `map_zero_page`, `map_page_bytes`, `map_page_phys`, `page_align_up` y `USER_*`. | Usa `kernel_libs::cpio`/`elf`; contiene `unsafe` de mapeo con `FrameSource`/`PageTableMemory` documentado como deuda del TCB. `map_page_phys` materializa páginas `SHARED` del page cache. |
-| `src/vfs.rs` | Estado global del VFS: monta el tmpfs raíz, `/dev` devtmpfs, `CpioFs` en `/usr`/`/lib`/`/lib64`, crea `/proc`, `/mnt` y `/overlay`, monta la demo overlay, instala el hook de invalidación del page cache y expone `mount_ext4`/`mount_ext4_disk` (escaneo MBR/GPT y fallback whole-disk). También compone `mkdir`/`rmdir`/`unlink`, `symlink`/`link`/`rename`, `readlink`, `chmod`/`chown`/`set_times`, `inode_at`/`target_for_mutation`, `Metadata` y el guard `RDONLY` de las mutaciones de ruta. | Re-exporta las operaciones de `fd`; el filesystem real vive en `kernel-fs`. La invalidación de tmpfs respeta las páginas pinned. Logs `kernel: ext4 mounted partition=N`, `kernel: cpio ok/error` y `kernel: overlay ok/error`. |
-| `src/vfs/tests.rs` | Tests de host del VFS: init, open/read, metadatos, devtmpfs, montajes, `unlink`/`rmdir`, demo `/overlay` (lower, copy-up y whiteout) y `symlink`/`link`/`rename`/`chmod`/`chown`/`set_times` sobre tmpfs. | Usa `TEST_LOCK` y no toca hardware ni CR3. |
+| `src/vfs.rs` | Estado global del VFS: monta el tmpfs raíz, `/dev` devtmpfs, `CpioFs` en `/usr`/`/lib`/`/lib64`, crea `/proc`, `/mnt`, `/host` y `/overlay`, monta la demo overlay, instala el hook de invalidación del page cache y expone `mount` (ext4 por `/dev/vda1` o `vda1`), `mount_ext4`/`mount_ext4_disk` (escaneo MBR/GPT y fallback whole-disk) y `mount_9p` (9P2000.L en `/host`). También compone `mkdir`/`rmdir`/`unlink`, `symlink`/`link`/`rename`, `readlink`, `chmod`/`chown`/`set_times`, `inode_at`/`target_for_mutation`, `Metadata` y el guard `RDONLY` de las mutaciones de ruta. | Re-exporta las operaciones de `fd`; el filesystem real vive en `kernel-fs`. La invalidación de tmpfs respeta las páginas pinned. `block_device_from_source` resuelve el registro de devfs. Logs `kernel: ext4 mounted [partition=N]`, `kernel: cpio ok/error` y `kernel: overlay ok/error`. |
+| `src/vfs/tests.rs` | Tests de host del VFS: init, open/read, metadatos, devtmpfs, nodos de bloque registrados, montaje ext4 por fuente, montajes, `unlink`/`rmdir`, demo `/overlay` (lower, copy-up y whiteout) y `symlink`/`link`/`rename`/`chmod`/`chown`/`set_times` sobre tmpfs. | Usa `TEST_LOCK`, un registro de bloque mock y no toca hardware ni CR3. |
 | `src/console.rs` | Consola serie COM1 y estado global de terminal: `Termios`, `WinSize`, pgrp de consola, `ISIG` y helpers de escritura. | El estado es único para todos los descriptores de consola y nodos devtmpfs `console`/`tty`. |
 | `src/signals.rs` | Modelo POSIX: `SigAction`, clasificación por defecto (incluido `Stop`), máscaras de 64 bits, frame de señal de 200 bytes, `deliver` (con root explícito), `sigreturn`, `valid_user_context` y wait status de stop/continue. | Las acciones por proceso viven en `process`; `deliver` y `sigreturn` aceptan pila baja o región alta y validan las PTEs del root recibido para no recursar `PROCESSES`. |
 
@@ -190,9 +191,10 @@ kernel/
 
 | Archivo | Responsabilidad | Notas |
 |---|---|---|
-| `src/virtio_blk.rs` | Driver legacy virtio-blk 0.9 sobre PCI I/O BAR (`1AF4:1001`): scan del bus 0, cola split en un `DmaBuffer` contiguo de 4 páginas, `read_sectors`/`write_sectors` por polling, self-test de sector 0 y `VirtioBlockDevice` para `kernel-fs`. | Sin IRQ, block layer genérico ni transporte moderno. El DMA no se libera. El adaptador trocea en <= 8 sectores y valida rango. |
+| `src/virtio_blk.rs` | Driver legacy virtio-blk 0.9 sobre PCI I/O BAR (`1AF4:1001`): scan del bus 0, cola split en un `DmaBuffer` contiguo de 4 páginas, `read_sectors`/`write_sectors` por polling, self-test de sector 0, `VirtioBlockDevice` para `kernel-fs` y `register_block_devices` (`vda` + `vdaN` desde MBR/GPT). | Sin IRQ, block layer genérico ni transporte moderno. El DMA no se libera. El adaptador trocea en <= 8 sectores y valida rango; los nodos son read-only. |
 | `src/virtio_rng.rs` | Driver legacy virtio-rng 0.9 sobre PCI I/O BAR (`1AF4:1005`): cola split en 2 páginas, `fill_random` en bloques de 256 bytes por polling. | `getrandom` lo prefiere y cae al PRNG si falta. Sin CSPRNG ni liberación de DMA. |
 | `src/virtio_net.rs` | Driver legacy virtio-net 0.9 sobre PCI I/O BAR (`1AF4:1000`): scan del bus 0, colas RX/TX en dos `DmaBuffer` de 4 páginas, cabecera virtio-net de 10 bytes, MAC de device config, MTU 1500 y `NetDevice`. | Polling sin IRQ, una operación en vuelo, sin offloads ni buffers fusionables; los 8 frames DMA no se liberan. Tests de layout y constantes. |
+| `src/virtio_9p.rs` | Driver legacy virtio-9p 0.9 sobre PCI I/O BAR (`1AF4:1009`): una cola split de 7 páginas, dos descriptores, polling, mount tag y `NinePChannel` para `kernel_fs::NinePFs`. | Sin IRQ ni virtio-fs; `MAX_MSIZE = 8192`, una petición en vuelo y DMA de 7 frames sin liberar. `vfs::mount_9p` lo monta en `/host`. |
 
 ## 3. Mapa de módulos y dependencias internas
 
@@ -208,8 +210,9 @@ lib.rs
 │   ├── kernel-boot (BootInfo)
 │   ├── kernel-drivers (acpi)
 │   ├── vfs.rs -> kernel-fs, virtio_blk (VirtioBlockDevice)
+│   ├── vfs::mount_9p -> kernel-fs NinePChannel (virtio_9p)
 │   ├── process (init)
-│   └── virtio_blk / virtio_rng -> kernel-core (dma, port, mem)
+│   └── virtio_blk / virtio_rng / virtio_9p -> kernel-core (dma, port, mem)
 ├── syscall/
 │   ├── user.rs -> kernel-core (USER_BASE/LIMIT)
 │   ├── fs.rs -> vfs.rs (resolve_dirfd -> fd)
@@ -249,9 +252,10 @@ lib.rs
 ├── sched.rs -> kernel-core task
 ├── signals.rs -> kernel-core exceptions/syscall
 ├── console.rs -> kernel-abi structs, kernel-core console/sync
-├── virtio_blk.rs -> kernel-drivers pci/port, kernel-core dma, kernel-fs block
+├── virtio_blk.rs -> kernel-drivers pci/port/virtio, kernel-core dma, kernel-fs block/devfs
 ├── virtio_rng.rs -> kernel-drivers pci/port, kernel-core dma
-└── virtio_net.rs -> kernel-drivers pci/port/virtio, kernel-core dma, kernel-net netdev
+├── virtio_net.rs -> kernel-drivers pci/port/virtio, kernel-core dma, kernel-net netdev
+└── virtio_9p.rs -> kernel-drivers pci/port/virtio, kernel-core dma, kernel-fs NinePChannel
 ```
 
 Reglas:
@@ -280,12 +284,13 @@ Reglas:
 | Cambiar page cache, pins o PTEs compartidos | `src/page_cache.rs` + `src/process/mm.rs` + `src/process/vma.rs` | Mantén el pin por PTE y el flag `PageFlags::SHARED`/`SOFTWARE_SHARED`; cualquier camino de retirada de VMA debe llamar a `unpin_removed`/`reset_slot` y los fallos de `mmap`/`mprotect` deben revertir pins. Tests en `page_cache.rs`, `process/vma/tests.rs` y `kernel-core` para el clonado de hojas. |
 | Cambiar stop/reanudación o `wait4` | `src/process/signal.rs` + `src/process/wait.rs` + `src/syscall/process.rs` | `stop_group`/`resume_group` viven en `signal.rs`; los eventos `WUNTRACED`/`WCONTINUED` y `stop_reported`/`continue_pending` en `wait.rs`; el ABI en `syscall/process.rs`. Tests en `process/tests.rs` y `process/wait/tests.rs`. |
 | Nuevo hook de scheduler | `src/process/sched.rs` + `src/sched.rs` | La fórmula pura va en `sched.rs`; el acceso a la tabla, CR3/TSS/FS/FPU y la entrega de señales, en `process/sched.rs`. Tests en `process/tests.rs` y `sched.rs`. |
-| Nueva syscall de FS o VFS | `src/syscall/fs.rs` + `src/vfs.rs` | La implementación del filesystem va en `kernel-fs`; aquí solo se envuelve y se valida el ABI. No dupliques inodos ni mounts. Los ejemplos F3 son `vfs::mount_ext4` + `VirtioBlockDevice` y la demo `setup_overlay` + `OverlayFs` de `kernel-fs`. |
+| Nueva syscall de FS o VFS | `src/syscall/fs.rs` + `src/vfs.rs` | La implementación del filesystem va en `kernel-fs`; aquí solo se envuelve y se valida el ABI. No dupliques inodos ni mounts. Los ejemplos F3 son `vfs::mount_ext4` + `VirtioBlockDevice`, `vfs::mount_9p` + `NinePFs` y la demo `setup_overlay` + `OverlayFs` de `kernel-fs`. |
+| Nuevo nodo de bloque o cambio de 9p | `kernel-fs/src/devfs.rs`/`ninep.rs` + `src/virtio_blk.rs`/`virtio_9p.rs` | El registro de bloque y el cliente 9P viven en `kernel-fs`; el transporte y la publicación `vda`/`vdaN` en `kernel`. Mantén los nodos `S_IFBLK | 0o660` de solo lectura y no añadas un modelo hotplug sin eventos. Valida con `partition-smoke.py`/`9p-smoke.py` y los tests de `vfs/tests.rs`. |
 | Nueva syscall de socket o cambio de ABI | `src/syscall/net.rs` + `src/fd/ops.rs` + `src/process/pending*` | El socket vive en `FdObject::Socket`; `fd_socket` clona el `Arc` y `NetSocket` decide la semántica UDP/TCP. Si la operación bloquea, añade la variante a `Pending` y su completion. Actualiza la tabla de syscalls y `04`/`05`. |
 | Cambiar la pila de red o el driver | `kernel-net` (pila) + `src/net.rs` / `src/virtio_net.rs` (integración) | La pila, ARP, IPv4, UDP y TCP viven en `kernel-net`; aquí solo se compone `NetStack<VirtioNet>`, se fija la configuración y se conectan los descriptores. Valida `net-smoke.py`/`tcp-smoke.py` y los tests host de `kernel-net`. No dupliques protocolos en `kernel`. |
 | Nuevo xattr o cambio de `flock` | `src/syscall/xattr.rs` / `src/syscall/flock.rs` + `src/fd/flock.rs` | Los xattrs se implementan en el `Inode` de `kernel-fs`; aquí se valida el ABI y se resuelve la ruta/fd. `flock` usa la tabla de `fd/flock.rs` y `Pending::Flock`; el owner debe vivir en `FileObject` para que `dup`/`fork` lo compartan. |
 | Nueva demo o montaje de FS | `src/vfs.rs` + `src/vfs/tests.rs` | Crea los nodos con `Tmpfs`/`InodeRef`, monta con `mount_fs` y registra el resultado (`kernel: <fs> ok` o `kernel: <fs> error`). Los tests de la demo van en `vfs/tests.rs`, no en `syscall/tests.rs`. |
-| Nuevo driver | `kernel-drivers` (otro repo) | Los drivers nuevos no entran aquí. La excepción actual son los virtio legacy (blk, rng y net), que necesitan `DmaBuffer`/port I/O al arrancar; cualquier excepción nueva debe documentarse y justificarse. |
+| Nuevo driver | `kernel-drivers` (otro repo) | Los drivers nuevos no entran aquí. La excepción actual son los virtio legacy (blk, rng, net y 9p), que necesitan `DmaBuffer`/port I/O al arrancar; cualquier excepción nueva debe documentarse y justificarse. |
 | Nueva API del TCB | `kernel-core` (otro repo) | No implementes page tables, IRQ, FPU ni CPU en `kernel`; solicita la API segura a `kernel-core` y limita este repo a la política. |
 | Nuevo test host | `#[cfg(test)] mod tests` del archivo, `*_tests.rs` del dominio o `src/vfs/tests.rs` | Los tests unitarios viven en el crate; los e2e/smoke van a `kernel-tests` (`poll-smoke.py`, `overlay-smoke.py`, `fsat-smoke.py`, `xattrflock-smoke.py`). Sin crates externos ni QEMU desde este repo. |
 
@@ -311,10 +316,11 @@ Checklist rápida para una syscall:
   `syscall`) serializan con `TEST_LOCK`/`TABLE_TEST_LOCK`; no tocan UART, CR3
   ni memoria física real.
 - **Smokes de guest**: en `kernel-tests` (boot TCG/KVM, virtio, net, tcp, ext4,
-  overlay, fsmeta, fsat, xattrflock, mknod, interactive, ash, signal, poll,
-  preempt, fpu, filemap, job, ptyjob, screenshot). No se ejecutan aquí.
+  partition, 9p, overlay, fsmeta, fsat, xattrflock, mknod, interactive, ash,
+  signal, poll, preempt, fpu, filemap, job, ptyjob, screenshot). No se ejecutan
+  aquí.
 
-El crate suma 391 tests de host (950 en el workspace). La distribución por
+El crate suma 403 tests de host (981 en el workspace). La distribución por
 archivo cambia al añadir casos; los grupos actuales son:
 
 | Dominio | Archivos principales |
@@ -325,7 +331,7 @@ archivo cambia al añadir casos; los grupos actuales son:
 | Memoria y page cache | `src/page_cache.rs`, `src/user.rs` |
 | VFS, descriptores y PTY | `src/vfs/tests.rs`, `src/fd/tests.rs`, `src/fd/poll.rs`, `src/fd/epoll.rs`, `src/fd/flock.rs` |
 | Red | `src/net.rs`, `src/virtio_net.rs`, `src/syscall/net.rs`, `src/process/pending/tests.rs` |
-| Carga y miscelánea | `src/exec.rs`, `src/console.rs`, `src/proc_backend.rs`, `src/virtio_blk.rs`, `src/virtio_rng.rs` |
+| Carga y miscelánea | `src/exec.rs`, `src/console.rs`, `src/proc_backend.rs`, `src/virtio_blk.rs`, `src/virtio_rng.rs`, `src/virtio_9p.rs` |
 
 Los tests de `kernel-core` (clone/clear con hojas `SHARED` y `PROT_NONE` altas)
 se ejecutan en el workspace, no con `cargo test -p kernel`.
@@ -343,8 +349,8 @@ se ejecutan en el workspace, no con `cargo test -p kernel`.
 
 - Implementaciones de filesystem, protocolos de red, DRM/gráficos o drivers
   nuevos: van a `kernel-fs`, `kernel-net`, `kernel-gfx` y `kernel-drivers`. La
-  integración de sockets (`net`, `net/tcp_socket`, `syscall/net`) y el driver
-  legacy `virtio_net` son la excepción documentada de F3.2.
+  integración de sockets (`net`, `net/tcp_socket`, `syscall/net`) y los drivers
+  legacy `virtio_net`/`virtio_9p` son las excepciones documentadas de F3.2/F3.3.
 - Structs y constantes ABI nuevas: van a `kernel-abi`; el contrato de arranque,
   a `kernel-boot`.
 - Parsers/allocators reutilizables (cpio, ELF, ext4, AML, virtqueue, free-list):
@@ -360,28 +366,31 @@ se ejecutan en el workspace, no con `cargo test -p kernel`.
 
 ## 8. Notas de mantenimiento
 
-- Tamaños aproximados tras F3.2: `syscall/tests.rs` ~1.9k, `process/tests.rs`
+- Tamaños aproximados tras F3.3: `syscall/tests.rs` ~1.9k, `process/tests.rs`
   1360, `page_cache.rs` 1082, `signals.rs` 894, `fd/ops.rs` 949,
   `syscall/io.rs` 855, `syscall/fs.rs` 887, `virtio_net.rs` 805,
-  `process/vma/tests.rs` 803, `pty.rs` 772, `process/signal.rs` 750,
-  `process/mm.rs` 705, `process/table.rs` 665, `process/wait.rs` 558,
-  `process/vma.rs` 500, `net.rs` 477, `net/tcp_socket.rs` 462,
-  `process/exit.rs` 444, `syscall/net.rs` 412, `process/fork.rs` 346,
-  `syscall/xattr.rs` 306, `fd/table.rs` 194, `process/session.rs` 171,
-  `fd/fifo.rs` 130, `process/tty.rs` 110, `fd/flock.rs` 108 y
-  `syscall/flock.rs` 42. No hace falta exactitud al byte; evita que las cifras
-  de este documento y las de `docs/README.md` diverjan.
+  `virtio_blk.rs` 801, `process/vma/tests.rs` 803, `pty.rs` 772,
+  `process/signal.rs` 750, `process/mm.rs` 705, `virtio_9p.rs` 687,
+  `process/table.rs` 665, `process/wait.rs` 558, `process/vma.rs` 500,
+  `net.rs` 477, `net/tcp_socket.rs` 462, `process/exit.rs` 444,
+  `syscall/net.rs` 412, `process/fork.rs` 346, `syscall/xattr.rs` 306,
+  `fd/table.rs` 194, `process/session.rs` 171, `fd/fifo.rs` 130,
+  `process/tty.rs` 110, `fd/flock.rs` 108 y `syscall/flock.rs` 42. No hace
+  falta exactitud al byte; evita que las cifras de este documento y las de
+  `docs/README.md` diverjan.
 - `src/init.rs`, `src/user.rs` y `src/syscall/user.rs` contienen las únicas
   excepciones de `unsafe` en este crate; cualquier cambio ahí requiere revisar
   `// SAFETY:` y la frontera usuario/kernel.
 - Superan el límite duro de 800 líneas `syscall/tests.rs` (~1.9k),
   `process/tests.rs` (~1.36k), `page_cache.rs` (~1.08k), `signals.rs` (~894),
   `fd/ops.rs` (~949), `syscall/io.rs` (~855), `syscall/fs.rs` (~887),
-  `virtio_net.rs` (~805) y `process/vma/tests.rs` (~803); `exec.rs` está en el
-  límite. Al tocarlos, divide por subdominio (`io/fs/xattr/flock/process/signal`,
-  `table/wait/sched/signal`, `page_cache/{buf,pin,stats}`) según el estándar.
-  `virtio_net.rs` puede separar `layout`/`queue`/`driver`; `net.rs` y
-  `net/tcp_socket.rs` quedan por debajo del blando (600).
+  `virtio_net.rs` (~805), `virtio_blk.rs` (~801) y `process/vma/tests.rs`
+  (~803); `exec.rs` está en el límite. Al tocarlos, divide por subdominio
+  (`io/fs/xattr/flock/process/signal`, `table/wait/sched/signal`,
+  `page_cache/{buf,pin,stats}`) según el estándar. `virtio_net.rs` puede
+  separar `layout`/`queue`/`driver`; `virtio_blk.rs` puede separar
+  `layout`/`pci`/`registry`; `net.rs`, `net/tcp_socket.rs` y `virtio_9p.rs`
+  quedan por debajo del duro (800).
 - `src/fd/poll.rs` y `src/fd/epoll.rs` solo calculan readiness y lista de
   intereses; el bloqueo, los deadlines y el `EINTR` viven en
   `syscall/poll.rs` y `process/pending*`. Mantén esa separación al añadir

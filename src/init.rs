@@ -165,6 +165,17 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
                 console.write_str("kernel: virtio-blk capacity=");
                 console.write_u64(capacity);
                 console.write_str("\n");
+                match crate::virtio_blk::register_block_devices(capacity) {
+                    Ok(names) => {
+                        console.write_str("kernel: block devices");
+                        for name in &names {
+                            console.write_str(" ");
+                            console.write_str(name.as_str());
+                        }
+                        console.write_str("\n");
+                    }
+                    Err(_) => console.write_str("kernel: block devices error\n"),
+                }
             }
             Err(kernel_core::KernelError::NotFound) => {
                 console.write_str("kernel: virtio-blk none\n");
@@ -209,6 +220,22 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
             Ok(()) if crate::net::is_up() => console.write_str("kernel: net ok\n"),
             Ok(()) => console.write_str("kernel: net none\n"),
             Err(_) => console.write_str("kernel: net error\n"),
+        }
+        // Legacy virtio-9p: mount the host share at /host when present.
+        match crate::virtio_9p::init() {
+            Ok(Some(device)) => {
+                let tag = alloc::string::String::from(device.mount_tag());
+                match crate::vfs::mount_9p(device, &tag) {
+                    Ok(()) => {
+                        console.write_str("kernel: 9p mounted tag=");
+                        console.write_str(tag.as_str());
+                        console.write_str("\n");
+                    }
+                    Err(_) => console.write_str("kernel: 9p mount error\n"),
+                }
+            }
+            Ok(None) => console.write_str("kernel: 9p none\n"),
+            Err(_) => console.write_str("kernel: 9p error\n"),
         }
         if let Some(user) = setup.user {
             match crate::process::init(setup.root, kernel_core::arch::syscall_stack_top(), user.brk)

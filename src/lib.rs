@@ -22,6 +22,7 @@ pub mod signals;
 pub mod syscall;
 pub mod user;
 pub mod vfs;
+pub mod virtio_9p;
 pub mod virtio_blk;
 pub mod virtio_net;
 pub mod virtio_rng;

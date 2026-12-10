@@ -51,26 +51,60 @@ solo se registra `kernel: vfs error` y el arranque continúa.
 | `/etc`, `/tmp` | directorio | 0o755 | vacíos |
 | `/bin` | directorio | 0o755 | metadatos ejecutables vacíos de busybox y sus applets; el ELF real se carga del initramfs |
 | `/usr`, `/lib`, `/lib64` | cpio | 0o755 | initramfs read-only (`CpioFs`); incluye la closure dinámica mínima si `cache/rootfs` está disponible |
-| `/dev` | devtmpfs | 0o755 | `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty` |
+| `/dev` | devtmpfs | 0o755 | nodos fijos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx`, `pts/` y nodos de bloque del registro global (`vda`, `vda1`, ...) |
 | `/proc` | directorio | 0o555 | target de montaje; el `ProcFs` se adjunta con `mount` |
-| `/mnt` | directorio | 0o555 | target del ext4 read-only sobre virtio-blk (`vfs::mount_ext4`) |
+| `/mnt` | directorio | 0o555 | target del ext4 read-only sobre virtio-blk (`vfs::mount_ext4`/`mount_ext4_disk`) |
+| `/host` | directorio | 0o755 | target del share 9P2000.L read-only (`vfs::mount_9p`), montado al arrancar si hay virtio-9p |
 | `/overlay` | overlay | 0o755 | demo read/write (`lower` + `upper` + `work` tmpfs) con `hello.txt` y `dir/a` en lower |
 
 `/dev` es primero un directorio tmpfs que sirve de target; el devtmpfs lo
-oculta al montarse justo después del root. El árbol es estático (sin hotplug):
+oculta al montarse justo después del root. Los nodos de carácter son estáticos:
 `null` lee EOF y descarta escrituras, `zero` rellena con ceros, `full` devuelve
 `ENOSPC` al escribir, `random`/`urandom` usan xorshift64* (no criptográfico) y
 `console`/`tty` delegan en los callbacks. Los nodos son `S_IFCHR | 0o666`
 (salvo consola y tty, `0o600`) y su tamaño es 0.
 
+### Nodos de bloque en `/dev`
+
+Los dispositivos de bloque no forman parte del árbol fijo de `DevFs`: viven en
+un registro global independiente del montaje. Registrarlos antes o después de
+montar `/dev` publica el mismo nodo, y `unregister_block_device` lo retira de
+inmediato porque `lookup` y `readdir` consultan el registro vivo.
+
+| API (`kernel_fs::devfs`) | Comportamiento |
+|---|---|
+| `register_block_device(name, device, size_bytes, read_only)` | crea `/dev/<name>`; nombre inválido `InvalidArgument`; duplicado o nombre de nodo fijo `AlreadyExists` |
+| `unregister_block_device(name)` | retira el nodo; nombre ausente `NotFound` |
+| `block_device(name)` | devuelve un `Arc<dyn BlockDevice>` propio para no hacer E/S bajo el candado del registro |
+| `block_device_names()` | lista ordenada de nombres registrados |
+| `reset_block_devices()` | vacía el registro y reinicia el contador de inodos (tests y limpieza) |
+
+El nodo es `S_IFBLK | 0o660`, con inodo estable desde 256 y `size` tomado de
+`size_bytes`. Un `read` de buffer vacío devuelve 0; en caso contrario exige
+offset y longitud múltiplos de 512 y dentro del tamaño si es distinto de cero;
+reenvía a `BlockDevice` mediante
+`read_sectors` (admite dispositivos con bloque lógico mayor). `write` devuelve
+`EROFS` si el registro es de solo lectura y `EOPNOTSUPP` si es escribible;
+`truncate` devuelve `EROFS`. El nombre debe ser no vacío, de un solo
+componente, sin NUL y de como mucho 255 bytes (`NAME_MAX`); no puede coincidir
+con `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx` ni
+`pts`. No hay eventos hotplug ni `uevent`: el registro cambia el árbol de forma
+inmediata pero el kernel no notifica a userland. Tampoco hay números de
+dispositivo reales (`st_dev`/`st_rdev` siguen en 0).
+
 `vfs::mount(target, source, fstype, flags)` valida que el target sea absoluto
 y un directorio existente (`stat_path`), elige el driver (`proc` fuerza
-`MountFlags::RDONLY`, `tmpfs`, `devtmpfs`, `sysfs`; otro `-ENODEV`) y llama a
-`Vfs::mount_fs`. `devtmpfs` ya no es un placeholder: construye el árbol
-estático descrito. `vfs::umount(target)` delega en `Vfs::umount`. El montaje de
-`proc` construye un árbol estático en un `Tmpfs` privado (ver documentación de
-`kernel-fs`); no refleja estado real. Un target ya montado devuelve `-EEXIST`
-y `/` no se puede desmontar (`-EBUSY`).
+`MountFlags::RDONLY`, `tmpfs`, `devtmpfs`, `sysfs` y `ext4`; otro `-ENODEV`) y
+llama a `Vfs::mount_fs`. `devtmpfs` construye el árbol descrito; `ext4` resuelve
+`source` en el registro de devfs (`/dev/vda1` o el nombre desnudo `vda1`), monta
+siempre `RDONLY` y devuelve `-ENODEV` si la fuente está vacía, tiene componentes
+extra o no está registrada. `vfs::mount_9p(channel, tag)` construye `NinePFs` y
+monta la raíz 9P en `/host` con `MountFlags::RDONLY`; es una ruta de arranque,
+no una opción de `mount(2)`. `vfs::umount(target)` delega en `Vfs::umount`. El
+montaje de `proc` adjunta el backend real de `/proc` cuando está instalado y
+conserva el árbol estático de respaldo en caso contrario (ver documentación de
+`kernel-fs`). Un target ya montado devuelve `-EEXIST` y `/` no se puede
+desmontar (`-EBUSY`).
 
 `vfs::unlink`/`vfs::rmdir` resuelven la ruta contra `/` y delegan en
 `Vfs::unlink`/`Vfs::rmdir`; el dispatcher ya entrega la ruta absoluta resuelta
@@ -367,7 +401,10 @@ con copy-up, pero el rename de directorios devuelve `-EXDEV` y los alias lower
 no copiados no se unifican. El path walk no resuelve symlinks y el `dirfd` real
 guarda la ruta del `FileObject`, que puede quedar obsoleta tras un rename de
 directorio o un cambio de montaje. Los FIFOs no admiten `O_RDWR` y `mknod` no
-crea nodos char/block/socket; tampoco hay `openat2`, `faccessat2` ni
+crea nodos char/block/socket; los nodos de bloque solo llegan por
+`register_block_device`, son de solo lectura y no tienen major/minor real ni
+hotplug. 9p se monta únicamente en `/host` al arrancar, es de solo lectura y no
+implementa write/create/rename/xattrs. Tampoco hay `openat2`, `faccessat2` ni
 `fchmodat2`. Los límites de pipes, terminal e IPC están en
 `04-ipc-terminal-proc.md`.
 

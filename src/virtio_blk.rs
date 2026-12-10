@@ -13,6 +13,10 @@
 //! Every request uses 512-byte sectors and at most eight sectors (4 KiB), the
 //! data area reserved after the rings.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
 use kernel_core::console::Console;
@@ -27,7 +31,9 @@ use kernel_drivers::virtio::{
     status,
 };
 use kernel_drivers::virtio_pci::LegacyVirtioPci;
-use kernel_fs::block::BlockDevice;
+use kernel_fs::block::{BlockDevice, PartitionDevice, SECTOR_SIZE as BLOCK_SECTOR_SIZE};
+use kernel_fs::devfs;
+use kernel_fs::partition::read_partitions_with_capacity;
 
 /// PCI command register offset.
 const PCI_COMMAND: u16 = 0x04;
@@ -529,6 +535,49 @@ pub fn capacity_sectors() -> KernelResult<u64> {
         Some(device) => Ok(device.capacity),
         None => Err(KernelError::NotFound),
     }
+}
+
+/// Registra `vda` y sus particiones primarias (`vda1`, `vda3`, ...) en devfs.
+///
+/// El disco completo se registra primero, de modo que un disco sin tabla de
+/// particiones sigue exponiendo `/dev/vda`. Los errores al parsear la tabla se
+/// registran y dejan el nodo del disco completo; no hacen fallar el arranque.
+/// Devuelve los nombres en orden de registro, listos para el log de boot.
+pub fn register_block_devices(capacity: u64) -> KernelResult<Vec<String>> {
+    if capacity == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let whole_size = capacity
+        .checked_mul(BLOCK_SECTOR_SIZE)
+        .ok_or(KernelError::InvalidArgument)?;
+    let whole: Arc<dyn BlockDevice> = Arc::new(VirtioBlockDevice);
+    devfs::register_block_device("vda", Arc::clone(&whole), whole_size, true)?;
+
+    let mut names = Vec::new();
+    names.push(String::from("vda"));
+    let partitions = match read_partitions_with_capacity(whole.as_ref(), Some(capacity)) {
+        Ok(partitions) => partitions,
+        Err(_) => {
+            log("kernel: block partition table error\n");
+            return Ok(names);
+        }
+    };
+    for partition in partitions {
+        let Ok(device) =
+            PartitionDevice::new(Arc::clone(&whole), partition.start_lba, partition.sectors)
+        else {
+            continue;
+        };
+        let Some(size) = partition.sectors.checked_mul(BLOCK_SECTOR_SIZE) else {
+            continue;
+        };
+        let name = format!("vda{}", partition.index);
+        let block_device: Arc<dyn BlockDevice> = Arc::new(device);
+        if devfs::register_block_device(&name, block_device, size, true).is_ok() {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 #[cfg(test)]

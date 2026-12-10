@@ -59,28 +59,33 @@ en el mismo cambio.
   control por sesión (`/dev/tty`, `TIOCSCTTY`/`TIOCNOTTY`), termios2,
   `SIGWINCH` y job control PTY (`SIGTTIN`/`SIGTTOU`/`TOSTOP`). Bash `-i` con
   Ctrl-Z, `jobs`, `bg`, `fg`, Ctrl-C y `SIGWINCH` queda cubierto por `ptyjob`.
-- **F3 en curso; F3.1-a/b/c y F3.2-a/b/c cerrados**: F3.1 dejó la superficie
-  local de metadatos, enlaces, `dirfd`, xattrs, `flock`, `mknod`/FIFOs y overlay
-  escribible (tmpfs con `mkdir`/`rmdir`, symlink/readlink, hard links con
-  `nlink`, rename, `chmod`/`chown`/`utimensat`, xattrs `user.*` de 64 KiB por
+- **F3 en curso; F3.1-a/b/c, F3.2-a/b/c y F3.3-a/b cerrados**: F3.1 dejó la
+  superficie local de metadatos, enlaces, `dirfd`, xattrs, `flock`, `mknod`/FIFOs
+  y overlay escribible (tmpfs con `mkdir`/`rmdir`, symlink/readlink, hard links
+  con `nlink`, rename, `chmod`/`chown`/`utimensat`, xattrs `user.*` de 64 KiB por
   inodo y `O_RDONLY`/`O_WRONLY` sobre FIFOs con `O_NONBLOCK`; `Metadata` y
   `stat`/`statx` con uid/gid/nlink/timestamps reales en tmpfs y overlay; las
   variantes `*at` con `dirfd` real y sus errores `-EBADF`/`-ENOTDIR`; `flock` con
-  owner por open-file-description y `Pending::Flock`). F3.2 añade la red:
+  owner por open-file-description y `Pending::Flock`). F3.2 añadió la red:
   virtio-net legacy (`1AF4:1000`, colas RX/TX, cabecera de 10 bytes, polling y
   MTU 1500), la pila `NetStack` con ARP, IPv4, ICMP echo reply, UDP (16
   datagramas/64 KiB) y TCP cliente (handshake, datos, FIN/RST y checksum con
   pseudo-cabecera), la pila global con configuración `10.0.2.15/24`, gw
   `10.0.2.2` y DNS `10.0.2.3`, y los sockets 41-53 sobre `FdObject::Socket`
   (`UdpSocket`/`TcpSocket`/`NetSocket`, auto-bind, `Pending::NetRead` y wake
-  desde `poll`). Quedan para F3.3 9p/virtio-fs, los nodos de block device en el
-  VFS, ext4 RW con journal y la integración `xpm`/`xpm-aur`; la deuda de red
-  (retransmisión/RTO/ventana, `listen`/`accept`, IPv6/DHCP/DNS,
+  desde `poll`). F3.3-a añadió los nodos de bloque: registro global en
+  `kernel-fs::devfs`, nodos `S_IFBLK | 0o660` en `/dev`, lectura de 512 bytes
+  alineada, `EROFS`/`EOPNOTSUPP` en escritura, `vda`/`vdaN` desde MBR/GPT y
+  montaje ext4 por fuente (`/dev/vda1` o `vda1`). F3.3-b añadió el cliente
+  9P2000.L de solo lectura (`msize` 8192) y el transporte virtio-9p legacy
+  (`1AF4:1009`) montado en `/host`. Quedan ext4 RW con journal, 9p RW
+  (write/create/rename/xattrs), la integración `xpm`/`xpm-aur` y virtio-fs; la
+  deuda de red (retransmisión/RTO/ventana, `listen`/`accept`, IPv6/DHCP/DNS,
   `setsockopt`) se detalla en [`tecnica/08-proximos-pasos.md`](tecnica/08-proximos-pasos.md).
 - **Aparcado**: SMP, higher-half, crecimiento/contabilidad del heap y
   calibración real del timer.
 
-Referencia de la última revisión: 950 tests de host en el workspace, 391 en
+Referencia de la última revisión: 981 tests de host en el workspace, 403 en
 este crate. Los conteos por archivo cambian; ejecuta `cargo test -p kernel`
 para el número real.
 
@@ -100,12 +105,13 @@ implementa y cómo se verifica. La tabla exhaustiva de archivos está en
 | Trabajar en `mmap`, VMAs, `munmap`, `mprotect`, page cache o pins por PTE | [`tecnica/03-memoria-y-page-cache.md`](tecnica/03-memoria-y-page-cache.md#page-cache-compartida-y-pins); `estructura.md` §2 | [`src/process/mm.rs`](../src/process/mm.rs), [`src/process/vma.rs`](../src/process/vma.rs), [`src/page_cache.rs`](../src/page_cache.rs), [`src/user.rs`](../src/user.rs) | `high-smoke.py esp`, `filemap-smoke.py esp` (marcador `filemap: share ok`) |
 | Tocar VFS, montajes, fds, pipes, FIFOs, `mknod`, `stat` o `getdents` | [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md#estado-del-vfs) y [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md#pipes-bloqueantes); `estructura.md` §2 | [`src/vfs.rs`](../src/vfs.rs), [`src/fd/`](../src/fd/), [`src/fd/fifo.rs`](../src/fd/fifo.rs), [`src/syscall/fs.rs`](../src/syscall/fs.rs), [`src/syscall/io.rs`](../src/syscall/io.rs); FS real en [`kernel-fs`](../../kernel-fs/docs/README.md) | `interactive-smoke.py esp`, `ash-smoke.py esp`, `overlay-smoke.py esp`, `fsmeta-smoke.py esp`, `mknod-smoke.py esp` |
 | Resolver `*at` contra un `dirfd` o depurar rutas relativas | [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md#dirfd-real), [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#reglas-de-dispatch) | [`src/fd/ops.rs`](../src/fd/ops.rs) (`fd_dir_path`), [`src/syscall/fs.rs`](../src/syscall/fs.rs) (`resolve_dirfd`), [`src/fd/table.rs`](../src/fd/table.rs) (`FileObject`) | `cargo test -p kernel`; `fsat-smoke.py esp` (`FSAT=1` en la matriz) |
+| Trabajar en nodos de bloque, montaje ext4 por fuente o 9p RO | [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md#nodos-de-bloque-en-dev) y [`tecnica/06-virtio.md`](tecnica/06-virtio.md#virtio-9p-legacy-virtio_9prs); docs de [`kernel-fs`](../../kernel-fs/docs/README.md) | [`src/vfs.rs`](../src/vfs.rs) (`mount`, `block_device_from_source`, `mount_9p`), [`src/virtio_blk.rs`](../src/virtio_blk.rs) (`register_block_devices`), [`src/virtio_9p.rs`](../src/virtio_9p.rs); registro y cliente en `kernel-fs/src/{devfs,ninep}.rs` | `partition-smoke.py esp`, `9p-smoke.py esp` (`PARTITION=1`/`NINEP=1` en la matriz) |
 | Implementar o depurar xattrs y `flock` | [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md#xattrs) y [`flock`](tecnica/05-vfs-y-descriptores.md#flock), [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#tabla-de-syscalls) | [`src/syscall/xattr.rs`](../src/syscall/xattr.rs), [`src/syscall/flock.rs`](../src/syscall/flock.rs), [`src/fd/flock.rs`](../src/fd/flock.rs), [`kernel-fs/src/tmpfs.rs`](../../kernel-fs/src/tmpfs.rs), [`kernel-fs/src/overlay/xattr.rs`](../../kernel-fs/src/overlay/xattr.rs) | `cargo test -p kernel`; `xattrflock-smoke.py esp` (`XATTRFLOCK=1` en la matriz) y `overlay-smoke.py esp` |
 | Crear directorios, nodos, symlinks, hard links, renombrar o cambiar metadatos | [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md#mutaciones-enlaces-y-metadatos), [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#metadatos-vfs-y-struct-stat) | [`src/vfs.rs`](../src/vfs.rs) (`mkdir`, `mknod`, `symlink`, `link`, `rename`, `chmod`, `chown`, `set_times`, `readlink`), [`src/syscall/fs.rs`](../src/syscall/fs.rs), [`kernel-fs/src/tmpfs.rs`](../../kernel-fs/src/tmpfs.rs); overlay en [`kernel-fs/src/overlay.rs`](../../kernel-fs/src/overlay.rs) y [`kernel-fs/src/overlay/links.rs`](../../kernel-fs/src/overlay/links.rs) | `cargo test -p kernel`; `fsmeta-smoke.py esp` (`FSMETA=1` en la matriz), `mknod-smoke.py esp` y `overlay-smoke.py esp` |
 | Trabajar en consola, `termios`, PTY, terminal de control o job control | [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#ioctl-termios-y-terminal) y [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md); `estructura.md` §2 | [`src/console.rs`](../src/console.rs), [`src/pty.rs`](../src/pty.rs), [`src/process/tty.rs`](../src/process/tty.rs), [`src/fd/ops.rs`](../src/fd/ops.rs), [`src/syscall/io.rs`](../src/syscall/io.rs) | `pty-smoke.py esp`, `ptyjob-smoke.py esp`, `job-smoke.py esp`, `interactive-smoke.py esp` |
 | Cambiar `/proc` o sus datos | [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md); `estructura.md` §2 | [`src/proc_backend.rs`](../src/proc_backend.rs), [`src/vfs.rs`](../src/vfs.rs) | `ash-smoke.py esp`; manual `mount -t proc proc /proc` |
 | Cambiar el loader ELF, `PT_INTERP`, auxv o ld.so | [`tecnica/03-memoria-y-page-cache.md`](tecnica/03-memoria-y-page-cache.md); `estructura.md` §2 | [`src/dynamic.rs`](../src/dynamic.rs), [`src/exec.rs`](../src/exec.rs), [`src/user.rs`](../src/user.rs) | `dyn-smoke.py esp`, `bash-smoke.py esp`, `pty-smoke.py esp`, `pthread-smoke.py esp` |
-| Tocar virtio-blk/rng/net, ext4, particiones u overlay | [`tecnica/06-virtio.md`](tecnica/06-virtio.md) y [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md#estado-del-vfs); docs de [`kernel-fs`](../../kernel-fs/docs/README.md) | [`src/virtio_blk.rs`](../src/virtio_blk.rs), [`src/virtio_rng.rs`](../src/virtio_rng.rs), [`src/virtio_net.rs`](../src/virtio_net.rs), [`src/vfs.rs`](../src/vfs.rs); drivers en `kernel-fs/src/{ext4_fs,partition,overlay}.rs` | `virtio-smoke.py esp`, `net-smoke.py esp`, `tcp-smoke.py esp`, `ext4-smoke.py esp`, `partition-smoke.py esp`, `overlay-smoke.py esp` |
+| Tocar virtio-blk/rng/net/9p, ext4, particiones u overlay | [`tecnica/06-virtio.md`](tecnica/06-virtio.md) y [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md#estado-del-vfs); docs de [`kernel-fs`](../../kernel-fs/docs/README.md) | [`src/virtio_blk.rs`](../src/virtio_blk.rs), [`src/virtio_rng.rs`](../src/virtio_rng.rs), [`src/virtio_net.rs`](../src/virtio_net.rs), [`src/virtio_9p.rs`](../src/virtio_9p.rs), [`src/vfs.rs`](../src/vfs.rs); drivers en `kernel-fs/src/{ext4_fs,partition,overlay,ninep,devfs}.rs` | `virtio-smoke.py esp`, `net-smoke.py esp`, `tcp-smoke.py esp`, `ext4-smoke.py esp`, `partition-smoke.py esp`, `9p-smoke.py esp`, `overlay-smoke.py esp` |
 | Trabajar en la pila de red o en los sockets | [`tecnica/06-virtio.md`](tecnica/06-virtio.md#virtio-net-legacy-virtio_netrs), [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md#red-y-multiplexación) y [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md#sockets-de-red-como-descriptores); docs de [`kernel-net`](../../kernel-net/docs/README.md) | [`src/net.rs`](../src/net.rs), [`src/net/tcp_socket.rs`](../src/net/tcp_socket.rs), [`src/syscall/net.rs`](../src/syscall/net.rs); pila en `kernel-net/src/stack.rs` y `stack/tcp.rs` | `net-smoke.py esp`, `tcp-smoke.py esp` (`NET=1`/`TCP=1` en la matriz) |
 | Cambiar scheduler, preempción o FPU | [`tecnica/02-procesos-scheduler-senales.md`](tecnica/02-procesos-scheduler-senales.md); `estructura.md` §2 | [`src/sched.rs`](../src/sched.rs), [`src/process/sched.rs`](../src/process/sched.rs), [`src/process/fpu.rs`](../src/process/fpu.rs) | `preempt-smoke.py esp`, `fpu-smoke.py esp` |
 | Añadir o depurar tests | [`tecnica/07-testing-y-panic.md`](tecnica/07-testing-y-panic.md); [`kernel-tests/qemu/README.md`](../../kernel-tests/qemu/README.md) | Tests `#[cfg(test)]` en `src/`; fixtures en `kernel-tests` | `cargo test -p kernel`; matriz de QEMU |
@@ -122,10 +128,10 @@ Este mapa agrupa por subsistema para localizar rápido el punto de entrada.
 | Procesos y scheduler | [`src/process/`](../src/process/), [`src/sched.rs`](../src/sched.rs) | Tabla de 8 slots, `fork`/`clone`, hilos, `exit`/`wait4`, `Pending`, VMAs, FPU, futex, sesiones, terminal de control, stop/reanudación y hooks de planificación | `process/tests.rs` supera el límite duro; dividir por dominio al tocarlo |
 | Señales | [`src/signals.rs`](../src/signals.rs), [`src/process/signal.rs`](../src/process/signal.rs) | Acciones, máscaras, frame de 200 bytes en pila baja o alta, entrega, `sigreturn`, `kill`/`tgkill`, stop/reanudación y grupos | `signals.rs` supera el límite duro de 800 líneas |
 | Memoria y page cache | [`src/process/mm.rs`](../src/process/mm.rs), [`src/process/vma.rs`](../src/process/vma.rs), [`src/page_cache.rs`](../src/page_cache.rs), [`src/user.rs`](../src/user.rs) | `brk` bajo, `mmap` alto, `munmap`/`mprotect`, page cache read-through con pins, PTEs `SHARED` y mapeo de frames | 64 VMAs por proceso; page cache de 2048 páginas; pinned puede exceder la capacidad |
-| VFS y descriptores | [`src/vfs.rs`](../src/vfs.rs), [`src/fd/`](../src/fd/), [`src/syscall/xattr.rs`](../src/syscall/xattr.rs), [`src/syscall/flock.rs`](../src/syscall/flock.rs) | Montajes, tmpfs/devtmpfs/CpioFs/ProcFs, mutaciones locales (`mkdir`, `mknod`, `symlink`, `link`, `rename`, `chmod`, `chown`, `set_times`), `readlink`, `dirfd` real, xattrs, `flock`, tabla de 64 fds, pipes anónimos y FIFOs con nombre (`fd/fifo.rs`), sockets (`FdObject::Socket`), `poll`/`epoll`, `getdents` y metadatos | `fd/ops.rs` y `syscall/fs.rs` superan el límite duro; `fd/table.rs` guarda `FileObject` (ruta y owner) y `Socket(Arc<NetSocket>)`; `fd/poll.rs` y `fd/epoll.rs` solo calculan readiness; `fd/flock.rs` mantiene la tabla de locks; `fd/fifo.rs` indexa por `CacheId` y solo guarda `Weak` |
+| VFS y descriptores | [`src/vfs.rs`](../src/vfs.rs), [`src/fd/`](../src/fd/), [`src/syscall/xattr.rs`](../src/syscall/xattr.rs), [`src/syscall/flock.rs`](../src/syscall/flock.rs) | Montajes (incluido ext4 por fuente y 9p en `/host`), tmpfs/devtmpfs/CpioFs/ProcFs, nodos de bloque del registro de devfs, mutaciones locales (`mkdir`, `mknod`, `symlink`, `link`, `rename`, `chmod`, `chown`, `set_times`), `readlink`, `dirfd` real, xattrs, `flock`, tabla de 64 fds, pipes anónimos y FIFOs con nombre (`fd/fifo.rs`), sockets (`FdObject::Socket`), `poll`/`epoll`, `getdents` y metadatos | `fd/ops.rs` y `syscall/fs.rs` superan el límite duro; `fd/table.rs` guarda `FileObject` (ruta y owner) y `Socket(Arc<NetSocket>)`; `fd/poll.rs` y `fd/epoll.rs` solo calculan readiness; `fd/flock.rs` mantiene la tabla de locks; `fd/fifo.rs` indexa por `CacheId` y solo guarda `Weak`; los nodos de bloque no tienen major/minor real ni hotplug |
 | Terminal | [`src/console.rs`](../src/console.rs), [`src/pty.rs`](../src/pty.rs), [`src/process/tty.rs`](../src/process/tty.rs) | Consola COM1, `termios`/`winsize`/pgrp, pares PTY, `termios2`, reglas de fondo, `/dev/tty` y terminal de control por sesión | `pty.rs` ronda 772 líneas; `process/tty.rs` ~110 |
 | `/proc` | [`src/proc_backend.rs`](../src/proc_backend.rs) | Backend real de uptime, meminfo, mounts, procesos, VMA, fds, cmdline y `exe` | Sin backend, procfs mantiene el árbol estático de respaldo |
-| Drivers legacy | [`src/virtio_blk.rs`](../src/virtio_blk.rs), [`src/virtio_rng.rs`](../src/virtio_rng.rs), [`src/virtio_net.rs`](../src/virtio_net.rs) | virtio-blk/rng/net 0.9 sobre PCI I/O BAR, polling, adaptador de bloque y `NetDevice` | `virtio_blk.rs` ronda 752 líneas; `virtio_net.rs` ronda 805 y supera el límite duro; sin IRQ ni liberación de DMA |
+| Drivers legacy | [`src/virtio_blk.rs`](../src/virtio_blk.rs), [`src/virtio_rng.rs`](../src/virtio_rng.rs), [`src/virtio_net.rs`](../src/virtio_net.rs), [`src/virtio_9p.rs`](../src/virtio_9p.rs) | virtio-blk/rng/net/9p 0.9 sobre PCI I/O BAR, polling, adaptador de bloque, registro `vda`/`vdaN`, `NetDevice`, `NinePChannel` y mount tag | `virtio_net.rs` (~805) y `virtio_blk.rs` (~801) superan el límite duro; `virtio_9p.rs` ronda 687; sin IRQ ni liberación de DMA |
 | Red | [`src/net.rs`](../src/net.rs), [`src/net/tcp_socket.rs`](../src/net/tcp_socket.rs), [`src/syscall/net.rs`](../src/syscall/net.rs) | Pila IPv4 global (config fija de QEMU), sockets UDP/TCP (`UdpSocket`, `TcpSocket`, `NetSocket`), syscalls 41-53, drenaje `poll` y wake de waiters | Una interfaz, `recv` bloquea con `Pending::NetRead`, TCP cliente sin `listen`/`accept`, sin retransmisión/RTT/ventana, un MSS por `send` y sin IPv6/DHCP/DNS/setsockopt |
 | Tests | `src/**/tests.rs` y módulos `#[cfg(test)]` | Tests de host de scheduler, syscalls, procesos, VFS, fds, PTY, red y drivers | No tocan CR3, UART ni frames reales; serializan con locks de test |
 
@@ -133,13 +139,13 @@ Regla de tamaño: límite blando de 600 líneas por archivo y duro de 800. A fec
 de esta revisión, los archivos por encima del duro son `syscall/tests.rs`
 (~1.9k), `process/tests.rs` (~1.36k), `page_cache.rs` (~1.08k), `signals.rs`
 (~894), `fd/ops.rs` (~949), `syscall/io.rs` (~855), `syscall/fs.rs` (~887),
-`virtio_net.rs` (~805) y `process/vma/tests.rs` (~803); `exec.rs` está en el
-límite. Superan el blando `pty.rs` (~772), `dynamic.rs` (~758),
-`process/signal.rs` (~750), `user.rs` (~707), `process/mm.rs` (~705),
-`process/table.rs` (~665) y `process/sched.rs` (~622).
-`fd/flock.rs` (~108), `syscall/xattr.rs` (~306) y `syscall/flock.rs` (~42)
-quedan dentro del límite; los nuevos `net.rs` (~477), `net/tcp_socket.rs`
-(~462) y `syscall/net.rs` (~412) también.
+`virtio_net.rs` (~805), `virtio_blk.rs` (~801) y `process/vma/tests.rs` (~803);
+`exec.rs` está en el límite. Superan el blando `pty.rs` (~772), `dynamic.rs`
+(~758), `process/signal.rs` (~750), `user.rs` (~707), `process/mm.rs` (~705),
+`virtio_9p.rs` (~687), `process/table.rs` (~665) y `process/sched.rs` (~622).
+Quedan dentro del límite `net.rs` (~477), `net/tcp_socket.rs` (~462),
+`syscall/net.rs` (~412), `fd/flock.rs` (~108), `syscall/xattr.rs` (~306) y
+`syscall/flock.rs` (~42).
 El corte natural de cada uno está anotado en [`estructura.md`](estructura.md)
 §8. No añadir responsabilidades nuevas a un archivo que ya está por encima del
 límite: divide primero por responsabilidad.
@@ -256,6 +262,7 @@ python3 repos/kernel-tests/qemu/fsmeta-smoke.py esp
 python3 repos/kernel-tests/qemu/fsat-smoke.py esp
 python3 repos/kernel-tests/qemu/xattrflock-smoke.py esp
 python3 repos/kernel-tests/qemu/mknod-smoke.py esp
+python3 repos/kernel-tests/qemu/9p-smoke.py esp
 ```
 
 La matriz de smokes (cobertura, marcadores y criterios de aceptación) está en
@@ -288,17 +295,20 @@ python3 repos/kernel-tests/qemu/fsmeta-smoke.py esp
 python3 repos/kernel-tests/qemu/fsat-smoke.py esp
 python3 repos/kernel-tests/qemu/xattrflock-smoke.py esp
 python3 repos/kernel-tests/qemu/mknod-smoke.py esp
+python3 repos/kernel-tests/qemu/9p-smoke.py esp
 ```
 
 La matriz omite con aviso los pasos cuyo fixture opcional falta (`pthread`,
 `mkfs.ext4`, `sfdisk`/`sgdisk`, etc.); `overlay` se omite sin busybox y
-`fsmeta` falla sin él. `dyn`, `bash`, `pty` y `ptyjob` fallan con un mensaje
-claro si la imagen no lleva la closure dinámica. `net`, `tcp`, `fsmeta`, `fsat`,
-`xattrflock` y `mknod` se ejecutan por defecto (`NET=1`, `TCP=1`, `FSMETA=1`,
-`FSAT=1`, `XATTRFLOCK=1`, `MKNOD=1`) y se omiten con el valor `0`.
+`fsmeta`/`9p` fallan sin él. `dyn`, `bash`, `pty` y `ptyjob` fallan con un
+mensaje claro si la imagen no lleva la closure dinámica. `net`, `tcp`, `fsmeta`,
+`fsat`, `xattrflock`, `mknod`, `partition` y `9p` se ejecutan por defecto
+(`NET=1`, `TCP=1`, `FSMETA=1`, `FSAT=1`, `XATTRFLOCK=1`, `MKNOD=1`,
+`PARTITION=1`, `NINEP=1`) y se omiten con el valor `0`. El paso `partition`
+omite solo los checks de `/dev/vda1` y montaje por fuente cuando no hay busybox.
 Los requisitos exactos, las variables (`NET`, `TCP`, `EXT4`, `PARTITION`, `DYN`,
 `BASH`, `PTY`, `PTYJOB`, `PTHREAD`, `FSMETA`, `FSAT`, `XATTRFLOCK`, `MKNOD`,
-etc.) y los marcadores de cada script están en
+`NINEP`, etc.) y los marcadores de cada script están en
 [`kernel-tests/qemu/README.md`](../../kernel-tests/qemu/README.md).
 
 ## Deuda, límites y próximos pasos
@@ -306,20 +316,22 @@ etc.) y los marcadores de cada script están en
 - **Pendiente de F2/F2.1**: `rseq`/`pselect` completos, `epoll` avanzado
   (`EPOLLET`, `EPOLLONESHOT`, `eventfd`, anidamiento), procesar la robust list
   en `exit` y `clone3`.
-- **F3 en curso; F3.1-a/b/c y F3.2-a/b/c cerrados**: F3.1 dejó disponible la
-  superficie local de metadatos, enlaces, `dirfd`, xattrs, `flock`,
+- **F3 en curso; F3.1-a/b/c, F3.2-a/b/c y F3.3-a/b cerrados**: F3.1 dejó
+  disponible la superficie local de metadatos, enlaces, `dirfd`, xattrs, `flock`,
   `mknod`/FIFOs y overlay escribible (tmpfs con symlink/readlink, hard links,
   rename, chmod/chown/utimensat, xattrs `user.*`, `mknod` de ficheros/FIFOs y
   `stat`/`statx` con uid/gid/nlink/timestamps; overlay con symlinks, hard
   links, rename de ficheros y xattrs con copy-up). F3.2 dejó la red: virtio-net
   legacy, `NetStack` con ARP/IPv4/ICMP/UDP/TCP cliente, la pila global con
   configuración estática y los sockets 41-53 sobre `FdObject::Socket`, con los
-  smokes `net`/`tcp`. Quedan para F3.3 9p/virtio-fs, los nodos de block device
-  en el VFS, ext4 RW con journal replay y la integración `xpm`/`xpm-aur`. En la
-  superficie local siguen `O_RDWR` de FIFO, `mknod` de char/block/socket, rename
-  de directorios en overlay, unificar los alias lower que nunca se copiaron, los
-  locks POSIX de `fcntl`, la resolución de `dirfd` por dentry,
-  `faccessat2`/`openat2`/`fchmodat2`.
+  smokes `net`/`tcp`. F3.3-a dejó los nodos de bloque (`S_IFBLK | 0o660` en
+  `/dev`, registro global de devfs, `vda`/`vdaN` y montaje ext4 por fuente) y
+  F3.3-b el 9p RO (`/host`, cliente 9P2000.L y virtio-9p legacy). Quedan ext4 RW
+  con journal replay, 9p RW (write/create/rename/xattrs), la integración
+  `xpm`/`xpm-aur` y virtio-fs. En la superficie local siguen `O_RDWR` de FIFO,
+  `mknod` de char/block/socket, rename de directorios en overlay, unificar los
+  alias lower que nunca se copiaron, los locks POSIX de `fcntl`, la resolución
+  de `dirfd` por dentry, `faccessat2`/`openat2`/`fchmodat2`.
 - **Deuda de red**: sin retransmisión/RTO/ventana dinámica/`listen`/`accept`,
   `O_NONBLOCK`/`MSG_DONTWAIT`, IPv6/DHCP/DNS en kernel,
   `setsockopt`/`getsockopt`, `sendmsg`/`recvmsg`/`socketpair` ni reensamblado
@@ -336,8 +348,9 @@ etc.) y los marcadores de cada script están en
   en tmpfs y overlay, `flock` sin `cache_id` en overlay/dev/proc, FIFOs sin
   `O_RDWR`, `mknod` limitado a ficheros/FIFOs, rename de directorios overlay
   `EXDEV`, `dirfd` con ruta obsoleta tras rename de directorio, sin locks POSIX,
-  sin `siginfo`/`sigaltstack`/`SA_RESTART` y una sola interfaz de red con
-  configuración estática.
+  nodos de bloque sin major/minor real ni hotplug, 9p de solo lectura montado
+  solo al arrancar en `/host`, sin `siginfo`/`sigaltstack`/`SA_RESTART` y una
+  sola interfaz de red con configuración estática.
 - **Deuda documental**: el README raíz y algunas frases de los archivos de
   `tecnica/` conservan límites de bloques anteriores (por ejemplo, "solo ELF
   estáticos" o "futex sin hilos"). Al tocar un mecanismo, corrige la frase en
@@ -348,7 +361,8 @@ etc.) y los marcadores de cada script están en
 - [`kernel-abi/docs/README.md`](../../kernel-abi/docs/README.md): contrato
   binario, layouts y números de syscall.
 - [`kernel-fs/docs/README.md`](../../kernel-fs/docs/README.md): VFS, tmpfs,
-  devtmpfs, procfs, ext4 read-only, particiones y overlay.
+  devtmpfs con registro de bloque, procfs, ext4 read-only, 9p RO, particiones y
+  overlay.
 - [`kernel-net/docs/README.md`](../../kernel-net/docs/README.md): pila IPv4,
   ARP/ICMP/UDP/TCP, `NetStack`, `NetDevice` y tests de red.
 - [`kernel-core/docs/README.md`](../../kernel-core/docs/README.md): TCB,

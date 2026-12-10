@@ -7,7 +7,7 @@ stub UEFI.
 
 | Módulo | Responsabilidad |
 |---|---|
-| `init` | `kernel_main(BootInfo)`: valida el handoff, construye page tables, crea PID 1 y entra en ring 3; guarda el initramfs y presta el frame allocator |
+| `init` | `kernel_main(BootInfo)`: valida el handoff, construye page tables, inicializa virtio, registra los nodos de bloque, monta ext4/9p, crea PID 1 y entra en ring 3; guarda el initramfs y presta el frame allocator |
 | `exec` | `execve`: resuelve el programa y sus symlinks en el initramfs, clona el address space, carga el ELF y activa el nuevo root |
 | `user` | loader de ELF/cpio, stack inicial SysV y mapeo de la ventana de usuario |
 | `process` | tabla de procesos con hilos (`tgid`/`group_leader`/`clear_child_tid`), `fork`/`clone(CLONE_THREAD)`/`exit`/`exit_group`/`wait4` bloqueante, tabla global de operaciones pendientes por slot (`Pending` en `pending.rs`, con `pending/complete.rs` y `pending/tests.rs`) para syscalls dormidas (`wait4`, pipes, PTY, red con `NetRead`, futex privado, `poll`/`ppoll` y `epoll_wait`/`epoll_pwait` con deadline por tick), robust list guardada en `Process`, `current_root`/`set_current_root`, FS base y estado FPU/SSE (`FpuState`) por proceso, memoria de usuario (`brk` bajo, `mmap` anónimo y file-backed alto con tabla de VMAs y `munmap`/`mprotect`), terminal de control por sesión (`tty.rs`), estado `Stopped` con stop/reanudación de grupos, tabla global de acciones por slot, `sig_pending`/`sig_blocked`, `kill`/`tgkill`/pgrp, hooks de salida de syscall, timer y page fault, y scheduler fair por `vruntime` con preempción |
@@ -19,8 +19,9 @@ stub UEFI.
 | `pty` | pares PTY (`/dev/ptmx`, `/dev/pts/N`): buffers, termios/termios2/winsize/pgrp/sesión por par, línea canónica, eco, ISIG, EOF, reglas de fondo (`SIGTTIN`/`SIGTTOU`/`TOSTOP`), `SIGWINCH`, poll y clasificación de paths |
 | `proc_backend` | backend real de `/proc`: uptime, meminfo (incluye `PageCachePages`/`PageCachePinned`/`PageCacheRefs`), mounts, procesos/VMA/fds, cmdline y alias `/proc/self` |
 | `fd` | tablas de descriptores por proceso (`FD_MAX = 64`, índice = slot de `process`), divididas en `fd/{table,ops,pipe,fifo,poll,epoll,flock,tests}.rs`: objetos consola/fichero/pipe/socket/`Epoll` compartidos por `Arc`; `FileObject` envuelve cada fichero con su ruta absoluta y su owner de `flock`; `FdObject::Socket(Arc<NetSocket>)` unifica UDP y TCP; `fifo.rs` mantiene el registro de FIFOs por `CacheId` con referencias débiles y traduce cada apertura a `PipeRead`/`PipeWrite`; `fd_dir_path` alimenta la resolución `*at`; tabla de advisory locks por open-file-description en `flock.rs`; `dup`/`dup2`/`dup3`, close-on-exec, `O_NONBLOCK` por extremo de pipe, readiness de descriptores y wrappers sin slot para el proceso actual |
-| `vfs` | estado global del VFS: tmpfs raíz, devtmpfs estático en `/dev` con callbacks de consola, initramfs read-only como `CpioFs` en `/usr`, `/lib` y `/lib64`, targets `/proc` y `/mnt` 0555, demo overlay en `/overlay` (lower/upper/work tmpfs) con logs `kernel: cpio ok/error` y `kernel: overlay ok/error`, montajes `mount`/`umount`, `mount_ext4` (ext4 read-only sobre virtio-blk), `mkdir`/`rmdir`/`mknod`/`unlink`, `symlink`/`link`/`rename`, `readlink`, `chmod`/`chown`/`set_times`, metadatos `stat_path`/`access_path` (`Metadata` con uid/gid/nlink/atime/mtime/ctime), comprobación de `MountFlags::RDONLY` en las mutaciones de ruta nuevas y `open_file` para `fd` |
-| `virtio_blk` | driver legacy virtio-blk 0.9 sobre I/O BAR (`1AF4:1001`): scan del bus 0, cola split en un `DmaBuffer` contiguo de 4 páginas, `read_sectors`/`write_sectors` síncronos por polling, self-test de sector 0, API global idempotente y `VirtioBlockDevice` (adaptador a `kernel_fs::block::BlockDevice`) |
+| `vfs` | estado global del VFS: tmpfs raíz, devtmpfs en `/dev` con callbacks de consola y nodos de bloque del registro global, initramfs read-only como `CpioFs` en `/usr`, `/lib` y `/lib64`, targets `/proc`, `/mnt` y `/host` 0555/0755, demo overlay en `/overlay` (lower/upper/work tmpfs) con logs `kernel: cpio ok/error` y `kernel: overlay ok/error`, montajes `mount`/`umount` (incluido `ext4` resuelto por `/dev/vda1` o `vda1`), `mount_ext4`/`mount_ext4_disk` (ext4 read-only sobre virtio-blk y particiones), `mount_9p` (9P2000.L read-only en `/host`), `mkdir`/`rmdir`/`mknod`/`unlink`, `symlink`/`link`/`rename`, `readlink`, `chmod`/`chown`/`set_times`, metadatos `stat_path`/`access_path` (`Metadata` con uid/gid/nlink/atime/mtime/ctime), comprobación de `MountFlags::RDONLY` en las mutaciones de ruta nuevas y `open_file` para `fd` |
+| `virtio_blk` | driver legacy virtio-blk 0.9 sobre I/O BAR (`1AF4:1001`): scan del bus 0, cola split en un `DmaBuffer` contiguo de 4 páginas, `read_sectors`/`write_sectors` síncronos por polling, self-test de sector 0, API global idempotente, `VirtioBlockDevice` (adaptador a `kernel_fs::block::BlockDevice`) y `register_block_devices`, que publica `vda` y `vdaN` desde MBR/GPT en devfs |
+| `virtio_9p` | driver legacy virtio-9p 0.9 sobre I/O BAR (`1AF4:1009`): una cola split de 7 páginas DMA, dos descriptores (request/response), polling, lectura del mount tag y `NinePChannel` para el cliente 9P2000.L de `kernel-fs`; monta el share en `/host` |
 | `virtio_rng` | driver legacy virtio-rng 0.9 sobre I/O BAR (`1AF4:1005`): scan del bus 0, cola split en un `DmaBuffer` de 2 páginas, peticiones de hasta 256 bytes por polling y `fill_random` preferente para `getrandom` con fallback al PRNG |
 | `virtio_net` | driver legacy virtio-net 0.9 sobre I/O BAR (`1AF4:1000`): colas RX/TX en `DmaBuffer` de 4 páginas, cabecera virtio-net de 10 bytes, MAC desde device config, MTU 1500 y `NetDevice` por polling |
 | `net` | pila IPv4 global sobre virtio-net: configuración fija de QEMU user-mode (`10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`), `NetStack`, `UdpSocket`/`TcpSocket`/`NetSocket`, `poll` y wake; `net/tcp_socket.rs` implementa el `connect` TCP acotado y el contrato de descriptor |
@@ -40,12 +41,12 @@ módulo local que integra la pila global y los sockets. Dependencia opcional
 ## Estado
 
 **F0 completo; F1 funcionalmente cerrado; F2 y F2.1 cerrados; F3 en curso con
-F3.1-a/b/c y F3.2-a/b/c cerrados. El siguiente bloque es F3.3
-(9p/virtio-fs, nodos de block device, ext4 RW y `xpm`/`xpm-aur`)**: el stub
-compila como PE32+ y arranca en OVMF. F3.1 cerró metadatos, enlaces, `dirfd`,
-xattrs, `flock`, `mknod`/FIFOs y overlay escribible; F3.2 cerró virtio-net, la
-pila IPv4/ARP/ICMP/UDP con TCP cliente y los sockets `AF_INET` con smokes
-`net` y `tcp`. Serial:
+F3.1-a/b/c, F3.2-a/b/c y F3.3-a/b cerrados. El siguiente bloque es ext4 RW,
+9p RW, `xpm`/`xpm-aur` y virtio-fs**: el stub compila como PE32+ y arranca en
+OVMF. F3.1 cerró metadatos, enlaces, `dirfd`, xattrs, `flock`, `mknod`/FIFOs y
+overlay escribible; F3.2 cerró virtio-net, la pila IPv4/ARP/ICMP/UDP con TCP
+cliente y los sockets `AF_INET` con smokes `net` y `tcp`; F3.3-a cerró los nodos
+de bloque y F3.3-b el 9p de solo lectura. Serial:
 
 ```text
 kernel-uefi: start
@@ -73,6 +74,7 @@ kernel: ext4 none
 kernel: virtio-rng none
 kernel: virtio-net none
 kernel: net none
+kernel: 9p none
 kernel: processes ok
 kernel: entering userland
 kernel>
@@ -82,10 +84,11 @@ kernel>
 syscalls, dibuja el framebuffer, inicializa el frame allocator, construye page
 tables con permisos por sección PE (`.text` RX, `.data/.bss` RW),
 stack/framebuffer RW, direct map, parsea FADT/MADT/MCFG, activa CR3, inicializa
-el LAPIC/timer, monta el tmpfs raíz, inicializa virtio-blk y, si hay imagen
-ext4, la monta read-only en `/mnt`, inicializa virtio-rng, prueba virtio-net,
-publica la pila de red si hay NIC, crea PID 1 en la tabla de procesos con una
-pila de kernel de 64 KiB en el heap y entra en ring 3 a una shell interactiva.
+el LAPIC/timer, monta el tmpfs raíz, inicializa virtio-blk, registra `vda` y
+`vdaN` en `/dev` y, si hay imagen ext4, la monta read-only en `/mnt`, inicializa
+virtio-rng, prueba virtio-net, publica la pila de red si hay NIC, monta el share
+9p en `/host` si existe, crea PID 1 en la tabla de procesos con una pila de
+kernel de 64 KiB en el heap y entra en ring 3 a una shell interactiva.
 La aceptación F1
 (busybox/ash, señales, scheduler preemptivo, VFS/fds y virtio legacy) está
 cubierta por los smokes de `kernel-tests`; F2 cubre terminal, metadatos,
@@ -116,12 +119,22 @@ overlay soporta hard links con copy-up, rename de ficheros con whiteouts y
 xattrs; el rename de directorios sigue devolviendo `EXDEV`. F3.2 cerró la red:
 virtio-net legacy, `NetStack` con ARP/IPv4/ICMP echo/UDP/TCP cliente, la pila
 global con configuración fija de QEMU user-mode y los sockets 41-53 sobre
-`FdObject::Socket`, con smokes `net` y `tcp`. Quedan para F3.3 9p/virtio-fs,
-nodos de block device, ext4 RW con journal y la integración `xpm`/`xpm-aur`; en
-la superficie local siguen `O_RDWR` de FIFO, `mknod` de char/block/socket, el
-rename de directorios overlay, la unificación de alias lower no copiados, el
-`dirfd` con ruta obsoleta tras rename de directorio, los locks POSIX de `fcntl`
-y `faccessat2`/`openat2`/`fchmodat2`.
+`FdObject::Socket`, con smokes `net` y `tcp`. F3.3-a cerró los nodos de bloque:
+`kernel-fs::devfs` mantiene un registro global (`register_block_device`,
+`unregister_block_device`, `block_device`, `block_device_names` y
+`reset_block_devices`), publica nodos `S_IFBLK | 0o660` en `/dev` con lectura
+alineada a 512 bytes y `EROFS` en escritura/truncado, y `virtio_blk` registra
+`vda` y `vdaN` desde MBR/GPT con el log `kernel: block devices ...`; el
+auto-mount de `/mnt` sigue y `mount -t ext4 /dev/vda1 /dir` resuelve la fuente
+por nombre. F3.3-b cerró el 9P2000.L de solo lectura: cliente
+`Tversion`/`Tattach`/`Twalk`/`Tlopen`/`Tread`/`Treaddir`/`Tgetattr`/`Tclunk`
+con `msize` 8192 y transporte virtio-9p legacy (`1AF4:1009`), montado en
+`/host`. Quedan ext4 RW con journal, 9p RW (write/create/rename/xattrs), la
+integración `xpm`/`xpm-aur` y virtio-fs; en la superficie local siguen `O_RDWR`
+de FIFO, `mknod` de char/block/socket, el rename de directorios overlay, la
+unificación de alias lower no copiados, el `dirfd` con ruta obsoleta tras rename
+de directorio, los locks POSIX de `fcntl` y
+`faccessat2`/`openat2`/`fchmodat2`.
 
 La entrada nativa `syscall` con retorno por `iretq` está activa (`EFER.SCE`,
 `STAR`, `LSTAR`, `FMASK` y área GS) y `int 0x80` se mantiene como puente de
@@ -235,7 +248,7 @@ cambia el valor de retorno.
 | `getsockname` | 51 | escribe `sockaddr_in` local y `addrlen = 16`; sin puerto devuelve `0.0.0.0:0`; `sockaddr` nulo, `addrlen_ptr` nulo o buffer inválido `-EFAULT`; capacidad `< 16` `-EINVAL` |
 | `getpeername` | 52 | escribe el peer fijado por `connect`; sin peer `-ENOTCONN`; mismos errores de buffer que `getsockname` |
 | `socketpair` | 53 | `-EOPNOTSUPP`: pares de sockets todavía no soportados |
-| `mount` | 165 | `source` nulo -> `""`, `target` absoluto y existente como directorio, `fstype` `proc` (fuerza `RDONLY`), `tmpfs`, `devtmpfs` o `sysfs`, otro `-ENODEV`; mapea `MS_RDONLY`/`MS_NOSUID`/`MS_NODEV`/`MS_NOEXEC`; target ya montado `-EEXIST`; `data` ignorado |
+| `mount` | 165 | `source` nulo -> `""`, `target` absoluto y existente como directorio, `fstype` `proc` (fuerza `RDONLY`), `tmpfs`, `devtmpfs`, `sysfs` o `ext4`; en `ext4` la fuente es `/dev/vda1` o el nombre desnudo `vda1`, se resuelve en el registro de devfs y se monta siempre `RDONLY` (fuente vacía, con componentes extra o no registrada `-ENODEV`); otro `fstype` `-ENODEV`; mapea `MS_RDONLY`/`MS_NOSUID`/`MS_NODEV`/`MS_NOEXEC`; target ya montado `-EEXIST`; `data` ignorado |
 | `umount2` | 166 | `vfs::umount(target)`; `/` `-EBUSY`, target sin montaje `-ENOENT`; flags ignorados |
 | `mmap` | 9 | región alta; anónimo exige `MAP_PRIVATE\|MAP_ANONYMOUS`; fichero admite `MAP_PRIVATE` RO/RX/RW con copia privada y `MAP_SHARED` RO; RO/RX de `CpioFs`/ext4 RO comparten páginas del page cache con pin por PTE; `MAP_SHARED` escribible `-EINVAL`; `MAP_FIXED` reemplaza el rango; `len == 0`/offset no alineado o fuera del fichero `-EINVAL`; sin hueco/frames `-ENOMEM` |
 | `mprotect` | 10 | valida cobertura y PTEs, materializa `PROT_NONE` y rechaza W^X; un mapeo privado pinned que pasa a RW se privatiza (copia desde el page cache y suelta los pins); un `MAP_SHARED` que pasa a RW devuelve `-EINVAL`; el rango bajo sigue siendo no-op |
@@ -1015,21 +1028,26 @@ El driver:
   `{type, reserved=0, sector}`, copia los datos, publica `avail.idx`, hace
   fence, notifica la cola 0 y hace polling del `used.idx` con un límite de
   10M iteraciones (`spin_loop`), sin IRQ;
-- interpreta el status `0=OK`, `1=IOERR`, `2=UNSUPP`.
+- interpreta el status `0=OK`, `1=IOERR`, `2=UNSUPP`;
+- `register_block_devices(capacity)` publica `vda` y las particiones primarias
+  `vdaN` en devfs, con `vda` primero para que un disco sin tabla siga visible.
 
 API pública: `init() -> KernelResult<(bus, device, capacity_sectors)>`
 (idempotente), `read_sectors(sector, &mut [u8])`,
-`write_sectors(sector, &[u8])` y `capacity_sectors()`, todas sobre
+`write_sectors(sector, &[u8])`, `capacity_sectors()` y
+`register_block_devices(capacity) -> KernelResult<Vec<String>>`, todas sobre
 `SpinLock<Option<VirtioBlk>>`. Las transferencias exigen múltiplos de 512 bytes,
 como máximo 8 sectores (4 KiB) y rango válido dentro de la capacidad. El
-self-test de `init` solo lee el sector 0 y registra
-`kernel: virtio-blk sector0=<hex>` con sus primeros cuatro bytes; el driver no
-escribe nunca automáticamente.
+self-test de `init` lee el sector 0 y registra
+`kernel: virtio-blk sector0=<hex>` con sus primeros cuatro bytes; después el
+registro lee MBR/GPT y el driver no escribe nunca automáticamente.
 
 Limitaciones: sin IRQ (polling), protocolo legacy exclusivamente (no modern
-transport), solo LBA/sectores de 512, sin block layer genérico encima (ext4
-usa el adaptador `VirtioBlockDevice`), sin flush/ro/segmentos, una petición en
-vuelo y el `DmaBuffer` no se libera (no hay API de free de frames todavía).
+transport), solo LBA/sectores de 512, sin block layer genérico con buffer cache
+(ext4 usa el adaptador `VirtioBlockDevice`), sin flush/ro/segmentos, una
+petición en vuelo y el `DmaBuffer` no se libera (no hay API de free de frames
+todavía). Los nodos de bloque son de solo lectura, sin major/minor real ni
+eventos hotplug.
 
 ### ext4 read-only sobre virtio-blk
 
@@ -1041,22 +1059,42 @@ F3 integra `libs/ext4-ro` como filesystem real de solo lectura:
   bytes por bloque, valida múltiplo/overflow y trocea la lectura en peticiones
   de <= 8 sectores (4 KiB).
 - `vfs::mount_ext4(device)` monta la raíz ext4 (`ino` 2) en `/mnt` con
-  `MountFlags::RDONLY`. La validación y el I/O ocurren antes de tomar el lock
-  del VFS; el `SpinLock` del parser protege dispositivo y metadatos.
+  `MountFlags::RDONLY`; `mount_ext4_disk` escanea MBR/GPT y prueba cada
+  partición antes de caer al disco completo. `vfs::mount` también acepta
+  `-t ext4 /dev/vda1 /dir` (o `vda1`) y resuelve la fuente en el registro de
+  devfs. La validación y el I/O ocurren antes de tomar el lock del VFS; el
+  `SpinLock` del parser protege dispositivo y metadatos.
 - `init` lo intenta justo después de `virtio_blk::init()` y antes de
-  `virtio_rng`/procesos: `kernel: ext4 mounted` en éxito, `kernel: ext4 none`
-  sin disco o con imagen no ext4, `kernel: ext4 error` para fallos de I/O,
-  timeout o memoria. Nunca bloquea el arranque.
+  `virtio_rng`/procesos: `kernel: ext4 mounted` (o `... mounted partition=N`) en
+  éxito, `kernel: ext4 none` sin disco o con imagen no ext4, `kernel: ext4
+  error` para fallos de I/O, timeout o memoria. Nunca bloquea el arranque.
 - `ls /mnt`, `cat`, `stat`, `getdents` y `open` funcionan por el VFS normal;
   `write`/`create`/`mkdir`/`unlink`/`rmdir`/`truncate` devuelven `-EROFS`.
 
-Limitaciones: sin escritura ni journal replay, sin caché de inodos/extents,
-un solo dispositivo y una sola imagen; las lecturas normales de ext4 no pasan
-por el page cache (solo los mappings file-backed lo usan). El overlay es un driver
+Limitaciones: sin escritura ni journal replay, sin caché de inodos/extents; el
+auto-mount usa un solo dispositivo y una sola imagen, aunque `mount -t ext4`
+puede montar otra fuente registrada. Las lecturas normales de ext4 no pasan por
+el page cache (solo los mappings file-backed lo usan). El overlay es un driver
 aparte (`kernel-fs/src/overlay.rs` y `overlay/{copy,links,xattr}.rs`), no una
 capa sobre ext4. El smoke
 `repos/kernel-tests/qemu/ext4-smoke.py` crea una imagen real de 16 MiB con
 `mkfs.ext4 -d` y verifica `hello.txt`/`subdir` y `cat /mnt/hello.txt`.
+
+### 9p read-only sobre virtio-9p
+
+`virtio_9p::init()` busca el dispositivo legacy `1AF4:1009` (el moderno
+`1AF4:1049` se rechaza), negocia `F_MOUNT_TAG`, lee el tag del device config y
+publica una cola split de 7 páginas DMA con dos descriptores (request y
+response) en polling. `kernel-fs::NinePFs` implementa el cliente 9P2000.L:
+`Tversion`, `Tattach`, `Twalk`, `Tlopen`, `Tread`, `Treaddir`, `Tgetattr` y
+`Tclunk`, con `msize` máximo 8192, fids temporales y errores `Rlerror`. El
+kernel monta la raíz en `/host` con `MountFlags::RDONLY`.
+
+Logs: `kernel: 9p mounted tag=<tag>`, `kernel: 9p none` (sin dispositivo),
+`kernel: 9p mount error` y `kernel: 9p error`. Nunca bloquea el arranque. El
+cliente es de solo lectura: no hay write/create/rename/xattrs, ni page cache
+(`cache_id = None`), ni virtio-fs. El smoke `repos/kernel-tests/qemu/9p-smoke.py`
+lista `/host`, lee `hello.txt`/`subdir/nested.txt` y exige `9p-ok`.
 
 ### virtio-rng legacy
 
@@ -1158,11 +1196,13 @@ links/`nlink`, rename de ficheros y `setfattr`/`removexattr` tras copy-up.
 F3.2 cierra la red: virtio-net legacy, `NetStack` con ARP/IPv4/ICMP/UDP/TCP
 cliente, la pila global con configuración de QEMU user-mode, los sockets 41-53
 sobre `FdObject::Socket` y los smokes `net` (UDP echo) y `tcp` (TCP echo) con
-`-netdev user` y virtio-net. Quedan para F3.3 9p/virtio-fs, los nodos de block
-device en el VFS, ext4 RW con journal y la integración `xpm`/`xpm-aur`. El
-overlay mantiene `EXDEV` al renombrar directorios, no unifica alias lower que
-nunca se copiaron y no usa el workdir; los FIFOs no admiten `O_RDWR` y `mknod`
-solo crea ficheros regulares y FIFOs.
+`-netdev user` y virtio-net. F3.3-a cierra los nodos de bloque en el VFS
+(`S_IFBLK | 0o660`, `vda`/`vdaN` y montaje ext4 por fuente) y F3.3-b el 9p RO
+(`/host`, cliente 9P2000.L y virtio-9p legacy); quedan ext4 RW con journal,
+9p RW, virtio-fs y la integración `xpm`/`xpm-aur`. El overlay mantiene `EXDEV`
+al renombrar directorios, no unifica alias lower que nunca se copiaron y no usa
+el workdir; los FIFOs no admiten `O_RDWR` y `mknod` solo crea ficheros regulares
+y FIFOs.
 
 F2 y F2.1 cubren `poll`/`ppoll`, la familia `epoll` básica, región alta, VMAs,
 `mmap`/`munmap`/`mprotect` reales, page cache compartida con pins por PTE,
@@ -1180,7 +1220,7 @@ y el reaping/exec liberan address spaces.
 ```bash
 source scripts/env.sh
 
-# Host (lib + tests, 391 tests de host; 950 en el workspace)
+# Host (lib + tests, 403 tests de host; 981 en el workspace)
 cargo test -p kernel
 
 # Kernel bare-metal (librería)

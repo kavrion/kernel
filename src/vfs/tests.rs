@@ -1,10 +1,58 @@
 use super::*;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use kernel_abi::types::seek;
-use kernel_fs::vfs::S_IFLNK;
+use kernel_fs::vfs::{S_IFBLK, S_IFLNK};
 
 const HELLO: &[u8] = b"hello from tmpfs\n";
+
+/// Dispositivo de bloque en memoria para los tests de devfs y mount.
+struct MockBlockDevice {
+    data: Vec<u8>,
+}
+
+impl BlockDevice for MockBlockDevice {
+    fn block_size(&self) -> u32 {
+        512
+    }
+
+    fn read_blocks(&self, first: u64, buffer: &mut [u8]) -> KernelResult<()> {
+        if buffer.is_empty() || !buffer.len().is_multiple_of(512) {
+            return Err(KernelError::InvalidArgument);
+        }
+        let start = usize::try_from(first)
+            .ok()
+            .and_then(|block| block.checked_mul(512))
+            .ok_or(KernelError::InvalidArgument)?;
+        let end = start
+            .checked_add(buffer.len())
+            .ok_or(KernelError::InvalidArgument)?;
+        let source = self.data.get(start..end).ok_or(KernelError::Io)?;
+        buffer.copy_from_slice(source);
+        Ok(())
+    }
+}
+
+/// Vacía el registro global de bloque al terminar el test, incluso con panic.
+struct BlockRegistryReset;
+
+impl Drop for BlockRegistryReset {
+    fn drop(&mut self) {
+        kernel_fs::devfs::reset_block_devices();
+    }
+}
+
+fn register_mock_block(name: &str, sectors: usize) -> Arc<dyn BlockDevice> {
+    let mut data = vec![0u8; sectors * 512];
+    for (index, chunk) in data.chunks_mut(512).enumerate() {
+        chunk.fill(index as u8);
+    }
+    let size = data.len() as u64;
+    let device: Arc<dyn BlockDevice> = Arc::new(MockBlockDevice { data });
+    kernel_fs::devfs::register_block_device(name, Arc::clone(&device), size, true).unwrap();
+    device
+}
 
 fn setup() {
     init().unwrap();
@@ -507,4 +555,85 @@ fn symlink_link_rename_and_metadata_operations() {
 
     unlink("/t-file").unwrap();
     unlink("/t-link").unwrap();
+}
+
+#[test]
+fn devtmpfs_exposes_registered_block_devices() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    kernel_fs::devfs::reset_block_devices();
+    let _reset = BlockRegistryReset;
+
+    register_mock_block("vda1", 4);
+    let meta = stat_path("/dev/vda1").unwrap();
+    assert_eq!(meta.mode, S_IFBLK | 0o660);
+    assert_eq!(meta.size, 4 * 512);
+
+    let fd = open("/dev/vda1", OpenFlags::RDONLY, Mode::new(0)).unwrap();
+    let mut sector = [0u8; 512];
+    assert_eq!(read(fd, &mut sector).unwrap(), 512);
+    assert_eq!(sector, [0u8; 512]);
+    assert_eq!(lseek(fd, 512, seek::SET).unwrap(), 512);
+    assert_eq!(read(fd, &mut sector).unwrap(), 512);
+    assert_eq!(sector, [1u8; 512]);
+    close(fd).unwrap();
+
+    let fd = open("/dev/vda1", OpenFlags::WRONLY, Mode::new(0)).unwrap();
+    assert_eq!(write(fd, b"x").unwrap_err(), KernelError::Abi(Errno::EROFS));
+    close(fd).unwrap();
+
+    let dir = open(
+        "/dev",
+        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    let mut buffer = [0u8; 1024];
+    let written = getdents64(dir, &mut buffer).unwrap();
+    let entries = parse_dirents(&buffer, written);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.name == "vda1")
+        .unwrap_or_else(|| panic!("missing /dev/vda1"));
+    assert_eq!(entry.file_type, 6, "/dev/vda1 is not a block device");
+    close(dir).unwrap();
+}
+
+#[test]
+fn mount_ext4_resolves_sources_and_reports_errors() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    kernel_fs::devfs::reset_block_devices();
+    let _reset = BlockRegistryReset;
+
+    register_mock_block("vdb1", 8);
+    assert_eq!(
+        mount("/mnt", "/dev/vdb1/extra", "ext4", 0).unwrap_err(),
+        KernelError::Abi(Errno::ENODEV)
+    );
+    assert_eq!(
+        mount("/mnt", "", "ext4", 0).unwrap_err(),
+        KernelError::Abi(Errno::ENODEV)
+    );
+    assert_eq!(
+        mount("/mnt", "/dev/missing", "ext4", 0).unwrap_err(),
+        KernelError::Abi(Errno::ENODEV)
+    );
+
+    let device = block_device_from_source("/dev/vdb1").unwrap();
+    let mut sector = [0u8; 512];
+    device.read_blocks(0, &mut sector).unwrap();
+    assert_eq!(sector, [0u8; 512]);
+
+    // Ambas formas llegan a Ext4Fs; la imagen a cero falla al parsear el
+    // superbloque con un error de sistema de ficheros, no con ENODEV.
+    assert_eq!(
+        mount("/mnt", "/dev/vdb1", "ext4", 0).unwrap_err(),
+        KernelError::Corrupted
+    );
+    assert_eq!(
+        mount("/mnt", "vdb1", "ext4", 0).unwrap_err(),
+        KernelError::Corrupted
+    );
+    assert_eq!(stat_path("/mnt").unwrap().mode, S_IFDIR | 0o555);
 }

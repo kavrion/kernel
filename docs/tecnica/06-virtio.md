@@ -1,7 +1,8 @@
 # 06 — virtio y red
 
-Drivers legacy virtio-blk, virtio-rng y virtio-net, cola split, peticiones por
-polling, API, integración con ext4/VFS y con la pila IPv4; límites.
+Drivers legacy virtio-blk, virtio-rng, virtio-net y virtio-9p, cola split,
+peticiones por polling, API, registro `vda`/`vdaN`, integración con ext4/9p/VFS
+y con la pila IPv4; límites.
 
 ## virtio-blk legacy (`virtio_blk.rs`)
 
@@ -12,7 +13,9 @@ Driver mínimo para el dispositivo legacy virtio-blk 0.9 sobre PCI
 `-device virtio-blk-pci,disable-modern=on`. Se inicializa en `kernel_main`
 después de `paging active` y antes de `process::init`/userland, cuando la
 identidad y el direct map ya están activos y `DmaBuffer` puede tocar los frames.
-No hay IRQ, block layer ni VFS: la única integración es la API del módulo.
+No hay IRQ ni block layer con buffer cache; el driver se integra con devfs
+(registro de nodos de bloque) y con el VFS (ext4 read-only y montaje por
+fuente).
 
 ### Descubrimiento y configuración
 
@@ -88,14 +91,17 @@ vuelo, así que un único descriptor chain es suficiente.
 
 `init()` lee el sector 0 (512 bytes) y registra
 `kernel: virtio-blk sector0=<hex>` con los primeros cuatro bytes en
-little-endian, o `kernel: virtio-blk read error` si falla. Es la única lectura
-automática; el driver nunca escribe durante el boot. El wiring de `kernel_main`
-registra:
+little-endian, o `kernel: virtio-blk read error` si falla. Después,
+`register_block_devices` lee la tabla MBR/GPT para publicar `vdaN`; el driver
+nunca escribe durante el boot. El wiring de `kernel_main` registra:
 
 - `kernel: virtio-blk capacity=<sectores>` si `init()` devuelve `Ok`;
 - `kernel: virtio-blk none` si no hay dispositivo (`NotFound`);
 - `kernel: virtio-blk error` para cualquier otro error (moderno, BAR no I/O,
-  cola inválida, sin memoria, etc.).
+  cola inválida, sin memoria, etc.);
+- `kernel: block devices <nombres>` tras registrar `vda`/`vdaN`;
+- `kernel: block partition table error` si el registro conserva solo el disco
+  completo porque MBR/GPT no se pudo parsear.
 
 Ningún fallo bloquea el boot.
 
@@ -105,6 +111,9 @@ Ningún fallo bloquea el boot.
 - `pub fn read_sectors(sector: u64, out: &mut [u8]) -> KernelResult<()>`.
 - `pub fn write_sectors(sector: u64, data: &[u8]) -> KernelResult<()>`.
 - `pub fn capacity_sectors() -> KernelResult<u64>`.
+- `pub fn register_block_devices(capacity: u64) -> KernelResult<Vec<String>>`:
+  publica `vda` y sus particiones primarias `vdaN` en devfs y devuelve los
+  nombres registrados en orden.
 - `pub struct VirtioBlockDevice`: implementa
   `kernel_fs::block::BlockDevice` con bloques de 512 bytes. `read_blocks`
   rechaza buffers vacíos o no alineados, valida `first * 512`, trocea en
@@ -113,28 +122,46 @@ Ningún fallo bloquea el boot.
 `VirtioBlk` y el global `VIRTIO_BLK` son privados; las funciones públicas
 devuelven `NotFound` mientras no se haya inicializado el driver.
 
-### Integración con el VFS (F3)
+### Nodos de bloque y montaje por fuente (F3.3-a)
 
-`vfs::mount_ext4(device)` construye `Ext4Fs` sobre el `Arc<dyn BlockDevice>`
-(que en el kernel es `VirtioBlockDevice`), obtiene la raíz ext4 y la monta en
-`/mnt` con `MountFlags::RDONLY`. `Ext4Fs::new` valida superbloque y
-descriptores mediante `libs/ext4-ro`; el I/O de montaje ocurre antes de tomar
-el lock del VFS. El parser y el dispositivo quedan bajo un `SpinLock` propio y
-los inodos ext4 (`ino`, `mode`, `size`, ruta absoluta) implementan `lookup`,
-`readdir` y `read`; las mutaciones devuelven `EROFS`.
+Tras `virtio_blk::init()`, `kernel_main` llama a `register_block_devices` con la
+capacidad en sectores. El registro publica primero el disco completo `vda` y
+después cada partición primaria leída de MBR/GPT (`vda1`, `vda3`, ...), cada una
+como `PartitionDevice` sobre el mismo `Arc<dyn BlockDevice>`. Un disco sin tabla
+sigue exponiendo `/dev/vda`; un error al parsear la tabla registra
+`kernel: block partition table error` y conserva el nodo del disco completo. Los
+nodos son de solo lectura (`read_only = true`). El log de éxito es
+`kernel: block devices vda vda1 ...`; `register_block_devices` devuelve los
+nombres para ese log.
 
-`kernel: ext4 mounted` indica éxito; `kernel: ext4 none` cubre un disco
-ausente o una imagen sin superbloque ext4 válido; `kernel: ext4 error` cubre
-fallos de I/O, timeout o memoria. Ninguno altera el arranque normal.
+`vfs::mount` resuelve la fuente ext4 con `block_device_from_source`: acepta
+`/dev/vda1` y el nombre desnudo `vda1`, rechaza rutas con componentes extra y
+devuelve `ENODEV` si el nombre no está registrado. `mount -t ext4 /dev/vda1
+/dir` usa esta ruta, monta siempre `RDONLY` y no depende del auto-mount de
+`/mnt`. `mount_ext4_disk` sigue escaneando MBR/GPT y monta la primera partición
+ext4 válida en `/mnt`; si no hay tabla o ninguna partición sirve, cae al disco
+completo (`mount_ext4`). `Ext4Fs::new` valida superbloque y descriptores mediante
+`libs/ext4-ro`; el I/O de montaje ocurre antes de tomar el lock del VFS. El
+parser y el dispositivo quedan bajo un `SpinLock` propio y los inodos ext4
+(`ino`, `mode`, `size`, ruta absoluta) implementan `lookup`, `readdir` y `read`;
+las mutaciones devuelven `EROFS`.
+
+`kernel: ext4 mounted` indica éxito; `kernel: ext4 mounted partition=N` cuando se
+usó una partición; `kernel: ext4 none` cubre un disco ausente o una imagen sin
+superbloque ext4 válido; `kernel: ext4 error` cubre fallos de I/O, timeout o
+memoria. Ninguno altera el arranque normal.
 
 ### Limitaciones
 
 - Sin IRQ: todo es polling síncrono con un límite de iteraciones.
 - Solo transporte PCI legacy 0.9; no se soporta `0x1042`/virtio 1.0, MMIO ni
   MSI-X.
-- Solo LBA con sectores de 512 bytes; no se interpreta MBR/GPT ni hay block
-  layer genérico (ext4 usa el adaptador directo `VirtioBlockDevice`).
-- Sin caché, flush, particiones ni segmentos múltiples; ext4 solo lee.
+- Solo LBA con sectores de 512 bytes; MBR/GPT se parsean para publicar
+  `vdaN`, pero no hay block layer genérico con buffer cache, flush ni
+  writeback (ext4 usa el adaptador directo `VirtioBlockDevice`).
+- Sin caché ni segmentos múltiples; ext4 solo lee.
+- Los nodos de bloque no tienen major/minor reales ni eventos hotplug; el
+  registro de devfs es de solo lectura para ellos.
 - Una petición en vuelo y sin reutilización concurrente de la cola.
 - El `DmaBuffer` de 4 páginas no se libera: `kernel-core` todavía no tiene una
   API de liberación de frames para DMA.
@@ -355,3 +382,117 @@ QEMU user-mode networking.
 - MTU fija de 1500 y una sola interfaz; la configuración IP es estática.
 - Los dos `DmaBuffer` de 4 páginas no se liberan: no hay API de liberación de
   frames para DMA.
+
+## virtio-9p legacy (`virtio_9p.rs`)
+
+### Alcance
+
+Driver mínimo para el dispositivo legacy virtio-9p 0.9 sobre PCI
+(`vendor=0x1AF4`, `device=0x1009`), el que expone QEMU con
+`-device virtio-9p-pci,disable-modern=on,mount_tag=host0`. Se inicializa en
+`kernel_main` después de virtio-net y de la pila de red, y monta el share en
+`/host`. No hay IRQ, caché de páginas ni transporte moderno; el cliente 9P vive
+en `kernel-fs/src/ninep.rs` y este módulo solo implementa el canal.
+
+### Descubrimiento y configuración
+
+1. `LegacyPciConfig` escanea el bus 0 (dispositivos 0..32, funciones 0..8 si el
+   bit 7 de `header_type` está activo). Un `0x1AF4:0x1009` es el objetivo;
+   `0x1AF4:0x1049` (moderno) registra
+   `kernel: virtio-9p modern not supported` y devuelve `NotSupported`. Sin
+   coincidencia devuelve `NotFound`.
+2. Lee BAR0 (`0x10`): exige I/O (`bit0=1`), toma `base = bar & !3` y comprueba
+   que la ventana hasta el mount tag máximo (`0x14 + 2 + 256`) cabe en los 16
+   bits de puertos.
+3. Activa I/O space y bus master en `command` (`0x04`).
+4. Reserva antes de tocar el dispositivo un `DmaBuffer` contiguo de 7 páginas
+   (28 KiB); si falla devuelve `NoMemory` y el dispositivo queda intacto.
+5. Secuencia legacy: status `0`, `ACKNOWLEDGE|DRIVER`, lectura de features y
+   negociación de `VIRTIO_9P_MOUNT_TAG` (`F_MOUNT_TAG = 1 << 0`). Si el
+   dispositivo no ofrece el bit, registra
+   `kernel: virtio-9p mount tag feature missing`, resetea y devuelve
+   `NotSupported`.
+6. Lee el `Queue Size` de la cola 0. Debe ser potencia de dos entre 8 y 256;
+   QEMU legacy anuncia 128. Publica el PFN (`dma.phys() >> 12`) y escribe
+   `ACKNOWLEDGE|DRIVER|DRIVER_OK`.
+7. Lee el mount tag de la configuración: `tag_len` en el offset 0 y el tag en el
+   offset 2, little-endian, no vacío, de como mucho 256 bytes y UTF-8 válido.
+   Un tag ausente o inválido devuelve `NotSupported`.
+8. `init()` guarda el dispositivo en `SpinLock<Option<Arc<Virtio9p>>>` y es
+   idempotente: `Ok(None)` sin dispositivo legacy y error para moderno,
+   BAR/cola/tag inválidos o falta de memoria. Las llamadas posteriores
+   devuelven el mismo `Arc` sin reescanear PCI.
+
+### Layout de la cola
+
+El transporte legacy deriva los offsets de avail/used del `Queue Size` del
+dispositivo. El layout de 7 páginas reserva request y response de `MAX_MSIZE`
+(8192) cada uno. Para 128 descriptores:
+
+| Región | Offset | Bytes |
+|---|---:|---:|
+| descriptor table | 0 | 2048 (`128 * 16`) |
+| available ring | 2048 | 262 (`6 + 2*128`) |
+| used ring | 4096 | 1030 (`6 + 8*128`) |
+| request 9P | 5136 | 8192 |
+| response 9P | 13328 | 8192 |
+| fin | 21520 | `<= 28672` |
+
+Para 256 descriptores los offsets son 4096/8192/10256/18448 y el fin 26640.
+`RingLayout::for_size` rechaza tamaños que no sean potencia de dos entre 8 y
+256 o que no quepan en el buffer.
+
+### Peticiones
+
+`Virtio9p` implementa `kernel_fs::NinePChannel`. Cada `request`:
+
+1. valida que request y response no estén vacíos y no superen `MAX_MSIZE`
+   (`InvalidArgument`);
+2. escribe dos descriptores encadenados: 0 request (legible por el dispositivo,
+   `NEXT`, `next=1`) y 1 response (escribible, `WRITE`, `next=0`);
+3. copia el mensaje 9P al área DMA, publica `avail.ring[avail_idx % size] = 0`,
+   incrementa `avail.idx`, ejecuta `fence(SeqCst)` y notifica la cola 0;
+4. hace polling de `used.idx` con `spin_loop` y un máximo de 10.000.000
+   iteraciones; un timeout marca el dispositivo `FAILED` y devuelve `Timeout`;
+5. exige que el used ring avance exactamente una entrada, que el `id` sea 0
+   (cabeza de la cadena) y que `len` no supere el buffer de response ni
+   `MAX_MSIZE`; cualquier otra cosa es `Corrupted`;
+6. lee el ISR (read-to-clear) y copia la respuesta al buffer del llamador.
+
+El `SpinLock` del estado serializa el driver: solo hay una petición en vuelo.
+El DMA de 7 páginas no se libera porque `kernel-core` todavía no tiene una API
+de liberación de frames para `DmaBuffer`.
+
+### Montaje e integración con 9P
+
+`kernel_main` llama a `virtio_9p::init()` y, si devuelve un dispositivo, toma su
+mount tag y llama a `vfs::mount_9p(device, tag)`. Esa función construye
+`kernel_fs::NinePFs` y monta la raíz en `/host` con `MountFlags::RDONLY`. El
+cliente negocia `Tversion` (`9P2000.L`, `msize` acotado a 8192), adjunta la raíz
+con `Tattach` y resuelve cada operación con fids temporales (`Twalk`, `Tlopen`,
+`Tread`, `Treaddir`, `Tgetattr`, `Tclunk`); los detalles del protocolo están en
+la documentación de `kernel-fs`.
+
+Logs del arranque:
+
+- `kernel: 9p mounted tag=<tag>` si el montaje termina bien;
+- `kernel: 9p none` si no hay dispositivo legacy (`Ok(None)`);
+- `kernel: 9p mount error` si `NinePFs::new` o `mount_9p` fallan;
+- `kernel: 9p error` para moderno/BAR/cola/tag inválidos o falta de memoria.
+
+Ningún fallo bloquea el boot.
+
+### Limitaciones
+
+- Solo transporte PCI legacy 0.9; no se soporta `0x1049`/virtio 1.0, MMIO ni
+  MSI-X, ni virtio-fs.
+- Sin IRQ: polling síncrono con un límite de 10M iteraciones y una petición en
+  vuelo.
+- El cliente es de solo lectura: `write`, `truncate`, `create`, `mkdir`,
+  `rename`, enlaces y xattrs no están implementados (devuelven
+  `NotSupported`/`EOPNOTSUPP`).
+- `msize` máximo 8192 y `Twalk` limitado a 16 componentes por mensaje; no hay
+  caché de fids ni reutilización entre operaciones.
+- Sin page cache para 9p (`cache_id = None`, `cache_sharable = false`) y sin
+  números de dispositivo ni hotplug.
+- El `DmaBuffer` de 7 páginas no se libera.

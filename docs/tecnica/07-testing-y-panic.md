@@ -10,9 +10,9 @@ no se compila el handler (evita conflicto con `std`).
 
 ## Tests de host
 
-**391 tests de host en este crate** (950 en el workspace a fecha de
-2026-12-10). Unit tests de scheduler, dispatcher, procesos, page cache, VFS y
-red en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
+**403 tests de host en este crate** (981 en el workspace a fecha de
+2026-12-10). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
+red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
 punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 (`-ECHILD`), `wait4` bloqueante/espurio/EINTR/SIGKILL y la tabla `Pending`,
@@ -21,7 +21,7 @@ de punteros inválidos de `stat`/`fstat`/`newfstatat`/`access`/`faccessat`,
 los valores nominales de los relojes y sus errores (`-EINVAL`/`-EFAULT`), y
 número desconocido (`-ENOSYS`). Los tests propios de `kernel-net` (49
 unitarios + 34 de integración, 83 en total) se ejecutan aparte con
-`cargo test -p kernel-net` y no forman parte de los 391 de este crate.
+`cargo test -p kernel-net` y no forman parte de los 403 de este crate.
 
 ### Scheduler y procesos
 
@@ -154,8 +154,15 @@ unitarios + 34 de integración, 83 en total) se ejecutan aparte con
   comprueban `stat_path("/dev/null")` y el resto de nodos como `S_IFCHR`
   (0o666, consola/tty 0o600), `readdir /dev` vía `GETDENTS64` y el
   comportamiento de `/dev/zero`, `/dev/null` y `/dev/full` (`ENOSPC`). Los
-  tests que usan el estado global se serializan con un `SpinLock<()>` propio y
-  cierran todos los descriptores; no tocan el UART.
+  tests de nodos de bloque cubren el registro global de `kernel-fs`
+  (`register_block_device`/`unregister_block_device`/`block_device_names` y
+  nombres inválidos), el modo `S_IFBLK | 0o660`, la lectura alineada a 512 bytes
+  desde `/dev/vda1` y el `EROFS` de escritura; `mount_ext4_resolves_sources`
+  valida `/dev/vdb1` y `vdb1`, rechaza fuentes vacías/con componentes extra/no
+  registradas con `ENODEV` y confirma que una imagen a cero falla en el
+  superbloque (`Corrupted`), no en la resolución. Los tests que usan el estado
+  global se serializan con un `SpinLock<()>` propio y cierran todos los
+  descriptores; no tocan el UART.
 - Tests de `fd`: `fd_init`/`fd_copy`/`fd_close_all`/`fd_close_cloexec` por slot,
   herencia de Arcs y CLOEXEC, `open` en el menor hueco (incluido 1 tras
   cerrarlo), `dup`/`dup2`/`dup3` con solape de offset, `old == new` no-op,
@@ -221,6 +228,14 @@ unitarios + 34 de integración, 83 en total) se ejecutan aparte con
   avail con wrap de 16 bits, validación de longitud/rango/capacidad y mapeo de
   status `OK`/`IOERR`/`UNSUPP`. La capacidad se verifica con un `PortIo` fake
   que sirve los dos dwords little-endian del device config.
+- Tests de `virtio_9p` en host, sin I/O ni DMA reales: constantes PCI/protocolo
+  (`1AF4:1009`, moderno `1049`, `F_MOUNT_TAG = 1`, `MAX_MSIZE = 8192`), layout
+  de anillo para 8/16/32/64/128/256 con alineaciones y offsets exactos de
+  request/response, rechazo de tamaños inválidos, selección del Queue Size
+  (8..=256 potencia de dos), validación de request/response vacíos o mayores que
+  `MAX_MSIZE`, validación de completion (`id` 0, longitud acotada) y cadena de
+  descriptores request/response. El parser de mount tag cubre tag válido UTF-8,
+  vacío, truncado, oversize y UTF-8 inválido.
 - Tests de `virtio_rng` en host, sin I/O ni DMA reales: offsets exactos del
   layout para 8/64/128 descriptores, alineaciones y ausencia de solapes,
   rechazo de tamaños no potencia de dos o `> 128`, selección del tamaño real
@@ -280,6 +295,21 @@ unitarios + 34 de integración, 83 en total) se ejecutan aparte con
   `kernel: ext4 mounted`, `ls /mnt` (`hello.txt`, `subdir`),
   `cat /mnt/hello.txt` y `exit` (`kernel: userland exit status=0`). Si falta
   `mkfs.ext4`, se omite con aviso.
+- Smoke de particiones (`partition-smoke.py`): crea dos imágenes de 32 MiB, MBR
+  (`sfdisk`, tipo 83 en el sector 2048) y GPT (`sgdisk -n 1:2048:32767`), las
+  formatea ext4 in-place con `mkfs.ext4 -E offset` y arranca con virtio-blk
+  legacy. Exige `ls /mnt`, `cat /mnt/hello.txt` (`hello from partition`) y
+  `partition-smoke: MBR OK`/`GPT OK`. Con busybox añade `bb stat -c %F
+  /dev/vda1` (`block special file`), `bb stat -c %t:%T /dev/vda1` (0:0 es
+  válido), `bb mount -n -t ext4 /dev/vda1 /mnt2` (montaje por fuente), `cat
+  /mnt2/hello.txt` y `umount`; sin busybox omite solo esos checks. Requiere
+  `sfdisk`, `sgdisk` y `mkfs.ext4`; si faltan, se omite con aviso.
+- Smoke 9p RO (`9p-smoke.py`): arranca QEMU/OVMF con
+  `virtio-9p-pci,disable-modern=on,mount_tag=host0` y un directorio temporal
+  con `hello.txt` y `subdir/nested.txt`; exige `ls /host`, `cat
+  /host/hello.txt` (`hello from 9p`), `bb stat -c %F /host/hello.txt`
+  (`regular file`), `cat /host/subdir/nested.txt` y el marcador `9p-ok`.
+  Necesita busybox para el `stat`; sin él el paso falla (no se omite).
 - Smoke overlay en QEMU/OVMF (`overlay-smoke.py`): valida la demo `/overlay`
   (lower tmpfs read-only con `hello.txt` y `dir/a`, upper/work tmpfs). Exige
   `ls /overlay` (`hello.txt`, `dir`), `cat /overlay/hello.txt`
@@ -401,7 +431,8 @@ unitarios + 34 de integración, 83 en total) se ejecutan aparte con
 | `net-smoke.py` | virtio-net legacy, pila ARP/IPv4/UDP y socket UDP contra QEMU user-mode | `net: ok`, `net: status=0` |
 | `tcp-smoke.py` | cliente TCP (handshake, datos y FIN/RST) contra un servidor de eco de QEMU user-mode | `tcp: ok`, `tcp: status=0` |
 | `ext4-smoke.py` | ext4 read-only real en `/mnt` | `kernel: ext4 mounted`, `ls /mnt`, `cat /mnt/hello.txt`, `kernel: userland exit status=0` |
-| `partition-smoke.py` | MBR/GPT, `PartitionDevice` y ext4 en la primera partición | Código de salida 0 |
+| `9p-smoke.py` | virtio-9p legacy y 9P2000.L RO en `/host`: `ls`/`cat`, subdirectorio y `bb stat` | `hello from 9p`, `nested`, `regular file`, `9p-ok` |
+| `partition-smoke.py` | MBR/GPT, `PartitionDevice` y ext4 en la primera partición; con busybox, `/dev/vda1` como block special file y montaje por fuente en `/mnt2` | `partition-smoke: MBR OK`, `partition-smoke: GPT OK`, `hello from partition`; con busybox `block special file` y `0:0` |
 | `overlay-smoke.py` | Overlay en `/overlay`: copy-up, edición, symlink, chmod/chown/touch, xattrs, hard links/`nlink`, rename de ficheros y whiteout | `ls /overlay`, `cat /overlay/hello.txt`, `symbolic link`, `640`, `1000:1000`, `xattr-ok`, `2`/`1` (`%h`), `rename-ok`, `bb: status=0`, `kernel: userland exit status=0` |
 | `fsmeta-smoke.py` | tmpfs: `mkdir -p`, `dd`, `ln`, `ln -s`, `chmod`, `chown`, `mv`, `stat`, `readlink` y `touch` | `600:1000:1000:2` (chmod/chown/hard link), `symbolic link`, `a` (readlink), `1234567890` (utimensat) |
 | `mknod-smoke.py` | `mknod`/`mknodat` y FIFOs: fichero regular vacío, FIFO, `newfstatat` e I/O no bloqueante | `mknod: ok`, `mknod: status=0` |
@@ -411,7 +442,7 @@ unitarios + 34 de integración, 83 en total) se ejecutan aparte con
 
 La matriz completa de scripts, variables (`NET`, `TCP`, `EXT4`, `PARTITION`,
 `DYN`, `BASH`, `PTY`, `PTYJOB`, `PTHREAD`, `FSMETA`, `FSAT`, `XATTRFLOCK`,
-`MKNOD`, etc.), fixtures y requisitos de QEMU/OVMF vive en
+`MKNOD`, `NINEP`, etc.), fixtures y requisitos de QEMU/OVMF vive en
 [`kernel-tests/qemu/README.md`](../../../kernel-tests/qemu/README.md).
 
 ## Criterios de aceptación
@@ -420,16 +451,20 @@ La matriz completa de scripts, variables (`NET`, `TCP`, `EXT4`, `PARTITION`,
   `kernel-core` para `clone`/`clear` con hojas `SHARED` y `PROT_NONE` altas.
 - El boot test encuentra `kernel: boot ok`, `kernel: syscall ok`,
   `kernel: processes ok` y `kernel: entering userland`; sin disco exige
-  `kernel: virtio-blk none` y `kernel: virtio-rng none`, y sin NIC
-  `kernel: virtio-net none` y `kernel: net none`.
+  `kernel: virtio-blk none` y `kernel: virtio-rng none`, sin NIC
+  `kernel: virtio-net none` y `kernel: net none`, y sin 9p `kernel: 9p none`.
 - `net-smoke.py` exige `net: ok`/`net: status=0` y `tcp-smoke.py`
   `tcp: ok`/`tcp: status=0`, con los puertos 45678/45679 libres en el host.
+  `9p-smoke.py` exige los marcadores de `/host` y `partition-smoke.py`
+  `MBR OK`/`GPT OK` y, con busybox, `block special file`.
 - Los smokes de cada dominio exigen sus marcadores explícitos; la matriz
   omite con aviso los pasos cuyo fixture opcional falta (`pthread`,
   `mkfs.ext4`, `sfdisk`/`sgdisk`, etc.). Sin busybox, `overlay` se omite pero
-  `fsmeta` falla. `net`, `tcp`, `fsmeta`, `fsat`, `xattrflock` y `mknod` se
-  ejecutan por defecto (`NET=1`, `TCP=1`, `FSMETA=1`, `FSAT=1`, `XATTRFLOCK=1`,
-  `MKNOD=1`) y se omiten con el valor `0`.
+  `fsmeta` y el `stat` de `9p` fallan; `partition` omite solo los checks de
+  `/dev/vda1`. `net`, `tcp`, `fsmeta`, `fsat`, `xattrflock`, `mknod`,
+  `partition` y `9p` se ejecutan por defecto (`NET=1`, `TCP=1`, `FSMETA=1`,
+  `FSAT=1`, `XATTRFLOCK=1`, `MKNOD=1`, `PARTITION=1`, `NINEP=1`) y se omiten
+  con el valor `0`.
 - `dyn`, `bash`, `pty` y `ptyjob` fallan con un mensaje claro si la imagen no
   lleva la closure dinámica.
 - Los tests de host no tocan UART, CR3 ni frames reales; los smokes se
