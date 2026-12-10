@@ -54,7 +54,7 @@ solo se registra `kernel: vfs error` y el arranque continúa.
 | `/dev` | devtmpfs | 0o755 | nodos fijos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx`, `pts/` y nodos de bloque del registro global (`vda`, `vda1`, ...) |
 | `/proc` | directorio | 0o555 | target de montaje; el `ProcFs` se adjunta con `mount` |
 | `/mnt` | directorio | 0o555 | target del ext4 read-only sobre virtio-blk (`vfs::mount_ext4`/`mount_ext4_disk`) |
-| `/host` | directorio | 0o755 | target del share 9P2000.L read-only (`vfs::mount_9p`), montado al arrancar si hay virtio-9p |
+| `/host` | directorio | 0o755 | target del share 9P2000.L read-write (`vfs::mount_9p` con `MountFlags::empty`), montado al arrancar si hay virtio-9p |
 | `/overlay` | overlay | 0o755 | demo read/write (`lower` + `upper` + `work` tmpfs) con `hello.txt` y `dir/a` en lower |
 
 `/dev` es primero un directorio tmpfs que sirve de target; el devtmpfs lo
@@ -99,9 +99,11 @@ llama a `Vfs::mount_fs`. `devtmpfs` construye el árbol descrito; `ext4` resuelv
 `source` en el registro de devfs (`/dev/vda1` o el nombre desnudo `vda1`), monta
 siempre `RDONLY` y devuelve `-ENODEV` si la fuente está vacía, tiene componentes
 extra o no está registrada. `vfs::mount_9p(channel, tag)` construye `NinePFs` y
-monta la raíz 9P en `/host` con `MountFlags::RDONLY`; es una ruta de arranque,
-no una opción de `mount(2)`. `vfs::umount(target)` delega en `Vfs::umount`. El
-montaje de `proc` adjunta el backend real de `/proc` cuando está instalado y
+monta la raíz 9P en `/host` con `MountFlags::empty`, de modo que el VFS reenvía
+las mutaciones al share; es una ruta de arranque, no una opción de `mount(2)`. El
+log de éxito es `kernel: 9p mounted rw tag=<tag>`. `vfs::umount(target)` delega
+en `Vfs::umount`. El montaje de `proc` adjunta el backend real de `/proc` cuando
+está instalado y
 conserva el árbol estático de respaldo en caso contrario (ver documentación de
 `kernel-fs`). Un target ya montado devuelve `-EEXIST` y `/` no se puede
 desmontar (`-EBUSY`).
@@ -129,8 +131,8 @@ El VFS expone las mutaciones locales que consume `xpm`:
 | `mknod(path, mode, dev)` | resuelve el padre y delega en `Inode::mknod`; tmpfs acepta `S_IFREG` (fichero vacío) y `S_IFIFO` y devuelve `-EOPNOTSUPP` para `S_IFCHR`/`S_IFBLK`/`S_IFSOCK`; overlay hereda `NotSupported` (`-ENOSYS`) y ext4 corta antes con `-EROFS`; el guard `RDONLY` se aplica en `mutable_parent` |
 | `rmdir(path)` / `unlink(path)` | delegan en `Vfs::rmdir`/`Vfs::unlink`; no pasan por el guard `RDONLY` del VFS y dependen del driver |
 | `symlink(target, link)` | crea un symlink en tmpfs; overlay lo crea en upper (y retira el whiteout) con copy-up del directorio padre; el target se copia tal cual (vacío, NUL o longitud > `MAX_PATH_LEN` -> `-EINVAL`) |
-| `link(old, new)` | crea un hard link al inodo de `old`; directorios `-EPERM`; tmpfs incrementa `nlink` y revierte la entrada si falla; overlay materializa el target lower con copy-up y los alias lower que nunca se copiaron no se unifican; cruce de `cache_id` -> `-EXDEV` |
-| `rename(old, new)` | rename vía `take_child`/`put_child`: mismo path o dos enlaces al mismo inodo son no-op, destino no directorio se `unlink`a y directorio vacío se `rmdir`a; el origen se restaura si falla la inserción; en overlay funciona para ficheros (copy-up del origen lower-only y whiteout del nombre anterior) y devuelve `-EXDEV` para directorios; sin ciclos ni validación completa de tipos |
+| `link(old, new)` | crea un hard link al inodo de `old`; directorios `-EPERM`; tmpfs incrementa `nlink` y revierte la entrada si falla; overlay materializa el target lower con copy-up y los alias lower que nunca se copiaron no se unifican; el VFS compara `filesystem_id` y devuelve `-EXDEV` fuera del montaje; 9p usa `Tlink` |
+| `rename(old, new)` | el VFS resuelve ambos padres y delega en `Inode::rename`; el default compone `take_child`/`put_child` (mismo path o dos enlaces al mismo inodo son no-op, el destino no directorio se `unlink`a y el directorio vacío se `rmdir`a, con restauración del origen si falla la inserción); overlay devuelve `-EXDEV` para directorios; 9p usa un único `Trenameat` y `EXDEV` por `filesystem_id`; sin ciclos ni validación completa de tipos |
 | `readlink(path)` | exige un inodo `S_IFLNK`, lee su payload y lo acota a `MAX_PATH_LEN`; no sigue el enlace |
 | `chmod(path, mode)` | fija los permisos conservando los bits de tipo |
 | `chown(path, uid, gid)` | fija uid/gid; el llamador ya resolvió `-1` como “sin cambio” |
@@ -144,11 +146,18 @@ el guard. Overlay implementa `symlink`, `hard_link`, `take_child`/`put_child`
 (rename de ficheros) y `set_mode`/`set_owner`/`set_times` con copy-up de datos,
 metadatos y xattrs; el rename de directorios devuelve `-EXDEV`. Ext4 hereda el
 default `NotSupported` y, al estar montado `RDONLY`, las rutas de mutación se
-cortan antes con `-EROFS`.
+cortan antes con `-EROFS`. 9p implementa `create`, `mkdir`, `mknod` (solo
+`S_IFREG`/`S_IFIFO`), `unlink`, `rmdir`, `symlink`, `hard_link`, `rename`,
+`write`, `truncate`, `set_mode`, `set_owner` y `set_times`; sus xattrs siguen en
+`NotSupported` y cada operación usa un fid temporal. `open_file` acepta `O_CREAT`
+cuando el walk devuelve `ENOENT` y crea el inodo en el filesystem (tmpfs y 9p);
+`rename` ya no compone el VFS: llama a `Inode::rename` para que el driver use una
+transacción nativa (`Trenameat` en 9p).
 
 tmpfs inicializa los timestamps a cero, no los actualiza en `write`/`truncate`
 y solo los cambia `utimensat`/`set_times`; `utimensat` con `NULL`/`UTIME_NOW`
-los deja a cero en esta fase. Overlay copia al upper el modo, owner y `atime`/`mtime`
+los deja a cero en esta fase (el VFS convierte `UTIME_NOW` en `{0,0}` antes de
+llamar al driver, así que 9p también fija la época). Overlay copia al upper el modo, owner y `atime`/`mtime`
 del lower y conserva el campo omitido por `UTIME_OMIT`; `ctime` es el que genera
 la operación en upper. El copy-up también copia los xattrs del lower y, si esa
 copia falla, retira la entrada superior para no dejar metadatos a medias. No hay
@@ -403,9 +412,12 @@ guarda la ruta del `FileObject`, que puede quedar obsoleta tras un rename de
 directorio o un cambio de montaje. Los FIFOs no admiten `O_RDWR` y `mknod` no
 crea nodos char/block/socket; los nodos de bloque solo llegan por
 `register_block_device`, son de solo lectura y no tienen major/minor real ni
-hotplug. 9p se monta únicamente en `/host` al arrancar, es de solo lectura y no
-implementa write/create/rename/xattrs. Tampoco hay `openat2`, `faccessat2` ni
-`fchmodat2`. Los límites de pipes, terminal e IPC están en
+hotplug. 9p se monta únicamente en `/host` al arrancar y es read-write; cubre
+create/mkdir/mknod (REG/FIFO), unlink/rmdir, symlink/readlink, hard links,
+rename, write/truncate y metadatos, pero no xattrs ni `fsync` desde el VFS. Cada
+operación usa un fid temporal, `UTIME_NOW` fija la época y la ruta de los
+wrappers creados antes de un rename queda obsoleta. Tampoco hay `openat2`,
+`faccessat2` ni `fchmodat2`. Los límites de pipes, terminal e IPC están en
 `04-ipc-terminal-proc.md`.
 
 El heap es una arena estática de 64 MiB gestionada por el crate

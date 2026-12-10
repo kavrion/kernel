@@ -2,9 +2,10 @@
 
 Hoja de ruta técnica tras F2.1 y estado de F3. F3.1 (metadatos, enlaces,
 `dirfd`, xattrs, `flock`, `mknod`/FIFOs y overlay), F3.2 (virtio-net, pila
-IPv4/ARP/ICMP/UDP/TCP cliente y sockets) y F3.3-a/b (nodos de bloque y 9p RO)
-están cerrados; el siguiente bloque es ext4 RW, 9p RW, `xpm` y virtio-fs. Los
-límites vigentes están en los archivos 01 a 07.
+IPv4/ARP/ICMP/UDP/TCP cliente y sockets) y F3.3-a/b/c (nodos de bloque, 9p RO y
+9p RW) están cerrados; el siguiente bloque es ext4 RW, virtio-fs,
+`xpm`/`xpm-aur` y la deuda de red/servidor TCP. Los límites vigentes están en
+los archivos 01 a 07.
 
 ## Syscalls y userland
 
@@ -24,13 +25,18 @@ límites vigentes están en los archivos 01 a 07.
 3. F3.3-a cerró los nodos de bloque en `/dev` (registro global, lectura
    alineada, `EROFS`) y el montaje ext4 por fuente (`/dev/vda1` o `vda1`).
    F3.3-b cerró el 9P2000.L de solo lectura con transporte virtio-9p legacy y
-   montaje en `/host`. Quedan `fchdir` (81), `statfs` (137), `faccessat2` (439),
-   `openat2` (437) y `fchmodat2` (452); los locks POSIX de `fcntl`
-   (`F_SETLK`/`F_SETLKW`/`F_GETLK`); `O_RDWR` de FIFO y `mknod` de
-   char/block/socket; el rename de directorios en overlay, la unificación de los
-   alias lower no copiados y el workdir transaccional. El `dirfd` actual guarda
-   la ruta absoluta al abrir; un rename de directorio o un cambio de montaje
-   puede dejarla obsoleta, y no hay resolución por dentry.
+   montaje en `/host`; F3.3-c lo amplió a read-write con
+   `Tlcreate`/`Twrite`/`Trenameat`/`Tsetattr`/`Tlink`/`Tmkdir`/`Tmknod`/
+   `Tunlinkat` y `NinePInode` implementando las mutaciones. Quedan `fchdir`
+   (81), `statfs` (137), `faccessat2` (439), `openat2` (437) y `fchmodat2`
+   (452); los locks POSIX de `fcntl` (`F_SETLK`/`F_SETLKW`/`F_GETLK`);
+   `O_RDWR` de FIFO y `mknod` de char/block/socket; el rename de directorios en
+   overlay, la unificación de los alias lower no copiados y el workdir
+   transaccional. El `dirfd` actual guarda la ruta absoluta al abrir; un rename
+   de directorio o un cambio de montaje puede dejarla obsoleta, y no hay
+   resolución por dentry. En 9p faltan xattrs, `mknod` de char/block/socket,
+   `fsync` desde el VFS y la ruta de los wrappers anteriores a un rename queda
+   obsoleta.
 4. `fcntl` completo (locks, flags) y pipes avanzados (`splice`/`tee`,
    `F_SETPIPE_SZ`); la tabla por proceso, los pipes básicos, los FIFOs con
    nombre, `flock` y los sockets ya están.
@@ -95,12 +101,21 @@ límites vigentes están en los archivos 01 a 07.
    (`Tversion`/`Tattach`/`Twalk`/`Tlopen`/`Tread`/`Treaddir`/`Tgetattr`/
    `Tclunk`, `msize` 8192, fids y `Rlerror`) y transporte virtio-9p legacy
    (`1AF4:1009`, una cola, dos descriptores, polling, mount tag), montado en
-   `/host`.
-2. El siguiente bloque es ext4 RW con journal replay y caché, y 9p RW
-   (write/create/rename/xattrs). Después, la integración `xpm`/`xpm-aur` y
-   virtio-fs. F3.2 ya dejó la red y los sockets sobre los que `xpm` puede
-   construir HTTP/TLS en userland; aún necesita escritura real y el filesystem
-   de host.
+   `/host`. F3.3-c está cerrado: el cliente añade `Tlcreate`, `Tsymlink`,
+   `Tmknod`, `Treadlink`, `Tsetattr`, `Tfsync`, `Tlink`, `Tmkdir`,
+   `Trenameat`, `Tunlinkat` y `Twrite` (troceado a `msize - 23`), y
+   `NinePInode` implementa create/mkdir/mknod (REG/FIFO)/unlink/rmdir/symlink/
+   hard_link/rename/write/truncate/set_mode/set_owner/set_times; el VFS monta
+   `/host` con `MountFlags::empty`, `open_file` acepta `O_CREAT` y `rename`
+   delega en `Trenameat` con `EXDEV` por `filesystem_id`. El módulo se reparte
+   en `ninep.rs`, `ninep/proto.rs`, `ninep/inode.rs` y `ninep/tests.rs`. Faltan
+   xattrs, `mknod` de char/block/socket, `fsync` desde el VFS y los wrappers
+   anteriores a un rename quedan obsoletos.
+2. El siguiente bloque es ext4 RW con journal replay y caché; después,
+   virtio-fs y la integración `xpm`/`xpm-aur`. F3.2 ya dejó la red y los
+   sockets sobre los que `xpm` puede construir HTTP/TLS en userland; aún
+   necesita escritura real y el filesystem de host, además de servidor TCP y la
+   deuda de red (retransmisión, `listen`/`accept`, IPv6/DHCP/DNS).
 3. El overlay actual soporta whiteouts, copy-up de datos/metadatos/xattrs,
    symlink, hard links, rename de ficheros y `chmod`/`chown`/`utimensat`; no
    tiene ACLs, opaque dirs, redirect, rename de directorios ni workdir

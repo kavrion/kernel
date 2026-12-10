@@ -392,7 +392,8 @@ Driver mínimo para el dispositivo legacy virtio-9p 0.9 sobre PCI
 `-device virtio-9p-pci,disable-modern=on,mount_tag=host0`. Se inicializa en
 `kernel_main` después de virtio-net y de la pila de red, y monta el share en
 `/host`. No hay IRQ, caché de páginas ni transporte moderno; el cliente 9P vive
-en `kernel-fs/src/ninep.rs` y este módulo solo implementa el canal.
+en `kernel-fs/src/ninep.rs` (fachada), `ninep/proto.rs` (mensajes y fids) y
+`ninep/inode.rs` (`NinePInode`), y este módulo solo implementa el canal.
 
 ### Descubrimiento y configuración
 
@@ -467,15 +468,19 @@ de liberación de frames para `DmaBuffer`.
 
 `kernel_main` llama a `virtio_9p::init()` y, si devuelve un dispositivo, toma su
 mount tag y llama a `vfs::mount_9p(device, tag)`. Esa función construye
-`kernel_fs::NinePFs` y monta la raíz en `/host` con `MountFlags::RDONLY`. El
-cliente negocia `Tversion` (`9P2000.L`, `msize` acotado a 8192), adjunta la raíz
-con `Tattach` y resuelve cada operación con fids temporales (`Twalk`, `Tlopen`,
-`Tread`, `Treaddir`, `Tgetattr`, `Tclunk`); los detalles del protocolo están en
-la documentación de `kernel-fs`.
+`kernel_fs::NinePFs` y monta la raíz en `/host` con `MountFlags::empty`, así que
+el VFS reenvía creates, writes, metadatos y rename al share. El cliente negocia
+`Tversion` (`9P2000.L`, `msize` acotado a 8192), adjunta la raíz con `Tattach` y
+resuelve cada operación con fids temporales: `Twalk`/`Tlopen`/`Tread`/
+`Treaddir`/`Tgetattr`/`Tclunk` para lectura y `Tlcreate`, `Tmkdir`, `Tmknod`,
+`Tsymlink`, `Treadlink`, `Tsetattr`, `Tfsync`, `Tlink`, `Trenameat`,
+`Tunlinkat` y `Twrite` para las mutaciones. `Twrite` se trocea a `msize - 23` y
+`Tread` a `msize - 11`; los detalles del protocolo están en la documentación de
+`kernel-fs`.
 
 Logs del arranque:
 
-- `kernel: 9p mounted tag=<tag>` si el montaje termina bien;
+- `kernel: 9p mounted rw tag=<tag>` si el montaje termina bien;
 - `kernel: 9p none` si no hay dispositivo legacy (`Ok(None)`);
 - `kernel: 9p mount error` si `NinePFs::new` o `mount_9p` fallan;
 - `kernel: 9p error` para moderno/BAR/cola/tag inválidos o falta de memoria.
@@ -488,11 +493,18 @@ Ningún fallo bloquea el boot.
   MSI-X, ni virtio-fs.
 - Sin IRQ: polling síncrono con un límite de 10M iteraciones y una petición en
   vuelo.
-- El cliente es de solo lectura: `write`, `truncate`, `create`, `mkdir`,
-  `rename`, enlaces y xattrs no están implementados (devuelven
-  `NotSupported`/`EOPNOTSUPP`).
-- `msize` máximo 8192 y `Twalk` limitado a 16 componentes por mensaje; no hay
-  caché de fids ni reutilización entre operaciones.
-- Sin page cache para 9p (`cache_id = None`, `cache_sharable = false`) y sin
-  números de dispositivo ni hotplug.
+- El cliente es read-write para datos y namespace: cubre create/mkdir/mknod
+  (solo REG/FIFO), unlink/rmdir, symlink/readlink, hard links, rename,
+  write/truncate y `set_mode`/`set_owner`/`set_times`; los xattrs siguen
+  devolviendo `NotSupported`/`EOPNOTSUPP` y `mknod` de char/block/socket
+  `EOPNOTSUPP`.
+- `msize` máximo 8192 y `Twalk` limitado a 16 componentes por mensaje; cada
+  operación abre un fid temporal y no hay caché de fids entre llamadas.
+- `rename` usa `Trenameat` y `EXDEV` por `filesystem_id`; los wrappers creados
+  antes del rename conservan la ruta antigua y fallan con `ENOENT` (o actúan
+  sobre el nombre nuevo si el servidor lo reutiliza).
+- `UTIME_NOW` llega como época porque el VFS lo traduce a `{0,0}`; no hay
+  `fsync`/`fdatasync` desde el VFS (solo `NinePFs::sync`, que envía `Tfsync`
+  sobre la raíz) ni page cache (`cache_id = None`, `cache_sharable = false`).
+- Sin números de dispositivo ni hotplug.
 - El `DmaBuffer` de 7 páginas no se libera.

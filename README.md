@@ -19,7 +19,7 @@ stub UEFI.
 | `pty` | pares PTY (`/dev/ptmx`, `/dev/pts/N`): buffers, termios/termios2/winsize/pgrp/sesión por par, línea canónica, eco, ISIG, EOF, reglas de fondo (`SIGTTIN`/`SIGTTOU`/`TOSTOP`), `SIGWINCH`, poll y clasificación de paths |
 | `proc_backend` | backend real de `/proc`: uptime, meminfo (incluye `PageCachePages`/`PageCachePinned`/`PageCacheRefs`), mounts, procesos/VMA/fds, cmdline y alias `/proc/self` |
 | `fd` | tablas de descriptores por proceso (`FD_MAX = 64`, índice = slot de `process`), divididas en `fd/{table,ops,pipe,fifo,poll,epoll,flock,tests}.rs`: objetos consola/fichero/pipe/socket/`Epoll` compartidos por `Arc`; `FileObject` envuelve cada fichero con su ruta absoluta y su owner de `flock`; `FdObject::Socket(Arc<NetSocket>)` unifica UDP y TCP; `fifo.rs` mantiene el registro de FIFOs por `CacheId` con referencias débiles y traduce cada apertura a `PipeRead`/`PipeWrite`; `fd_dir_path` alimenta la resolución `*at`; tabla de advisory locks por open-file-description en `flock.rs`; `dup`/`dup2`/`dup3`, close-on-exec, `O_NONBLOCK` por extremo de pipe, readiness de descriptores y wrappers sin slot para el proceso actual |
-| `vfs` | estado global del VFS: tmpfs raíz, devtmpfs en `/dev` con callbacks de consola y nodos de bloque del registro global, initramfs read-only como `CpioFs` en `/usr`, `/lib` y `/lib64`, targets `/proc`, `/mnt` y `/host` 0555/0755, demo overlay en `/overlay` (lower/upper/work tmpfs) con logs `kernel: cpio ok/error` y `kernel: overlay ok/error`, montajes `mount`/`umount` (incluido `ext4` resuelto por `/dev/vda1` o `vda1`), `mount_ext4`/`mount_ext4_disk` (ext4 read-only sobre virtio-blk y particiones), `mount_9p` (9P2000.L read-only en `/host`), `mkdir`/`rmdir`/`mknod`/`unlink`, `symlink`/`link`/`rename`, `readlink`, `chmod`/`chown`/`set_times`, metadatos `stat_path`/`access_path` (`Metadata` con uid/gid/nlink/atime/mtime/ctime), comprobación de `MountFlags::RDONLY` en las mutaciones de ruta nuevas y `open_file` para `fd` |
+| `vfs` | estado global del VFS: tmpfs raíz, devtmpfs en `/dev` con callbacks de consola y nodos de bloque del registro global, initramfs read-only como `CpioFs` en `/usr`, `/lib` y `/lib64`, targets `/proc`, `/mnt` y `/host` 0555/0755, demo overlay en `/overlay` (lower/upper/work tmpfs) con logs `kernel: cpio ok/error` y `kernel: overlay ok/error`, montajes `mount`/`umount` (incluido `ext4` resuelto por `/dev/vda1` o `vda1`), `mount_ext4`/`mount_ext4_disk` (ext4 read-only sobre virtio-blk y particiones), `mount_9p` (9P2000.L read-write en `/host` con `MountFlags::empty`), `mkdir`/`rmdir`/`mknod`/`unlink`, `symlink`/`link`/`rename` (delegado al driver), `readlink`, `chmod`/`chown`/`set_times`, metadatos `stat_path`/`access_path` (`Metadata` con uid/gid/nlink/atime/mtime/ctime), comprobación de `MountFlags::RDONLY` en las mutaciones de ruta nuevas y `open_file` para `fd` (con `O_CREAT` sobre `ENOENT`) |
 | `virtio_blk` | driver legacy virtio-blk 0.9 sobre I/O BAR (`1AF4:1001`): scan del bus 0, cola split en un `DmaBuffer` contiguo de 4 páginas, `read_sectors`/`write_sectors` síncronos por polling, self-test de sector 0, API global idempotente, `VirtioBlockDevice` (adaptador a `kernel_fs::block::BlockDevice`) y `register_block_devices`, que publica `vda` y `vdaN` desde MBR/GPT en devfs |
 | `virtio_9p` | driver legacy virtio-9p 0.9 sobre I/O BAR (`1AF4:1009`): una cola split de 7 páginas DMA, dos descriptores (request/response), polling, lectura del mount tag y `NinePChannel` para el cliente 9P2000.L de `kernel-fs`; monta el share en `/host` |
 | `virtio_rng` | driver legacy virtio-rng 0.9 sobre I/O BAR (`1AF4:1005`): scan del bus 0, cola split en un `DmaBuffer` de 2 páginas, peticiones de hasta 256 bytes por polling y `fill_random` preferente para `getrandom` con fallback al PRNG |
@@ -41,12 +41,13 @@ módulo local que integra la pila global y los sockets. Dependencia opcional
 ## Estado
 
 **F0 completo; F1 funcionalmente cerrado; F2 y F2.1 cerrados; F3 en curso con
-F3.1-a/b/c, F3.2-a/b/c y F3.3-a/b cerrados. El siguiente bloque es ext4 RW,
-9p RW, `xpm`/`xpm-aur` y virtio-fs**: el stub compila como PE32+ y arranca en
-OVMF. F3.1 cerró metadatos, enlaces, `dirfd`, xattrs, `flock`, `mknod`/FIFOs y
+F3.1-a/b/c, F3.2-a/b/c y F3.3-a/b/c cerrados. El siguiente bloque es ext4 RW,
+virtio-fs, `xpm`/`xpm-aur` y la deuda de red/servidor TCP**: el stub compila
+como PE32+ y arranca en OVMF. F3.1 cerró metadatos, enlaces, `dirfd`, xattrs,
+`flock`, `mknod`/FIFOs y
 overlay escribible; F3.2 cerró virtio-net, la pila IPv4/ARP/ICMP/UDP con TCP
 cliente y los sockets `AF_INET` con smokes `net` y `tcp`; F3.3-a cerró los nodos
-de bloque y F3.3-b el 9p de solo lectura. Serial:
+de bloque, F3.3-b el 9p RO y F3.3-c el 9p RW. Serial:
 
 ```text
 kernel-uefi: start
@@ -126,15 +127,25 @@ global con configuración fija de QEMU user-mode y los sockets 41-53 sobre
 alineada a 512 bytes y `EROFS` en escritura/truncado, y `virtio_blk` registra
 `vda` y `vdaN` desde MBR/GPT con el log `kernel: block devices ...`; el
 auto-mount de `/mnt` sigue y `mount -t ext4 /dev/vda1 /dir` resuelve la fuente
-por nombre. F3.3-b cerró el 9P2000.L de solo lectura: cliente
-`Tversion`/`Tattach`/`Twalk`/`Tlopen`/`Tread`/`Treaddir`/`Tgetattr`/`Tclunk`
-con `msize` 8192 y transporte virtio-9p legacy (`1AF4:1009`), montado en
-`/host`. Quedan ext4 RW con journal, 9p RW (write/create/rename/xattrs), la
-integración `xpm`/`xpm-aur` y virtio-fs; en la superficie local siguen `O_RDWR`
-de FIFO, `mknod` de char/block/socket, el rename de directorios overlay, la
-unificación de alias lower no copiados, el `dirfd` con ruta obsoleta tras rename
-de directorio, los locks POSIX de `fcntl` y
-`faccessat2`/`openat2`/`fchmodat2`.
+por nombre. F3.3-b cerró el 9P2000.L de solo lectura y F3.3-c lo amplió a
+read-write: el cliente de `kernel-fs` (dividido en `ninep.rs`,
+`ninep/proto.rs`, `ninep/inode.rs` y `ninep/tests.rs`) añade `Tlcreate`,
+`Tsymlink`, `Tmknod`, `Treadlink`, `Tsetattr`, `Tfsync`, `Tlink`, `Tmkdir`,
+`Trenameat`, `Tunlinkat` y `Twrite` (troceado a `msize - 23`); `NinePInode`
+implementa create, mkdir, mknod (solo REG/FIFO), unlink, rmdir, symlink,
+hard_link, rename, write, truncate, set_mode, set_owner y set_times, con
+`Trenameat` y `EXDEV` por `fs_id`. `vfs::mount_9p` monta `/host` con
+`MountFlags::empty` y registra `kernel: 9p mounted rw tag=<tag>`; `open_file`
+acepta `O_CREAT` cuando el walk devuelve `ENOENT`, `rename` delega en el driver
+y `link` usa `filesystem_id`. El smoke `9p` añade una fase RW real y verifica el
+share en el host tras QEMU. Quedan ext4 RW con journal, la integración
+`xpm`/`xpm-aur` y virtio-fs; en 9p no hay xattrs, `mknod` solo crea REG/FIFO,
+cada operación usa un fid temporal, `UTIME_NOW` fija la época (limitación del
+VFS), no hay `fsync` desde el VFS y los wrappers creados antes de un rename
+quedan obsoletos. En la superficie local siguen `O_RDWR` de FIFO, `mknod` de
+char/block/socket, el rename de directorios overlay, la unificación de alias
+lower no copiados, el `dirfd` con ruta obsoleta tras rename de directorio, los
+locks POSIX de `fcntl` y `faccessat2`/`openat2`/`fchmodat2`.
 
 La entrada nativa `syscall` con retorno por `iretq` está activa (`EFER.SCE`,
 `STAR`, `LSTAR`, `FMASK` y área GS) y `int 0x80` se mantiene como puente de
@@ -972,19 +983,21 @@ Limitaciones actuales:
   montaje. `sendfile` (40), `writev`, `fcntl`, `ioctl`, `getcwd`, `chdir`,
   `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`,
   `rt_sigreturn`, `kill` y `tgkill` ya están cubiertos.
-- tmpfs y overlay reportan uid/gid/nlink/atime/mtime/ctime reales (overlay
-  delega en upper o lower); cpio, ext4, devfs y procfs conservan los defaults
-  (`0/0/1/cero`). Los timestamps de tmpfs se inicializan a cero y no se
-  actualizan en `write`/`truncate`: solo cambian con `utimensat`/`set_times`, y
-  `utimensat` con `NULL`/`UTIME_NOW` los deja a cero en esta fase. Los xattrs
-  existen en tmpfs (`user.*`, nombres de hasta 255 bytes, valor y lista de hasta
-  64 KiB, presupuesto de 64 KiB por inodo, `ENODATA` si falta) y en overlay
-  (get/list del backing efectivo, set/remove con copy-up y copia de los xattrs
-  lower; el copy-up falla si el backing no los soporta). ext4, cpio, devfs y
-  procfs devuelven `-EOPNOTSUPP`. No hay permisos reales (los ids de proceso
-  siguen siendo 0) ni se aplica `umask` a `open`/`create`/`mkdir`; tampoco
-  `O_RDWR` de FIFO, `mknod` de char/block/socket, locks POSIX de `fcntl` ni
-  resolución de symlinks en el path walk.
+- tmpfs, overlay y 9p reportan uid/gid/nlink/atime/mtime/ctime reales (overlay
+  delega en upper o lower; 9p los lee con `Tgetattr`); cpio, ext4, devfs y
+  procfs conservan los defaults (`0/0/1/cero`). Los timestamps de tmpfs se
+  inicializan a cero y no se actualizan en `write`/`truncate`: solo cambian con
+  `utimensat`/`set_times`, y `utimensat` con `NULL`/`UTIME_NOW` los deja a cero
+  en esta fase (la misma limitación alcanza a 9p, que recibe la época). Los
+  xattrs existen en tmpfs (`user.*`, nombres de hasta 255 bytes, valor y lista
+  de hasta 64 KiB, presupuesto de 64 KiB por inodo, `ENODATA` si falta) y en
+  overlay (get/list del backing efectivo, set/remove con copy-up y copia de los
+  xattrs lower; el copy-up falla si el backing no los soporta). ext4, cpio,
+  devfs, procfs y 9p devuelven `-EOPNOTSUPP`/`-ENOSYS`. No hay permisos reales
+  (los ids de proceso siguen siendo 0) ni se aplica `umask` a
+  `open`/`create`/`mkdir`; tampoco `O_RDWR` de FIFO, `mknod` de
+  char/block/socket, locks POSIX de `fcntl` ni resolución de symlinks en el path
+  walk.
 - `wait4` bloquea sin `WNOHANG` con `Pending::Wait`, acepta `WUNTRACED` y
   `WCONTINUED`, pero no hay `waitid` ni restart con `SA_RESTART` (una señal
   entregable devuelve `-EINTR`). Los filtros de pgrp (`pid <= 0`) comparan el
@@ -1080,21 +1093,42 @@ capa sobre ext4. El smoke
 `repos/kernel-tests/qemu/ext4-smoke.py` crea una imagen real de 16 MiB con
 `mkfs.ext4 -d` y verifica `hello.txt`/`subdir` y `cat /mnt/hello.txt`.
 
-### 9p read-only sobre virtio-9p
+### 9p read-write sobre virtio-9p
 
 `virtio_9p::init()` busca el dispositivo legacy `1AF4:1009` (el moderno
 `1AF4:1049` se rechaza), negocia `F_MOUNT_TAG`, lee el tag del device config y
 publica una cola split de 7 páginas DMA con dos descriptores (request y
-response) en polling. `kernel-fs::NinePFs` implementa el cliente 9P2000.L:
-`Tversion`, `Tattach`, `Twalk`, `Tlopen`, `Tread`, `Treaddir`, `Tgetattr` y
-`Tclunk`, con `msize` máximo 8192, fids temporales y errores `Rlerror`. El
-kernel monta la raíz en `/host` con `MountFlags::RDONLY`.
+response) en polling. `kernel-fs::NinePFs` implementa el cliente 9P2000.L
+read-write en `ninep.rs` (fachada), `ninep/proto.rs` (mensajes, reader/writer y
+fids temporales) y `ninep/inode.rs` (`NinePInode`). Cubre
+`Tversion`/`Tattach`/`Twalk`/`Tlopen`/`Tread`/`Treaddir`/`Tgetattr`/`Tclunk` y
+las mutaciones `Tlcreate`, `Tsymlink`, `Tmknod`, `Treadlink`, `Tsetattr`,
+`Tfsync`, `Tlink`, `Tmkdir`, `Trenameat`, `Tunlinkat` y `Twrite`, con `msize`
+máximo 8192, fids temporales y errores `Rlerror`. Cada `Twrite` se trocea a
+`msize - 23` bytes y cada `Tread` a `msize - 11`. El kernel monta la raíz en
+`/host` con `MountFlags::empty`, de modo que el VFS reenvía creates, writes,
+metadatos y rename al share.
 
-Logs: `kernel: 9p mounted tag=<tag>`, `kernel: 9p none` (sin dispositivo),
-`kernel: 9p mount error` y `kernel: 9p error`. Nunca bloquea el arranque. El
-cliente es de solo lectura: no hay write/create/rename/xattrs, ni page cache
-(`cache_id = None`), ni virtio-fs. El smoke `repos/kernel-tests/qemu/9p-smoke.py`
-lista `/host`, lee `hello.txt`/`subdir/nested.txt` y exige `9p-ok`.
+`NinePInode` implementa `create`, `mkdir`, `mknod` (solo `S_IFREG` y `S_IFIFO`),
+`unlink`, `rmdir`, `symlink`/`readlink`, `hard_link`, `rename`, `write`,
+`truncate`, `set_mode`, `set_owner` y `set_times`; los xattrs siguen en
+`NotSupported`. `rename` usa `Trenameat` y el par `filesystem_id` (el `fs_id`
+del cliente) para devolver `EXDEV` fuera del montaje; `hard_link` usa `Tlink`.
+La ruta de un `NinePInode` se captura al construir el wrapper: un rename no
+reescribe los handles anteriores, que a partir de ahí fallan con `ENOENT` o
+alcanzan el nombre nuevo si el servidor lo reutiliza (no hay dentry cache).
+
+Logs: `kernel: 9p mounted rw tag=<tag>`, `kernel: 9p none` (sin dispositivo),
+`kernel: 9p mount error` y `kernel: 9p error`. Nunca bloquea el arranque.
+Límites: sin xattrs, `mknod` solo REG/FIFO, un fid por operación (sin caché de
+fids), `UTIME_NOW` fija la época porque el VFS lo traduce a `{0,0}`, no hay
+`fsync` desde el VFS (solo `NinePFs::sync` con `Tfsync` sobre la raíz), sin page
+cache (`cache_id = None`, `cache_sharable = false`) y sin virtio-fs. El smoke
+`repos/kernel-tests/qemu/9p-smoke.py` primero lista y lee el share y después
+entra en ash para crear `rw.txt`, `rwdir`, un symlink, un hard link, una FIFO y
+`trunc.txt`, renombrar, aplicar `chmod 600` y `touch -d @1234567890`; al cerrar
+QEMU verifica en el host el contenido, modo, mtime, `nlink`, la FIFO, el
+directorio y la ausencia de los nombres viejos.
 
 ### virtio-rng legacy
 
@@ -1197,9 +1231,10 @@ F3.2 cierra la red: virtio-net legacy, `NetStack` con ARP/IPv4/ICMP/UDP/TCP
 cliente, la pila global con configuración de QEMU user-mode, los sockets 41-53
 sobre `FdObject::Socket` y los smokes `net` (UDP echo) y `tcp` (TCP echo) con
 `-netdev user` y virtio-net. F3.3-a cierra los nodos de bloque en el VFS
-(`S_IFBLK | 0o660`, `vda`/`vdaN` y montaje ext4 por fuente) y F3.3-b el 9p RO
-(`/host`, cliente 9P2000.L y virtio-9p legacy); quedan ext4 RW con journal,
-9p RW, virtio-fs y la integración `xpm`/`xpm-aur`. El overlay mantiene `EXDEV`
+(`S_IFBLK | 0o660`, `vda`/`vdaN` y montaje ext4 por fuente), F3.3-b el 9p RO y
+F3.3-c el 9p RW (`/host`, cliente 9P2000.L con create/write/rename y virtio-9p
+legacy); quedan ext4 RW con journal, virtio-fs y la integración `xpm`/`xpm-aur`.
+El overlay mantiene `EXDEV`
 al renombrar directorios, no unifica alias lower que nunca se copiaron y no usa
 el workdir; los FIFOs no admiten `O_RDWR` y `mknod` solo crea ficheros regulares
 y FIFOs.
@@ -1220,7 +1255,7 @@ y el reaping/exec liberan address spaces.
 ```bash
 source scripts/env.sh
 
-# Host (lib + tests, 403 tests de host; 981 en el workspace)
+# Host (lib + tests, 403 tests de host; 989 en el workspace)
 cargo test -p kernel
 
 # Kernel bare-metal (librería)
@@ -1252,10 +1287,13 @@ de xattrs y `flock` en `python3 ../kernel-tests/qemu/xattrflock-smoke.py
 el de ficheros mapeados en `python3 ../kernel-tests/qemu/filemap-smoke.py
 ../../esp` (exige `filemap: share ok` cuando el `CpioFs` está montado), el
 dinámico en `dyn-smoke.py`, bash en `bash-smoke.py`, PTY en `pty-smoke.py`, job
-control en `job-smoke.py` y `ptyjob-smoke.py`, pthread en `pthread-smoke.py` y
-particiones MBR/GPT en `partition-smoke.py`. La matriz ejecuta `net`, `tcp`,
-`fsmeta`, `fsat`, `xattrflock` y `mknod` por defecto (`NET=1`, `TCP=1`,
-`FSMETA=1`, `FSAT=1`, `XATTRFLOCK=1`, `MKNOD=1`); el valor `0` omite cada uno.
+control en `job-smoke.py` y `ptyjob-smoke.py`, pthread en `pthread-smoke.py`,
+particiones MBR/GPT en `partition-smoke.py` y 9p RW en `9p-smoke.py` (fase de
+lectura más create/mkdir/symlink/hard link/FIFO/rename/chmod/truncate y
+verificación del share en el host). La matriz ejecuta `net`, `tcp`, `fsmeta`,
+`fsat`, `xattrflock`, `mknod` y `9p` por defecto (`NET=1`, `TCP=1`,
+`FSMETA=1`, `FSAT=1`, `XATTRFLOCK=1`, `MKNOD=1`, `NINEP=1`); el valor `0`
+omite cada uno.
 
 ## Documentación
 

@@ -386,14 +386,19 @@ pub fn mount_ext4_disk(device: Arc<dyn BlockDevice>, capacity_sectors: u64) -> K
     mount_ext4(device)
 }
 
-/// Mount a read-only 9P share at `/host`.
+/// Mount a writable 9P share at `/host`.
+///
+/// The client implements create, mkdir, mknod, symlink, link, rename, unlink,
+/// rmdir, write, truncate and metadata updates with 9P2000.L requests. The
+/// mount flag stays writable so the VFS forwards namespace and data mutations
+/// to the export.
 pub fn mount_9p(
     channel: alloc::sync::Arc<dyn kernel_fs::NinePChannel>,
     tag: &str,
 ) -> KernelResult<()> {
     let filesystem = kernel_fs::NinePFs::new(channel, tag)?;
     VFS.lock()
-        .mount_fs("/host", &filesystem, tag, MountFlags::RDONLY)?;
+        .mount_fs("/host", &filesystem, tag, MountFlags::empty())?;
     Ok(())
 }
 
@@ -583,10 +588,8 @@ pub fn symlink(target: &str, link_path: &str) -> KernelResult<()> {
 pub fn link(old_path: &str, new_path: &str) -> KernelResult<()> {
     let target = target_for_mutation(old_path)?;
     let (parent, name) = mutable_parent(new_path)?;
-    if let (Some(target_fs), Some(parent_fs)) = (
-        target.cache_id().map(|(fs, _)| fs),
-        parent.cache_id().map(|(fs, _)| fs),
-    ) && target_fs != parent_fs
+    if let (Some(target_fs), Some(parent_fs)) = (target.filesystem_id(), parent.filesystem_id())
+        && target_fs != parent_fs
     {
         return Err(KernelError::Abi(Errno::EXDEV));
     }
@@ -596,10 +599,9 @@ pub fn link(old_path: &str, new_path: &str) -> KernelResult<()> {
 
 /// Rename `old_path` to `new_path`.
 ///
-/// The source is detached first and put back if the destination insertion
-/// fails. Existing non-directory destinations are unlinked; an existing empty
-/// directory is removed with rmdir. Cross-filesystem renames are not supported
-/// yet and surface as `NotSupported` from the filesystem driver.
+/// The driver owns the rename transaction. In-memory filesystems use the
+/// default [`Inode::rename`] (take/put with rollback); 9P overrides it with a
+/// single `Trenameat`. Cross-filesystem renames surface as `EXDEV`.
 pub fn rename(old_path: &str, new_path: &str) -> KernelResult<()> {
     let old_absolute = path::resolve_at("/", old_path)?;
     let new_absolute = path::resolve_at("/", new_path)?;
@@ -608,45 +610,7 @@ pub fn rename(old_path: &str, new_path: &str) -> KernelResult<()> {
     }
     let (old_parent, old_name) = mutable_parent(&old_absolute)?;
     let (new_parent, new_name) = mutable_parent(&new_absolute)?;
-    let source = old_parent.take_child(&old_name)?;
-    let source_fs = source.cache_id().map(|(fs, _)| fs);
-    let parent_fs = new_parent.cache_id().map(|(fs, _)| fs);
-    if let (Some(source_fs), Some(parent_fs)) = (source_fs, parent_fs)
-        && source_fs != parent_fs
-    {
-        let _ = old_parent.put_child(&old_name, source);
-        return Err(KernelError::Abi(Errno::EXDEV));
-    }
-    match new_parent.lookup(&new_name) {
-        Ok(existing) => {
-            if Arc::ptr_eq(&existing, &source) {
-                // Renaming one hard link onto another link of the same inode is
-                // a successful no-op; keep both names.
-                old_parent.put_child(&old_name, source)?;
-                return Ok(());
-            }
-            let result = if existing.file_type().is_dir() {
-                new_parent.rmdir(&new_name)
-            } else {
-                new_parent.unlink(&new_name)
-            };
-            if let Err(error) = result {
-                let _ = old_parent.put_child(&old_name, Arc::clone(&source));
-                return Err(error);
-            }
-        }
-        Err(KernelError::NotFound) => {}
-        Err(error) => {
-            let _ = old_parent.put_child(&old_name, Arc::clone(&source));
-            return Err(error);
-        }
-    }
-    if let Err(error) = new_parent.put_child(&new_name, Arc::clone(&source)) {
-        let _ = old_parent.put_child(&old_name, source);
-        return Err(error);
-    }
-    source.set_parent(new_parent.ino())?;
-    Ok(())
+    old_parent.rename(&old_name, &new_parent, &new_name)
 }
 
 /// Change the permission bits of `path`; the file type bits are preserved.
@@ -703,7 +667,7 @@ pub(crate) fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResul
             }
             Ok(file)
         }
-        Err(KernelError::NotFound) if flags.contains(OpenFlags::CREAT) => {
+        Err(error) if flags.contains(OpenFlags::CREAT) && error.as_errno() == Errno::ENOENT => {
             if mount.flags().contains(MountFlags::RDONLY) {
                 return Err(KernelError::Abi(Errno::EROFS));
             }

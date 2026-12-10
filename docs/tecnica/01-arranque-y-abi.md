@@ -40,7 +40,7 @@ loader → kernel_main(BootInfo)
   → virtio_rng::init() (I/O BAR legacy, alimenta getrandom)
   → virtio_net::init() (I/O BAR legacy, colas RX/TX y MAC)
   → net::init() (NetStack con la configuración de QEMU user-mode)
-  → virtio_9p::init() + vfs::mount_9p() (9P2000.L RO en /host si hay share)
+  → virtio_9p::init() + vfs::mount_9p() (9P2000.L RW en /host si hay share)
   → process::init(root, syscall_stack_top) (PID 1 + exit hook)
   → enter ring 3 (/init)
   → idle
@@ -210,9 +210,11 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 - `uname` escribe campo a campo (`[u8; 65]` por nombre) en el buffer de
   usuario, sin copiar la representación interna del struct. `arch_prctl` sólo
   implementa FS; GS no está soportado y devuelve `-EINVAL`.
-- `open` sin `CREAT` sobre una ruta inexistente devuelve `-ENOENT`;
-  `CREAT|EXCL` sobre una existente devuelve `-EEXIST`; `TRUNC` solo trunca si
-  el modo de acceso permite escritura. Abrir una FIFO no usa `InodeFile`:
+- `open` sin `CREAT` sobre una ruta inexistente devuelve `-ENOENT`; con `CREAT`
+  el VFS crea el fichero cuando el walk devuelve `ENOENT` (tmpfs y el 9p RW lo
+  soportan; un montaje `RDONLY` responde `-EROFS`). `CREAT|EXCL` sobre una
+  existente devuelve `-EEXIST`; `TRUNC` solo trunca si el modo de acceso permite
+  escritura. Abrir una FIFO no usa `InodeFile`:
   `fd_open` entrega el inodo a `fd/fifo.rs`, que devuelve `PipeRead` o
   `PipeWrite`; `O_RDWR` se rechaza con `-EINVAL`. `KernelError::as_errno()`
   produce el valor final.

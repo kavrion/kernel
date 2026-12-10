@@ -227,7 +227,7 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
                 let tag = alloc::string::String::from(device.mount_tag());
                 match crate::vfs::mount_9p(device, &tag) {
                     Ok(()) => {
-                        console.write_str("kernel: 9p mounted tag=");
+                        console.write_str("kernel: 9p mounted rw tag=");
                         console.write_str(tag.as_str());
                         console.write_str("\n");
                     }

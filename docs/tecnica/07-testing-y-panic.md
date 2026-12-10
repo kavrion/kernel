@@ -10,7 +10,7 @@ no se compila el handler (evita conflicto con `std`).
 
 ## Tests de host
 
-**403 tests de host en este crate** (981 en el workspace a fecha de
+**403 tests de host en este crate** (989 en el workspace a fecha de
 2026-12-10). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
 red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
@@ -304,12 +304,17 @@ unitarios + 34 de integración, 83 en total) se ejecutan aparte con
   válido), `bb mount -n -t ext4 /dev/vda1 /mnt2` (montaje por fuente), `cat
   /mnt2/hello.txt` y `umount`; sin busybox omite solo esos checks. Requiere
   `sfdisk`, `sgdisk` y `mkfs.ext4`; si faltan, se omite con aviso.
-- Smoke 9p RO (`9p-smoke.py`): arranca QEMU/OVMF con
+- Smoke 9p RW (`9p-smoke.py`): arranca QEMU/OVMF con
   `virtio-9p-pci,disable-modern=on,mount_tag=host0` y un directorio temporal
-  con `hello.txt` y `subdir/nested.txt`; exige `ls /host`, `cat
-  /host/hello.txt` (`hello from 9p`), `bb stat -c %F /host/hello.txt`
-  (`regular file`), `cat /host/subdir/nested.txt` y el marcador `9p-ok`.
-  Necesita busybox para el `stat`; sin él el paso falla (no se omite).
+  con `hello.txt` y `subdir/nested.txt`; la fase de lectura exige `ls /host`,
+  `cat /host/hello.txt` (`hello from 9p`), `bb stat -c %F /host/hello.txt`
+  (`regular file`), `cat /host/subdir/nested.txt` y el marcador `9p-ok`. Después
+  entra en ash y crea `rw.txt`, `rwdir`, un symlink, un hard link, una FIFO y
+  `trunc.txt`, renombra `rw.txt` a `moved.txt`, aplica `chmod 600` y
+  `touch -d @1234567890`. Al cerrar QEMU verifica en el host el contenido `rw`,
+  el modo `600`, el mtime `1234567890`, `nlink = 2` en el hard link, la FIFO, el
+  directorio, `trunc.txt` vacío y la ausencia de `rw.txt`, `rm.txt` y `rwdir`.
+  Necesita busybox (`bb` y `bb sh`); sin él el paso falla (no se omite).
 - Smoke overlay en QEMU/OVMF (`overlay-smoke.py`): valida la demo `/overlay`
   (lower tmpfs read-only con `hello.txt` y `dir/a`, upper/work tmpfs). Exige
   `ls /overlay` (`hello.txt`, `dir`), `cat /overlay/hello.txt`
@@ -431,7 +436,7 @@ unitarios + 34 de integración, 83 en total) se ejecutan aparte con
 | `net-smoke.py` | virtio-net legacy, pila ARP/IPv4/UDP y socket UDP contra QEMU user-mode | `net: ok`, `net: status=0` |
 | `tcp-smoke.py` | cliente TCP (handshake, datos y FIN/RST) contra un servidor de eco de QEMU user-mode | `tcp: ok`, `tcp: status=0` |
 | `ext4-smoke.py` | ext4 read-only real en `/mnt` | `kernel: ext4 mounted`, `ls /mnt`, `cat /mnt/hello.txt`, `kernel: userland exit status=0` |
-| `9p-smoke.py` | virtio-9p legacy y 9P2000.L RO en `/host`: `ls`/`cat`, subdirectorio y `bb stat` | `hello from 9p`, `nested`, `regular file`, `9p-ok` |
+| `9p-smoke.py` | virtio-9p legacy y 9P2000.L RW en `/host`: lectura, create/mkdir/symlink/hard link/FIFO/rename/chmod/truncate y verificación en el host | `hello from 9p`, `nested`, `regular file`, `9p-ok`; host con `moved.txt`, modo `600`, mtime `1234567890`, `nlink = 2` y sin nombres viejos |
 | `partition-smoke.py` | MBR/GPT, `PartitionDevice` y ext4 en la primera partición; con busybox, `/dev/vda1` como block special file y montaje por fuente en `/mnt2` | `partition-smoke: MBR OK`, `partition-smoke: GPT OK`, `hello from partition`; con busybox `block special file` y `0:0` |
 | `overlay-smoke.py` | Overlay en `/overlay`: copy-up, edición, symlink, chmod/chown/touch, xattrs, hard links/`nlink`, rename de ficheros y whiteout | `ls /overlay`, `cat /overlay/hello.txt`, `symbolic link`, `640`, `1000:1000`, `xattr-ok`, `2`/`1` (`%h`), `rename-ok`, `bb: status=0`, `kernel: userland exit status=0` |
 | `fsmeta-smoke.py` | tmpfs: `mkdir -p`, `dd`, `ln`, `ln -s`, `chmod`, `chown`, `mv`, `stat`, `readlink` y `touch` | `600:1000:1000:2` (chmod/chown/hard link), `symbolic link`, `a` (readlink), `1234567890` (utimensat) |
@@ -455,14 +460,15 @@ La matriz completa de scripts, variables (`NET`, `TCP`, `EXT4`, `PARTITION`,
   `kernel: virtio-net none` y `kernel: net none`, y sin 9p `kernel: 9p none`.
 - `net-smoke.py` exige `net: ok`/`net: status=0` y `tcp-smoke.py`
   `tcp: ok`/`tcp: status=0`, con los puertos 45678/45679 libres en el host.
-  `9p-smoke.py` exige los marcadores de `/host` y `partition-smoke.py`
-  `MBR OK`/`GPT OK` y, con busybox, `block special file`.
+  `9p-smoke.py` exige los marcadores de `/host` y la verificación del share en
+  el host tras QEMU; `partition-smoke.py` exige `MBR OK`/`GPT OK` y, con
+  busybox, `block special file`.
 - Los smokes de cada dominio exigen sus marcadores explícitos; la matriz
   omite con aviso los pasos cuyo fixture opcional falta (`pthread`,
   `mkfs.ext4`, `sfdisk`/`sgdisk`, etc.). Sin busybox, `overlay` se omite pero
-  `fsmeta` y el `stat` de `9p` fallan; `partition` omite solo los checks de
-  `/dev/vda1`. `net`, `tcp`, `fsmeta`, `fsat`, `xattrflock`, `mknod`,
-  `partition` y `9p` se ejecutan por defecto (`NET=1`, `TCP=1`, `FSMETA=1`,
+  `fsmeta` y `9p` fallan; `partition` omite solo los checks de `/dev/vda1`.
+  `net`, `tcp`, `fsmeta`, `fsat`, `xattrflock`, `mknod`, `partition` y `9p` se
+  ejecutan por defecto (`NET=1`, `TCP=1`, `FSMETA=1`,
   `FSAT=1`, `XATTRFLOCK=1`, `MKNOD=1`, `PARTITION=1`, `NINEP=1`) y se omiten
   con el valor `0`.
 - `dyn`, `bash`, `pty` y `ptyjob` fallan con un mensaje claro si la imagen no
