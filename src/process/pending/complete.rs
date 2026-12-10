@@ -15,7 +15,7 @@ use kernel_core::arch::x86_64::timer;
 use kernel_core::mem::Frame;
 use kernel_core::task::TaskState;
 
-use crate::fd::EpollState;
+use crate::fd::{EpollState, Eventfd};
 use crate::pty::{PtyPair, PtySide};
 use crate::signals::SIGPIPE;
 
@@ -50,6 +50,9 @@ pub(crate) fn complete_pending(
         }
         Pending::PipeWrite { end, ptr, len } => {
             complete_pipe_write(table, slot, frame, &end, ptr, len)
+        }
+        Pending::EventfdRead { eventfd, ptr, len } => {
+            complete_eventfd_read(table, slot, frame, &eventfd, ptr, len)
         }
         Pending::PtyRead {
             pair,
@@ -274,6 +277,68 @@ fn complete_pipe_write(
         }
         Err(KernelError::WouldBlock) => {
             if end.nonblock() {
+                set_frame_result(frame, Errno::EAGAIN.as_i64());
+                set_slot_state(table, slot, TaskState::Running);
+                PendingOutcome::Ready
+            } else {
+                set_slot_state(table, slot, TaskState::Blocked);
+                PendingOutcome::Blocked
+            }
+        }
+        Err(error) => {
+            set_frame_result(frame, error.as_errno().as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+    }
+}
+
+/// Retry a blocked eventfd read in the target address space.
+fn complete_eventfd_read(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    eventfd: &Arc<Eventfd>,
+    ptr: u64,
+    len: u64,
+) -> PendingOutcome {
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let root = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(Frame::default(), |process| process.root);
+
+    let Ok(len) = usize::try_from(len) else {
+        set_frame_result(frame, Errno::EINVAL.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    if len < 8 {
+        set_frame_result(frame, Errno::EINVAL.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let Some(buffer) = crate::syscall::user_slice_mut_for(root, ptr, len) else {
+        set_frame_result(frame, Errno::EFAULT.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+
+    match eventfd.read_without_wake(buffer) {
+        Ok(read) => {
+            // Draining the counter can make the descriptor writable again.
+            super::wake_eventfd_waiters_locked(table, eventfd);
+            set_frame_result(frame, read as i64);
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+        Err(KernelError::WouldBlock) => {
+            if eventfd.nonblock() {
                 set_frame_result(frame, Errno::EAGAIN.as_i64());
                 set_slot_state(table, slot, TaskState::Running);
                 PendingOutcome::Ready

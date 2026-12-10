@@ -17,7 +17,7 @@ FdSlot { object: Arc<SpinLock<FdObject>>, cloexec: bool }
 FdObject = Console { read, write } | File(FileObject)
          | PipeRead(Arc<PipeReadEnd>) | PipeWrite(Arc<PipeWriteEnd>)
          | PtyMaster(PtyEnd) | PtySlave(PtyEnd) | Epoll(Arc<EpollState>)
-         | Socket(Arc<NetSocket>)
+         | Eventfd(Arc<Eventfd>) | Socket(Arc<NetSocket>)
 FileObject { file: Box<dyn File>, path: Option<String>, flock_owner: Option<u64> }
 ```
 
@@ -25,7 +25,8 @@ La implementación vive en `fd/`: `table.rs` (objetos, tabla y helpers),
 `ops.rs` (init/copy/close/open/read/write/lseek/getdents/stat/dup/cloexec,
 `fd_dir_path`, `fd_flock_target`), `pipe.rs` (buffer y extremos), `fifo.rs`
 (registro de FIFOs con nombre), `poll.rs` (readiness), `epoll.rs` (intereses y
-recogida), `flock.rs` (tabla global de advisory locks) y `tests.rs` (host).
+recogida), `eventfd.rs` (contador y wake), `flock.rs` (tabla global de advisory
+locks) y `tests.rs` (host).
 `mod.rs` solo declara, re-exporta y documenta el orden de locks. Las syscalls
 de xattrs y `flock` viven en `syscall/xattr.rs` y `syscall/flock.rs`; la
 resolución `*at` en `syscall/fs.rs`.
@@ -260,6 +261,32 @@ admiten `flock` aunque sean de solo lectura. No hay locks POSIX de `fcntl`, ni
 leases, ni `flock` por proceso: el owner es el open-file-description, no el
 PID.
 
+## eventfd
+
+`eventfd` (284) y `eventfd2` (290) instalan un `FdObject::Eventfd(Arc<Eventfd>)`
+en el menor fd libre del slot del líder del grupo. `eventfd` equivale a
+`eventfd2` con `flags = 0`; `eventfd2` acepta `EFD_SEMAPHORE` (1),
+`EFD_NONBLOCK` (0o4000) y `EFD_CLOEXEC` (0o2000000), y cualquier otro bit
+devuelve `-EINVAL`. El descriptor es close-on-exec solo con `EFD_CLOEXEC`.
+
+El objeto guarda un contador `u64` bajo `SpinLock`, el flag `semaphore` y el
+flag `O_NONBLOCK` (mutable con `fcntl(F_SETFL)`). `dup`/`dup2`/`dup3`/`fork`
+comparten el mismo `Arc`, así que comparten contador y flags; cerrar un
+duplicado no afecta a los demás.
+
+Reglas de I/O:
+
+| Operación | Comportamiento |
+|---|---|
+| `read` | exige un buffer de al menos 8 bytes (`-EINVAL` si es menor); escribe exactamente 8 bytes little-endian. Sin `EFD_SEMAPHORE` devuelve el contador y lo pone a 0; con `EFD_SEMAPHORE` devuelve 1 y resta 1. Un buffer mayor solo recibe 8 bytes. |
+| `read` con contador 0 | con `EFD_NONBLOCK`/`O_NONBLOCK` devuelve `-EAGAIN`; si no, bloquea con `Pending::EventfdRead` y el completion reintenta con el CR3 del destino. |
+| `write` | exige al menos 8 bytes (`-EINVAL` si es menor) y suma los 8 primeros little-endian. Si el resultado supera `u64::MAX - 1`, devuelve `-EAGAIN` incluso en un descriptor bloqueante. |
+| `poll`/`epoll` | `POLLIN` mientras el contador sea distinto de cero; `POLLOUT` mientras no haya llegado a `u64::MAX - 1`. Escribir despierta a los lectores bloqueados y a los waiters de `poll`/`epoll`; leer puede volver a marcar el descriptor escribible. |
+
+`lseek` devuelve `-ESPIPE`, `getdents` `-ENOTDIR`, `ioctl` `-ENOTTY` y `flock`
+`-EINVAL` (no es `FdObject::File`). El contador no se hereda por `fork` como
+copia: el hijo comparte el `Arc` del descriptor, igual que un pipe o un socket.
+
 ## Orden de locks
 
 Orden estricto, sin anidarlos:
@@ -289,14 +316,17 @@ Orden estricto, sin anidarlos:
 | 3..=63 | ficheros, pipes, sockets y duplicados; se asigna el menor fd libre, incluidos 0..=2 |
 | >= 64 | inválido (`-EBADF`) |
 
-`fd_init(slot)` instala 0..=2; `fd_copy(parent, child)` clona Arcs y CLOEXEC en
-un hijo vacío; `fd_close_all(slot)` limpia slots al salir; `fd_close_cloexec`
-se ejecuta tras un `execve` correcto. `open` usa el menor hueco libre y
-devuelve `-EMFILE` si no queda ninguno. `dup`, `dup2` y `dup3` comparten el
-objeto (y por tanto la ruta, el owner de `flock`, el offset o el extremo de
-pipe); `dup2` cierra el destino y es la base de las redirecciones de ash (`>`,
-`>>`, `2>`, `> /dev/null`). `pipe`/`pipe2` instalan ambos extremos en los dos
-huecos más bajos; `fork` comparte los objetos abiertos, no la tabla. Al cerrar
+Los hilos no tienen tabla propia: `active_slot`/`current_resource_slot`
+resuelven el slot del líder, así que `poll`, `epoll_create1`, `eventfd` y los
+wrappers sin slot usan la misma tabla que el resto del grupo. `fd_init(slot)`
+instala 0..=2; `fd_copy(parent, child)` clona Arcs y CLOEXEC en un hijo vacío;
+`fd_close_all(slot)` limpia slots al salir; `fd_close_cloexec` se ejecuta tras un
+`execve` correcto. `open` usa el menor hueco libre y devuelve `-EMFILE` si no
+queda ninguno. `dup`, `dup2` y `dup3` comparten el objeto (y por tanto la ruta,
+el owner de `flock`, el contador de eventfd, el offset o el extremo de pipe);
+`dup2` cierra el destino y es la base de las redirecciones de ash (`>`, `>>`,
+`2>`, `> /dev/null`). `pipe`/`pipe2` instalan ambos extremos en los dos huecos
+más bajos; `fork` comparte los objetos abiertos, no la tabla. Al cerrar
 o reemplazar un descriptor, el `FdSlot` removido se dropea **después** de
 soltar `FD_TABLES`, porque el `Drop` del último `Arc` de un pipe puede
 despertar waiters y tomar `PROCESSES`, y el `Drop` del último `FileObject`
@@ -309,11 +339,13 @@ descriptor.
 ## Sockets de red como descriptores
 
 `fd_socket_alloc` y `fd_tcp_socket_alloc` instalan un
-`FdObject::Socket(Arc<NetSocket>)` en el menor fd libre; `NetSocket` es
-`Udp(UdpSocket)` o `Tcp(TcpSocket)`. `socket` (41) es el único creador:
-`AF_INET` + `SOCK_DGRAM` produce UDP y `AF_INET` + `SOCK_STREAM` produce TCP.
-`fd_socket(slot, fd)` clona el `Arc` y devuelve `-EBADF` para un fd cerrado o
-`-ENOTSOCK` si el objeto no es un socket.
+`FdObject::Socket(Arc<NetSocket>)` en el menor fd libre del líder del grupo;
+`NetSocket` es `Udp(UdpSocket)` o `Tcp(TcpSocket)`. `socket` (41) es el único
+creador: `AF_INET` + `SOCK_DGRAM` produce UDP y `AF_INET` + `SOCK_STREAM`
+produce TCP. Acepta `SOCK_CLOEXEC` y `SOCK_NONBLOCK` en `type` (el segundo se
+acepta pero los sockets siguen bloqueando) e `IPPROTO_TCP`/`IPPROTO_UDP` como
+protocolo explícito. `fd_socket(slot, fd)` clona el `Arc` y devuelve `-EBADF`
+para un fd cerrado o `-ENOTSOCK` si el objeto no es un socket.
 
 `UdpSocket` y `TcpSocket` guardan `{ port: Option<u16>, peer:
 Option<(Ipv4Addr, u16)> }` bajo su propio `SpinLock`. El puerto se reserva con
@@ -329,7 +361,8 @@ Operaciones sobre el descriptor:
 | Operación | Comportamiento |
 |---|---|
 | `read`/`write` | `fd_read`/`fd_write` delegan en `NetSocket::read`/`write`; `read` sin datos duerme con `Pending::NetRead`, TCP devuelve 0 tras FIN/RST y `write` TCP acepta un MSS; UDP `write` usa el peer conectado |
-| `recvfrom`/`sendto` | solo UDP; el primero devuelve el origen y el segundo exige `sockaddr`; `flags != 0` `-EINVAL` |
+| `recvfrom`/`sendto` | UDP: el primero devuelve el origen y el segundo exige `sockaddr`; TCP: dirección nula usa el stream conectado (`sendto` escribe, `recvfrom` lee e ignora los punteros) y `sendto` con dirección no nula devuelve `-EISCONN`; `flags != 0` `-EINVAL` |
+| `getsockopt` | `SOL_SOCKET`: `SO_ERROR` (0), `SO_TYPE`, `SO_DOMAIN` y `SO_PROTOCOL`; escribe un `i32` y fija `optlen = 4`; nivel/opción desconocidos `-ENOPROTOOPT`; no hay `setsockopt` |
 | `lseek` | `-ESPIPE` (no hay cursor) |
 | `ioctl` | `-ENOTTY` (no es tty) |
 | `getdents` | `-ENOTDIR` |
@@ -337,9 +370,12 @@ Operaciones sobre el descriptor:
 | `poll`/`epoll` | `NetSocket::readable`/`writable`: UDP con datagramas/pila, TCP con datos/EOF y `Established` |
 | `fcntl`/`flock` | `F_GETFD`/`F_SETFD` y `F_DUPFD*` funcionan; `F_GETFL` devuelve 0 y `F_SETFL` es no-op (no hay `O_NONBLOCK`); `flock` devuelve `-EINVAL` porque no es `File` |
 
-La semántica de bloqueo y wake de `NetRead` está en
-`04-ipc-terminal-proc.md`; la pila y el driver, en `06-virtio.md` y en la
-documentación de `kernel-net`.
+`getsockopt` (55) resuelve el socket y la opción antes de tocar memoria de
+usuario; `optlen` debe apuntar a un `socklen_t` legible de al menos 4 bytes y se
+reescribe a 4. La única opción de error modelada es `SO_ERROR = 0`; no hay
+cola de errores pendiente ni `setsockopt`. La semántica de bloqueo y wake de
+`NetRead` está en `04-ipc-terminal-proc.md`; la pila y el driver, en
+`06-virtio.md` y en la documentación de `kernel-net`.
 
 ## FIFOs con nombre
 
@@ -405,14 +441,16 @@ socket 12, desconocido 0. El registro clásico omite `d_type`: `d_ino @0`,
 
 ## Límites y heap
 
-Límites actuales: 64 descriptores por proceso, sin fds > 63. `fcntl` modela
-`FD_CLOEXEC`, `F_DUPFD*` y `O_NONBLOCK` de pipes; `flock` cubre
-`SH`/`EX`/`UN`/`NB` con bloqueo real, pero no hay locks POSIX
-(`F_SETLK`/`F_SETLKW`/`F_GETLK`), leases ni flags avanzados. Los sockets son
-descriptores sin cursor: una sola interfaz virtio-net, `recv` bloquea con
-`Pending::NetRead`, `send` no bloquea y TCP acepta un MSS; no hay
-`listen`/`accept` ni `O_NONBLOCK`. No se aplican permisos ni umask, y el page
-cache solo se usa en mappings file-backed. tmpfs
+Límites actuales: 64 descriptores por proceso, sin fds > 63; los hilos usan la
+tabla del líder. `fcntl` modela `FD_CLOEXEC`, `F_DUPFD*` y `O_NONBLOCK` de
+pipes, PTY y eventfd; `flock` cubre `SH`/`EX`/`UN`/`NB` con bloqueo real, pero
+no hay locks POSIX (`F_SETLK`/`F_SETLKW`/`F_GETLK`), leases ni flags avanzados.
+Los sockets son descriptores sin cursor: una sola interfaz virtio-net, `recv`
+bloquea con `Pending::NetRead`, `send` no bloquea y TCP acepta un MSS; no hay
+`listen`/`accept`, `setsockopt` ni `O_NONBLOCK`; `getsockopt` solo cubre
+`SOL_SOCKET`. Un eventfd transfiere 8 bytes, no supera `u64::MAX - 1` y
+comparte contador/flags entre duplicados. No se aplican permisos ni umask, y el
+page cache solo se usa en mappings file-backed. tmpfs
 crea symlinks, hard links, xattrs `user.*`, ficheros regulares y FIFOs con
 `mknod`; overlay implementa symlink, hard links, rename de ficheros y xattrs
 con copy-up, pero el rename de directorios devuelve `-EXDEV` y los alias lower
@@ -454,18 +492,18 @@ soportado. Los límites de terminal y de IPC están en
 
 ## Deuda de modularización
 
-`fd/` está dividido en `table`, `ops`, `pipe`, `fifo`, `poll`, `epoll`, `flock`
-y `tests`; `kernel-fs` dividió el overlay en `overlay/{copy,links,xattr}.rs`.
-`fd/ops.rs` ronda las 949 líneas y `syscall/fs.rs` las 918, ambos por
-encima del límite duro de 800; los cortes naturales siguen siendo un
-`dirent.rs`/`wrappers.rs` para `fd/ops.rs` y
-`syscall/fs/{path,stat,meta}.rs` para el dispatcher. `syscall/xattr.rs` (~306)
-y `syscall/flock.rs` (~42) ya están separados por dominio. `process/pending.rs`
-separó `pending/complete.rs` y `pending/tests.rs`. Siguen por encima del límite
-duro `syscall/tests.rs` (~1.9k), `process/tests.rs` (~1.36k),
-`page_cache.rs` (~1.08k), `signals.rs` (~894), `syscall/io.rs` (~855) y
-`process/vma/tests.rs` (~803); se dividirán al tocarlos en
-`process/tests/{table,wait,sched,signal}.rs`,
+`fd/` está dividido en `table`, `ops`, `pipe`, `fifo`, `poll`, `epoll`,
+`eventfd`, `flock` y `tests`; `kernel-fs` dividió el overlay en
+`overlay/{copy,links,xattr}.rs`. `fd/ops.rs` ronda las 975 líneas,
+`syscall/io.rs` las 884 y `syscall/fs.rs` las 918, todos por encima del límite
+duro de 800; los cortes naturales siguen siendo un `dirent.rs`/`wrappers.rs`
+para `fd/ops.rs` y `syscall/fs/{path,stat,meta}.rs` para el dispatcher.
+`syscall/xattr.rs` (~306) y `syscall/flock.rs` (~42) ya están separados por
+dominio. `process/pending.rs` separó `pending/complete.rs` y
+`pending/tests.rs`. Siguen por encima del límite duro `syscall/tests.rs`
+(~1.9k), `process/tests.rs` (~1.36k), `page_cache.rs` (~1.08k), `signals.rs`
+(~894), `syscall/io.rs` (~884) y `process/vma/tests.rs` (~803); se dividirán al
+tocarlos en `process/tests/{table,wait,sched,signal}.rs`,
 `syscall/tests/{io,fs,poll,process,signal}.rs` y
 `signals/{action,frame,delivery}.rs`, y `page_cache.rs` en
 `page_cache/{buf,stats,pin}.rs` si crece. El resto de dominios ya usa `mod.rs` +

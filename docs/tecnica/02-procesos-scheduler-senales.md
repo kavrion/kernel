@@ -274,8 +274,11 @@ frame a la pila hija.
 
 Los hilos usan `clone(CLONE_THREAD|CLONE_VM)`: `clone_thread` reserva un slot
 con el líder del grupo, pila y TLS propios, y comparte `tgid`, root, VMAs y
-tabla de fds del líder; no duplica los pins de page cache. `tgkill` puede
-dirigirse a cualquier `tid` del grupo y `exit_group` termina el grupo completo.
+tabla de fds del líder; no duplica los pins de page cache. Las syscalls sin slot
+(`poll`, `epoll_create1`, `eventfd`, sockets y los wrappers de `fd`) resuelven la
+tabla con `current_resource_slot`, así que un hilo ve los mismos descriptores
+que su líder. `tgkill` puede dirigirse a cualquier `tid` del grupo y
+`exit_group` termina el grupo completo.
 Los detalles de `tgid`/`group_leader` viven en la tabla de procesos; el estado
 de señales se mantiene por slot. El máximo es de 8 slots y `exec` solo se
 permite desde el líder.
@@ -541,8 +544,9 @@ queda nadie, el CPU se detiene.
 - Sin hijos devuelve `ECHILD`. `rusage` se ignora.
 
 La tabla `Pending` (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`) contiene
-`Wait`, `PipeRead`, `PipeWrite`, `PtyRead`, `PtyWrite`, `NetRead`, `Poll`,
-`Epoll`, `Futex` y `Flock`. Se vacía al reapear, en `exit`/muerte por señal y
+`Wait`, `PipeRead`, `PipeWrite`, `EventfdRead`, `PtyRead`, `PtyWrite`,
+`NetRead`, `Poll`, `Epoll`, `Futex` y `Flock`. Se vacía al reapear, en
+`exit`/muerte por señal y
 al reutilizar un
 slot en `fork`, para que un slot reutilizado no herede una espera.
 `complete_pending(slot, frame)` se llama después de `activate_target`
@@ -560,10 +564,10 @@ slot en `fork`, para que un slot reutilizado no herede una espera.
   pending, vuelve a `Blocked` y el hook reselecciona sin devolver el frame. Si
   no queda nadie, `hlt`.
 
-Los sleeps de pipes, PTY, `poll`/`epoll` y futex usan la misma tabla; su
-finalización específica se describe en `04-ipc-terminal-proc.md`. Sin
-`waitid`; solo se implementan los filtros de PID/pgrp y los eventos
-`WUNTRACED`/`WCONTINUED` descritos.
+Los sleeps de pipes, PTY, eventfd, `poll`/`epoll`, red y futex usan la misma
+tabla; su finalización específica se describe en `04-ipc-terminal-proc.md` y
+`05-vfs-y-descriptores.md`. Sin `waitid`; solo se implementan los filtros de
+PID/pgrp y los eventos `WUNTRACED`/`WCONTINUED` descritos.
 
 ## Límites de procesos y señales
 

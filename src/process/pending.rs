@@ -9,10 +9,11 @@
 //!
 //! Several families exist: `wait4` (a child exit wakes the parent), anonymous
 //! pipes (data or EOF wakes readers, free space or `EPIPE` wakes writers),
-//! `poll`/`ppoll` (pipe, PTY, socket activity or a tick deadline wakes the
-//! caller), `epoll_wait`/`epoll_pwait` (same wake-ups over a shared interest
-//! list) and blocking socket reads (a processed network frame wakes them and
-//! completion retries the receive). Private futexes use the same mechanism: a
+//! eventfds (a counter write wakes blocked readers), `poll`/`ppoll` (pipe, PTY,
+//! eventfd or socket activity or a tick deadline wakes the caller),
+//! `epoll_wait`/`epoll_pwait` (same wake-ups over a shared interest list) and
+//! blocking socket reads (a processed network frame wakes them and completion
+//! retries the receive). Private futexes use the same mechanism: a
 //! `FUTEX_WAIT` stores [`Pending::Futex`] and `FUTEX_WAKE` marks matching
 //! slots `Runnable`.
 //! Completion is dispatched by [`complete_pending`] after `activate_target`
@@ -35,7 +36,7 @@ use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};
 
-use crate::fd::{EpollState, Pipe, PipeReadEnd, PipeWriteEnd};
+use crate::fd::{EpollState, Eventfd, Pipe, PipeReadEnd, PipeWriteEnd};
 use crate::net::NetSocket;
 use crate::pty::{PtyPair, PtySide};
 use kernel_fs::vfs::CacheId;
@@ -74,6 +75,12 @@ pub enum Pending {
     /// A pipe write blocked because the buffer was full and a reader existed.
     PipeWrite {
         end: Arc<PipeWriteEnd>,
+        ptr: u64,
+        len: u64,
+    },
+    /// An eventfd read blocked on a zero counter.
+    EventfdRead {
+        eventfd: Arc<Eventfd>,
         ptr: u64,
         len: u64,
     },
@@ -170,6 +177,22 @@ impl PartialEq for Pending {
                 },
             ) => {
                 Arc::ptr_eq(left_end.pipe_arc(), right_end.pipe_arc())
+                    && left_ptr == right_ptr
+                    && left_len == right_len
+            }
+            (
+                Self::EventfdRead {
+                    eventfd: left_eventfd,
+                    ptr: left_ptr,
+                    len: left_len,
+                },
+                Self::EventfdRead {
+                    eventfd: right_eventfd,
+                    ptr: right_ptr,
+                    len: right_len,
+                },
+            ) => {
+                Arc::ptr_eq(left_eventfd, right_eventfd)
                     && left_ptr == right_ptr
                     && left_len == right_len
             }
@@ -376,6 +399,24 @@ pub(crate) fn block_on_pipe_write(end: Arc<PipeWriteEnd>, ptr: u64, len: u64) ->
     block_on_io(Pending::PipeWrite { end, ptr, len })
 }
 
+/// Block the current process on an eventfd read.
+///
+/// The syscall already tried the read and got `WouldBlock`, so the counter is
+/// zero and the descriptor is blocking. A write wakes the slot and completion
+/// retries the read with the target address space active.
+pub(crate) fn block_on_eventfd_read(eventfd: Arc<Eventfd>, ptr: u64, len: u64) -> KernelResult<()> {
+    let result = block_on_io(Pending::EventfdRead {
+        eventfd: Arc::clone(&eventfd),
+        ptr,
+        len,
+    });
+    if result.is_ok() && eventfd.poll().0 {
+        // A write between the failed read and the block must not be lost.
+        wake_eventfd_waiters(&eventfd);
+    }
+    result
+}
+
 /// Block the current process on a PTY read.
 pub(crate) fn block_on_pty_read(
     pair: Arc<PtyPair>,
@@ -530,6 +571,44 @@ fn wake_pipe_waiters_locked(table: &mut ProcessTable, pipe: &Arc<Pipe>, waiter: 
             // of them is cheap at MAX_PROCESSES and their completion
             // re-evaluates readiness before deciding to block again.
             (_, Some(Pending::Poll { .. } | Pending::Epoll { .. })) => true,
+            _ => false,
+        };
+        if !matches {
+            continue;
+        }
+        if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
+            && process.state == TaskState::Blocked
+        {
+            process.state = TaskState::Runnable;
+        }
+    }
+}
+
+/// Mark eventfd readers and readiness waiter slots runnable after a counter
+/// update.
+///
+/// Matching uses `Arc::ptr_eq`, so duplicates and `fork` children of the same
+/// eventfd wake together. Every `Poll`/`Epoll` waiter is woken because an
+/// eventfd transition can satisfy any readiness set that includes it;
+/// completion re-evaluates the condition and filters spurious wakes.
+pub(crate) fn wake_eventfd_waiters(eventfd: &Arc<Eventfd>) {
+    let mut table = PROCESSES.lock();
+    wake_eventfd_waiters_locked(&mut table, eventfd);
+}
+
+/// [`wake_eventfd_waiters`] for callers that already hold the process table.
+///
+/// Pending completion runs with `PROCESSES` locked; taking it again inside a
+/// read/write would deadlock, so the completion path calls this variant.
+fn wake_eventfd_waiters_locked(table: &mut ProcessTable, eventfd: &Arc<Eventfd>) {
+    let pending = PENDING.lock();
+    for (slot, entry) in pending.iter().enumerate() {
+        let matches = match entry {
+            Some(Pending::EventfdRead {
+                eventfd: entry_eventfd,
+                ..
+            }) => Arc::ptr_eq(entry_eventfd, eventfd),
+            Some(Pending::Poll { .. } | Pending::Epoll { .. }) => true,
             _ => false,
         };
         if !matches {

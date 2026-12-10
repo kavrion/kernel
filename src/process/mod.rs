@@ -53,9 +53,10 @@ pub use mm::{brk, mmap, mprotect, munmap};
 pub(crate) use pending::PENDING_TEST_LOCK;
 pub use pending::{Pending, clear_pending, has_pending, pending, set_pending, take_pending};
 pub(crate) use pending::{
-    PipeWaiter, block_on_epoll, block_on_flock, block_on_net_read, block_on_pipe_read,
-    block_on_pipe_write, block_on_poll, block_on_pty_read, block_on_pty_write, completion_active,
-    wake_flock_waiters, wake_net_waiters, wake_pipe_waiters, wake_pty_waiters,
+    PipeWaiter, block_on_epoll, block_on_eventfd_read, block_on_flock, block_on_net_read,
+    block_on_pipe_read, block_on_pipe_write, block_on_poll, block_on_pty_read, block_on_pty_write,
+    completion_active, wake_eventfd_waiters, wake_flock_waiters, wake_net_waiters,
+    wake_pipe_waiters, wake_pty_waiters,
 };
 pub use robust::{ROBUST_LIST_HEAD_SIZE, RobustList, current_robust_list, set_current_robust_list};
 pub use sched::{on_page_fault, on_syscall_exit, on_timer, preemptions, yield_current};

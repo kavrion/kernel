@@ -105,6 +105,21 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
                     Err(error) => error.as_errno().as_i64(),
                 };
             }
+            // An eventfd with a zero counter blocks a blocking descriptor and
+            // returns EAGAIN when EFD_NONBLOCK/O_NONBLOCK is set. The user
+            // pointer is retried with CR3 active after a write wakes the slot.
+            if let Some(eventfd) = crate::vfs::eventfd(fd) {
+                if eventfd.nonblock() {
+                    return Errno::EAGAIN.as_i64();
+                }
+                let Ok(len) = u64::try_from(len) else {
+                    return Errno::EINVAL.as_i64();
+                };
+                return match crate::process::block_on_eventfd_read(eventfd, ptr, len) {
+                    Ok(()) => 0,
+                    Err(error) => error.as_errno().as_i64(),
+                };
+            }
             let Some(slot) = crate::process::current_index() else {
                 return Errno::EAGAIN.as_i64();
             };

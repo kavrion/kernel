@@ -10,20 +10,20 @@ no se compila el handler (evita conflicto con `std`).
 
 ## Tests de host
 
-**408 tests de host en este crate** (994 en el workspace a fecha de
+**420 tests de host en este crate** (1006 en el workspace a fecha de
 2026-12-10). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
-red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
+eventfd, red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
 punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 (`-ECHILD`), `wait4` bloqueante/espurio/EINTR/SIGKILL y la tabla `Pending`,
 `stat_to_abi`, la resolución `AT_FDCWD`/absoluta/`AT_EMPTY_PATH`, el rechazo
 de punteros inválidos de `stat`/`fstat`/`newfstatat`/`access`/`faccessat`,
 los valores nominales de los relojes y sus errores (`-EINVAL`/`-EFAULT`), y
-número desconocido (`-ENOSYS`). El total de 994 incluye 408 tests en `kernel`,
+número desconocido (`-ENOSYS`). El total de 1006 incluye 420 tests en `kernel`,
 156 en `kernel-fs`, 83 en `kernel-net` (49 unitarios + 34 de integración) y 63
 en `ext4-ro` (55 unitarios + 8 de integración); el resto de crates no cambia.
 Los tests de `kernel-net`, `kernel-fs` y `ext4-ro` se ejecutan aparte y no
-forman parte de los 408 de este crate.
+forman parte de los 420 de este crate.
 
 ### Scheduler y procesos
 
@@ -121,7 +121,9 @@ forman parte de los 408 de este crate.
   `nfds > 1024` (`-EINVAL`), array nulo/fuera de ventana (`-EFAULT`), flags de
   `epoll_create1` (`-EINVAL`), operaciones `ADD`/`DEL`/`MOD`, duplicado
   (`-EEXIST`), ausente (`-ENOENT`), fd no epoll o el propio epfd (`-EINVAL`) y
-  `maxevents` fuera de rango. Para memoria:
+  `maxevents` fuera de rango. `eventfd`/`eventfd2` validan flags desconocidos
+  (`-EINVAL`), instalan el fd en el menor hueco, registran `EFD_CLOEXEC` y
+  `EFD_NONBLOCK` y comprueban lecturas con y sin `EFD_SEMAPHORE`. Para memoria:
   `brk(0)` antes de `init`, `brk` de crecimiento sin tabla (`-EAGAIN`), `mmap`
   con longitud cero, `MAP_FIXED`, `MAP_SHARED` o sin `MAP_ANONYMOUS`
   (`-EINVAL`), pista de dirección ignorada y `munmap`/`mprotect` con punteros
@@ -137,6 +139,10 @@ forman parte de los 408 de este crate.
   `pin_existing` sin página (`NotFound`) y pins duplicados al estilo `fork`.
   Los tests de PTEs `SHARED`/`SOFTWARE_SHARED`, `clone_user_space` y
   `clear_user_space` con hojas `PROT_NONE` altas viven en `kernel-core`.
+- Tests de `process/vma`: insert/remove/protect, place top-down, splits y
+  pinned/shared. La tabla usa `MAX_VMAS = 256` y los tests derivan el tamaño de
+  esa constante, así que ya no hay conteos fijos de 64; las 256 entradas cubren
+  los más de 64 mappings que reqwest/tokio crean con sus hilos.
 
 ### VFS y descriptores
 
@@ -175,6 +181,12 @@ forman parte de los 408 de este crate.
   pipe, `EBADF` tras cerrar y `None` para un `FileObject` interno sin ruta.
   `resolve_dirfd` cubre `AT_FDCWD`, ruta absoluta que ignora un fd inválido,
   directorio real, fichero (`ENOTDIR`) y fd cerrado (`EBADF`).
+- Tests de eventfd (`fd/eventfd.rs`): lectura/escritura del contador y
+  `dup`/`fork` compartiendo estado, `EFD_SEMAPHORE` consumiendo 1, buffers de
+  menos de 8 bytes (`-EINVAL`) y mayores (solo 8 transferidos), overflow en
+  `u64::MAX - 1` (`-EAGAIN` incluso bloqueante), `EFD_NONBLOCK` compartido y
+  mutable con `F_SETFL`, `poll`/`epoll` con `POLLIN`/`POLLOUT` según el
+  contador, y un `write` que despierta a un lector con `Pending::EventfdRead`.
 - Tests de xattrs: `xattr_syscalls_are_dispatched` recorre los doce números
   (188-199) y comprueba que llegan a la implementación (`-EFAULT`/`-EINVAL`/
   `-E2BIG`, nunca `-ENOSYS`); tmpfs cubre set/get/list/remove, `CREATE`/
@@ -198,9 +210,9 @@ forman parte de los 408 de este crate.
   `ADD`/`MOD`/`DEL` con `EEXIST`/`ENOENT`/`EBADF`/`EINVAL`, `epoll_collect`
   con datos y `data`, y descarte de un fd cerrado de la lista de intereses.
 - Tests de `process::pending`: `set`/`take`/`clear` por slot, slots fuera de
-  rango, wake de `PipeRead`/`PipeWrite` y de `Poll`/`Epoll` cuando cambia un
-  pipe, y deadlines de poll/epoll. Usan `PENDING_TEST_LOCK` y no mapean memoria
-  real.
+  rango, wake de `PipeRead`/`PipeWrite`, de `EventfdRead` al escribir el
+  contador y de `Poll`/`Epoll` cuando cambia un pipe o un eventfd, y deadlines
+  de poll/epoll. Usan `PENDING_TEST_LOCK` y no mapean memoria real.
 - Tests de montaje y `sendfile`: `mount("proc", "/proc", "proc", 0)` tras
   `init`, `stat_path("/proc/version")`, segundo montaje `-EEXIST`,
   `umount("/proc")`, `fstype` desconocido (`-ENODEV`), target relativo
@@ -262,7 +274,13 @@ forman parte de los 408 de este crate.
   del used ring, wrap de slots y flags RX/TX. Sin I/O ni DMA reales.
 - Tests de `syscall/net`: roundtrip de `sockaddr_in` con puerto e IP en orden
   de red, `sin_family` en orden de host, rechazo de longitudes cortas y
-  familias distintas, y layout de `SockaddrIn` de 16 bytes.
+  familias distintas, y layout de `SockaddrIn` de 16 bytes. Los tests de
+  `socket` cubren `SOCK_CLOEXEC`/`SOCK_NONBLOCK`, `IPPROTO_TCP`/`IPPROTO_UDP`,
+  protocolo/type inválidos y `EAFNOSUPPORT`; los de `getsockopt` cubren
+  `ENOTSOCK`/`EBADF`, `ENOPROTOOPT` antes de tocar punteros y `EFAULT`; los de
+  TCP confirman que `sendto` con dirección nula usa el stream (`ENETDOWN` sin
+  pila), una dirección no nula da `EISCONN` y `recvfrom` ignora `addr`/`addrlen`
+  (lectura de longitud cero = 0).
 - Tests de `fd`: un socket TCP y un socket UDP se crean, `fstat` devuelve
   `S_IFSOCK | 0o600`, `lseek` da `-ESPIPE`, `getdents` `-ENOTDIR` y
   `read`/`write`/`poll` devuelven `ENETDOWN`/sin readiness sin pila.
@@ -375,6 +393,16 @@ forman parte de los 408 de este crate.
   el paquete viven en la caché externa del workspace (`cache/xpm/xpm-local`), no
   se versionan. Se ejecuta por defecto (`XPM=1`) y se omite con aviso si falta la
   caché.
+- Smoke HTTP de `xpm` (`xpm-net-smoke.py`, F3.2-a): genera un repositorio
+  temporal desde `cache/xpm/xpm-local`, lo sirve por HTTP en
+  `0.0.0.0:45680`, arranca QEMU/OVMF con virtio-net legacy y user-net e inyecta
+  `usr/opt/xpm/xpm-net.sh` en una copia temporal del initramfs. El guest ejecuta
+  `xpm -Sy` (descarga `xaudit.db`) y `xpm -Ss xaudit-hello`, y el smoke exige
+  `XPM-NET-SYNC=0`, `XPM-NET-SEARCH=0`, la entrada
+  `xaudit/xaudit-hello 1.0.0-1` y `XPM-NET-SMOKE-DONE`. Requiere busybox y el
+  bundle `cache/xpm/xpm-local`; se ejecuta por defecto (`XPMNET=1`) y se omite
+  con aviso si falta alguno. No cubre la descarga/instalación de paquetes, que
+  sigue fallando después de la extracción, ni TLS/GPG.
 - Smoke de overlay persistente (`persist-smoke.py`): arranca QEMU dos veces
   contra el mismo directorio exportado por virtio-9p; la primera sesión escribe
   `persist-ok` en `/persist/file.txt` con `bb sh` y la segunda lo lee de vuelta.
@@ -391,9 +419,9 @@ forman parte de los 408 de este crate.
   payload y repite con `epoll_create1`/`epoll_ctl(ADD)`/`epoll_wait(-1)`
   comprobando `events` y `data`. Exige `poll ok`, `epoll ok` y
   `poll: status=0`; no necesita busybox. Limitaciones: timeout en ticks sin
-  calibrar, sin `epoll_create`, `EPOLLET`, `EPOLLONESHOT`, `eventfd` ni
-  anidamiento, y `ppoll` ignora la máscara de señales (las señales cancelan
-  con `EINTR`).
+  calibrar, sin `epoll_create`, `EPOLLET`, `EPOLLONESHOT` ni anidamiento, y
+  `ppoll` ignora la máscara de señales (las señales cancelan con `EINTR`).
+  Eventfd tiene tests de host propios y no se añade al fixture `polltest`.
 - Smoke `filemap` en QEMU/OVMF (`filemap-smoke.py`): mapea `/hello.txt`
   (tmpfs) y `/usr/bin/hello-dyn` (`CpioFs`) con `mmap` file-backed; exige
   `filemap: ok`, `filemap: status=0` y, cuando el `CpioFs` está presente,
@@ -446,7 +474,7 @@ forman parte de los 408 de este crate.
 | `poll-smoke.py` | `poll` bloqueante y `epoll_create1`/`epoll_ctl`/`epoll_wait` | `poll ok`, `epoll ok`, `poll: status=0` |
 | `preempt-smoke.py` | Preempción por timer con un bucle de usuario sin syscalls | Código de salida 0 |
 | `fpu-smoke.py` | Estado FPU/SSE2 por tarea a través de syscalls y preempción | Código de salida 0 |
-| `high-smoke.py` | Región alta, `mmap`/`mprotect`/`munmap`, W^X, `EFAULT` y `SIGSEGV` | Código de salida 0 |
+| `high-smoke.py` | Región alta de 256 MiB, `mmap`/`mprotect`/`munmap`, W^X, `EFAULT` y `SIGSEGV` | Código de salida 0 |
 | `filemap-smoke.py` | `mmap` file-backed de tmpfs y `CpioFs` | `filemap: ok`, `filemap: status=0`, `filemap: share ok` con `CpioFs` |
 | `dyn-smoke.py` | `PT_INTERP`/ld.so con `/usr/bin/hello-dyn` | Código de salida 0 |
 | `bash-smoke.py` | Bash y coreutils dinámicos con pipes | Código de salida 0 |
@@ -466,12 +494,14 @@ forman parte de los 408 de este crate.
 | `fsat-smoke.py` | `dirfd` real: `openat`/`newfstatat`/`mkdirat`/`symlinkat`/`readlinkat`/`linkat`/`renameat`/`fchmodat`/`fchownat`/`utimensat`/`unlinkat` | `fsat: ok`, `fsat: status=0` |
 | `xattrflock-smoke.py` | xattrs `user.*` y `flock` con `LOCK_NB`, `dup` y wake padre/hijo | `xattrflock: ok`, `xattrflock: status=0` |
 | `xpm-smoke.py` | Instalación local con el binario `xpm` 0.1.1 en `/tmp/xpmsmoke/root`: versión, `install`, symlink y payload | `xpm 0.1.1`, `XPM-VERSION=0`, `XPM-INSTALL=0`, `xaudit-link -> xaudit-hello`, `payload` |
+| `xpm-net-smoke.py` | HTTP xpm: `-Sy` descarga `xaudit.db` y `-Ss` busca `xaudit-hello` contra un mirror local en QEMU user-net; no cubre instalar paquetes | `XPM-NET-SYNC=0`, `XPM-NET-SEARCH=0`, `xaudit/xaudit-hello 1.0.0-1`, `XPM-NET-SMOKE-DONE` |
 | `persist-smoke.py` | Overlay persistente `/persist` sobre 9p RW: escritura en el primer arranque, comprobación en `root/upper/file.txt` y lectura tras el reinicio | `kernel: persist overlay ok`, `persist-ok`, `ls /persist` |
 | `matrix-smoke.sh` | Orquesta todos los anteriores (TCG, KVM si existe; la captura de pantalla se valida aparte) | Resultado agregado de la matriz |
 
 La matriz completa de scripts, variables (`NET`, `TCP`, `EXT4`, `PARTITION`,
 `DYN`, `BASH`, `PTY`, `PTYJOB`, `PTHREAD`, `FSMETA`, `FSAT`, `XATTRFLOCK`,
-`MKNOD`, `NINEP`, `XPM`, `PERSIST`, etc.), fixtures y requisitos de QEMU/OVMF vive en
+`MKNOD`, `NINEP`, `XPM`, `XPMNET`, `PERSIST`, etc.), fixtures y requisitos de
+QEMU/OVMF vive en
 [`kernel-tests/qemu/README.md`](../../../kernel-tests/qemu/README.md).
 
 ## Criterios de aceptación
@@ -489,17 +519,21 @@ La matriz completa de scripts, variables (`NET`, `TCP`, `EXT4`, `PARTITION`,
   busybox, `block special file`.
 - Los smokes de cada dominio exigen sus marcadores explícitos; la matriz
   omite con aviso los pasos cuyo fixture opcional falta (`pthread`,
-  `mkfs.ext4`, `sfdisk`/`sgdisk`, `cache/xpm`, etc.). Sin busybox, `overlay` y
-  `persist` se omiten pero `fsmeta` y `9p` fallan; `partition` omite solo los
-  checks de `/dev/vda1`. `net`, `tcp`, `fsmeta`, `fsat`, `xattrflock`, `mknod`,
-  `partition`, `9p`, `xpm` y `persist` se ejecutan por defecto (`NET=1`,
-  `TCP=1`, `FSMETA=1`, `FSAT=1`, `XATTRFLOCK=1`, `MKNOD=1`, `PARTITION=1`,
-  `NINEP=1`, `XPM=1`, `PERSIST=1`) y se omiten con el valor `0`.
+  `mkfs.ext4`, `sfdisk`/`sgdisk`, `cache/xpm`, etc.). Sin busybox, `overlay`,
+  `xpm-net` y `persist` se omiten pero `fsmeta` y `9p` fallan; `partition` omite
+  solo los checks de `/dev/vda1`. `net`, `tcp`, `fsmeta`, `fsat`, `xattrflock`,
+  `mknod`, `partition`, `9p`, `xpm`, `xpm-net` y `persist` se ejecutan por
+  defecto (`NET=1`, `TCP=1`, `FSMETA=1`, `FSAT=1`, `XATTRFLOCK=1`, `MKNOD=1`,
+  `PARTITION=1`, `NINEP=1`, `XPM=1`, `XPMNET=1`, `PERSIST=1`) y se omiten con el
+  valor `0`.
 - `xpm-smoke.py` exige los marcadores de versión, instalación, symlink y
-  payload; `persist-smoke.py` exige `kernel: persist overlay ok` y la lectura del
-  fichero tras el segundo arranque. La última matriz funcional completa (TCG y
-  arranque KVM, incluidos `xpm` y `persist`, más `NET`/`TCP`/`NINEP`) quedó en
-  verde; la captura de pantalla se valida aparte.
+  payload; `xpm-net-smoke.py` exige `XPM-NET-SYNC=0`, `XPM-NET-SEARCH=0`, la
+  entrada `xaudit/xaudit-hello 1.0.0-1` y `XPM-NET-SMOKE-DONE` (sin cubrir la
+  instalación de paquetes por HTTP); `persist-smoke.py` exige
+  `kernel: persist overlay ok` y la lectura del fichero tras el segundo arranque.
+  La última matriz funcional completa (TCG y arranque KVM, incluidos `xpm`,
+  `xpm-net`, `persist`, `NET`, `TCP` y `NINEP`) quedó en verde; la captura de
+  pantalla se valida aparte.
 - `dyn`, `bash`, `pty` y `ptyjob` fallan con un mensaje claro si la imagen no
   lleva la closure dinámica.
 - Los tests de host no tocan UART, CR3 ni frames reales; los smokes se

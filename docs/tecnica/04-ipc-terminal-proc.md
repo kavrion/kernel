@@ -18,21 +18,26 @@ Readiness por objeto:
 | fichero/directorio/dispositivo de carácter | los bits `POLLIN`/`POLLOUT` solicitados: nunca bloquean |
 | pipe de lectura | `POLLIN` si hay datos o EOF (sin writers) y `POLLHUP` si no quedan writers |
 | pipe de escritura | `POLLOUT` si hay espacio y readers, `POLLERR`/`POLLHUP` si no quedan readers |
+| eventfd | `POLLIN` si el contador no es cero; `POLLOUT` si no ha llegado a `u64::MAX - 1` |
 | socket UDP | `POLLIN` si hay datagramas en la cola; `POLLOUT` si la pila existe |
 | socket TCP | `POLLIN` con datos o EOF (FIN/RST); `POLLOUT` solo en `Established` |
 | fd cerrado | `POLLNVAL` |
 | fd negativo | se ignora (`revents = 0`) |
 | epoll anidado | no reporta readiness propia |
 
-`POLLERR`/`POLLHUP` se reportan aunque no se pidieran. Un `poll`/`ppoll` sin
-descriptores listos valida el deadline y bloquea el proceso con
+Un `read` de eventfd con contador cero usa `Pending::EventfdRead` (o `-EAGAIN`
+con `EFD_NONBLOCK`); un `write` despierta a los lectores bloqueados y a los
+waiters de `poll`/`epoll`. `POLLERR`/`POLLHUP` se reportan aunque no se pidieran.
+Un `poll`/`ppoll` sin descriptores listos valida el deadline y bloquea el proceso
+con
 `Pending::Poll`; `ppoll` ignora la máscara de señales. Un `epoll_create1` crea
 un `FdObject::Epoll` con una lista de intereses `(fd, events, data)`; `dup` y
 `fork` comparten el `Arc<EpollState>`, y `epoll_ctl` aplica `ADD`/`DEL`/`MOD`
-con los errores `EBADF`/`EEXIST`/`ENOENT`/`EINVAL`. `epoll_wait`/`epoll_pwait`
-recogen hasta `maxevents` (1..=1024), descartan los fds cerrados y escriben
-`struct epoll_event` packed de 12 bytes; si no hay eventos duermen con
-`Pending::Epoll`.
+con los errores `EBADF`/`EEXIST`/`ENOENT`/`EINVAL`. `epoll_event` está packed de
+12 bytes; un eventfd se registra como cualquier pipe/PTY y sus writes despiertan
+a los waiters. `epoll_wait`/`epoll_pwait` recogen hasta `maxevents`
+(1..=1024), descartan los fds cerrados y escriben los eventos; si no hay eventos
+duermen con `Pending::Epoll`.
 
 Los deadlines se expresan en ticks absolutos del LAPIC: `timeout` positivo se
 redondea hacia arriba a ticks (`TIMER_TICKS_PER_SEC = 100`), `0` solo sondea y
@@ -58,18 +63,23 @@ pila (`kernel-net::NetStack`) no conoce procesos. El puente es
   syscall guarda `Pending::NetRead { socket, ptr, len, from }`, marca el proceso
   `Blocked` y devuelve 0. El `Arc<NetSocket>` mantiene vivo el socket aunque se
   cierre el descriptor o se haga `fork` durante la espera.
-- `recvfrom` valida antes de dormir el buffer y el `sockaddr_in` de salida; el
-  completion escribe los datos, el origen y `addrlen = 16`. Un `sockaddr` nulo
-  solo descarta el origen. `read`/`recv` sobre TCP no devuelven origen;
-  `recvfrom` sobre TCP es `-EOPNOTSUPP`.
+- `recvfrom` valida antes de dormir el buffer y, en UDP, el `sockaddr_in` de
+  salida; el completion escribe los datos, el origen y `addrlen = 16`. Un
+  `sockaddr` nulo solo descarta el origen. Sobre TCP, `recvfrom` ignora
+  `sockaddr`/`addrlen` y lee el stream conectado, igual que `read`.
 - El completion de `NetRead` corre con `PROCESSES` tomado y el CR3 del destino
   activo. Reintenta la lectura sin drenar la NIC (`completion_active` evita un
   `net::poll` anidado); si sigue vacío, vuelve a `Blocked`, y una señal
   entregable cancela con `-EINTR`.
 - `send`/`sendto`/`write` no duermen: UDP reintenta un ARP pendiente con un
   número acotado de drenajes y devuelve `-EAGAIN` si no se resuelve; TCP envía
-  como mucho un MSS y devuelve los bytes aceptados. `sendto` exige
-  `flags == 0`; `MSG_DONTWAIT` no está soportado.
+  como mucho un MSS y devuelve los bytes aceptados. `sendto` sobre TCP escribe
+  en el stream conectado si `sockaddr` es nulo y devuelve `-EISCONN` si no.
+  `sendto`/`recvfrom` exigen `flags == 0`; `MSG_DONTWAIT` no está soportado.
+- `getsockopt` (55) cubre las consultas `SOL_SOCKET` que usa un cliente HTTP
+  sencillo: `SO_ERROR` (siempre 0), `SO_TYPE`, `SO_DOMAIN` y `SO_PROTOCOL`.
+  Escribe un `i32` y fija `optlen = 4`; nivel/opción desconocidos
+  `-ENOPROTOOPT` y fd no socket `-ENOTSOCK`. No hay `setsockopt`.
 
 `kernel::net::poll` drena la NIC una vez (consulta el used ring RX, procesa las
 tramas y encola datagramas o datos TCP). Devuelve `true` si procesó al menos
@@ -92,9 +102,10 @@ de modo que un `poll` del usuario ve los paquetes ya recibidos. Un
 `ppoll`/`epoll_pwait` siguen ignorando la máscara de señales.
 
 Limitaciones: la configuración es estática (`10.0.2.15/24`, gw `10.0.2.2`, DNS
-`10.0.2.3`), no hay `O_NONBLOCK`/`MSG_DONTWAIT`, `listen`/`accept`,
-`sendmsg`/`recvmsg` ni `socketpair`; TCP no retransmite, no estima RTT y usa
-una ventana fija. `recv` bloquea siempre y `send` no bloquea.
+`10.0.2.3`), no hay `O_NONBLOCK`/`MSG_DONTWAIT` para sockets, `setsockopt`,
+`listen`/`accept`, `sendmsg`/`recvmsg` ni `socketpair`; TCP no retransmite, no
+estima RTT y usa una ventana fija. `recv` bloquea siempre y `send` no bloquea.
+`getsockopt` solo cubre las cuatro opciones `SOL_SOCKET` indicadas.
 
 ## futex privado y robust list
 
@@ -237,14 +248,16 @@ fallback. `meminfo` usa frames libres y page cache (`PageCachePages`,
   ticks del LAPIC sin calibrar (redondeo hacia arriba y hasta un tick de
   retraso); no hay `poll` con `POLLPRI`; `ppoll`/`epoll_pwait` ignoran la
   máscara de señales. La familia `epoll` es básica: sin `epoll_create` (213),
-  `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE`, `eventfd` ni anidamiento; solo
-  `epoll_create1`, `epoll_ctl` y `epoll_wait`/`epoll_pwait`.
+  `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE` ni anidamiento; `eventfd` ya se
+  puede observar, y solo existen `epoll_create1`, `epoll_ctl` y
+  `epoll_wait`/`epoll_pwait`.
 - La red está limitada a una interfaz virtio-net legacy con configuración
   estática de QEMU. `recv`/`read` bloquean con `Pending::NetRead` sin
   `O_NONBLOCK` ni `MSG_DONTWAIT`; `send`/`write` no duermen y TCP acepta como
   mucho un MSS. No hay `listen`/`accept`, retransmisión/RTO/ventana dinámica,
-  IPv6, DHCP, DNS en kernel, `setsockopt`/`getsockopt`, `sendmsg`/`recvmsg` ni
-  `socketpair`. La pila descarta fragmentos IPv4 y no calcula checksum UDP de
+  IPv6, DHCP, DNS en kernel, `setsockopt`, `sendmsg`/`recvmsg` ni `socketpair`;
+  `getsockopt` solo cubre `SOL_SOCKET` (`SO_ERROR`, `SO_TYPE`, `SO_DOMAIN` y
+  `SO_PROTOCOL`). La pila descarta fragmentos IPv4 y no calcula checksum UDP de
   salida.
 - Los pipes usan un buffer único de 4 KiB (no `PIPE_BUF` atómico por
   escritor), contadores de extremos, `Pending::PipeRead`/`PipeWrite` y

@@ -78,9 +78,10 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 
 | Syscall | Comportamiento |
 |---|---|
-| `read` (0) | usa `fd_read` sobre el objeto del fd: consola si tiene `read` (bloquea hasta el primer byte y drena), fichero VFS con su offset o extremo de lectura de pipe; en un pipe vacío con writers bloquea con `Pending::PipeRead` (o `-EAGAIN` con `O_NONBLOCK`), sin writers devuelve 0 (EOF); `len == 0` devuelve 0; fd cerrado o no legible `-EBADF` |
-| `write` (1) | usa `fd_write`: consola si tiene `write`, fichero VFS con su offset o extremo de escritura de pipe; un pipe lleno bloquea con `Pending::PipeWrite` (o `-EAGAIN` con `O_NONBLOCK`), sin readers devuelve `-EPIPE` y encola `SIGPIPE`; admite escritura parcial; fd cerrado o no escribible `-EBADF` |
+| `read` (0) | usa `fd_read` sobre el objeto del fd: consola si tiene `read` (bloquea hasta el primer byte y drena), fichero VFS con su offset, extremo de lectura de pipe, eventfd (8 bytes LE) o socket; en un pipe vacío con writers bloquea con `Pending::PipeRead` (o `-EAGAIN` con `O_NONBLOCK`), sin writers devuelve 0 (EOF); un eventfd con contador cero bloquea con `Pending::EventfdRead` (o `-EAGAIN` con `EFD_NONBLOCK`); `len == 0` devuelve 0 salvo en eventfd, que exige 8 bytes (`-EINVAL`); fd cerrado o no legible `-EBADF` |
+| `write` (1) | usa `fd_write`: consola si tiene `write`, fichero VFS con su offset, extremo de escritura de pipe, eventfd (suma 8 bytes LE) o socket; un pipe lleno bloquea con `Pending::PipeWrite` (o `-EAGAIN` con `O_NONBLOCK`), sin readers devuelve `-EPIPE` y encola `SIGPIPE`; un eventfd que supera `u64::MAX - 1` devuelve `-EAGAIN`; admite escritura parcial; fd cerrado o no escribible `-EBADF` |
 | `pipe` (22), `pipe2` (293) | crea un pipe anónimo de 4 KiB; instala read end y write end en los dos fds libres más bajos; `pipe2` acepta solo `O_CLOEXEC` (0o2000000) y `O_NONBLOCK` (0o4000), otro flag `-EINVAL`; valida el buffer de dos `i32` LE (`-EFAULT`) antes de instalar y devuelve 0 |
+| `eventfd` (284), `eventfd2` (290) | crea un contador de 64 bits compartido por `dup`/`fork`; `eventfd2` acepta `EFD_SEMAPHORE` (1), `EFD_NONBLOCK` (0o4000) y `EFD_CLOEXEC` (0o2000000), otro bit `-EINVAL`; `read`/`write` usan 8 bytes LE (buffers menores `-EINVAL`, mayores solo transfieren 8); una lectura normal drena el contador y `EFD_SEMAPHORE` consume 1; contador cero bloquea con `Pending::EventfdRead` o `-EAGAIN` con `EFD_NONBLOCK`; un write que supere `u64::MAX - 1` da `-EAGAIN`; `poll`/`epoll` informan `POLLIN` con contador no cero y `POLLOUT` mientras no esté lleno |
 | `dup` (32) | duplica `old` en el menor fd libre (incluidos 0..=2 si están cerrados); comparte objeto y offset (o extremo de pipe); `-EBADF`/`-EMFILE` |
 | `dup2` (33) | si `old == new` y es válido devuelve `new`; si no, cierra `new` e instala el objeto de `old`; `-EBADF` |
 | `dup3` (292) | como `dup2` pero solo admite `O_CLOEXEC`; `old == new` o flags extra `-EINVAL`; si `new` está fuera de rango `-EBADF` |
@@ -113,11 +114,11 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `lseek` (8) | `lseek(fd, offset i64, whence)`; `SET`/`CUR`/`END`; fichero VFS; consola y pipes `-ESPIPE`; posición negativa `-EINVAL` |
 | `sendfile` (40) | `in_fd` y `out_fd` deben estar abiertos; copia en trozos de 4 KiB con `fd_read`/`fd_write` (consola o fichero según el objeto); `count` limitado a 1 MiB; si `offset != NULL` lee en esa posición, restaura el cursor del descriptor y escribe la nueva posición en `*offset` (i64 LE); si es nulo usa y avanza el cursor; `-EBADF`/`-EFAULT`/`-EINVAL`; tras transferencia parcial devuelve el total |
 | `fsync` (74), `fdatasync` (75) | validan el fd con `fd_inode`: un fichero devuelve 0, un fd cerrado `-EBADF` y un descriptor sin inodo (consola, pipe, PTY o socket) `-EINVAL`; no hay flush explícito porque el VFS escribe de forma síncrona y no se envía `Tfsync` al 9p |
-| `socket` (41) | `AF_INET` (2) y `protocol == 0`; `SOCK_DGRAM` (2) instala un `UdpSocket` y `SOCK_STREAM` (1) un `TcpSocket` en `FdObject::Socket`; otra familia `-EAFNOSUPPORT`, otro protocolo `-EPROTONOSUPPORT`, otro tipo `-EINVAL`; devuelve el fd |
+| `socket` (41) | `AF_INET` (2); `SOCK_DGRAM` (2) instala un `UdpSocket` y `SOCK_STREAM` (1) un `TcpSocket` en `FdObject::Socket`; acepta `SOCK_CLOEXEC` (0o2000000) y `SOCK_NONBLOCK` (0o4000) en `type` (solo se registra CLOEXEC porque los sockets siguen bloqueando); `protocol` 0 o el `IPPROTO_TCP`/`IPPROTO_UDP` que corresponda, otro `-EPROTONOSUPPORT`; otra familia `-EAFNOSUPPORT`, otro tipo `-EINVAL`; devuelve el fd |
 | `connect` (42) | `sockaddr_in` de 16 bytes (`sin_family` en orden de host, `sin_port`/`sin_addr` en red); UDP fija el peer y enlaza un puerto efímero si hace falta; TCP hace apertura activa y drena la pila hasta el handshake con un límite acotado (`-EAGAIN`/`-ECONNREFUSED`); longitud corta `-EINVAL`, puntero nulo `-EFAULT`, familia distinta `-EAFNOSUPPORT`, fd no socket `-ENOTSOCK` |
 | `accept` (43) | `-EOPNOTSUPP`: no hay servidor TCP |
-| `sendto` (44) | solo UDP; `flags != 0` (incluido `MSG_DONTWAIT`) `-EINVAL`; TCP `-EOPNOTSUPP`; `sockaddr` nulo `-ENOTCONN`; valida el buffer y envía, reintentando un ARP pendiente de forma acotada; devuelve los bytes enviados o `-EAGAIN` si el ARP no se resuelve |
-| `recvfrom` (45) | solo UDP; `flags != 0` `-EINVAL`; TCP `-EOPNOTSUPP`; valida buf y `sockaddr_in` antes de dormir; sin datagrama registra `Pending::NetRead` y el completion escribe datos, origen y `addrlen = 16`; un `sockaddr` nulo se acepta y una capacidad `< 16` devuelve `-EINVAL` |
+| `sendto` (44) | UDP: `sockaddr` obligatorio, sin él `-ENOTCONN`; TCP: `sockaddr` nulo escribe en el stream conectado y uno no nulo `-EISCONN`; `flags != 0` (incluido `MSG_DONTWAIT`) `-EINVAL`; valida el buffer y envía, reintentando un ARP pendiente de forma acotada; devuelve los bytes enviados o `-EAGAIN` si el ARP no se resuelve |
+| `recvfrom` (45) | UDP: devuelve el origen en `sockaddr_in`; `sockaddr` nulo se acepta y una capacidad `< 16` devuelve `-EINVAL`; TCP: ignora `sockaddr`/`addrlen` y lee el stream conectado; `flags != 0` `-EINVAL`; valida el buffer antes de dormir; sin datos registra `Pending::NetRead` y el completion escribe datos y, en UDP, origen con `addrlen = 16` |
 | `sendmsg` (46) | `-EOPNOTSUPP`: vectores de socket todavía no soportados |
 | `recvmsg` (47) | `-EOPNOTSUPP`: vectores de socket todavía no soportados |
 | `shutdown` (48) | `how` 0 (`SHUT_RD`) es no-op; 1/2 (`SHUT_WR`/`SHUT_RDWR`) envían FIN en TCP y son no-op en UDP; `how > 2` `-EINVAL` |
@@ -125,23 +126,24 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `listen` (50) | `-EOPNOTSUPP`: no hay servidor TCP |
 | `getsockname` (51) | escribe `sockaddr_in` local y `addrlen = 16`; sin puerto devuelve `0.0.0.0:0`; `sockaddr` nulo, `addrlen_ptr` nulo o buffer inválido `-EFAULT`; capacidad `< 16` `-EINVAL` |
 | `getpeername` (52) | escribe el peer fijado por `connect`; sin peer `-ENOTCONN`; mismos errores de buffer que `getsockname` |
+| `getsockopt` (55) | solo `SOL_SOCKET`: `SO_ERROR` (0), `SO_TYPE` (`SOCK_DGRAM`/`SOCK_STREAM`), `SO_DOMAIN` (`AF_INET`) y `SO_PROTOCOL` (`IPPROTO_UDP`/`IPPROTO_TCP`); escribe un `i32` de 4 bytes y fija `optlen = 4`; nivel/opción desconocidos `-ENOPROTOOPT`, `optlen` corto o inválido `-EINVAL`/`-EFAULT`, fd no socket `-ENOTSOCK` |
 | `socketpair` (53) | `-EOPNOTSUPP`: pares de sockets todavía no soportados |
 | `mount` (165) | `(source, target, fstype, flags, data)`: `source` nulo -> `""`, `data` ignorado; copia strings con `user_cstr`; `vfs::mount` exige `target` absoluto y directorio existente; drivers `proc` (fuerza `RDONLY`), `tmpfs`, `devtmpfs`, `sysfs` y `ext4`; en `ext4` la fuente es `/dev/vda1` o `vda1`, se resuelve en el registro de devfs y se monta siempre `RDONLY` (fuente vacía, con componentes extra o no registrada `-ENODEV`); otro `fstype` `-ENODEV`; mapea `MS_RDONLY`(1)/`MS_NOSUID`(2)/`MS_NODEV`(4)/`MS_NOEXEC`(8); target ya montado `-EEXIST` |
 | `umount2` (166) | `(target, flags)`: `vfs::umount`; flags ignorados; `/` `-EBUSY`, target sin montaje `-ENOENT` |
-| `mmap` (9) | anónimo privado o fichero en la región alta (`0x10_0000_0000..+64 MiB`); `MAP_FIXED` solo ahí; anónimo exige `MAP_PRIVATE\|MAP_ANONYMOUS`; fichero admite `MAP_PRIVATE` RO/RX/RW (copia privada) y `MAP_SHARED` RO, rechaza `MAP_SHARED` escribible; RO/RX de un inodo con `cache_sharable` comparte página y pin por PTE; crece hacia abajo con guard page; `len == 0`/offset no alineado o fuera del fichero `-EINVAL`, sin hueco/frames `-ENOMEM` |
+| `mmap` (9) | anónimo privado o fichero en la región alta (`0x10_0000_0000..+256 MiB`, tabla de 256 VMAs); `MAP_FIXED` solo ahí; anónimo exige `MAP_PRIVATE\|MAP_ANONYMOUS`; fichero admite `MAP_PRIVATE` RO/RX/RW (copia privada) y `MAP_SHARED` RO, rechaza `MAP_SHARED` escribible; RO/RX de un inodo con `cache_sharable` comparte página y pin por PTE; crece hacia abajo desde `USER_HIGH_MMAP_TOP` hasta `USER_HIGH_MMAP_FLOOR` (el límite del main alto) con guard page; `len == 0`/offset no alineado o fuera del fichero `-EINVAL`, sin hueco/frames `-ENOMEM` |
 | `mprotect` (10) | valida VMA y PTEs en la región alta, rechaza W^X, materializa `PROT_NONE` si hace falta y divide VMAs; un mapeo privado pinned que pasa a RW se privatiza (copia y unpin); un `MAP_SHARED` a RW `-EINVAL`; el rango bajo sigue siendo no-op |
 | `munmap` (11) | desmapea la región alta, libera frames privados, suelta los pins de las VMAs retiradas y recorta/divide VMAs; el rango bajo sigue siendo no-op |
 | `brk` (12) | `0` devuelve el break actual; crece con páginas zeroed RW\|USER\|NX; sin hueco devuelve el break actual sin error; decrecer solo actualiza el puntero |
 | `getdents` (78) | empaqueta `struct linux_dirent` (cabecera 18 bytes, nombre NUL, relleno a 8) desde el mismo offset del `File` que `getdents64`; 0 al final; `-ENOTDIR` sobre ficheros |
 | `getdents64` (217) | empaqueta `struct linux_dirent64` desde el offset del `File`; 0 al final; `-ENOTDIR` sobre ficheros |
 | `statx` (332) | misma resolución que `newfstatat`; escribe 256 bytes con `STATX_BASIC_STATS` (`stx_mask=0x7ff`), `stx_blksize=4096`, `stx_nlink`/`stx_uid`/`stx_gid` y timestamps desde el inodo (tmpfs y overlay reales; cpio/ext4/devfs/procfs mantienen los defaults 0/0/1/cero), modo/ino/tamaño/bloques reales, device 0 y `stx_mnt_id=0`; `AT_SYMLINK_NOFOLLOW` y `mask` ignorados; buffer inválido `-EFAULT` |
-| `fcntl` (72) | `F_GETFD`/`F_SETFD` modelan `FD_CLOEXEC`; `F_DUPFD`/`F_DUPFD_CLOEXEC` duplican desde `arg`; `F_GETFL`/`F_SETFL` consultan y fijan `O_NONBLOCK` en pipes (consola/ficheros conservan el no-op); fd cerrado `-EBADF`; resto `-EINVAL`; los locks POSIX (`F_SETLK`/`F_SETLKW`/`F_GETLK`) no están implementados |
+| `fcntl` (72) | `F_GETFD`/`F_SETFD` modelan `FD_CLOEXEC`; `F_DUPFD`/`F_DUPFD_CLOEXEC` duplican desde `arg`; `F_GETFL`/`F_SETFL` consultan y fijan `O_NONBLOCK` en pipes, PTY y eventfd (consola/ficheros conservan el no-op); fd cerrado `-EBADF`; resto `-EINVAL`; los locks POSIX (`F_SETLK`/`F_SETLKW`/`F_GETLK`) no están implementados |
 | `flock` (73) | advisory lock por open-file-description: `LOCK_SH`/`LOCK_EX`/`LOCK_UN` con `LOCK_NB`; la clave es `(fs_id, ino)` y el owner vive en el `FileObject`, compartido por `dup`/`fork`; un conflicto sin `LOCK_NB` duerme con `Pending::Flock` y se reintenta al liberar; `LOCK_UN` o el cierre del último duplicado libera; fd no fichero `-EINVAL`, inodo sin `cache_id` (overlay/dev/proc) `-EOPNOTSUPP`, conflicto con `LOCK_NB` `-EAGAIN`; la conversión `SH`/`EX` del mismo owner actualiza el modo |
-| `poll` (7) | `nfds <= 1024`; valida el array de `pollfd` de 8 bytes (`-EFAULT`); `fd_poll` informa de consola en la dirección permitida, ficheros en `POLLIN`/`POLLOUT`, pipes según datos/espacio/EOF/peer cerrado (`POLLIN`/`POLLOUT`/`POLLHUP`/`POLLERR`), fd cerrado `POLLNVAL` y negativo ignorado; `timeout` en ms redondeado a ticks (`0` sondeo, negativo infinito); si no hay nadie listo duerme con `Pending::Poll`; `-EINVAL`/`-EFAULT`/`-EINTR` |
+| `poll` (7) | `nfds <= 1024`; valida el array de `pollfd` de 8 bytes (`-EFAULT`); `fd_poll` informa de consola en la dirección permitida, ficheros en `POLLIN`/`POLLOUT`, pipes según datos/espacio/EOF/peer cerrado (`POLLIN`/`POLLOUT`/`POLLHUP`/`POLLERR`), eventfd con `POLLIN` si el contador no es cero y `POLLOUT` si no está lleno, fd cerrado `POLLNVAL` y negativo ignorado; `timeout` en ms redondeado a ticks (`0` sondeo, negativo infinito); si no hay nadie listo duerme con `Pending::Poll`; `-EINVAL`/`-EFAULT`/`-EINTR` |
 | `ppoll` (271) | como `poll` con timeout `timespec` (nulo = infinito; `tv_sec < 0` o `tv_nsec` fuera de `0..1e9` `-EINVAL`); la máscara de señales se ignora y una señal entregable cancela con `-EINTR` |
 | `epoll_create1` (291) | crea un fd `FdObject::Epoll` con `EpollState` compartido por `dup`/`fork`; solo acepta `EPOLL_CLOEXEC` (0o2000000); otro flag `-EINVAL`; devuelve el fd |
-| `epoll_ctl` (233) | `ADD` (1)/`DEL` (2)/`MOD` (3) sobre la lista `(fd, events, data)`; lee `struct epoll_event` packed de 12 bytes (`events: u32`, `data: u64`); fd no epoll `-EINVAL`, fd cerrado `-EBADF`, duplicado `-EEXIST`, ausente `-ENOENT`, operación desconocida `-EINVAL`; no permite observar el propio epfd |
-| `epoll_wait` (232), `epoll_pwait` (281) | `maxevents` 1..=1024; `epoll_collect` recoge intereses listos y descarta fds cerrados; escribe eventos packed y devuelve el número; si no hay ninguno duerme con `Pending::Epoll`; timeout en ms o `timespec` (en `pwait`), `sigmask` ignorada; `-EINVAL`/`-EFAULT`/`-EINTR` |
+| `epoll_ctl` (233) | `ADD` (1)/`DEL` (2)/`MOD` (3) sobre la lista `(fd, events, data)`; lee `struct epoll_event` packed de 12 bytes (`events: u32`, `data: u64`); un eventfd se registra como cualquier pipe/PTY; fd no epoll `-EINVAL`, fd cerrado `-EBADF`, duplicado `-EEXIST`, ausente `-ENOENT`, operación desconocida `-EINVAL`; no permite observar el propio epfd |
+| `epoll_wait` (232), `epoll_pwait` (281) | `maxevents` 1..=1024; `epoll_collect` recoge intereses listos (incluido eventfd) y descarta fds cerrados; escribe eventos packed y devuelve el número; si no hay ninguno duerme con `Pending::Epoll`; timeout en ms o `timespec` (en `pwait`), `sigmask` ignorada; `-EINVAL`/`-EFAULT`/`-EINTR` |
 | `clock_gettime` (228) | soporta REALTIME(0), MONOTONIC(1), PROCESS/THREAD_CPUTIME(2/3), MONOTONIC_RAW(4), COARSE(5/6) y BOOTTIME(7); escribe `Timespec`; clockid desconocido `-EINVAL`, puntero inválido `-EFAULT` |
 | `clock_getres` (229) | escribe `{0, 1_000_000}` (1 ms nominal) para los clockid soportados; desconocido `-EINVAL` |
 | `gettimeofday` (96) | escribe `Timeval` con el reloj REALTIME nominal; el timezone no se lee |
@@ -189,15 +191,17 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
   El retorno sigue siendo `-ENOSYS`.
 - Los punteros de usuario se validan contra la unión de la ventana baja
   (`0x0040_0000..0x0080_0000`) y la región alta
-  (`0x10_0000_0000..+64 MiB`), sin overflow en `ptr + len`, con puntero no nulo
+  (`0x10_0000_0000..+256 MiB`), sin overflow en `ptr + len`, con puntero no nulo
   y page walk por PTE (`USER` presente y escritura si aplica). Huecos
   supervisores, huge pages y cruces entre regiones devuelven `-EFAULT`.
 - Los sockets usan `sockaddr_in` de 16 bytes: `sin_family` en orden de host,
   `sin_port` y `sin_addr` en orden de red. Solo se acepta `AF_INET`; una
   longitud menor que 16 es `-EINVAL`, un puntero nulo `-EFAULT` y una familia
   distinta `-EAFNOSUPPORT`. `sendto`/`recvfrom` exigen `flags == 0`
-  (`MSG_DONTWAIT` incluido devuelve `-EINVAL`); `recvfrom` acepta un
-  `sockaddr` de salida nulo, pero `getsockname`/`getpeername` no.
+  (`MSG_DONTWAIT` incluido devuelve `-EINVAL`); en TCP un `sockaddr` nulo usa el
+  stream conectado (`sendto`) o se ignora (`recvfrom`), y `getsockname`/
+  `getpeername` siguen exigiendo dirección. `getsockopt` solo atiende
+  `SOL_SOCKET` (`SO_ERROR`, `SO_TYPE`, `SO_DOMAIN` y `SO_PROTOCOL`).
 - Las cadenas de usuario (`user_cstr`) se copian con límite explícito: se exige
   NUL dentro de la ventana, se rechaza un cruce de `USER_LIMIT` (`-EFAULT`) y
   una cadena sin NUL en el límite (`-ENAMETOOLONG`). UTF-8 inválido devuelve
@@ -281,14 +285,16 @@ Procedimiento común:
 `fcntl` (72) mantiene el bit close-on-exec de cada descriptor. `flock` (73) es
 una llamada aparte con su propia tabla por open-file-description; los locks
 POSIX de `fcntl` (`F_SETLK`/`F_SETLKW`/`F_GETLK`) siguen sin implementarse.
+`F_GETFL`/`F_SETFL` actualizan `O_NONBLOCK` en pipes, PTY y eventfd; consola y
+ficheros conservan el no-op.
 
 | cmd | valor | resultado |
 |---|---|---|
 | `F_DUPFD` | 0 | duplica en el menor fd >= `arg` |
 | `F_GETFD` | 1 | 0 o `FD_CLOEXEC` (1) |
 | `F_SETFD` | 2 | fija `FD_CLOEXEC` con `arg & 1`; resto de bits ignorados |
-| `F_GETFL` | 3 | flags de estado; `O_NONBLOCK` en pipes/PTY; `-EBADF` si no |
-| `F_SETFL` | 4 | fija `O_NONBLOCK` en pipes/PTY; consola/ficheros son no-op; `-EBADF` si no |
+| `F_GETFL` | 3 | flags de estado; `O_NONBLOCK` en pipes/PTY/eventfd; `-EBADF` si no |
+| `F_SETFL` | 4 | fija `O_NONBLOCK` en pipes/PTY/eventfd; consola/ficheros son no-op; `-EBADF` si no |
 | `F_DUPFD_CLOEXEC` | 1030 | como `F_DUPFD`, con CLOEXEC en el nuevo fd |
 | otro | | `-EINVAL` |
 

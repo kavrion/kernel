@@ -19,6 +19,7 @@ use crate::process::MAX_PROCESSES;
 use crate::pty::PtyEnd;
 
 use super::epoll::EpollState;
+use super::eventfd::Eventfd;
 use super::pipe::{PipeReadEnd, PipeWriteEnd};
 
 /// Maximum number of descriptors per process.
@@ -98,6 +99,8 @@ pub enum FdObject {
     PipeWrite(Arc<PipeWriteEnd>),
     /// An epoll instance shared by every duplicate of this descriptor.
     Epoll(Arc<EpollState>),
+    /// Eventfd counter shared by every duplicate of this descriptor.
+    Eventfd(Arc<Eventfd>),
     /// Master end of a pseudo-terminal.
     PtyMaster(PtyEnd),
     /// Slave end of a pseudo-terminal.

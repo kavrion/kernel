@@ -366,10 +366,13 @@ Ningún fallo bloquea el boot.
 `NetStack<VirtioNet>` con `10.0.2.15/24`, gateway `10.0.2.2` y DNS
 `10.0.2.3`. Los logs son `kernel: net ok`, `kernel: net none` o
 `kernel: net error`. Sobre esa pila, `kernel/src/net.rs` implementa
-`UdpSocket`/`TcpSocket`/`NetSocket`, las syscalls 41-53 y el bloqueo con
-`Pending::NetRead` (ver `04-ipc-terminal-proc.md` y `05-vfs-y-descriptores.md`).
-El smoke `net-smoke.py` valida UDP echo y `tcp-smoke.py` el cliente TCP con
-QEMU user-mode networking.
+`UdpSocket`/`TcpSocket`/`NetSocket`, las syscalls 41-53 y 55, los flags de
+`socket` (`SOCK_CLOEXEC`/`SOCK_NONBLOCK`) e `IPPROTO_TCP`/`IPPROTO_UDP`;
+`getsockopt` cubre `SOL_SOCKET` y `sendto`/`recvfrom` sobre TCP con dirección
+nula usan el stream conectado. El bloqueo sigue siendo `Pending::NetRead` (ver
+`04-ipc-terminal-proc.md` y `05-vfs-y-descriptores.md`). El smoke `net-smoke.py`
+valida UDP echo, `tcp-smoke.py` el cliente TCP y `xpm-net-smoke.py` la
+sincronización/búsqueda HTTP de `xpm` con QEMU user-mode networking.
 
 ### Limitaciones
 

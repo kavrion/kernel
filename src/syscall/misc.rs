@@ -6,6 +6,8 @@ use core::sync::atomic::Ordering;
 use kernel_abi::Errno;
 use kernel_abi::structs::UtsName;
 
+use crate::fd::{EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, fd_eventfd};
+
 use super::user::{user_slice_mut, write_user_u64};
 use super::{
     ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS, PR_SET_DUMPABLE, PR_SET_NAME,
@@ -51,6 +53,32 @@ fn set_uts_field(field: &mut [u8; 65], value: &str) {
     let len = bytes.len().min(field.len() - 1);
     if let Some(slice) = field.get_mut(..len) {
         slice.copy_from_slice(&bytes[..len]);
+    }
+}
+
+/// `eventfd(initval)`: `eventfd2` without flags.
+pub(super) fn sys_eventfd(initval: u64) -> i64 {
+    sys_eventfd2(initval, 0)
+}
+
+/// `eventfd2(initval, flags)`: install an eventfd descriptor.
+///
+/// Only `EFD_SEMAPHORE`, `EFD_NONBLOCK` and `EFD_CLOEXEC` are accepted;
+/// unknown bits are `EINVAL`. The descriptor is installed in the lowest free
+/// slot of the current process with the requested close-on-exec bit.
+pub(super) fn sys_eventfd2(initval: u64, flags: u64) -> i64 {
+    if flags & !(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC) != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    let slot = crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0);
+    match fd_eventfd(slot, initval, flags) {
+        Ok(fd) => match i64::try_from(fd) {
+            Ok(fd) => fd,
+            Err(_) => Errno::EOVERFLOW.as_i64(),
+        },
+        Err(error) => error.as_errno().as_i64(),
     }
 }
 

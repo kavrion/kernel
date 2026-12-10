@@ -53,11 +53,12 @@ use io::{
     sys_fcntl, sys_ioctl, sys_lseek, sys_pipe, sys_pipe2, sys_pread64, sys_read, sys_readv,
     sys_sendfile, sys_write, sys_writev,
 };
-use misc::{sys_arch_prctl, sys_getrandom, sys_prctl, sys_uname};
+use misc::{sys_arch_prctl, sys_eventfd, sys_eventfd2, sys_getrandom, sys_prctl, sys_uname};
 use mm::{sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_munmap};
 use net::{
-    sys_accept, sys_bind, sys_connect, sys_getpeername, sys_getsockname, sys_listen, sys_recvfrom,
-    sys_recvmsg, sys_sendmsg, sys_sendto, sys_shutdown, sys_socket, sys_socketpair,
+    sys_accept, sys_bind, sys_connect, sys_getpeername, sys_getsockname, sys_getsockopt,
+    sys_listen, sys_recvfrom, sys_recvmsg, sys_sendmsg, sys_sendto, sys_shutdown, sys_socket,
+    sys_socketpair,
 };
 use poll::{
     sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait, sys_epoll_wait, sys_poll, sys_ppoll,
@@ -239,6 +240,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::RECVMSG => sys_recvmsg(),
         nr::SHUTDOWN => sys_shutdown(a1, a2),
         nr::BIND => sys_bind(a1, a2, a3),
+        nr::GETSOCKOPT => sys_getsockopt(a1, a2, a3, a4, a5),
         nr::LISTEN => sys_listen(),
         nr::GETSOCKNAME => sys_getsockname(a1, a2, a3),
         nr::GETPEERNAME => sys_getpeername(a1, a2, a3),
@@ -320,6 +322,8 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::CLONE => sys_clone(a1, a2, a3, a4, a5),
         nr::PIPE => sys_pipe(a1),
         nr::PIPE2 => sys_pipe2(a1, a2),
+        nr::EVENTFD => sys_eventfd(a1),
+        nr::EVENTFD2 => sys_eventfd2(a1, a2),
         nr::EXECVE => sys_execve(a1, a2, a3),
         nr::WAIT4 => sys_wait4(a1, a2, a3),
         nr::SCHED_YIELD => crate::process::yield_current(),

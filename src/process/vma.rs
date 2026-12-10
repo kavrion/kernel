@@ -20,7 +20,7 @@ use kernel_core::{KernelError, KernelResult};
 use super::MAX_PROCESSES;
 
 /// Maximum number of VMAs tracked per process.
-pub const MAX_VMAS: usize = 64;
+pub const MAX_VMAS: usize = 256;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 const PROT_WRITE_BIT: u8 = 1 << 1;

@@ -12,26 +12,29 @@ resultante supera `USER_STACK_BOTTOM`.
 
 Cada `Process` conserva `brk` y `mmap_base` para la ventana baja. El break
 sigue creciendo hacia arriba en `USER_BASE..USER_STACK_BOTTOM`; los mappings
-nuevos y los mains `ET_DYN` grandes viven en la región alta:
+nuevos y los mains `ET_DYN` grandes viven en la región alta, cuyo tamaño fija
+`kernel-core::user_space::USER_HIGH_SIZE` en 256 MiB:
 
 ```text
-USER_HIGH_BASE 0x0000_0010_0000_0000
+USER_HIGH_BASE 0x0000_0010_0000_0000 (región de 256 MiB)
   ventana del intérprete dinámico (8 MiB)
 USER_HIGH_INTERP_LIMIT 0x0000_0010_0080_0000
 USER_HIGH_MAIN_BASE 0x0000_0010_0100_0000
   ventana del main ET_DYN grande (16 MiB)
 USER_HIGH_MAIN_LIMIT / USER_HIGH_MMAP_FLOOR 0x0000_0010_0200_0000
   mmap anónimo, de fichero y MAP_FIXED -> crece hacia abajo con guard page
-USER_HIGH_MMAP_TOP 0x0000_0010_037F_F000
-USER_HIGH_STACK_BOTTOM 0x0000_0010_0380_0000 (pila dinámica de 8 MiB)
-USER_HIGH_LIMIT 0x0000_0010_0400_0000
+USER_HIGH_MMAP_TOP 0x0000_0010_0F7F_F000
+USER_HIGH_STACK_BOTTOM 0x0000_0010_0F80_0000 (pila dinámica de 8 MiB)
+USER_HIGH_LIMIT 0x0000_0010_1000_0000
 ```
 
-La ventana baja es de 4 MiB (imagen pequeña y `brk`); la región alta de 64 MiB
+La ventana baja es de 4 MiB (imagen pequeña y `brk`); la región alta de 256 MiB
 reparte 8 MiB de intérprete, un hueco de 8 MiB, 16 MiB de main grande, el tramo
-de `mmap` hasta `USER_HIGH_MMAP_TOP`, una guard page y 8 MiB de pila dinámica.
-Un `ET_DYN` que no cabe en la ventana baja se sesga a `USER_HIGH_MAIN_BASE` y
-conserva `brk = USER_BASE` para que `malloc`/`brk` sigan creciendo abajo.
+de `mmap` desde `USER_HIGH_MMAP_FLOOR` hasta `USER_HIGH_MMAP_TOP` (~216 MiB menos
+una guard page), una guard page y 8 MiB de pila dinámica. `mmap` anónimo crece
+hacia abajo y nunca baja del límite del main. Un `ET_DYN` que no cabe en la
+ventana baja se sesga a `USER_HIGH_MAIN_BASE` y conserva `brk = USER_BASE` para
+que `malloc`/`brk` sigan creciendo abajo.
 
 ## brk, mmap, munmap y mprotect
 
@@ -141,8 +144,10 @@ Ciclo de vida de una hoja `SHARED`:
 - Las hojas `PROT_NONE` altas que no son `SHARED` se copian y liberan como
   datos del proceso; las supervisoras de la ventana baja nunca se tocan.
 
-Límites: 64 VMAs por proceso, sin COW, sin writeback y sin `MAP_SHARED`
-escribible; la pila dinámica de la región alta llega con `PT_INTERP`/ld.so.
+Límites: 256 VMAs por proceso (`MAX_VMAS`), sin COW, sin writeback y sin
+`MAP_SHARED` escribible; la pila dinámica de la región alta llega con
+`PT_INTERP`/ld.so. Los tests usan `MAX_VMAS` en vez de un 64 literal, y las 256
+entradas cubren los más de 64 mappings que reqwest/tokio crean con sus hilos.
 
 ## Loader dinámico
 

@@ -16,6 +16,7 @@ use crate::pty::{self, PtyEnd, PtyPath, PtySide};
 use crate::signals::SIGPIPE;
 use crate::vfs::Metadata;
 
+use super::eventfd::Eventfd;
 use super::fifo;
 use super::pipe::{Pipe, PipeReadEnd, PipeWriteEnd};
 use super::table::{
@@ -327,6 +328,7 @@ pub fn fd_inode(slot: usize, fd: u64) -> KernelResult<InodeRef> {
         | FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
         | FdObject::Epoll(_)
+        | FdObject::Eventfd(_)
         | FdObject::PtyMaster(_)
         | FdObject::PtySlave(_)
         | FdObject::Socket(_) => return Err(KernelError::Abi(Errno::EINVAL)),
@@ -399,6 +401,11 @@ pub fn fd_read(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
         }
         FdObject::PipeWrite(_) => Err(KernelError::Abi(Errno::EBADF)),
         FdObject::Epoll(_) => Err(KernelError::Abi(Errno::EINVAL)),
+        FdObject::Eventfd(eventfd) => {
+            let eventfd = Arc::clone(eventfd);
+            drop(entry);
+            eventfd.read(buffer)
+        }
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.read(buffer),
         FdObject::Socket(socket) => {
             let socket = Arc::clone(socket);
@@ -422,6 +429,7 @@ pub fn fd_pread(slot: usize, fd: u64, buffer: &mut [u8], offset: u64) -> KernelR
         FdObject::Console { .. }
         | FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
+        | FdObject::Eventfd(_)
         | FdObject::PtyMaster(_)
         | FdObject::PtySlave(_)
         | FdObject::Socket(_) => Err(KernelError::Abi(Errno::ESPIPE)),
@@ -458,6 +466,11 @@ pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
         }
         FdObject::PipeRead(_) => Err(KernelError::Abi(Errno::EBADF)),
         FdObject::Epoll(_) => Err(KernelError::Abi(Errno::EINVAL)),
+        FdObject::Eventfd(eventfd) => {
+            let eventfd = Arc::clone(eventfd);
+            drop(entry);
+            eventfd.write(data)
+        }
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.write(data),
         FdObject::Socket(socket) => {
             let socket = Arc::clone(socket);
@@ -477,6 +490,7 @@ pub fn fd_lseek(slot: usize, fd: u64, offset: i64, whence: i32) -> KernelResult<
         | FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
         | FdObject::Epoll(_)
+        | FdObject::Eventfd(_)
         | FdObject::PtyMaster(_)
         | FdObject::PtySlave(_)
         | FdObject::Socket(_) => Err(KernelError::Abi(Errno::ESPIPE)),
@@ -571,7 +585,10 @@ pub fn fd_stat(slot: usize, fd: u64) -> KernelResult<Metadata> {
             size: 0,
             ..Metadata::default()
         }),
-        FdObject::PipeRead(_) | FdObject::PipeWrite(_) | FdObject::Epoll(_) => Ok(Metadata {
+        FdObject::PipeRead(_)
+        | FdObject::PipeWrite(_)
+        | FdObject::Epoll(_)
+        | FdObject::Eventfd(_) => Ok(Metadata {
             ino: fd + 1,
             mode: S_IFIFO | 0o600,
             size: 0,
@@ -702,6 +719,7 @@ pub fn fd_status_flags(slot: usize, fd: u64) -> KernelResult<u32> {
         FdObject::PipeRead(end) => end.nonblock(),
         FdObject::PipeWrite(end) => end.nonblock(),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.nonblock(),
+        FdObject::Eventfd(eventfd) => eventfd.nonblock(),
         _ => false,
     };
     Ok(if nonblock {
@@ -723,6 +741,7 @@ pub fn fd_set_status_flags(slot: usize, fd: u64, flags: u32) -> KernelResult<()>
         FdObject::PipeRead(end) => end.set_nonblock(nonblock),
         FdObject::PipeWrite(end) => end.set_nonblock(nonblock),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.set_nonblock(nonblock),
+        FdObject::Eventfd(eventfd) => eventfd.set_nonblock(nonblock),
         _ => {}
     }
     Ok(())
@@ -756,6 +775,7 @@ pub fn fd_is_tty(slot: usize, fd: u64) -> Option<bool> {
         FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
         | FdObject::Epoll(_)
+        | FdObject::Eventfd(_)
         | FdObject::Socket(_) => false,
     })
 }
@@ -770,6 +790,7 @@ pub fn fd_access(slot: usize, fd: u64) -> Option<(bool, bool)> {
         FdObject::PipeRead(_) => Some((true, false)),
         FdObject::PipeWrite(_) => Some((false, true)),
         FdObject::Epoll(_) => Some((false, false)),
+        FdObject::Eventfd(_) => Some((true, true)),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => {
             Some((end.readable(), end.writable()))
         }
@@ -885,6 +906,11 @@ pub fn is_tty(fd: u64) -> Option<bool> {
 /// Slot-less [`fd_access`] using the running process.
 pub fn access(fd: u64) -> Option<(bool, bool)> {
     fd_access(active_slot(), fd)
+}
+
+/// Slot-less eventfd lookup using the running process.
+pub fn eventfd(fd: u64) -> Option<Arc<Eventfd>> {
+    super::eventfd::fd_eventfd_object(active_slot(), fd)
 }
 
 /// Slot-less pipe read-end lookup using the running process.

@@ -2,11 +2,12 @@
 
 Hoja de ruta técnica tras F2.1 y estado de F3. F3.1 (metadatos, enlaces,
 `dirfd`, xattrs, `flock`, `mknod`/FIFOs y overlay), F3.2 (virtio-net, pila
-IPv4/ARP/ICMP/UDP/TCP cliente y sockets) y F3.3-a/b/c (nodos de bloque, 9p RO y
-9p RW) están cerrados; el camino local de `xpm` y el overlay persistente
-`/persist` también quedaron cerrados. El siguiente bloque es ext4 RW,
-virtio-fs, `xpm-aur`/sincronización remota y la deuda de red/servidor TCP
-(DHCP, `listen`/`accept`). Los límites vigentes están en los archivos 01 a 07.
+IPv4/ARP/ICMP/UDP/TCP cliente y sockets), F3.2-a (sincronización y búsqueda HTTP
+de la base de datos de `xpm`), F3.3-a/b/c (nodos de bloque, 9p RO y 9p RW) y
+F3.4 (xpm local y `/persist`) están cerrados. El siguiente bloque es ext4 RW,
+virtio-fs, la descarga/instalación de paquetes `xpm` por HTTP (hoy falla después
+de la extracción), TLS/GPG, `xpm-aur` y la deuda de red/servidor TCP (DHCP,
+`listen`/`accept`). Los límites vigentes están en los archivos 01 a 07.
 
 ## Syscalls y userland
 
@@ -17,12 +18,20 @@ virtio-fs, `xpm-aur`/sincronización remota y la deuda de red/servidor TCP
    `mknod`/`mknodat` (133/259) y los FIFOs con nombre. El overlay añade hard
    links con copy-up, rename de ficheros con whiteouts y xattrs; el rename de
    directorios sigue en `-EXDEV`.
-2. F3.2-a/b/c cierran la red: virtio-net legacy, `NetStack` con ARP, IPv4,
-   ICMP echo reply, UDP y TCP cliente; la pila global con configuración fija de
-   QEMU user-mode (`10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`); y los
-   sockets 41-53 (`socket`, `bind`, `connect`, `sendto`, `recvfrom`,
-   `shutdown`, `getsockname`, `getpeername`) sobre `FdObject::Socket`.
-   `recv`/`read` bloquean con `Pending::NetRead`; `send`/`write` no bloquean.
+2. F3.2 cerró la red: virtio-net legacy, `NetStack` con ARP, IPv4, ICMP echo
+   reply, UDP y TCP cliente; la pila global con configuración fija de QEMU
+   user-mode (`10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`); y los sockets
+   41-53 (`socket`, `bind`, `connect`, `sendto`, `recvfrom`, `shutdown`,
+   `getsockname`, `getpeername`) sobre `FdObject::Socket`. Después se añadieron
+   eventfd/eventfd2 (284/290), `getsockopt` 55 (`SOL_SOCKET`, `SO_ERROR`/
+   `SO_TYPE`/`SO_DOMAIN`/`SO_PROTOCOL`), `SOCK_CLOEXEC`/`SOCK_NONBLOCK` e
+   `IPPROTO_TCP`/`IPPROTO_UDP` en `socket`, y `sendto`/`recvfrom` sobre TCP con
+   dirección nula. `recv`/`read` bloquean con `Pending::NetRead`; `send`/`write`
+   no bloquean. F3.2-a cerró la sincronización y búsqueda HTTP de la base de
+   datos de `xpm` (`xpm -Sy` descarga `xaudit.db`, `xpm -Ss` lista
+   `xaudit/xaudit-hello 1.0.0-1`, smoke `xpm-net`); la descarga/instalación de
+   paquetes por HTTP sigue pendiente y falla después de la extracción, y TLS/GPG
+   tampoco están implementados.
 3. F3.3-a cerró los nodos de bloque en `/dev` (registro global, lectura
    alineada, `EROFS`) y el montaje ext4 por fuente (`/dev/vda1` o `vda1`).
    F3.3-b cerró el 9P2000.L de solo lectura con transporte virtio-9p legacy y
@@ -41,7 +50,9 @@ virtio-fs, `xpm-aur`/sincronización remota y la deuda de red/servidor TCP
    sin enviar `Tfsync`. El camino local de `xpm` está cerrado con el main
    `ET_DYN` alto, `fsync`/`futimens`, `getrandom` y el lock de colocación e
    inserción de VMAs; el smoke `xpm` instala un paquete en `/tmp/xpmsmoke/root`.
-   Quedan `xpm-aur`/sincronización remota.
+   La sincronización y búsqueda HTTP de la base de datos (F3.2-a) está cerrada
+   con el smoke `xpm-net`; quedan la descarga/instalación de paquetes por HTTP
+   (falla después de la extracción), TLS/GPG y `xpm-aur`.
 4. `fcntl` completo (locks, flags) y pipes avanzados (`splice`/`tee`,
    `F_SETPIPE_SZ`); la tabla por proceso, los pipes básicos, los FIFOs con
    nombre, `flock` y los sockets ya están.
@@ -59,20 +70,23 @@ virtio-fs, `xpm-aur`/sincronización remota y la deuda de red/servidor TCP
   solo provoca un ACK con `rcv_nxt` y no se reensambla.
 - Servidor TCP: `listen`/`accept` con backlog y sockets pasivos; hoy `accept` y
   `listen` devuelven `EOPNOTSUPP`.
-- `O_NONBLOCK` y `MSG_DONTWAIT` por descriptor, `sendmsg`/`recvmsg` con
-  `iovec` y `socketpair`; hoy `recv` siempre duerme y los vectores de socket no
-  existen.
+- `O_NONBLOCK` y `MSG_DONTWAIT` por descriptor de socket, `sendmsg`/`recvmsg`
+  con `iovec` y `socketpair`; hoy `recv` siempre duerme y los vectores de socket
+  no existen.
 - Checksum UDP de salida, reensamblado de fragmentos IPv4 y errores ICMP.
-- IPv6, DHCP, resolución DNS en kernel, rutas múltiples, `setsockopt`/
-  `getsockopt` y varias interfaces. La pila actual tiene una sola interfaz y
-  configuración estática.
+- IPv6, DHCP, resolución DNS en kernel, rutas múltiples, `setsockopt` y varias
+  interfaces. `getsockopt` ya cubre las cuatro opciones `SOL_SOCKET` que usa un
+  cliente HTTP; la pila actual tiene una sola interfaz y configuración estática.
 - netlink con `KOBJECT_UEVENT`/`ROUTE` y fuzzing de los parsers
   ARP/IPv4/TCP/pila.
 
 ## Memoria y page cache
 
-- Ventana alta: 8 MiB de intérprete, 16 MiB de main `ET_DYN` grande, `mmap`
-  hasta `USER_HIGH_MMAP_TOP` y 8 MiB de pila dinámica. Un main alto conserva
+- Región alta de 256 MiB (`USER_HIGH_SIZE`): 8 MiB de intérprete, 16 MiB de
+  main `ET_DYN` grande,
+  `mmap` desde `USER_HIGH_MMAP_FLOOR` (el límite del main) hasta
+  `USER_HIGH_MMAP_TOP` (~216 MiB menos una guard page) y 8 MiB de pila
+  dinámica; la tabla es de 256 VMAs (`MAX_VMAS`). Un main alto conserva
   `brk = USER_BASE`; la colocación y la inserción de la VMA comparten lock para
   que dos `mmap` concurrentes no reserven el mismo hueco.
 - Contabilidad del heap: arena fija de 64 MiB con free-list (sin crecimiento
@@ -84,11 +98,12 @@ virtio-fs, `xpm-aur`/sincronización remota y la deuda de red/servidor TCP
 
 - Futex compartido, `REQUEUE`/`WAKE_OP`/timeouts y procesamiento de la robust
   list en `exit`.
-- `epoll` avanzado (`EPOLLET`, `EPOLLONESHOT`, `eventfd`, anidamiento),
-  `rseq`/`pselect` completos y calibración del tick para timeouts reales.
-- El bloqueo de `wait4`, pipes, PTY, futex privado, `poll`/`epoll`, `flock` y
-  `NetRead` ya está implementado; `flock` usa `Pending::Flock` y libera el
-  owner al cerrar el último duplicado.
+- `epoll` avanzado (`EPOLLET`, `EPOLLONESHOT`, anidamiento), `rseq`/`pselect`
+  completos y calibración del tick para timeouts reales. `eventfd` ya está
+  implementado con `Pending::EventfdRead` y readiness en `poll`/`epoll`.
+- El bloqueo de `wait4`, pipes, PTY, eventfd, futex privado, `poll`/`epoll`,
+  `flock` y `NetRead` ya está implementado; `flock` usa `Pending::Flock` y
+  libera el owner al cerrar el último duplicado.
 
 ## Scheduler
 
@@ -125,9 +140,11 @@ virtio-fs, `xpm-aur`/sincronización remota y la deuda de red/servidor TCP
    char/block/socket y los wrappers anteriores a un rename; `fsync`/`fdatasync`
    validan el fd y devuelven 0 sin enviar `Tfsync`.
 2. El siguiente bloque es ext4 RW con journal replay y caché; después,
-   virtio-fs y `xpm-aur`/sincronización remota. El camino local de `xpm` ya está
-   cerrado con el main `ET_DYN` alto, `fsync`/`futimens`, `getrandom` y el lock
-   de VMAs; `xpm-aur` aún necesita escritura real (ext4 RW o virtio-fs) y
+   virtio-fs. El camino local de `xpm` ya está cerrado con el main `ET_DYN`
+   alto, `fsync`/`futimens`, `getrandom` y el lock de VMAs, y F3.2-a cerró la
+   sincronización/búsqueda HTTP de la base de datos. Siguen pendientes la
+   descarga/instalación de paquetes por HTTP (falla después de la extracción),
+   TLS/GPG y `xpm-aur`, que aún necesita escritura real (ext4 RW o virtio-fs) y
    servidor TCP, además de la deuda de red (retransmisión, `listen`/`accept`,
    IPv6/DHCP/DNS).
 3. El overlay actual soporta whiteouts, copy-up de datos/metadatos/xattrs,

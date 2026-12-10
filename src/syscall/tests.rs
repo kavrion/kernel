@@ -2020,8 +2020,8 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
     );
     assert_eq!(dispatch(nr::SHUTDOWN, udp, 0, 0, 0, 0, 0), 0);
 
-    // SOCK_STREAM crea un descriptor TCP; sendto/recvfrom no aplican al
-    // stream y shutdown/read/write sin pila no bloquean.
+    // SOCK_STREAM crea un descriptor TCP; sendto/recvfrom operan sobre el
+    // stream conectado y shutdown/read/write sin pila no bloquean.
     let tcp = dispatch(nr::SOCKET, 2, 1, 0, 0, 0, 0);
     assert!(tcp >= 0, "socket TCP: {tcp}");
     let tcp = tcp as u64;
@@ -2033,13 +2033,26 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
         dispatch(nr::CONNECT, tcp, 0, 8, 0, 0, 0),
         Errno::EINVAL.as_i64()
     );
+    // A null destination selects the connected TCP stream; without a stack
+    // the send fails with ENETDOWN instead of EOPNOTSUPP.
     assert_eq!(
         dispatch(nr::SENDTO, tcp, 0, 0, 0, 0, 16),
-        Errno::EOPNOTSUPP.as_i64()
+        Errno::ENETDOWN.as_i64()
+    );
+    // A destination on a connected stream is EISCONN, like Linux.
+    assert_eq!(
+        dispatch(nr::SENDTO, tcp, 0, 0, 0, USER_BASE, 16),
+        Errno::EISCONN.as_i64()
+    );
+    // recvfrom treats TCP as a read and ignores addr/addrlen. A zero-length
+    // read succeeds without reaching the network stack.
+    assert_eq!(
+        dispatch(nr::RECVFROM, tcp, 0, 0, 0, USER_LIMIT, USER_LIMIT),
+        0
     );
     assert_eq!(
-        dispatch(nr::RECVFROM, tcp, 0, 0, 0, 0, 0),
-        Errno::EOPNOTSUPP.as_i64()
+        dispatch(nr::RECVFROM, tcp, USER_BASE, 4, 0, 0, 0),
+        Errno::ENETDOWN.as_i64()
     );
     // Sin pila ambos shutdown son no-ops: no hay puerto que cerrar.
     assert_eq!(dispatch(nr::SHUTDOWN, tcp, 0, 0, 0, 0, 0), 0);
@@ -2073,5 +2086,180 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
         );
         dispatch(nr::CLOSE, fd, 0, 0, 0, 0, 0);
     }
+    setup_vfs();
+}
+
+#[test]
+fn socket_type_flags_and_protocols_follow_the_linux_abi() {
+    const SOCK_CLOEXEC: u64 = 0x0008_0000;
+    const SOCK_NONBLOCK: u64 = 0x0000_0800;
+    const IPPROTO_TCP: u64 = 6;
+    const IPPROTO_UDP: u64 = 17;
+
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    // Both type flags are stripped before matching, and SOCK_CLOEXEC is
+    // recorded on the new descriptor.
+    let udp = dispatch(
+        nr::SOCKET,
+        2,
+        2 | SOCK_CLOEXEC | SOCK_NONBLOCK,
+        IPPROTO_UDP,
+        0,
+        0,
+        0,
+    );
+    assert!(udp >= 0, "flagged UDP socket: {udp}");
+    let udp = udp as u64;
+    assert!(crate::fd::fd_get_cloexec(0, udp).unwrap());
+    dispatch(nr::CLOSE, udp, 0, 0, 0, 0, 0);
+
+    let tcp = dispatch(
+        nr::SOCKET,
+        2,
+        1 | SOCK_CLOEXEC | SOCK_NONBLOCK,
+        IPPROTO_TCP,
+        0,
+        0,
+        0,
+    );
+    assert!(tcp >= 0, "flagged TCP socket: {tcp}");
+    let tcp = tcp as u64;
+    assert!(crate::fd::fd_get_cloexec(0, tcp).unwrap());
+    dispatch(nr::CLOSE, tcp, 0, 0, 0, 0, 0);
+
+    // Protocol 0 keeps the old default and matches both socket types.
+    for kind in [1u64, 2] {
+        let fd = dispatch(nr::SOCKET, 2, kind, 0, 0, 0, 0);
+        assert!(fd >= 0, "socket type {kind}: {fd}");
+        dispatch(nr::CLOSE, fd as u64, 0, 0, 0, 0, 0);
+    }
+
+    // Explicit protocols must match the socket type; unknown protocols and
+    // unknown type bits are rejected before a descriptor is installed.
+    assert_eq!(
+        dispatch(nr::SOCKET, 2, 2, IPPROTO_TCP, 0, 0, 0),
+        Errno::EPROTONOSUPPORT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SOCKET, 2, 1, IPPROTO_UDP, 0, 0, 0),
+        Errno::EPROTONOSUPPORT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SOCKET, 2, 1, 99, 0, 0, 0),
+        Errno::EPROTONOSUPPORT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SOCKET, 2, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SOCKET, 2, 1 | 0x4, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SOCKET, 1, 1 | SOCK_CLOEXEC, 0, 0, 0, 0),
+        Errno::EAFNOSUPPORT.as_i64()
+    );
+    setup_vfs();
+}
+
+#[test]
+fn getsockopt_validates_socket_fds_and_option_arguments() {
+    const SOL_SOCKET: u64 = 1;
+    const SO_TYPE: u64 = 3;
+    const SO_ERROR: u64 = 4;
+
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    // Console descriptors are not sockets, and closed descriptors stay EBADF.
+    for fd in 0..3 {
+        assert_eq!(
+            net::sys_getsockopt(fd, SOL_SOCKET, SO_ERROR, 0, 0),
+            Errno::ENOTSOCK.as_i64()
+        );
+    }
+    assert_eq!(
+        net::sys_getsockopt(99, SOL_SOCKET, SO_ERROR, USER_BASE, USER_BASE),
+        Errno::EBADF.as_i64()
+    );
+
+    let udp = dispatch(nr::SOCKET, 2, 2, 0, 0, 0, 0);
+    assert!(udp >= 0, "socket UDP: {udp}");
+    let udp = udp as u64;
+
+    // Unknown levels/options fail before any user pointer is dereferenced.
+    assert_eq!(
+        net::sys_getsockopt(udp, 6, SO_ERROR, 0, 0),
+        Errno::ENOPROTOOPT.as_i64()
+    );
+    assert_eq!(
+        net::sys_getsockopt(udp, SOL_SOCKET, 0xdead, 0, 0),
+        Errno::ENOPROTOOPT.as_i64()
+    );
+
+    // A supported option still validates the optlen pointer.
+    for ptr in [0, USER_LIMIT, u64::MAX] {
+        assert_eq!(
+            net::sys_getsockopt(udp, SOL_SOCKET, SO_TYPE, 0, ptr),
+            Errno::EFAULT.as_i64()
+        );
+    }
+
+    dispatch(nr::CLOSE, udp, 0, 0, 0, 0, 0);
+    setup_vfs();
+}
+
+#[test]
+fn eventfd_syscalls_validate_flags_and_install_descriptors() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    // Unknown flag bits are rejected before a descriptor is installed.
+    assert_eq!(
+        dispatch(nr::EVENTFD2, 0, 2, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::EVENTFD2, 0, 0x1_0000, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+
+    // eventfd(initval) is eventfd2(initval, 0): no close-on-exec bit.
+    let fd = dispatch(nr::EVENTFD, 5, 0, 0, 0, 0, 0);
+    assert_eq!(fd, 3);
+    assert!(!crate::vfs::get_cloexec(fd as u64).unwrap());
+    let mut buffer = [0u8; 8];
+    assert_eq!(crate::vfs::read(fd as u64, &mut buffer).unwrap(), 8);
+    assert_eq!(u64::from_le_bytes(buffer), 5);
+
+    // Semaphore reads consume one, the nonblocking bit is reported by fcntl
+    // and the close-on-exec bit is recorded on the slot.
+    let sem = dispatch(
+        nr::EVENTFD2,
+        2,
+        crate::fd::EFD_SEMAPHORE | crate::fd::EFD_NONBLOCK | crate::fd::EFD_CLOEXEC,
+        0,
+        0,
+        0,
+        0,
+    );
+    assert_eq!(sem, 4);
+    assert!(crate::vfs::get_cloexec(sem as u64).unwrap());
+    assert_eq!(
+        crate::vfs::status_flags(sem as u64).unwrap(),
+        OpenFlags::NONBLOCK.bits()
+    );
+    assert_eq!(crate::vfs::read(sem as u64, &mut buffer).unwrap(), 8);
+    assert_eq!(u64::from_le_bytes(buffer), 1);
+    assert_eq!(crate::vfs::read(sem as u64, &mut buffer).unwrap(), 8);
+    assert_eq!(u64::from_le_bytes(buffer), 1);
+    assert_eq!(
+        crate::vfs::read(sem as u64, &mut buffer).unwrap_err(),
+        KernelError::WouldBlock
+    );
+
     setup_vfs();
 }

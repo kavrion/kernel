@@ -34,7 +34,9 @@ const EPOLL_CLOEXEC: u64 = OpenFlags::CLOEXEC.bits() as u64;
 
 /// Descriptor table slot of the running process (slot 0 before `process::init`).
 fn active_slot() -> usize {
-    crate::process::current_index().unwrap_or(0)
+    crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0)
 }
 
 /// Nominal duration of one timer tick in milliseconds.

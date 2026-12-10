@@ -44,8 +44,8 @@ use kernel_libs::cpio::CpioArchive;
 #[cfg(test)]
 pub(crate) use crate::fd::{DIRENT64_ALIGN, DIRENT64_HEADER};
 pub use crate::fd::{
-    FD_MAX, FdObject, FdSlot, access, close, dup, dup_min, dup2, dup3, fd_access, fd_close,
-    fd_close_all, fd_close_cloexec, fd_copy, fd_dup, fd_dup2, fd_dup3, fd_flock_target,
+    FD_MAX, FdObject, FdSlot, access, close, dup, dup_min, dup2, dup3, eventfd, fd_access,
+    fd_close, fd_close_all, fd_close_cloexec, fd_copy, fd_dup, fd_dup2, fd_dup3, fd_flock_target,
     fd_flock_unlock, fd_get_cloexec, fd_getdents, fd_getdents_classic, fd_init, fd_inode,
     fd_is_console, fd_is_tty, fd_lseek, fd_open, fd_pipe, fd_pipe_read, fd_pipe_write, fd_read,
     fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags, fd_write, get_cloexec, getdents,
