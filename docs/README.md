@@ -15,7 +15,7 @@ Este índice no repite esas tablas.
 | [`tecnica.md`](tecnica.md) | Índice técnico | Propósito, tabla archivo -> contenido, orden de lectura y enlaces a `tecnica/*.md` | Primera parada para localizar el detalle |
 | [`tecnica/`](tecnica/) | Detalle por dominio | Arranque/ABI, procesos/scheduler/señales, memoria/page cache, IPC/terminal/red/`/proc`, VFS/fds, virtio, testing y próximos pasos | Para entender o cambiar un mecanismo concreto |
 | [`estructura.md`](estructura.md) | Organización física | Árbol de `src/`, responsabilidad por archivo, dependencias, dónde añadir código/tests, artefactos y límites | Antes de crear, mover o dividir un módulo |
-| [`../LICENSE`](../LICENSE) y [`../NOTICE`](../NOTICE) | Licencia y atribución | GPL-3.0-or-later y copyright | Distribución y cabeceras |
+| [`../LICENSE`](../LICENSE) y [`../NOTICE`](../NOTICE) | Licencia y atribución | doble licencia GPL-3.0-or-later/comercial y copyright | Distribución y cabeceras |
 
 ## Estructura de la documentación
 

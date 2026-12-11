@@ -1,7 +1,11 @@
-Kavrion kernel
-Copyright (C) 2026 xscriptor <x@xscriptor.com>
+Kavrion - X - Xscriptor
+Copyright (C) 2026 Kavrion - X - Xscriptor <x@xscriptor.com>
 
-SPDX-License-Identifier: GPL-3.0-or-later
+Doble licencia: GPL-3.0-or-later o licencia comercial Kavrion - X - Xscriptor.
+El texto GPL completo esta en LICENSE-GPL-3.0 y los terminos comerciales en
+COMMERCIAL.md. Contacto comercial: x@xscriptor.com.
+
+SPDX-License-Identifier: GPL-3.0-or-later OR LicenseRef-Kavrion-Commercial
 
 This program is free software: you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software

@@ -19,7 +19,7 @@ kernel/
 ├── Cargo.toml              # crate, dependencias, feature `uefi` y binario
 ├── rust-toolchain.toml     # Rust 1.100.0 y targets
 ├── README.md               # propósito, syscalls, estado y uso
-├── LICENSE / NOTICE        # GPL-3.0-or-later y atribución
+├── LICENSE / NOTICE        # Doble licencia GPL-3.0-or-later/comercial y atribución
 ├── docs/
 │   ├── README.md           # portal de documentación
 │   ├── tecnica.md          # índice técnico
