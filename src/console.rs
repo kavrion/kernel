@@ -167,13 +167,38 @@ impl Console for SerialConsole {
     }
 }
 
-/// Global early console.
-pub static EARLY_CONSOLE: SerialConsole = SerialConsole;
+/// Global console: serial first, then a best-effort framebuffer mirror.
+///
+/// The serial sink is written synchronously and always completes before the
+/// framebuffer path runs, so boot logs, panic output and syscall payloads keep
+/// their byte order on COM1 even when the mirror is busy or disabled. The
+/// mirror uses a non-blocking lock and never feeds back into this console.
+pub struct KernelConsole;
 
-/// Write an unsigned decimal integer.
-pub fn write_u64(mut value: u64) {
+impl Console for KernelConsole {
+    fn write(&self, bytes: &[u8]) {
+        SerialConsole.write(bytes);
+        crate::gfx::fbcon::write(bytes);
+    }
+}
+
+impl KernelConsole {
+    pub fn write_u64(&self, value: u64) {
+        write_u64(value);
+    }
+
+    pub fn write_hex(&self, value: u64) {
+        write_hex(value);
+    }
+}
+
+/// Global early console.
+pub static EARLY_CONSOLE: KernelConsole = KernelConsole;
+
+/// Write an unsigned decimal integer to `console`.
+fn write_u64_to(console: &impl Console, mut value: u64) {
     if value == 0 {
-        EARLY_CONSOLE.write(b"0");
+        console.write(b"0");
         return;
     }
     let mut buffer = [0u8; 20];
@@ -183,12 +208,12 @@ pub fn write_u64(mut value: u64) {
         buffer[index] = b'0' + (value % 10) as u8;
         value /= 10;
     }
-    EARLY_CONSOLE.write(&buffer[index..]);
+    console.write(&buffer[index..]);
 }
 
-/// Write a 64-bit value as `0x` followed by 16 hex digits.
-pub fn write_hex(value: u64) {
-    EARLY_CONSOLE.write(b"0x");
+/// Write a 64-bit value as `0x` followed by 16 hex digits to `console`.
+fn write_hex_to(console: &impl Console, value: u64) {
+    console.write(b"0x");
     let mut buffer = [0u8; 16];
     for (index, slot) in buffer.iter_mut().enumerate() {
         let nibble = ((value >> ((15 - index) * 4)) & 0xf) as u8;
@@ -197,16 +222,28 @@ pub fn write_hex(value: u64) {
             _ => b'a' + (nibble - 10),
         };
     }
-    EARLY_CONSOLE.write(&buffer);
+    console.write(&buffer);
+}
+
+/// Write an unsigned decimal integer to the global console.
+pub fn write_u64(value: u64) {
+    write_u64_to(&EARLY_CONSOLE, value);
+}
+
+/// Write a 64-bit value as `0x` followed by 16 hex digits to the global console.
+pub fn write_hex(value: u64) {
+    write_hex_to(&EARLY_CONSOLE, value);
 }
 
 impl SerialConsole {
+    /// Write a decimal integer to this serial sink only.
     pub fn write_u64(&self, value: u64) {
-        write_u64(value);
+        write_u64_to(self, value);
     }
 
+    /// Write a hex value to this serial sink only.
     pub fn write_hex(&self, value: u64) {
-        write_hex(value);
+        write_hex_to(self, value);
     }
 }
 

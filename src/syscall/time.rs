@@ -7,36 +7,48 @@ use kernel_abi::time::{
     CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
 };
 use kernel_core::arch::x86_64::timer;
+use kernel_core::time::{realtime_epoch, realtime_seconds};
 
 use super::user::{read_user, write_user};
-use super::{CLOCK_RESOLUTION_NS, REALTIME_EPOCH, TIMER_ABSTIME, TIMER_TICKS_PER_SEC};
+use super::{CLOCK_RESOLUTION_NS, TIMER_ABSTIME, TIMER_TICKS_PER_SEC};
 
-/// Fixed epoch offset for a supported clock id; `None` means unsupported.
-fn clock_offset(clockid: i32) -> Option<i64> {
+/// Clock families with different epoch handling; `None` means unsupported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClockKind {
+    /// Wall clock: boot RTC epoch plus monotonic uptime.
+    Realtime,
+    /// Uptime since boot, unaffected by the wall-clock epoch.
+    Monotonic,
+}
+
+fn clock_kind(clockid: i32) -> Option<ClockKind> {
     match clockid {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Some(REALTIME_EPOCH),
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Some(ClockKind::Realtime),
         CLOCK_MONOTONIC
         | CLOCK_MONOTONIC_RAW
         | CLOCK_MONOTONIC_COARSE
         | CLOCK_BOOTTIME
         | CLOCK_PROCESS_CPUTIME_ID
-        | CLOCK_THREAD_CPUTIME_ID => Some(0),
+        | CLOCK_THREAD_CPUTIME_ID => Some(ClockKind::Monotonic),
         _ => None,
     }
 }
 
 /// Compute a nominal `timespec` from the LAPIC tick counter.
 ///
-/// The conversion is intentionally not calibrated. Realtime clocks add a fixed
-/// 2026-01-01 epoch so userspace sees plausible civil time; monotonic clocks
-/// start at zero.
+/// The tick frequency is not calibrated. Realtime clocks add the epoch read
+/// from the RTC at boot (or the documented fixed fallback) with saturating
+/// arithmetic; monotonic clocks keep starting at zero.
 pub(super) fn nominal_timespec(clockid: i32) -> Result<Timespec, Errno> {
-    let Some(offset) = clock_offset(clockid) else {
+    let Some(kind) = clock_kind(clockid) else {
         return Err(Errno::EINVAL);
     };
     let ticks = timer::ticks();
-    let seconds = i64::try_from(ticks / TIMER_TICKS_PER_SEC).map_err(|_| Errno::EOVERFLOW)?;
-    let tv_sec = seconds.checked_add(offset).ok_or(Errno::EOVERFLOW)?;
+    let seconds = ticks / TIMER_TICKS_PER_SEC;
+    let tv_sec = match kind {
+        ClockKind::Realtime => realtime_seconds(realtime_epoch(), seconds),
+        ClockKind::Monotonic => seconds.min(i64::MAX as u64) as i64,
+    };
     let nanos_per_tick = 1_000_000_000 / TIMER_TICKS_PER_SEC;
     let tv_nsec = (ticks % TIMER_TICKS_PER_SEC) * nanos_per_tick;
     Ok(Timespec {
@@ -57,7 +69,7 @@ pub(super) fn sys_clock_gettime(clockid: u64, ptr: u64) -> i64 {
 /// `clock_getres(clockid, buf)`: one nominal millisecond for every supported
 /// clock.
 pub(super) fn sys_clock_getres(clockid: u64, ptr: u64) -> i64 {
-    if clock_offset(clockid as i32).is_none() {
+    if clock_kind(clockid as i32).is_none() {
         return Errno::EINVAL.as_i64();
     }
     write_user(
@@ -109,7 +121,7 @@ pub(super) fn sys_nanosleep(ptr: u64) -> i64 {
 /// `clock_nanosleep(clockid, flags, request, remain)`: validates the arguments
 /// but does not sleep yet.
 pub(super) fn sys_clock_nanosleep(clockid: u64, flags: u64, ptr: u64) -> i64 {
-    if clock_offset(clockid as i32).is_none() || flags & !TIMER_ABSTIME != 0 {
+    if clock_kind(clockid as i32).is_none() || flags & !TIMER_ABSTIME != 0 {
         return Errno::EINVAL.as_i64();
     }
     match read_user_timespec(ptr) {
@@ -127,4 +139,19 @@ const fn valid_timespec(timespec: Timespec) -> bool {
 
 fn read_user_timespec(ptr: u64) -> Result<Timespec, Errno> {
     read_user::<Timespec>(ptr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn realtime_epoch_add_saturates() {
+        assert_eq!(realtime_seconds(1_000, 5), 1_005);
+        assert_eq!(realtime_seconds(0, 0), 0);
+        assert_eq!(realtime_seconds(i64::MAX - 1, 1), i64::MAX);
+        assert_eq!(realtime_seconds(i64::MAX, 1), i64::MAX);
+        assert_eq!(realtime_seconds(i64::MAX, u64::MAX), i64::MAX);
+        assert_eq!(realtime_seconds(1, u64::MAX), i64::MAX);
+    }
 }

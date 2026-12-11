@@ -2058,14 +2058,16 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
     assert_eq!(dispatch(nr::SHUTDOWN, tcp, 0, 0, 0, 0, 0), 0);
     assert_eq!(dispatch(nr::SHUTDOWN, tcp, 1, 0, 0, 0, 0), 0);
 
-    // Las llamadas de servidor/vectores no soportados no son ENOSYS.
-    for number in [
-        nr::ACCEPT,
-        nr::LISTEN,
-        nr::SENDMSG,
-        nr::RECVMSG,
-        nr::SOCKETPAIR,
-    ] {
+    // listen/accept now exist: the console descriptor is not a socket.
+    for number in [nr::ACCEPT, nr::ACCEPT4, nr::LISTEN] {
+        assert_eq!(
+            dispatch(number, 0, 0, 0, 0, 0, 0),
+            Errno::ENOTSOCK.as_i64(),
+            "syscall {number}"
+        );
+    }
+    // Socket vectors remain unsupported and are not ENOSYS.
+    for number in [nr::SENDMSG, nr::RECVMSG, nr::SOCKETPAIR] {
         assert_eq!(
             dispatch(number, 0, 0, 0, 0, 0, 0),
             Errno::EOPNOTSUPP.as_i64(),

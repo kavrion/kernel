@@ -12,7 +12,9 @@ use kernel_fs::vfs::{DirEntry, FileType, S_IFCHR, S_IFIFO, S_IFSOCK};
 
 use crate::process::MAX_PROCESSES;
 
-use super::ops::{dirent_record_len, dirent_type, dirent64_record_len, pack_dirent, pack_dirent64};
+use super::dirent::{
+    dirent_record_len, dirent_type, dirent64_record_len, pack_dirent, pack_dirent64,
+};
 use super::*;
 
 const HELLO: &[u8] = b"hello from tmpfs\n";

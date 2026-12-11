@@ -106,8 +106,8 @@ pub fn init() -> KernelResult<()> {
         if kernel_fs::devfs::set_console_io(devfs_console_write, devfs_console_read).is_err() {
             crate::console::EARLY_CONSOLE.write(b"kernel: devfs console error\n");
         }
-        // Keep the page cache coherent with the only writable filesystem in
-        // F2; immutable cpio and ext4 never notify.
+        // Keep the page cache coherent with writable filesystems (tmpfs,
+        // overlay and ext4 RW); immutable cpio never notifies.
         kernel_fs::set_modify_hook(crate::page_cache::invalidate);
         // Slot 0 gets the console descriptors first; process::init installs
         // PID 1's table again once the process exists.
@@ -273,16 +273,18 @@ fn mount_flags_from_ms(flags: u32) -> MountFlags {
 /// drivers soportados son `proc` (siempre de solo lectura), `tmpfs`,
 /// `devtmpfs` (nodos de caracteres fijos más dispositivos de bloque
 /// registrados), `sysfs` (todavía un marcador de posición) y `ext4`
-/// (dispositivo de bloque de solo lectura resuelto por el registro de devfs);
-/// cualquier otro devuelve `ENODEV`. `flags` usa los bits Linux `MS_*`; los
-/// bits no soportados se ignoran. Un destino que ya tiene un montaje devuelve
+/// (dispositivo de bloque resuelto por el registro de devfs); cualquier otro
+/// devuelve `ENODEV`. `flags` usa los bits Linux `MS_*`; los bits no
+/// soportados se ignoran. Un destino que ya tiene un montaje devuelve
 /// `AlreadyExists` (`EEXIST`).
 ///
 /// Para `ext4`, `source` acepta `/dev/vda1` o el nombre desnudo del registro
-/// `vda1`. Una fuente vacía o no registrada devuelve `ENODEV`; el sistema de
-/// ficheros siempre se adjunta de solo lectura. El montaje automático de disco
-/// completo o partición en `/mnt` durante el arranque es independiente de esta
-/// ruta.
+/// `vda1`. Una fuente vacía o no registrada devuelve `ENODEV`. Sin
+/// `MS_RDONLY` el montaje es de lectura/escritura cuando el dispositivo
+/// declara soporte de escritura; con un dispositivo de solo lectura o con
+/// `MS_RDONLY` se adjunta de solo lectura. El montaje automático de disco
+/// completo o partición en `/mnt` durante el arranque sigue siendo de solo
+/// lectura e independiente de esta ruta.
 pub fn mount(target: &str, source: &str, fstype: &str, flags: u32) -> KernelResult<()> {
     let target = path::normalize(target)?;
     if !path::is_absolute(&target) {
@@ -317,14 +319,11 @@ pub fn mount(target: &str, source: &str, fstype: &str, flags: u32) -> KernelResu
             let device = block_device_from_source(source)?;
             // Construye la instancia ext4 antes de tomar el candado del VFS:
             // las lecturas del superbloque y descriptores no deben ejecutarse
-            // bajo el candado del registro.
+            // bajo el candado del registro. `Ext4Fs::mount` devuelve EROFS si
+            // se pide escritura sobre un dispositivo sin soporte.
             let filesystem = Ext4Fs::new(device)?;
-            VFS.lock().mount_fs(
-                &target,
-                &filesystem,
-                source,
-                mount_flags | MountFlags::RDONLY,
-            )
+            VFS.lock()
+                .mount_fs(&target, &filesystem, source, mount_flags)
         }
         _ => Err(KernelError::Abi(Errno::ENODEV)),
     }
@@ -343,7 +342,7 @@ fn block_device_from_source(source: &str) -> KernelResult<Arc<dyn BlockDevice>> 
     kernel_fs::devfs::block_device(name).map_err(|_| KernelError::Abi(Errno::ENODEV))
 }
 
-/// Mount a read-only ext4 filesystem at `/mnt`.
+/// Mount the boot ext4 filesystem read-only at `/mnt`.
 ///
 /// The superblock is validated and the root inode is built before the VFS
 /// lock is taken, so block I/O never runs while the mount table is locked.
@@ -360,9 +359,10 @@ pub fn mount_ext4(device: Arc<dyn BlockDevice>) -> KernelResult<()> {
 /// Mount the ext4 filesystem of a partitioned virtio-blk disk at `/mnt`.
 ///
 /// The MBR/GPT primary table is scanned first; each partition is tried as an
-/// independent read-only block device. A disk without a partition table (for
-/// example the small whole-disk ext4 smoke image) falls back to the current
-/// whole-device path. Success logs the partition number when one was used.
+/// independent block device. A disk without a partition table (for example the
+/// small whole-disk ext4 smoke image) falls back to the current whole-device
+/// path. The resulting mount is read-only regardless of the device write
+/// support. Success logs the partition number when one was used.
 pub fn mount_ext4_disk(device: Arc<dyn BlockDevice>, capacity_sectors: u64) -> KernelResult<()> {
     let partitions = read_partitions_with_capacity(&*device, Some(capacity_sectors))?;
     for partition in partitions {

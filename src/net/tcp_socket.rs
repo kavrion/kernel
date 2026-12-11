@@ -1,29 +1,33 @@
-//! Sockets TCP cliente y unión UDP/TCP del descriptor de red.
+//! Client/server TCP sockets and the UDP/TCP descriptor union.
 //!
-//! Este submódulo de [`crate::net`] implementa el contrato de descriptor Linux
-//! que la pila no modela: puerto local efímero o enlazado, peer conectado,
-//! bucle acotado de `connect` hasta el handshake, lectura bloqueante vía
-//! [`crate::process::Pending::NetRead`] y liberación del puerto en `Drop`.
-//! [`NetSocket`] unifica los sockets UDP y TCP para
+//! This [`crate::net`] submodule implements the Linux descriptor contract the
+//! stack does not model: ephemeral or bound local ports, connected peers, the
+//! bounded `connect` handshake loop, passive `listen`/`accept` over the
+//! `kernel-net` handles, blocking reads through
+//! [`crate::process::Pending::NetRead`]/`NetAccept`, and port release in
+//! `Drop`. [`NetSocket`] unifies UDP and TCP sockets for
 //! [`crate::fd::FdObject::Socket`].
 //!
-//! `send`/`write` no duermen: TCP acepta como mucho un MSS por llamada y UDP
-//! reintenta un ARP pendiente de forma acotada. `connect` devuelve `EAGAIN` si
-//! agota el número acotado de drenajes para que el llamador reintente.
-//! `listen`/`accept`, retransmisión, temporizadores y ventana dinámica no
-//! existen todavía.
+//! `send`/`write` never sleep: TCP accepts at most one MSS per call and UDP
+//! retries a pending ARP a bounded number of times. `connect` returns `EAGAIN`
+//! when its bounded drain limit expires so the caller can retry.
+//! Retransmission, timers and a dynamic window do not exist yet.
 
 use kernel_abi::Errno;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use super::{
-    ARP_POLL_LIMIT, Ipv4Addr, NET_IP, NetStack, STACK, TcpState, UdpSocket, arp_pending, is_up,
-    next_hop, poll, with_stack,
+    ARP_POLL_LIMIT, Ipv4Addr, NetStack, STACK, SockOptValue, SockOptions, TCP_MAX_BACKLOG,
+    TcpAccepted, TcpState, arp_pending, is_up, local_ip, next_hop, poll, with_stack,
 };
 
 /// Drenajes máximos esperando el SYN|ACK de un `connect` TCP.
-const TCP_CONNECT_POLL_LIMIT: u32 = 20_000;
+///
+/// El límite es alto porque el handshake con un peer externo a través de
+/// slirp puede tardar cientos de milisegundos; es un busy-poll acotado, no un
+/// timeout real. Los peers locales completan en pocos drenajes.
+const TCP_CONNECT_POLL_LIMIT: u32 = 1_000_000;
 
 /// Reserva un puerto TCP efímero en la pila global.
 pub fn tcp_alloc() -> KernelResult<u16> {
@@ -50,6 +54,20 @@ pub fn tcp_connect(dst_ip: Ipv4Addr, dst_port: u16) -> KernelResult<u16> {
 /// Abre una conexión TCP activa desde un puerto ya enlazado.
 pub fn tcp_connect_bound(port: u16, dst_ip: Ipv4Addr, dst_port: u16) -> KernelResult<()> {
     with_stack(|stack| stack.tcp_connect_bound(port, dst_ip, dst_port))
+}
+
+/// Reserve `port` as a passive listener with a bounded backlog.
+///
+/// The backlog is clamped to [`TCP_MAX_BACKLOG`]; the stack requires a free
+/// port.
+pub fn tcp_listen(port: u16, backlog: usize) -> KernelResult<()> {
+    let backlog = backlog.clamp(1, TCP_MAX_BACKLOG);
+    with_stack(|stack| stack.tcp_listen_with_backlog(port, backlog))
+}
+
+/// Pop one fully established connection from the `port` accept queue.
+pub fn tcp_accept(port: u16) -> KernelResult<Option<TcpAccepted>> {
+    with_stack(|stack| stack.tcp_accept(port))
 }
 
 /// Estado de la conexión TCP asociada a `port`.
@@ -142,27 +160,37 @@ fn tcp_open_bound_with_arp_retry(port: u16, dst: (Ipv4Addr, u16)) -> KernelResul
     }
 }
 
-/// Estado mutable de un [`TcpSocket`].
+/// Mutable state of one [`TcpSocket`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TcpStateCell {
+    /// Stack handle: local port, accepted handle or listening port.
     port: Option<u16>,
     peer: Option<(Ipv4Addr, u16)>,
+    /// Listener wire port; for an accepted connection it differs from the
+    /// ephemeral handle stored in `port`.
+    local_port: Option<u16>,
+    /// The socket sits in the `kernel-net` passive table.
+    listening: bool,
+    /// `accept4`'s `SOCK_NONBLOCK`: stored on the accepted descriptor.
+    nonblock: bool,
 }
 
-/// Socket TCP cliente del ABI Linux sobre la pila global.
+/// Client/server TCP socket of the Linux ABI over the global stack.
 ///
-/// `connect` hace el open activo con [`net::tcp_connect`], tolera un ARP
-/// pendiente y drena la pila hasta [`TcpState::Established`] con un límite
-/// acotado. Si el handshake no termina devuelve `EAGAIN` y libera el puerto
-/// para que el llamador pueda reintentar. `read` devuelve `WouldBlock` sin
-/// datos (el descriptor lo convierte en un `Pending::NetRead` bloqueante),
-/// 0 tras FIN/RST y `write` acepta como mucho un MSS sin dormir.
+/// `connect` performs the active open with [`net::tcp_connect`], tolerates a
+/// pending ARP and drains the stack until [`TcpState::Established`] with a
+/// bounded limit. If the handshake does not finish it returns `EAGAIN` and
+/// releases the port so the caller can retry. `listen` reserves the passive
+/// listener and `accept` pops an accepted handle; `read` returns `WouldBlock`
+/// without data (the descriptor turns it into a blocking `Pending::NetRead`),
+/// 0 after FIN/RST, and `write` accepts at most one MSS without sleeping.
 ///
-/// El puerto se reserva en la pila al enlazar o conectar y se libera en
-/// `Drop`, de modo que los duplicados de descriptor comparten el mismo socket
-/// y el mismo peer.
+/// The port/handle is reserved in the stack on bind, connect, listen or
+/// accept and released in `Drop`, so descriptor duplicates share the same
+/// socket and peer.
 pub struct TcpSocket {
     state: SpinLock<TcpStateCell>,
+    options: SpinLock<SockOptions>,
 }
 
 impl TcpSocket {
@@ -172,16 +200,38 @@ impl TcpSocket {
             state: SpinLock::new(TcpStateCell {
                 port: None,
                 peer: None,
+                local_port: None,
+                listening: false,
+                nonblock: false,
             }),
+            options: SpinLock::new(SockOptions::new()),
         }
     }
 
-    /// Enlaza el socket a `ip:port` antes de conectar.
+    /// Wrap a handle returned by `tcp_accept`.
     ///
-    /// Solo se acepta `0.0.0.0` o la IP de la interfaz; un puerto 0 reserva uno
-    /// efímero. Un socket ya enlazado devuelve `EINVAL`.
+    /// `local_port` is the listening port carried in the TCP header and
+    /// `nonblock` is the `SOCK_NONBLOCK` flag requested through `accept4`.
+    pub fn from_accepted(accepted: TcpAccepted, local_port: u16, nonblock: bool) -> Self {
+        Self {
+            state: SpinLock::new(TcpStateCell {
+                port: Some(accepted.handle),
+                peer: Some((accepted.remote_ip, accepted.remote_port)),
+                local_port: Some(local_port),
+                listening: false,
+                nonblock,
+            }),
+            options: SpinLock::new(SockOptions::new()),
+        }
+    }
+
+    /// Bind the socket to `ip:port` before connecting.
+    ///
+    /// Only `0.0.0.0` or the active interface IP (DHCP lease or static
+    /// fallback) is accepted; port 0 reserves an ephemeral port. An already
+    /// bound socket returns `EINVAL`.
     pub fn bind(&self, ip: Ipv4Addr, port: u16) -> KernelResult<()> {
-        if !ip.is_unspecified() && ip != NET_IP {
+        if !ip.is_unspecified() && ip != local_ip() {
             return Err(KernelError::Abi(Errno::EADDRNOTAVAIL));
         }
         let mut state = self.state.lock();
@@ -243,6 +293,86 @@ impl TcpSocket {
         }
         self.release(port);
         Err(KernelError::Abi(Errno::EAGAIN))
+    }
+
+    /// Put the socket in passive mode with a bounded backlog.
+    ///
+    /// An unbound socket reserves an ephemeral port. The stack keeps the
+    /// `bind` reservation in the connection table, so it is released before
+    /// creating the listener; if registration fails the port is restored.
+    /// Repeating `listen` on the same socket is a no-op.
+    pub fn listen(&self, backlog: usize) -> KernelResult<()> {
+        if !is_up() {
+            return Err(KernelError::Abi(Errno::ENETDOWN));
+        }
+        let mut state = self.state.lock();
+        if state.listening {
+            return Ok(());
+        }
+        if state.peer.is_some() {
+            return Err(KernelError::InvalidArgument);
+        }
+        let was_bound = state.port.is_some();
+        let port = match state.port {
+            Some(port) => {
+                match tcp_state(port) {
+                    Some(TcpState::Closed) => {}
+                    Some(_) => return Err(KernelError::Abi(Errno::EISCONN)),
+                    None => return Err(KernelError::Abi(Errno::ENETDOWN)),
+                }
+                tcp_unbind(port);
+                port
+            }
+            None => {
+                let port = tcp_alloc()?;
+                tcp_unbind(port);
+                port
+            }
+        };
+        match tcp_listen(port, backlog) {
+            Ok(()) => {
+                state.port = Some(port);
+                state.local_port = Some(port);
+                state.listening = true;
+                Ok(())
+            }
+            Err(error) => {
+                if was_bound {
+                    let _ = tcp_bind(port);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Pop an established connection from the listener.
+    ///
+    /// `Ok(None)` means the accept queue is empty; the syscall turns it into a
+    /// blocking `Pending::NetAccept`. The new [`TcpSocket`] uses the accepted
+    /// handle for `tcp_send`/`tcp_recv` but keeps the listening port for
+    /// `getsockname`. Outside completion it drains the NIC to see frames that
+    /// already arrived.
+    pub fn accept(&self, nonblock: bool) -> KernelResult<Option<Self>> {
+        let (port, local_port) = {
+            let state = self.state.lock();
+            if !state.listening {
+                return Err(KernelError::InvalidArgument);
+            }
+            let Some(port) = state.port else {
+                return Err(KernelError::InvalidArgument);
+            };
+            (port, state.local_port.unwrap_or(port))
+        };
+        if !is_up() {
+            return Err(KernelError::Abi(Errno::ENETDOWN));
+        }
+        if !crate::process::completion_active() {
+            poll();
+        }
+        match tcp_accept(port)? {
+            Some(accepted) => Ok(Some(Self::from_accepted(accepted, local_port, nonblock))),
+            None => Ok(None),
+        }
     }
 
     /// Envía datos por una conexión establecida.
@@ -311,9 +441,16 @@ impl TcpSocket {
         tcp_writable(port)
     }
 
-    /// Dirección local enlazada, o `None` si el socket no tiene puerto.
+    /// Bound local address, or `None` when the socket has no port.
+    ///
+    /// For an accepted connection this reports the listening port, not the
+    /// internal handle used by the stack.
     pub fn local_addr(&self) -> Option<(Ipv4Addr, u16)> {
-        self.state.lock().port.map(|port| (NET_IP, port))
+        let state = self.state.lock();
+        state
+            .local_port
+            .or(state.port)
+            .map(|port| (local_ip(), port))
     }
 
     /// Peer fijado por [`connect`](Self::connect).
@@ -321,11 +458,35 @@ impl TcpSocket {
         self.state.lock().peer
     }
 
-    /// Cierre best-effort: envía FIN|ACK si el estado lo permite.
+    /// Store one `setsockopt` value on this TCP socket.
+    ///
+    /// The value is only recorded; queue sizes and timeouts are hints in this
+    /// phase. Unsupported level/option pairs keep the `ENOPROTOOPT` of
+    /// [`SockOptions::set`]; `TCP_NODELAY` is accepted because this is a
+    /// stream socket.
+    pub fn set_option(&self, level: u64, optname: u64, value: SockOptValue) -> Result<(), Errno> {
+        self.options.lock().set(level, optname, value, true)
+    }
+
+    /// Answer one stored `getsockopt` value on this TCP socket.
+    pub fn get_option(&self, level: u64, optname: u64) -> Result<SockOptValue, Errno> {
+        self.options.lock().get(level, optname, true)
+    }
+
+    /// Best-effort close: send FIN|ACK when the state allows it.
+    ///
+    /// A listener sends no FIN; its `Drop` removes the listener and children.
     pub fn close(&self) -> KernelResult<()> {
-        let Some(port) = self.state.lock().port else {
+        let (port, listening) = {
+            let state = self.state.lock();
+            (state.port, state.listening)
+        };
+        let Some(port) = port else {
             return Ok(());
         };
+        if listening {
+            return Ok(());
+        }
         tcp_close(port)
     }
 
@@ -355,6 +516,9 @@ impl TcpSocket {
             state.port = None;
         }
         state.peer = None;
+        state.local_port = None;
+        state.listening = false;
+        state.nonblock = false;
     }
 }
 
@@ -369,94 +533,6 @@ impl Drop for TcpSocket {
         let port = self.state.lock().port.take();
         if let Some(port) = port {
             tcp_unbind(port);
-        }
-    }
-}
-
-/// Socket de red de un descriptor: datagramas UDP o stream TCP.
-pub enum NetSocket {
-    /// Socket de datagramas.
-    Udp(UdpSocket),
-    /// Socket de stream en modo cliente.
-    Tcp(TcpSocket),
-}
-
-impl NetSocket {
-    /// Lectura de stream/datagrama con la semántica de [`crate::fd::fd_read`].
-    pub fn read(&self, buf: &mut [u8]) -> KernelResult<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        match self {
-            Self::Udp(socket) => match socket.recv(buf)? {
-                Some((_, _, len)) => Ok(len),
-                None => Err(KernelError::WouldBlock),
-            },
-            Self::Tcp(socket) => socket.read(buf),
-        }
-    }
-
-    /// Datagrama UDP con origen; `EOPNOTSUPP` en TCP.
-    ///
-    /// Complementa [`read`](Self::read) para `recvfrom`: el completion de
-    /// [`crate::process::Pending::NetRead`] usa este método para escribir el
-    /// `sockaddr_in` del emisor.
-    pub fn recv_from(&self, buf: &mut [u8]) -> KernelResult<Option<(Ipv4Addr, u16, usize)>> {
-        match self {
-            Self::Udp(socket) => socket.recv_from(buf),
-            Self::Tcp(_) => Err(KernelError::Abi(Errno::EOPNOTSUPP)),
-        }
-    }
-
-    /// Escritura de stream/datagrama con la semántica de [`crate::fd::fd_write`].
-    pub fn write(&self, data: &[u8]) -> KernelResult<usize> {
-        match self {
-            Self::Udp(socket) => {
-                socket.send(data)?;
-                Ok(data.len())
-            }
-            Self::Tcp(socket) => socket.send(data),
-        }
-    }
-
-    /// Readiness de lectura.
-    pub fn readable(&self) -> bool {
-        match self {
-            Self::Udp(socket) => socket.readable(),
-            Self::Tcp(socket) => socket.readable(),
-        }
-    }
-
-    /// Readiness de escritura.
-    pub fn writable(&self) -> bool {
-        match self {
-            Self::Udp(socket) => socket.writable(),
-            Self::Tcp(socket) => socket.writable(),
-        }
-    }
-
-    /// Dirección local enlazada.
-    pub fn local_addr(&self) -> Option<(Ipv4Addr, u16)> {
-        match self {
-            Self::Udp(socket) => socket.local_addr(),
-            Self::Tcp(socket) => socket.local_addr(),
-        }
-    }
-
-    /// Peer conectado.
-    pub fn peer_addr(&self) -> Option<(Ipv4Addr, u16)> {
-        match self {
-            Self::Udp(socket) => socket.peer_addr(),
-            Self::Tcp(socket) => socket.peer_addr(),
-        }
-    }
-}
-
-impl core::fmt::Debug for NetSocket {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Udp(_) => f.write_str("NetSocket::Udp"),
-            Self::Tcp(_) => f.write_str("NetSocket::Tcp"),
         }
     }
 }

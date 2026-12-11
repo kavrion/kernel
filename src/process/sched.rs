@@ -254,10 +254,12 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         return frame;
     };
 
-    // Drain the NIC before taking PROCESSES: an arriving packet can wake
-    // NetRead/Poll/Epoll waiters, and the scheduler then picks them. The stack
-    // lock is released before wake_net_waiters takes PROCESSES.
+    // Drain the NIC and the polled input device before taking PROCESSES: an
+    // arriving packet or key can wake NetRead/Poll/Epoll waiters, and the
+    // scheduler then picks them. Both locks are released before the wake
+    // helpers take PROCESSES.
     crate::net::poll();
+    crate::input::poll();
 
     let mut table = PROCESSES.lock();
     // Expired poll/epoll deadlines become runnable before the scheduler picks
@@ -500,8 +502,10 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         halt_forever();
     }
     super::wait::drain_deferred_reap();
-    // Same order as the timer hook: network first, process table afterwards.
+    // Same order as the timer hook: network and input first, process table
+    // afterwards.
     crate::net::poll();
+    crate::input::poll();
     let mut table = PROCESSES.lock();
     let initial = table.current;
 
@@ -551,6 +555,7 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
             }
             drop(table);
             if network {
+                crate::input::poll();
                 if !crate::net::poll() {
                     wait_until(timer::ticks().saturating_add(1));
                 }

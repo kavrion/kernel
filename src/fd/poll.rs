@@ -48,8 +48,9 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
             }
             revents
         }
-        // Regular files, directories and character devices never block.
+        // Regular files and directories never block.
         FdObject::File(_) => events & (POLLIN | POLLOUT),
+        FdObject::CharDevice(object) => object.device.poll(events),
         FdObject::PipeRead(end) => {
             let (ready, hangup) = end.poll_read();
             let mut revents = 0;

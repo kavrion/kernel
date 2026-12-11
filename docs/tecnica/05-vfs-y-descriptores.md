@@ -53,7 +53,7 @@ solo se registra `kernel: vfs error` y el arranque continúa.
 | `/etc`, `/tmp` | directorio | 0o755 | vacíos |
 | `/bin` | directorio | 0o755 | metadatos ejecutables vacíos de busybox y sus applets; el ELF real se carga del initramfs |
 | `/usr`, `/lib`, `/lib64` | cpio | 0o755 | initramfs read-only (`CpioFs`); incluye la closure dinámica mínima si `cache/rootfs` está disponible |
-| `/dev` | devtmpfs | 0o755 | nodos fijos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx`, `pts/` y nodos de bloque del registro global (`vda`, `vda1`, ...) |
+| `/dev` | devtmpfs | 0o755 | nodos fijos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx`, `pts/`, nodos de bloque del registro global (`vda`, `vda1`, ...) y nodos de carácter dinámicos (`dri/card0`) |
 | `/proc` | directorio | 0o555 | target de montaje; el `ProcFs` se adjunta con `mount` |
 | `/mnt` | directorio | 0o555 | target del ext4 read-only sobre virtio-blk (`vfs::mount_ext4`/`mount_ext4_disk`) |
 | `/host` | directorio | 0o755 | target del share 9P2000.L read-write (`vfs::mount_9p` con `MountFlags::empty`), montado al arrancar si hay virtio-9p |
@@ -94,6 +94,61 @@ con `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx` ni
 `pts`. No hay eventos hotplug ni `uevent`: el registro cambia el árbol de forma
 inmediata pero el kernel no notifica a userland. Tampoco hay números de
 dispositivo reales (`st_dev`/`st_rdev` siguen en 0).
+
+### Nodos de carácter dinámicos y `/dev/dri/card0`
+
+Además de los nodos fijos, devtmpfs resuelve un registro global de carácter
+(`kernel_fs::char`, reexportado por `kernel_fs::devfs`). El nombre es una ruta
+relativa a `/dev` con hasta cuatro componentes; `register_char_device` crea los
+directorios intermedios en el registro y `unregister_char_device` los retira
+cuando desaparece el último hijo. Los nodos son `S_IFCHR | 0o600` (sólo root),
+con inodo estable desde 512 y `size` 0. `lookup`/`readdir` consultan el registro
+vivo, así que registrar antes o después del montaje publica el mismo nodo.
+
+| API (`kernel_fs::devfs`) | Comportamiento |
+|---|---|
+| `register_char_device(name, major, minor, device)` | publica `/dev/<name>`; nombre inválido `InvalidArgument`; colisión con nodo fijo, bloque o carácter `AlreadyExists` |
+| `unregister_char_device(name)` | retira el nodo y los directorios vacíos; ausente `NotFound` |
+| `char_device(name)` | devuelve el `Arc<dyn CharDevice>` |
+| `char_device_names()` | lista ordenada de nombres registrados |
+| `reset_char_devices()` | vacía el registro y reinicia inodos (tests) |
+
+El contrato `kernel_fs::char::CharDevice` es object-safe: `read(offset, buf)`,
+`write(offset, data)`, `ioctl(request, arg)`, `poll(events)`,
+`mmap(offset, length)`, `open()` e `is_tty()`. `ioctl` recibe el tercer
+argumento crudo y la implementación del kernel lo valida con
+`read_user`/`write_user`/`user_slice*` antes de tocar memoria. `open()` permite
+crear estado por descriptor; si devuelve `None` se comparte el nodo registrado.
+`Inode::char_device()` conecta el inodo de devtmpfs con `fd/ops.rs`: al abrir un
+nodo dinámico, el descriptor pasa a ser `FdObject::CharDevice(CharObject)` y
+`read`, `write`, `ioctl`, `poll` y `mmap` se enrutan al driver con el objeto
+por fichero. `fstat` conserva el inodo y el modo capturados al abrir.
+
+El arranque llama a `kernel::drm::init()` tras montar el VFS. En F4.1 registra
+`dri/card0` (major 226, minor 0) con un backend DRM de memoria; el nodo sólo
+existe después de esa llamada. `kernel/src/drm` contiene el backend
+(`backend.rs`: dumb buffers en frames contiguos, CRTC/connector virtuales,
+framebuffers y page flip síncrono), el estado por descriptor (`file.rs`: tabla
+de handles/framebuffers y limpieza al cerrar) y el dispatcher de ioctls
+(`ioctl.rs`). El subconjunto soportado es VERSION, GET_CAP, GETRESOURCES,
+GETCRTC, GETENCODER, GETCONNECTOR, CREATE_DUMB, MAP_DUMB, DESTROY_DUMB,
+ADDFB/ADDFB2, GETFB/GETFB2, RMFB, SETCRTC, PAGE_FLIP, WAIT_VBLANK,
+GET_MAGIC, AUTH_MAGIC, SET_MASTER y DROP_MASTER; el resto devuelve `ENOTTY`.
+
+`mmap` de un descriptor DRM usa `MAP_SHARED` y sólo acepta `PROT_READ`/
+`PROT_WRITE` (nunca `PROT_EXEC`): `MAP_DUMB` devuelve `handle << PAGE_SHIFT` y
+el offset 0 se acepta como alias legacy del handle 1. `fd_char_mmap` adquiere
+las páginas del driver y `process::mmap` registra un token en
+`kernel_fs::char`. La VMA es `VmaKind::Device`, guarda el token y el offset en
+el campo `file`/`file_offset`, y materializa PTEs `USER|READ|WRITE|SHARED` sin
+liberar los frames al desmapear. `munmap`, `exec`, `exit` y las copias de
+`fork` ajustan el contador con `release_vma`/`copy_slot`; `mprotect` de una VMA
+de dispositivo sólo cambia permisos y conserva `SHARED`. `DESTROY_DUMB`
+devuelve `EBUSY` mientras queden mappings o framebuffers, igual que Linux; al
+cerrar el último descriptor, los handles sin mappings se destruyen y los que
+aún tienen VMAs se marcan para liberar frames cuando llegue el último
+`release`. Los frames salen del asignador contiguo del boot y se devuelven en
+`DumbMemory::drop`.
 
 `vfs::mount(target, source, fstype, flags)` valida que el target sea absoluto
 y un directorio existente (`stat_path`), elige el driver (`proc` fuerza
@@ -283,9 +338,11 @@ Reglas de I/O:
 | `write` | exige al menos 8 bytes (`-EINVAL` si es menor) y suma los 8 primeros little-endian. Si el resultado supera `u64::MAX - 1`, devuelve `-EAGAIN` incluso en un descriptor bloqueante. |
 | `poll`/`epoll` | `POLLIN` mientras el contador sea distinto de cero; `POLLOUT` mientras no haya llegado a `u64::MAX - 1`. Escribir despierta a los lectores bloqueados y a los waiters de `poll`/`epoll`; leer puede volver a marcar el descriptor escribible. |
 
-`lseek` devuelve `-ESPIPE`, `getdents` `-ENOTDIR`, `ioctl` `-ENOTTY` y `flock`
-`-EINVAL` (no es `FdObject::File`). El contador no se hereda por `fork` como
-copia: el hijo comparte el `Arc` del descriptor, igual que un pipe o un socket.
+`lseek` devuelve `-ESPIPE`, `getdents` `-ENOTDIR` y `flock` `-EINVAL` (no es
+`FdObject::File`). En un descriptor de carácter dinámico `ioctl` se enruta al
+driver (`CharDevice::ioctl`); en el resto de descriptores no tty sigue
+devolviendo `-ENOTTY`. El contador no se hereda por `fork` como copia: el hijo
+comparte el `Arc` del descriptor, igual que un pipe o un socket.
 
 ## Orden de locks
 
@@ -492,12 +549,16 @@ soportado. Los límites de terminal y de IPC están en
 
 ## Deuda de modularización
 
-`fd/` está dividido en `table`, `ops`, `pipe`, `fifo`, `poll`, `epoll`,
-`eventfd`, `flock` y `tests`; `kernel-fs` dividió el overlay en
-`overlay/{copy,links,xattr}.rs`. `fd/ops.rs` ronda las 975 líneas,
-`syscall/io.rs` las 884 y `syscall/fs.rs` las 918, todos por encima del límite
-duro de 800; los cortes naturales siguen siendo un `dirent.rs`/`wrappers.rs`
-para `fd/ops.rs` y `syscall/fs/{path,stat,meta}.rs` para el dispatcher.
+`fd/` está dividido en `table`, `ops`, `char`, `dirent`, `dup`, `wrappers`,
+`pipe`, `fifo`, `poll`, `epoll`, `eventfd`, `flock` y `tests`; `kernel-fs`
+dividió el overlay en `overlay/{copy,links,xattr}.rs` y devtmpfs en
+`devfs/tests.rs`. F4.1 añadió `drm/{backend,backend/tests,memory,file,ioctl,
+tests}.rs` y `process/mm_device.rs`. Tras extraer `dirent`, `dup`, `wrappers` y
+los helpers de carácter, `fd/ops.rs` queda en ~770 líneas; `process/mm.rs`
+queda en ~780 y `kernel/src/drm/backend.rs` en ~720, todos por debajo del
+límite duro de 800. Siguen por encima `syscall/io.rs` (~884),
+`syscall/fs.rs` (~918), `fd/tests.rs` (~850) y `syscall/tests.rs`; los cortes
+naturales siguen siendo un `syscall/fs/{path,stat,meta}.rs` para el dispatcher.
 `syscall/xattr.rs` (~306) y `syscall/flock.rs` (~42) ya están separados por
 dominio. `process/pending.rs` separó `pending/complete.rs` y
 `pending/tests.rs`. Siguen por encima del límite duro `syscall/tests.rs`

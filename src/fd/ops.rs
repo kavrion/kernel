@@ -16,12 +16,11 @@ use crate::pty::{self, PtyEnd, PtyPath, PtySide};
 use crate::signals::SIGPIPE;
 use crate::vfs::Metadata;
 
-use super::eventfd::Eventfd;
+use super::dirent::{dirent_record_len, dirent64_record_len, pack_dirent, pack_dirent64};
 use super::fifo;
 use super::pipe::{Pipe, PipeReadEnd, PipeWriteEnd};
 use super::table::{
-    FD_MAX, FD_TABLES, FdObject, FdSlot, FileObject, active_slot, fd_index, fd_insert, fd_object,
-    table_mut,
+    CharObject, FD_TABLES, FdObject, FdSlot, FileObject, fd_index, fd_insert, fd_object, table_mut,
 };
 
 /// Initialize the descriptor table of process `slot`.
@@ -163,9 +162,27 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
     let cwd = crate::process::current_cwd();
     let absolute = kernel_fs::path::resolve_at(cwd.as_str(), path)?;
     let file = crate::vfs::open_file(&absolute, flags, mode)?;
+    // Un nodo de caracteres dinámico se abre a través del driver: el objeto
+    // por descriptor conserva el estado por fichero (por ejemplo la tabla de
+    // handles de DRM) y sirve `ioctl`, `poll` y `mmap` directamente.
+    let object = if let Some(node) = file.inode_ref().char_device() {
+        let device = match node.open()? {
+            Some(device) => device,
+            None => node,
+        };
+        let metadata = crate::vfs::metadata_for(&**file.inode_ref());
+        let access = flags.bits() & 0o3;
+        FdObject::CharDevice(CharObject {
+            device,
+            ino: metadata.ino,
+            mode: metadata.mode,
+            read: access != 0o1,
+            write: access != 0,
+            nonblock: flags.contains(OpenFlags::NONBLOCK),
+        })
     // Un FIFO con nombre no se sirve con InodeFile: todas sus aperturas deben
     // compartir el mismo Pipe, y el inodo sólo aporta la identidad estable.
-    let object = if file.inode_ref().file_type() == FileType::Fifo {
+    } else if file.inode_ref().file_type() == FileType::Fifo {
         fifo::open(&**file.inode_ref(), flags)?
     } else {
         FdObject::File(FileObject::new(
@@ -325,6 +342,7 @@ pub fn fd_inode(slot: usize, fd: u64) -> KernelResult<InodeRef> {
     let inode = match &*entry {
         FdObject::File(file) => Arc::clone(file.inode()),
         FdObject::Console { .. }
+        | FdObject::CharDevice(_)
         | FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
         | FdObject::Epoll(_)
@@ -381,6 +399,40 @@ pub fn fd_pipe_write(slot: usize, fd: u64) -> Option<Arc<PipeWriteEnd>> {
     }
 }
 
+/// Bounded ticks a blocking dynamic-character read spends waiting for data.
+///
+/// Five seconds at the nominal 100 Hz tick: enough for an interactive evdev
+/// read, short enough that a missing event cannot wedge the test harness.
+const CHAR_READ_BLOCK_TICKS: u64 = 500;
+
+/// Retry a blocking character read once per tick until data arrives.
+///
+/// The driver returns `WouldBlock` when its queue is empty. There is no
+/// `Pending` variant for generic character devices yet, so a blocking
+/// descriptor waits with interrupts enabled and retries; the input device is
+/// drained explicitly between attempts. `O_NONBLOCK` descriptors never take
+/// this path and surface `EAGAIN` to the syscall layer.
+fn blocking_char_read(
+    device: &dyn kernel_fs::char::CharDevice,
+    buffer: &mut [u8],
+) -> KernelResult<usize> {
+    use kernel_core::arch::x86_64::timer;
+
+    let started = timer::ticks();
+    loop {
+        match device.read(0, buffer) {
+            Err(KernelError::WouldBlock) => {
+                if timer::ticks().saturating_sub(started) >= CHAR_READ_BLOCK_TICKS {
+                    return Err(KernelError::Timeout);
+                }
+                let _ = crate::input::poll();
+                timer::wait_ticks(1);
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Read from `fd` respecting the console direction flags.
 ///
 /// Pipes are tried once: `WouldBlock` means the buffer is empty and a writer
@@ -394,6 +446,19 @@ pub fn fd_read(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
         FdObject::Console { read: true, .. } => crate::syscall::console_read(buffer),
         FdObject::Console { .. } => Err(KernelError::Abi(Errno::EBADF)),
         FdObject::File(file) => file.read(buffer),
+        FdObject::CharDevice(object) => {
+            if !object.read {
+                return Err(KernelError::Abi(Errno::EBADF));
+            }
+            let device = Arc::clone(&object.device);
+            let nonblock = object.nonblock;
+            drop(entry);
+            if nonblock {
+                device.read(0, buffer)
+            } else {
+                blocking_char_read(device.as_ref(), buffer)
+            }
+        }
         FdObject::PipeRead(end) => {
             let end = Arc::clone(end);
             drop(entry);
@@ -426,6 +491,7 @@ pub fn fd_pread(slot: usize, fd: u64, buffer: &mut [u8], offset: u64) -> KernelR
     let entry = object.lock();
     match &*entry {
         FdObject::File(file) => file.inode().read(offset, buffer),
+        FdObject::CharDevice(_) => Err(KernelError::Abi(Errno::ESPIPE)),
         FdObject::Console { .. }
         | FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
@@ -452,6 +518,14 @@ pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
         }
         FdObject::Console { .. } => Err(KernelError::Abi(Errno::EBADF)),
         FdObject::File(file) => file.write(data),
+        FdObject::CharDevice(object) => {
+            if !object.write {
+                return Err(KernelError::Abi(Errno::EBADF));
+            }
+            let device = Arc::clone(&object.device);
+            drop(entry);
+            device.write(0, data)
+        }
         FdObject::PipeWrite(end) => {
             let end = Arc::clone(end);
             drop(entry);
@@ -487,6 +561,7 @@ pub fn fd_lseek(slot: usize, fd: u64, offset: i64, whence: i32) -> KernelResult<
     let mut entry = object.lock();
     match &mut *entry {
         FdObject::Console { .. }
+        | FdObject::CharDevice(_)
         | FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
         | FdObject::Epoll(_)
@@ -600,85 +675,14 @@ pub fn fd_stat(slot: usize, fd: u64) -> KernelResult<Metadata> {
             size: 0,
             ..Metadata::default()
         }),
+        FdObject::CharDevice(object) => Ok(Metadata {
+            ino: object.ino,
+            mode: object.mode,
+            size: 0,
+            ..Metadata::default()
+        }),
         FdObject::File(file) => Ok(crate::vfs::metadata_for(&**file.inode())),
     }
-}
-
-/// Duplicate `old` into the lowest free descriptor at or above `min`.
-///
-/// The new descriptor shares the file object (and therefore its offset) but
-/// is not close-on-exec. `EINVAL` when `min` is out of range, `EBADF` when
-/// `old` is closed and `EMFILE` when no descriptor at or above `min` is free.
-pub fn fd_dup(slot: usize, old: u64, min: u64) -> KernelResult<u64> {
-    fd_dup_min(slot, old, min, false)
-}
-
-pub(super) fn fd_dup_min(slot: usize, old: u64, min: u64, cloexec: bool) -> KernelResult<u64> {
-    let min = usize::try_from(min).map_err(|_| KernelError::InvalidArgument)?;
-    if min >= FD_MAX {
-        return Err(KernelError::InvalidArgument);
-    }
-    let old_index = fd_index(old)?;
-    let mut tables = FD_TABLES.lock();
-    let table = table_mut(&mut tables, slot)?;
-    let Some(source) = table.slots[old_index].as_ref() else {
-        return Err(KernelError::Abi(Errno::EBADF));
-    };
-    let object = Arc::clone(&source.object);
-    let Some(index) = table
-        .slots
-        .iter()
-        .enumerate()
-        .skip(min)
-        .find_map(|(index, entry)| entry.is_none().then_some(index))
-    else {
-        return Err(KernelError::Abi(Errno::EMFILE));
-    };
-    table.slots[index] = Some(FdSlot { object, cloexec });
-    Ok(index as u64)
-}
-
-/// `dup2`: make `new` refer to the same object as `old`.
-///
-/// `old == new` on an open descriptor is a successful no-op. The destination
-/// is closed first, `old` must be open and `new` must be in `0..FD_MAX`.
-pub fn fd_dup2(slot: usize, old: u64, new: u64) -> KernelResult<u64> {
-    fd_dup_to(slot, old, new, false, false)
-}
-
-/// `dup3`: like [`fd_dup2`] but rejects `old == new` and records close-on-exec.
-pub fn fd_dup3(slot: usize, old: u64, new: u64, cloexec: bool) -> KernelResult<u64> {
-    fd_dup_to(slot, old, new, cloexec, true)
-}
-
-fn fd_dup_to(
-    slot: usize,
-    old: u64,
-    new: u64,
-    cloexec: bool,
-    reject_same: bool,
-) -> KernelResult<u64> {
-    let old_index = fd_index(old)?;
-    let new_index = fd_index(new)?;
-    let removed = {
-        let mut tables = FD_TABLES.lock();
-        let table = table_mut(&mut tables, slot)?;
-        let Some(source) = table.slots[old_index].as_ref() else {
-            return Err(KernelError::Abi(Errno::EBADF));
-        };
-        if old_index == new_index {
-            return if reject_same {
-                Err(KernelError::InvalidArgument)
-            } else {
-                Ok(new)
-            };
-        }
-        let object = Arc::clone(&source.object);
-        table.slots[new_index].replace(FdSlot { object, cloexec })
-    };
-    // Replacing the destination may drop the last pipe end reference.
-    drop(removed);
-    Ok(new)
 }
 
 /// Close-on-exec bit of `fd`.
@@ -710,8 +714,8 @@ pub fn fd_set_cloexec(slot: usize, fd: u64, cloexec: bool) -> KernelResult<()> {
 
 /// Status flags used by `fcntl(F_GETFL)`.
 ///
-/// Only `O_NONBLOCK` on pipe ends is modelled; console and regular files
-/// report zero, matching the previous no-op behaviour.
+/// `O_NONBLOCK` is reported for pipe ends, PTY ends, eventfds and dynamic
+/// character devices (evdev); console and regular files report zero.
 pub fn fd_status_flags(slot: usize, fd: u64) -> KernelResult<u32> {
     let object = fd_object(slot, fd)?;
     let entry = object.lock();
@@ -720,6 +724,7 @@ pub fn fd_status_flags(slot: usize, fd: u64) -> KernelResult<u32> {
         FdObject::PipeWrite(end) => end.nonblock(),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.nonblock(),
         FdObject::Eventfd(eventfd) => eventfd.nonblock(),
+        FdObject::CharDevice(object) => object.nonblock,
         _ => false,
     };
     Ok(if nonblock {
@@ -731,17 +736,19 @@ pub fn fd_status_flags(slot: usize, fd: u64) -> KernelResult<u32> {
 
 /// Apply the subset of `fcntl(F_SETFL)` modelled by this kernel.
 ///
-/// `O_NONBLOCK` is stored on pipe ends; console and file descriptors keep
-/// their previous no-op behaviour.
+/// `O_NONBLOCK` is stored on pipe ends, PTY ends, eventfds and dynamic
+/// character devices; console and file descriptors keep their previous no-op
+/// behaviour.
 pub fn fd_set_status_flags(slot: usize, fd: u64, flags: u32) -> KernelResult<()> {
     let object = fd_object(slot, fd)?;
-    let entry = object.lock();
+    let mut entry = object.lock();
     let nonblock = flags & OpenFlags::NONBLOCK.bits() != 0;
-    match &*entry {
+    match &mut *entry {
         FdObject::PipeRead(end) => end.set_nonblock(nonblock),
         FdObject::PipeWrite(end) => end.set_nonblock(nonblock),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.set_nonblock(nonblock),
         FdObject::Eventfd(eventfd) => eventfd.set_nonblock(nonblock),
+        FdObject::CharDevice(object) => object.nonblock = nonblock,
         _ => {}
     }
     Ok(())
@@ -768,6 +775,7 @@ pub fn fd_is_tty(slot: usize, fd: u64) -> Option<bool> {
     Some(match &*entry {
         FdObject::Console { .. } => true,
         FdObject::PtyMaster(_) | FdObject::PtySlave(_) => true,
+        FdObject::CharDevice(object) => object.device.is_tty(),
         FdObject::File(file) => {
             let mode = file.inode().mode().get();
             mode & S_IFMT == S_IFCHR && mode & 0o777 == 0o600
@@ -786,6 +794,7 @@ pub fn fd_access(slot: usize, fd: u64) -> Option<(bool, bool)> {
     let entry = object.lock();
     match &*entry {
         FdObject::Console { read, write } => Some((*read, *write)),
+        FdObject::CharDevice(object) => Some((object.read, object.write)),
         FdObject::File(_) => Some((true, true)),
         FdObject::PipeRead(_) => Some((true, false)),
         FdObject::PipeWrite(_) => Some((false, true)),
@@ -795,181 +804,5 @@ pub fn fd_access(slot: usize, fd: u64) -> Option<(bool, bool)> {
             Some((end.readable(), end.writable()))
         }
         FdObject::Socket(socket) => Some((socket.readable(), socket.writable())),
-    }
-}
-
-/// Slot-less [`fd_open`] using the running process.
-pub fn open(path: &str, flags: OpenFlags, mode: Mode) -> KernelResult<u64> {
-    fd_open(active_slot(), path, flags, mode)
-}
-
-/// Slot-less [`fd_pipe`] using the running process.
-pub fn pipe(nonblock: bool, cloexec: bool) -> KernelResult<(u64, u64)> {
-    fd_pipe(active_slot(), nonblock, cloexec)
-}
-
-/// Slot-less [`fd_close`] using the running process.
-pub fn close(fd: u64) -> KernelResult<()> {
-    fd_close(active_slot(), fd)
-}
-
-/// Slot-less [`fd_is_open`] using the running process.
-pub fn is_open(fd: u64) -> bool {
-    fd_is_open(active_slot(), fd)
-}
-
-/// Slot-less [`fd_read`] using the running process.
-pub fn read(fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
-    fd_read(active_slot(), fd, buffer)
-}
-
-/// Slot-less [`fd_pread`] using the running process.
-pub fn pread(fd: u64, buffer: &mut [u8], offset: u64) -> KernelResult<usize> {
-    fd_pread(active_slot(), fd, buffer, offset)
-}
-
-/// Slot-less [`fd_write`] using the running process.
-pub fn write(fd: u64, data: &[u8]) -> KernelResult<usize> {
-    fd_write(active_slot(), fd, data)
-}
-
-/// Slot-less [`fd_lseek`] using the running process.
-pub fn lseek(fd: u64, offset: i64, whence: i32) -> KernelResult<u64> {
-    fd_lseek(active_slot(), fd, offset, whence)
-}
-
-/// Slot-less [`fd_getdents`] using the running process.
-pub fn getdents64(fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
-    fd_getdents(active_slot(), fd, buffer)
-}
-
-/// Slot-less [`fd_getdents_classic`] using the running process.
-pub fn getdents(fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
-    fd_getdents_classic(active_slot(), fd, buffer)
-}
-
-/// Slot-less [`fd_stat`] using the running process.
-pub fn stat_fd(fd: u64) -> KernelResult<Metadata> {
-    fd_stat(active_slot(), fd)
-}
-
-/// Slot-less [`fd_dup`] using the running process.
-pub fn dup(fd: u64) -> KernelResult<u64> {
-    fd_dup(active_slot(), fd, 0)
-}
-
-/// Slot-less `dup` for `fcntl(F_DUPFD)`.
-pub fn dup_min(fd: u64, min: u64, cloexec: bool) -> KernelResult<u64> {
-    fd_dup_min(active_slot(), fd, min, cloexec)
-}
-
-/// Slot-less [`fd_dup2`] using the running process.
-pub fn dup2(old: u64, new: u64) -> KernelResult<u64> {
-    fd_dup2(active_slot(), old, new)
-}
-
-/// Slot-less [`fd_dup3`] using the running process.
-pub fn dup3(old: u64, new: u64, cloexec: bool) -> KernelResult<u64> {
-    fd_dup3(active_slot(), old, new, cloexec)
-}
-
-/// Slot-less [`fd_get_cloexec`] using the running process.
-pub fn get_cloexec(fd: u64) -> KernelResult<bool> {
-    fd_get_cloexec(active_slot(), fd)
-}
-
-/// Slot-less [`fd_set_cloexec`] using the running process.
-pub fn set_cloexec(fd: u64, cloexec: bool) -> KernelResult<()> {
-    fd_set_cloexec(active_slot(), fd, cloexec)
-}
-
-/// Slot-less [`fd_status_flags`] using the running process.
-pub fn status_flags(fd: u64) -> KernelResult<u32> {
-    fd_status_flags(active_slot(), fd)
-}
-
-/// Slot-less [`fd_set_status_flags`] using the running process.
-pub fn set_status_flags(fd: u64, flags: u32) -> KernelResult<()> {
-    fd_set_status_flags(active_slot(), fd, flags)
-}
-
-/// Slot-less [`fd_is_console`] using the running process.
-pub fn is_console(fd: u64) -> Option<bool> {
-    fd_is_console(active_slot(), fd)
-}
-
-/// Slot-less [`fd_is_tty`] using the running process.
-pub fn is_tty(fd: u64) -> Option<bool> {
-    fd_is_tty(active_slot(), fd)
-}
-
-/// Slot-less [`fd_access`] using the running process.
-pub fn access(fd: u64) -> Option<(bool, bool)> {
-    fd_access(active_slot(), fd)
-}
-
-/// Slot-less eventfd lookup using the running process.
-pub fn eventfd(fd: u64) -> Option<Arc<Eventfd>> {
-    super::eventfd::fd_eventfd_object(active_slot(), fd)
-}
-
-/// Slot-less pipe read-end lookup using the running process.
-pub fn pipe_read_end(fd: u64) -> Option<Arc<PipeReadEnd>> {
-    fd_pipe_read(active_slot(), fd)
-}
-
-/// Slot-less pipe write-end lookup using the running process.
-pub fn pipe_write_end(fd: u64) -> Option<Arc<PipeWriteEnd>> {
-    fd_pipe_write(active_slot(), fd)
-}
-
-pub(crate) const DIRENT64_HEADER: usize = 19;
-pub(crate) const DIRENT64_ALIGN: usize = 8;
-pub(crate) const DIRENT_HEADER: usize = 18;
-pub(crate) const DIRENT_ALIGN: usize = 8;
-
-pub(super) fn dirent64_record_len(name_len: usize) -> usize {
-    (DIRENT64_HEADER + name_len + 1).next_multiple_of(DIRENT64_ALIGN)
-}
-
-pub(super) fn dirent_record_len(name_len: usize) -> usize {
-    (DIRENT_HEADER + name_len + 1).next_multiple_of(DIRENT_ALIGN)
-}
-
-pub(super) fn pack_dirent64(record: &mut [u8], entry: &DirEntry, next: i64) -> KernelResult<()> {
-    record.fill(0);
-    let record_len =
-        u16::try_from(record.len()).map_err(|_| KernelError::Abi(Errno::ENAMETOOLONG))?;
-    record[0..8].copy_from_slice(&entry.ino.get().to_le_bytes());
-    record[8..16].copy_from_slice(&next.to_le_bytes());
-    record[16..18].copy_from_slice(&record_len.to_le_bytes());
-    record[18] = dirent_type(entry.file_type);
-    let name = entry.name.as_bytes();
-    record[DIRENT64_HEADER..DIRENT64_HEADER + name.len()].copy_from_slice(name);
-    Ok(())
-}
-
-pub(super) fn pack_dirent(record: &mut [u8], entry: &DirEntry, next: i64) -> KernelResult<()> {
-    record.fill(0);
-    let record_len =
-        u16::try_from(record.len()).map_err(|_| KernelError::Abi(Errno::ENAMETOOLONG))?;
-    record[0..8].copy_from_slice(&entry.ino.get().to_le_bytes());
-    record[8..16].copy_from_slice(&(next as u64).to_le_bytes());
-    record[16..18].copy_from_slice(&record_len.to_le_bytes());
-    let name = entry.name.as_bytes();
-    record[DIRENT_HEADER..DIRENT_HEADER + name.len()].copy_from_slice(name);
-    Ok(())
-}
-
-pub(super) const fn dirent_type(file_type: FileType) -> u8 {
-    match file_type {
-        FileType::Dir => 4,
-        FileType::File => 8,
-        FileType::Symlink => 10,
-        FileType::CharDevice => 2,
-        FileType::BlockDevice => 6,
-        FileType::Fifo => 1,
-        FileType::Socket => 12,
-        FileType::Unknown => 0,
     }
 }

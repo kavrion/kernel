@@ -45,10 +45,12 @@ use super::MAX_PROCESSES;
 use super::futex::FutexKey;
 use super::table::{PROCESSES, ProcessTable};
 
+mod accept;
 mod complete;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use accept::block_on_net_accept;
 pub(crate) use complete::complete_pending;
 
 /// A syscall waiting for an external event before it can return.
@@ -108,6 +110,14 @@ pub enum Pending {
         ptr: u64,
         len: u64,
         from: Option<(u64, u64)>,
+    },
+    /// `accept(2)` wait; `cloexec`/`nonblock` are validated `accept4` flags.
+    NetAccept {
+        socket: Arc<NetSocket>,
+        addr: u64,
+        addrlen_ptr: u64,
+        cloexec: bool,
+        nonblock: bool,
     },
     /// `poll`/`ppoll` blocked with a validated user `pollfd` array.
     ///
@@ -252,6 +262,26 @@ impl PartialEq for Pending {
                     && left_ptr == right_ptr
                     && left_len == right_len
                     && left_from == right_from
+            }
+            (
+                Self::NetAccept {
+                    socket: left_socket,
+                    addr: left_addr,
+                    addrlen_ptr: left_len,
+                    cloexec: left_cloexec,
+                    nonblock: left_nonblock,
+                },
+                Self::NetAccept {
+                    socket: right_socket,
+                    addr: right_addr,
+                    addrlen_ptr: right_len,
+                    cloexec: right_cloexec,
+                    nonblock: right_nonblock,
+                },
+            ) => {
+                Arc::ptr_eq(left_socket, right_socket)
+                    && (left_addr, left_len, left_cloexec, left_nonblock)
+                        == (right_addr, right_len, right_cloexec, right_nonblock)
             }
             (
                 Self::Poll {
@@ -633,9 +663,31 @@ pub(crate) fn wake_net_waiters() {
     for (slot, entry) in pending.iter().enumerate() {
         let matches = matches!(
             entry,
-            Some(Pending::NetRead { .. } | Pending::Poll { .. } | Pending::Epoll { .. })
+            Some(Pending::NetRead { .. } | Pending::NetAccept { .. })
+                | Some(Pending::Poll { .. } | Pending::Epoll { .. })
         );
         if !matches {
+            continue;
+        }
+        if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
+            && process.state == TaskState::Blocked
+        {
+            process.state = TaskState::Runnable;
+        }
+    }
+}
+
+/// Wake every blocked `poll`/`epoll` waiter without touching socket readers.
+///
+/// Used by polled character devices (the virtio-input event node) whose events
+/// can satisfy a readiness set. Completion re-evaluates [`crate::fd::fd_poll`]
+/// and filters spurious wake-ups, so waking all pollers is safe and keeps the
+/// device driver independent from the descriptor set.
+pub(crate) fn wake_poll_waiters() {
+    let mut table = PROCESSES.lock();
+    let pending = PENDING.lock();
+    for (slot, entry) in pending.iter().enumerate() {
+        if !matches!(entry, Some(Pending::Poll { .. } | Pending::Epoll { .. })) {
             continue;
         }
         if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
@@ -657,7 +709,8 @@ pub(crate) fn has_net_waiters(table: &ProcessTable) -> bool {
     pending.iter().enumerate().any(|(slot, entry)| {
         matches!(
             entry,
-            Some(Pending::NetRead { .. } | Pending::Poll { .. } | Pending::Epoll { .. })
+            Some(Pending::NetRead { .. } | Pending::NetAccept { .. })
+                | Some(Pending::Poll { .. } | Pending::Epoll { .. })
         ) && table
             .slots
             .get(slot)

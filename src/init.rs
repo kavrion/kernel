@@ -4,6 +4,8 @@
 //! physical frame allocator and parse the static ACPI tables. Userland and
 //! page-table switching arrive in F0.2/F1.
 
+use kernel_abi::flags::OpenFlags;
+use kernel_abi::types::Mode;
 use kernel_boot::{BootInfo, FramebufferInfo, PhysRange, PixelFormat};
 use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT};
 use kernel_core::console::Console;
@@ -57,8 +59,15 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
                 PixelFormat::Unknown => 0,
             });
             console.write_str("\n");
+            match crate::gfx::fbcon::format_from_boot(fb.format) {
+                Some(format) => crate::gfx::fbcon::init(fb, format),
+                None => crate::gfx::fbcon::off("unsupported-format"),
+            }
         }
-        None => console.write_str("kernel: framebuffer none\n"),
+        None => {
+            console.write_str("kernel: framebuffer none\n");
+            crate::gfx::fbcon::off("no-framebuffer");
+        }
     }
 
     // SAFETY: `validate()` checked the map pointer, and the loader-owned map
@@ -144,7 +153,6 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
         Ok(()) => console.write_str("kernel: vfs ok\n"),
         Err(_) => console.write_str("kernel: vfs error\n"),
     }
-
     if let Some(setup) = paging {
         console.write_str("kernel: paging activating\n");
         // SAFETY: the root frame is a fully built 4-level table that maps the
@@ -217,7 +225,10 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
         // falta y nunca detiene el arranque: los fallos se registran y el
         // userland sigue sin red.
         match crate::net::init() {
-            Ok(()) if crate::net::is_up() => console.write_str("kernel: net ok\n"),
+            Ok(()) if crate::net::is_up() => {
+                console.write_str("kernel: net ok\n");
+                write_resolv_conf(console);
+            }
             Ok(()) => console.write_str("kernel: net none\n"),
             Err(_) => console.write_str("kernel: net error\n"),
         }
@@ -251,6 +262,34 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
                 console.write_str("kernel: 9p error\n");
                 console.write_str("kernel: persist overlay none\n");
             }
+        }
+        // F4.1b: /dev/dri/card0 is registered after the virtio subsystems and
+        // the VFS are ready and after CR3 points at the kernel page tables.
+        // The DRM layer probes 1af4:1050 and selects virtio-gpu when present;
+        // otherwise the memory backend is used. A probe failure never blocks
+        // the boot path.
+        match crate::drm::init() {
+            Ok(()) => console.write_str("kernel: drm ok\n"),
+            Err(_) => console.write_str("kernel: drm error\n"),
+        }
+        // F4.2b: the virtio-input event node. The probe logs its own
+        // `virtio-input name|none|error` line and publishes /dev/input/event0
+        // only when a modern keyboard function is present.
+        let _ = crate::input::init();
+        // Civil time for CLOCK_REALTIME and TLS certificate validation. The
+        // CMOS RTC is read once after the ACPI timer and virtio setup; a
+        // missing or invalid clock keeps the documented fallback epoch from
+        // `kernel_core::time`. Port I/O runs through the safe `X86PortIo`
+        // contract in `kernel-core`.
+        let mut rtc = kernel_drivers::rtc::CmosRtc::new(kernel_drivers::X86PortIo);
+        match rtc.read_unix() {
+            Ok(seconds) => {
+                kernel_core::time::set_realtime_epoch(seconds);
+                console.write_str("kernel: rtc epoch=");
+                console.write_u64(seconds);
+                console.write_str("\n");
+            }
+            Err(_) => console.write_str("kernel: rtc error fallback epoch\n"),
         }
         if let Some(user) = setup.user {
             match crate::process::init(setup.root, kernel_core::arch::syscall_stack_top(), user.brk)
@@ -487,6 +526,27 @@ fn mount_ext4(console: &impl Console) {
             | kernel_core::KernelError::InvalidArgument,
         ) => console.write_str("kernel: ext4 none\n"),
         Err(_) => console.write_str("kernel: ext4 error\n"),
+    }
+}
+
+/// Write `/etc/resolv.conf` on the tmpfs with the active boot DNS.
+///
+/// The DHCP probe in [`crate::net::init`] leaves the lease DNS (or the static
+/// fallback DNS) in the network configuration; without DNS no file is created.
+/// A VFS or write failure is only logged and never stops the boot.
+fn write_resolv_conf(console: &impl Console) {
+    let Some(contents) = crate::net::resolv_conf() else {
+        return;
+    };
+    let flags = OpenFlags::CREAT | OpenFlags::WRONLY | OpenFlags::TRUNC;
+    let Ok(fd) = crate::vfs::open("/etc/resolv.conf", flags, Mode::new(0o644)) else {
+        console.write_str("kernel: resolv.conf error\n");
+        return;
+    };
+    let written = crate::vfs::write(fd, contents.as_bytes());
+    let _ = crate::vfs::close(fd);
+    if !written.is_ok_and(|bytes| bytes == contents.len()) {
+        console.write_str("kernel: resolv.conf error\n");
     }
 }
 

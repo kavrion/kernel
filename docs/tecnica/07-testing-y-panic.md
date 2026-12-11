@@ -10,7 +10,7 @@ no se compila el handler (evita conflicto con `std`).
 
 ## Tests de host
 
-**420 tests de host en este crate** (1006 en el workspace a fecha de
+**445 tests de host en este crate** (1012 en el workspace a fecha de
 2026-12-10). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
 eventfd, red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
@@ -19,11 +19,11 @@ punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 `stat_to_abi`, la resolución `AT_FDCWD`/absoluta/`AT_EMPTY_PATH`, el rechazo
 de punteros inválidos de `stat`/`fstat`/`newfstatat`/`access`/`faccessat`,
 los valores nominales de los relojes y sus errores (`-EINVAL`/`-EFAULT`), y
-número desconocido (`-ENOSYS`). El total de 1006 incluye 420 tests en `kernel`,
+número desconocido (`-ENOSYS`). El total de 1012 incluye 445 tests en `kernel`,
 156 en `kernel-fs`, 83 en `kernel-net` (49 unitarios + 34 de integración) y 63
 en `ext4-ro` (55 unitarios + 8 de integración); el resto de crates no cambia.
 Los tests de `kernel-net`, `kernel-fs` y `ext4-ro` se ejecutan aparte y no
-forman parte de los 420 de este crate.
+forman parte de los 445 de este crate.
 
 ### Scheduler y procesos
 
@@ -294,6 +294,13 @@ forman parte de los 420 de este crate.
 - Boot test en QEMU/OVMF que espera `kernel: boot ok`, `kernel: syscall ok`,
   `kernel: processes ok` y `kernel: entering userland`; sin disco exige
   `kernel: virtio-blk none` y `kernel: virtio-rng none`.
+- Smoke de la consola de framebuffer (`fbcon-smoke.py`): exige
+  `kernel: fbcon ok width=... height=... cols=... rows=...` y el prompt
+  `kernel> `, ejecuta `clear` y `echo FBCON_PROBE_12345` y comprueba el
+  marcador de salida. No muestrea píxeles: la banda la cubren los tests de
+  `kernel-gfx` y la línea media `cargo xtask screenshot`. La matriz lo ejecuta
+  con `FBCON=1` y lo omite con `FBCON=0`, sin `python3` o si la entrada no es
+  una ESP.
 - Smoke virtio en QEMU/OVMF (`virtio-smoke.py`): añade un disco temporal de
   1 MiB (`KERNEL0!`) y `-device virtio-rng-pci,disable-modern=on`; exige
   `kernel: virtio-blk capacity=2048`,

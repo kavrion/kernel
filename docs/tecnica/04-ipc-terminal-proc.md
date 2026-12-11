@@ -238,6 +238,31 @@ fallback. `meminfo` usa frames libres y page cache (`PageCachePages`,
 `PageCachePinned`, `PageCacheRefs`); algunos contadores (`PageTables`, `Buffers`,
 `starttime`, RSS) son aproximados o cero.
 
+## Consola de framebuffer (F4.0 preview)
+
+`src/gfx/fbcon.rs` espeja la salida del `KernelConsole` global en el tercio
+superior del framebuffer GOP. El `KernelConsole` de `src/console.rs` conserva
+`SerialConsole` como sumidero y escribe primero COM1; después llama a
+`fbcon::write`, que usa `try_lock` y descarta los bytes si el framebuffer está
+ocupado. Por eso la salida serie mantiene su orden y el `panic_handler` no puede
+bloquearse en fbcon.
+
+`fbcon::init(info, format)` solo acepta 32 bpp RGB/BGR, valida
+`stride >= width * 4` y la ventana con `FbMem::from_info` (claim único del
+framebuffer), rechaza una banda sin celdas y calcula
+`band_height = height / 3`, `cols = min(width / 8, MAX_COLS)` y
+`rows = min(band_height / 16, MAX_ROWS)`. Solo pinta el fondo de esa banda y
+registra `kernel: fbcon ok width=<w> height=<h> cols=<c> rows=<r>`; los fallos
+quedan como `kernel: fbcon off reason=<unsupported-format|invalid-geometry|fbmem-claimed|no-framebuffer>`.
+`TextGrid` interpreta `ESC[2J`/`ESC[H` y los saltos de línea; un shadow de
+celdas evita redibujar lo que no cambió y el cursor se dibuja como subrayado.
+La banda nunca alcanza `height / 2`, que es la línea que muestrea
+`cargo xtask screenshot`.
+
+Límites de la vista previa: sin parpadeo, sin colores por celda/SGR, sin
+escalado de fuente, sin scrollback fuera de la banda y sin repintado si algo
+externo modifica el framebuffer.
+
 ## Límites de IPC, red y terminal
 
 - `futex` solo cubre `WAIT`/`WAKE` y bitsets privados: sin futex compartido,

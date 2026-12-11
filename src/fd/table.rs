@@ -12,6 +12,7 @@ use core::ops::{Deref, DerefMut};
 use kernel_abi::Errno;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
+use kernel_fs::char::CharDevice;
 use kernel_fs::vfs::File;
 
 use crate::net::NetSocket;
@@ -87,12 +88,30 @@ impl DerefMut for FileObject {
     }
 }
 
+/// Per-open state of a dynamically registered character device.
+///
+/// `device` is the object returned by [`CharDevice::open`] (or the registered
+/// node itself when the driver keeps no per-file state). The cached `ino` and
+/// `mode` preserve the devtmpfs metadata for `fstat` after the path has been
+/// dropped.
+pub struct CharObject {
+    pub device: Arc<dyn CharDevice>,
+    pub ino: u64,
+    pub mode: u32,
+    pub read: bool,
+    pub write: bool,
+    /// `O_NONBLOCK` is honoured by stream-like devices such as evdev.
+    pub nonblock: bool,
+}
+
 /// Object behind an open descriptor.
 pub enum FdObject {
     /// The serial console, with the directions this descriptor may use.
     Console { read: bool, write: bool },
-    /// An open VFS file (or character device) with its own offset.
+    /// An open VFS file with its own offset.
     File(FileObject),
+    /// Dynamic character device with per-open driver state.
+    CharDevice(CharObject),
     /// Read end of an anonymous pipe.
     PipeRead(Arc<PipeReadEnd>),
     /// Write end of an anonymous pipe.

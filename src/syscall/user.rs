@@ -18,7 +18,7 @@ use kernel_core::user_space::{USER_HIGH_BASE, USER_HIGH_LIMIT, UserAccess};
 use super::MAX_EXEC_STRING;
 
 /// Read a plain-old-data value from a validated user buffer.
-pub(super) fn read_user<T: Copy>(ptr: u64) -> Result<T, Errno> {
+pub(crate) fn read_user<T: Copy>(ptr: u64) -> Result<T, Errno> {
     validate(ptr, size_of::<T>(), UserAccess::Read)?;
     let Some(buffer) = user_slice_unchecked(ptr, size_of::<T>()) else {
         return Err(Errno::EFAULT);
@@ -31,7 +31,7 @@ pub(super) fn read_user<T: Copy>(ptr: u64) -> Result<T, Errno> {
 }
 
 /// Write a plain-old-data value into a validated user buffer.
-pub(super) fn write_user<T>(ptr: u64, value: T) -> i64 {
+pub(crate) fn write_user<T>(ptr: u64, value: T) -> i64 {
     if validate(ptr, size_of::<T>(), UserAccess::Write).is_err() {
         return Errno::EFAULT.as_i64();
     }
@@ -90,7 +90,14 @@ pub(super) fn user_cstr(ptr: u64, max: usize) -> Result<String, Errno> {
             if length > max {
                 return Err(Errno::ENAMETOOLONG);
             }
-            return core::str::from_utf8(&bytes[..nul])
+            // The NUL may live in a later chunk than the start of the string.
+            // Copy from the original pointer so page-crossing strings are not
+            // truncated to the final chunk. Every page in the range was
+            // validated by the loop above.
+            let Some(all) = user_slice_unchecked(ptr, length) else {
+                return Err(Errno::EFAULT);
+            };
+            return core::str::from_utf8(all)
                 .map(String::from)
                 .map_err(|_| Errno::EINVAL);
         }

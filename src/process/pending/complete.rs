@@ -72,6 +72,21 @@ pub(crate) fn complete_pending(
             len,
             from,
         } => complete_net_read(table, slot, frame, &socket, ptr, len, from),
+        Pending::NetAccept {
+            socket,
+            addr,
+            addrlen_ptr,
+            cloexec,
+            nonblock,
+        } => complete_net_accept(
+            table,
+            slot,
+            frame,
+            &socket,
+            (addr, addrlen_ptr),
+            cloexec,
+            nonblock,
+        ),
         Pending::Poll {
             fds_ptr,
             nfds,
@@ -550,6 +565,70 @@ fn complete_net_read(
     set_frame_result(frame, received as i64);
     set_slot_state(table, slot, TaskState::Running);
     PendingOutcome::Ready
+}
+
+/// Finish a woken `accept(2)` in the target address space.
+///
+/// The completion runs with `PROCESSES` held and skips the NIC drain. It pops
+/// one established connection, validates the optional `sockaddr_in` pointers
+/// again, installs the new descriptor with the validated `accept4` flags and
+/// returns its number. An empty queue is a spurious wake and blocks again.
+fn complete_net_accept(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    socket: &Arc<crate::net::NetSocket>,
+    out: (u64, u64),
+    cloexec: bool,
+    nonblock: bool,
+) -> PendingOutcome {
+    let (addr, addrlen_ptr) = out;
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let root = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(Frame::default(), |process| process.root);
+
+    match socket.accept(nonblock) {
+        Ok(Some(accepted)) => {
+            let Some((ip, port)) = accepted.peer_addr() else {
+                set_frame_result(frame, Errno::EINVAL.as_i64());
+                set_slot_state(table, slot, TaskState::Running);
+                return PendingOutcome::Ready;
+            };
+            if let Err(errno) = store_sockaddr_for(root, addr, addrlen_ptr, ip, port) {
+                set_frame_result(frame, errno.as_i64());
+                set_slot_state(table, slot, TaskState::Running);
+                return PendingOutcome::Ready;
+            }
+            match crate::fd::fd_tcp_accepted(slot, accepted, cloexec) {
+                Ok(fd) => {
+                    set_frame_result(frame, fd as i64);
+                    set_slot_state(table, slot, TaskState::Running);
+                    PendingOutcome::Ready
+                }
+                Err(error) => {
+                    set_frame_result(frame, error.as_errno().as_i64());
+                    set_slot_state(table, slot, TaskState::Running);
+                    PendingOutcome::Ready
+                }
+            }
+        }
+        Ok(None) => {
+            set_slot_state(table, slot, TaskState::Blocked);
+            PendingOutcome::Blocked
+        }
+        Err(error) => {
+            set_frame_result(frame, error.as_errno().as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+    }
 }
 
 /// Write a `sockaddr_in` and its length for a completed `recvfrom`.

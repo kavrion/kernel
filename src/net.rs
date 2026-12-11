@@ -1,12 +1,15 @@
 //! Red IPv4 global del kernel y sockets UDP/TCP.
 //!
-//! [`init`] toma el [`VirtioNet`] ya probado por [`crate::virtio_net`], fija la
-//! configuración estática de QEMU user-mode (`10.0.2.15/24`, puerta de enlace
-//! `10.0.2.2` y DNS `10.0.2.3`) y publica un único [`NetStack`] protegido por
-//! [`SpinLock`]. La pila no tiene dependencias del scheduler: el llamador la
-//! drena con [`poll`]; las lecturas de socket bloquean registrando
-//! [`crate::process::Pending::NetRead`] y el drenaje con actividad despierta a
-//! los waiters con [`crate::process::wake_net_waiters`].
+//! [`init`] takes the [`VirtioNet`] already probed by [`crate::virtio_net`],
+//! runs a bounded synchronous DHCP probe before exposing the network to
+//! userland, and publishes a single [`NetStack`] guarded by [`SpinLock`]. When
+//! a lease arrives the interface uses the IP, mask, gateway and DNS from the
+//! ACK; when the probe fails the static QEMU user-mode configuration
+//! (`10.0.2.15/24`, gateway `10.0.2.2` and DNS `10.0.2.3`) is kept as the
+//! fallback. The stack has no scheduler dependency: the caller drains it with
+//! [`poll`]; blocking socket reads register [`crate::process::Pending::NetRead`]
+//! and draining with activity wakes the waiters with
+//! [`crate::process::wake_net_waiters`].
 //!
 //! [`UdpSocket`] y [`TcpSocket`] añaden el contrato de descriptor Linux que la
 //! pila no modela: puerto local efímero, peer conectado, filtrado de origen,
@@ -15,16 +18,27 @@
 //! [`crate::fd::FdObject::Socket`]. Los errores de una pila ausente se traducen
 //! a `ENETDOWN`; un puerto no enlazado en `send` es `EADDRNOTAVAIL`/`ENOTCONN`.
 //!
-//! Limitaciones actuales: `recv`/`recvfrom` duermen hasta que llega un
-//! datagrama o segmento (o una señal los cancela con `EINTR`); `send`/`write`
-//! no duermen en esta fase (TCP acepta como mucho un MSS y UDP reintenta el
-//! ARP de forma acotada). No hay `O_NONBLOCK`, `MSG_DONTWAIT` ni `recvmsg`, TCP
-//! no implementa `listen`/`accept`, retransmisión, temporizadores ni ventana
-//! dinámica, y la pila solo entiende una interfaz con la configuración fija de
-//! arriba. El `connect` TCP agota un número acotado de drenajes y devuelve
-//! `EAGAIN` para que el socket reintente.
+//! Current limits: `recv`/`recvfrom` sleep until a datagram or segment
+//! arrives (or a signal cancels them with `EINTR`), except with `MSG_DONTWAIT`,
+//! which returns `EAGAIN`; `send`/`write` never sleep in this phase (TCP
+//! accepts at most one MSS and UDP retries ARP a bounded number of times), so
+//! `MSG_DONTWAIT`/`MSG_NOSIGNAL` are accepted and ignored on send. `MSG_PEEK`
+//! is still unsupported because the queues only expose destructive pops.
+//! There is no `O_NONBLOCK` or `recvmsg`; TCP now implements passive
+//! `listen`/`accept` (with `accept4`/`SOCK_CLOEXEC` and `SOCK_NONBLOCK` stored
+//! on the accepted descriptor), but still has no retransmission, timers or
+//! dynamic window, and the stack only understands one interface, configured
+//! from the boot DHCP lease or the static fallback above. DHCP renewal after
+//! boot is not implemented. TCP `connect` exhausts a bounded number of
+//! drains and returns `EAGAIN` so the socket can retry. [`SockOptions`] stores
+//! the `setsockopt`/`getsockopt` values; buffers and timeouts are hints and do
+//! not change queue sizes or blocking duration yet.
+
+use alloc::string::String;
+use alloc::sync::Arc;
 
 use kernel_abi::Errno;
+use kernel_core::console::Console;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
@@ -32,11 +46,22 @@ use kernel_core::{KernelError, KernelResult};
 // acceso histórico a sus tipos (el módulo `net` local ocupa el nombre que
 // antes tenía el alias del crate).
 pub use kernel_net::*;
+// `TCP_MAX_BACKLOG` lives in `kernel_net::stack`, not at the crate root.
+pub use kernel_net::stack::TCP_MAX_BACKLOG;
 
 use crate::virtio_net::VirtioNet;
 
+mod boot_dhcp;
+mod net_socket;
+mod sockopt;
 mod tcp_socket;
-pub use tcp_socket::{NetSocket, TcpSocket};
+pub use net_socket::NetSocket;
+pub use sockopt::{
+    DEFAULT_SOCKET_BUF, IP_TOS, IPPROTO_IP, SO_DOMAIN, SO_ERROR, SO_KEEPALIVE, SO_PROTOCOL,
+    SO_RCVBUF, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDBUF, SO_SNDTIMEO, SO_TYPE, SOCKOPT_INT_LEN,
+    SOCKOPT_TIMEVAL_LEN, SOL_SOCKET, SockOptValue, SockOptions, TCP_NODELAY,
+};
+pub use tcp_socket::TcpSocket;
 
 /// Dirección IPv4 asignada a la interfaz virtio-net.
 pub const NET_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
@@ -47,12 +72,20 @@ pub const NET_GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 /// Servidor DNS de QEMU user-mode.
 pub const NET_DNS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
 
-/// Configuración estática de la interfaz.
+/// Configuración estática de la interfaz, usada como fallback del arranque.
 const NET_CONFIG: NetConfig = NetConfig {
     ip: NET_IP,
     prefix_len: NET_PREFIX_LEN,
     gateway: NET_GATEWAY,
     dns: Some(NET_DNS),
+};
+
+/// Unconfigured stack used by the temporary probe that emits DHCP DISCOVER.
+const UNCONFIGURED: NetConfig = NetConfig {
+    ip: Ipv4Addr::ANY,
+    prefix_len: 0,
+    gateway: Ipv4Addr::ANY,
+    dns: None,
 };
 
 /// Número máximo de drenajes del dispositivo antes de rendirse con `EAGAIN`
@@ -62,11 +95,18 @@ const ARP_POLL_LIMIT: u32 = 10_000;
 /// Pila IPv4/UDP única del kernel, creada por [`init`].
 static STACK: SpinLock<Option<NetStack<VirtioNet>>> = SpinLock::new(None);
 
-/// Inicializa la pila global una sola vez.
+/// Effective boot configuration: DHCP lease or static fallback.
+static BOOT: SpinLock<Option<boot_dhcp::BootNetwork>> = SpinLock::new(None);
+
+/// Initialize the global stack exactly once.
 ///
-/// Devuelve `Ok(())` tanto si hay dispositivo como si no lo hay; el llamador
-/// distingue ambos casos con [`is_up`]. Un dispositivo presente pero inválido
-/// propaga el error de [`crate::virtio_net::init`] y deja la pila sin publicar.
+/// Before publishing the stack it runs a bounded synchronous DHCP probe over a
+/// temporary stack without an IP; a lease is applied, and otherwise the static
+/// QEMU user-mode configuration is kept. The line `kernel: dhcp lease ...` or
+/// `kernel: dhcp fallback static` is written to the boot log. Returns `Ok(())`
+/// whether or not a device exists; the caller distinguishes both cases with
+/// [`is_up`]. A present but invalid device propagates the error from
+/// [`crate::virtio_net::init`] and leaves the stack unpublished.
 pub fn init() -> KernelResult<()> {
     let mut slot = STACK.lock();
     if slot.is_some() {
@@ -75,13 +115,86 @@ pub fn init() -> KernelResult<()> {
     let Some(device) = crate::virtio_net::init()? else {
         return Ok(());
     };
-    *slot = Some(NetStack::new(device, NET_CONFIG));
+    // The probe uses a disposable stack without an IP (source 0.0.0.0) and
+    // port 68; it is dropped afterwards and the final stack is built with the
+    // chosen configuration, before userland can open sockets.
+    let mut probe_stack = NetStack::new(Arc::clone(&device), UNCONFIGURED);
+    let lease = boot_dhcp::probe(&mut probe_stack, device.mac());
+    drop(probe_stack);
+    let boot = boot_dhcp::BootNetwork::decide(lease, NET_CONFIG);
+    crate::console::EARLY_CONSOLE.write_str(&boot.log_line());
+    *BOOT.lock() = Some(boot);
+    *slot = Some(NetStack::new(device, boot.config));
+    drop(slot);
+    preload_arp(boot.config);
     Ok(())
+}
+
+/// Prime the ARP cache for the gateway and the DNS server.
+///
+/// The first UDP DNS query used to hit an unresolved ARP entry; the bounded
+/// send retry returned `EAGAIN` before QEMU delivered the reply and glibc
+/// treated the query as failed. Resolving both peers during boot costs about
+/// two timer ticks and lets userland resolve names without retrying ARP.
+fn preload_arp(config: NetConfig) {
+    let mut targets = [config.gateway; 2];
+    let mut count = 1;
+    if let Some(dns) = config.dns
+        && dns != config.gateway
+    {
+        targets[1] = dns;
+        count = 2;
+    }
+    let mut resolved = 0u64;
+    for ip in &targets[..count] {
+        for _ in 0..20 {
+            match with_stack(|stack| stack.arp_resolve(*ip)) {
+                Ok(_) => {
+                    resolved += 1;
+                    break;
+                }
+                Err(KernelError::WouldBlock) => {}
+                Err(_) => break,
+            }
+            poll();
+            kernel_core::arch::wait_ticks(1);
+        }
+    }
+    crate::console::EARLY_CONSOLE.write_str("kernel: arp preload ");
+    crate::console::write_u64(resolved);
+    crate::console::EARLY_CONSOLE.write_str("/");
+    crate::console::write_u64(count as u64);
+    crate::console::EARLY_CONSOLE.write_str("\n");
 }
 
 /// Indica si [`init`] publicó una pila con dispositivo.
 pub fn is_up() -> bool {
     STACK.lock().is_some()
+}
+
+/// Active interface configuration; the static one before [`init`].
+fn active_config() -> NetConfig {
+    BOOT.lock().as_ref().map_or(NET_CONFIG, |boot| boot.config)
+}
+
+/// Active local IP, after applying the DHCP lease when there was one.
+pub fn local_ip() -> Ipv4Addr {
+    active_config().ip
+}
+
+/// Active DNS server, exposed so boot can write `/etc/resolv.conf`.
+///
+/// The stack keeps a single DNS because [`DhcpLease`] only stores the first
+/// one; additional servers from the ACK are ignored for now.
+pub fn dns() -> Option<Ipv4Addr> {
+    BOOT.lock().as_ref().and_then(|boot| boot.config.dns)
+}
+
+/// Contents of `/etc/resolv.conf` for the active DNS, when there is one.
+pub fn resolv_conf() -> Option<String> {
+    BOOT.lock()
+        .as_ref()
+        .and_then(boot_dhcp::BootNetwork::resolv_conf)
 }
 
 /// Drena una vez el dispositivo y procesa las tramas recibidas.
@@ -151,25 +264,39 @@ fn arp_pending(hop: Ipv4Addr) -> bool {
         .is_some_and(|stack| stack.arp_pending(hop))
 }
 
-/// Siguiente salto que usará la pila para `dst`.
+/// Next hop the stack will use for `dst`.
 ///
-/// Repite la decisión de `NetStack` (broadcast, propia IP, enlace directo o
-/// puerta de enlace) para saber qué ARP esperar sin exponer el estado interno.
+/// Mirrors the `NetStack` decision (broadcast, own IP, on-link destination or
+/// gateway) with the active configuration so callers know which ARP to await
+/// without exposing internal state.
 fn next_hop(dst: Ipv4Addr) -> Ipv4Addr {
-    if dst.is_broadcast() || dst == NET_IP || is_subnet_broadcast(dst) {
+    let config = active_config();
+    if dst.is_broadcast() || dst == config.ip || is_subnet_broadcast(dst, &config) {
         return dst;
     }
-    if is_on_link(dst) { dst } else { NET_GATEWAY }
+    if is_on_link(dst, &config) {
+        dst
+    } else {
+        config.gateway
+    }
 }
 
-fn is_on_link(dst: Ipv4Addr) -> bool {
-    let mask = u32::MAX << (32 - u32::from(NET_PREFIX_LEN));
-    (dst.to_u32() & mask) == (NET_IP.to_u32() & mask)
+fn is_on_link(dst: Ipv4Addr, config: &NetConfig) -> bool {
+    let prefix = u32::from(config.prefix_len.min(32));
+    if prefix == 0 {
+        return false;
+    }
+    let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+    (dst.to_u32() & mask) == (config.ip.to_u32() & mask)
 }
 
-fn is_subnet_broadcast(dst: Ipv4Addr) -> bool {
-    let mask = u32::MAX << (32 - u32::from(NET_PREFIX_LEN));
-    dst == Ipv4Addr::from_u32(NET_IP.to_u32() | !mask)
+fn is_subnet_broadcast(dst: Ipv4Addr, config: &NetConfig) -> bool {
+    let prefix = u32::from(config.prefix_len.min(32));
+    if prefix >= 31 {
+        return false;
+    }
+    let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+    dst == Ipv4Addr::from_u32(config.ip.to_u32() | !mask)
 }
 
 /// Envía tolerando un ARP todavía sin resolver.
@@ -218,6 +345,7 @@ struct UdpState {
 /// seguro compartirlo entre descriptores duplicados y procesos por `fork`.
 pub struct UdpSocket {
     state: SpinLock<UdpState>,
+    options: SpinLock<SockOptions>,
 }
 
 impl UdpSocket {
@@ -228,15 +356,17 @@ impl UdpSocket {
                 port: None,
                 peer: None,
             }),
+            options: SpinLock::new(SockOptions::new()),
         }
     }
 
-    /// Enlaza el socket a `ip:port`.
+    /// Bind the socket to `ip:port`.
     ///
-    /// Solo se acepta `0.0.0.0` o la IP de la interfaz; un puerto 0 reserva uno
-    /// efímero. Un socket ya enlazado devuelve `EINVAL`.
+    /// Only `0.0.0.0` or the active interface IP (DHCP lease or static
+    /// fallback) is accepted; port 0 reserves an ephemeral port. An already
+    /// bound socket returns `EINVAL`.
     pub fn bind(&self, ip: Ipv4Addr, port: u16) -> KernelResult<()> {
-        if !ip.is_unspecified() && ip != NET_IP {
+        if !ip.is_unspecified() && ip != local_ip() {
             return Err(KernelError::Abi(Errno::EADDRNOTAVAIL));
         }
         let mut state = self.state.lock();
@@ -332,7 +462,7 @@ impl UdpSocket {
 
     /// Dirección local enlazada, o `None` si el socket no tiene puerto.
     pub fn local_addr(&self) -> Option<(Ipv4Addr, u16)> {
-        self.state.lock().port.map(|port| (NET_IP, port))
+        self.state.lock().port.map(|port| (local_ip(), port))
     }
 
     /// Peer fijado por [`connect`](Self::connect).
@@ -365,6 +495,21 @@ impl UdpSocket {
     /// enlace efímero se hace en el primer envío.
     pub fn writable(&self) -> bool {
         is_up()
+    }
+
+    /// Store one `setsockopt` value on this UDP socket.
+    ///
+    /// The value is only recorded; queue sizes and timeouts are hints in this
+    /// phase. Unsupported level/option pairs keep the `ENOPROTOOPT` of
+    /// [`SockOptions::set`], and `TCP_NODELAY` is rejected because the socket
+    /// is not a stream.
+    pub fn set_option(&self, level: u64, optname: u64, value: SockOptValue) -> Result<(), Errno> {
+        self.options.lock().set(level, optname, value, false)
+    }
+
+    /// Answer one stored `getsockopt` value on this UDP socket.
+    pub fn get_option(&self, level: u64, optname: u64) -> Result<SockOptValue, Errno> {
+        self.options.lock().get(level, optname, false)
     }
 
     /// Enlaza un puerto efímero si el socket todavía no tiene uno.

@@ -6,8 +6,11 @@
 //! update both the page tables and the VMA table for high mappings; ranges in
 //! the low window keep their previous successful no-op behavior.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+
+use kernel_core::sync::SpinLock;
 
 use kernel_abi::Errno;
 use kernel_core::arch::x86_64::syscall::USER_BASE;
@@ -15,14 +18,22 @@ use kernel_core::mem::{PAGE_SIZE, PageFlags};
 use kernel_core::paging::IdentityPageMemory;
 use kernel_core::user_space::{self, USER_HIGH_BASE, USER_HIGH_LIMIT};
 use kernel_core::{KernelError, KernelResult};
+use kernel_fs::char::DeviceMapping;
 use kernel_fs::vfs::FileType;
 
 use crate::user::{USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP, USER_STACK_BOTTOM, page_align_up};
 
+use super::mm_device::{DeviceMapGuard, materialize_device};
 use super::table::{INIT_OK, PROCESSES, resource_index};
-use super::vma::{Vma, VmaKind, VmaTable, with_table};
+use super::vma::{Vma, VmaKind, VmaTable, release_vma, with_table};
 
-const PAGE: u64 = PAGE_SIZE as u64;
+pub(super) const PAGE: u64 = PAGE_SIZE as u64;
+/// Serializes address-space mutations that update both page tables and the
+/// VMA table. Threads of one process can call mmap/munmap/mprotect
+/// concurrently; keeping the whole operation atomic prevents a placement from
+/// materializing frames for a range that another thread just removed.
+static MEM_LOCK: SpinLock<()> = SpinLock::new(());
+
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 1 << 1;
 const PROT_EXEC: u64 = 1 << 2;
@@ -89,13 +100,17 @@ pub fn brk(new: u64) -> KernelResult<u64> {
 
 /// `mmap(address, length, protection, flags, fd, offset)`.
 ///
-/// Anonymous and file mappings live in the high user region. The address is a
-/// hint unless `MAP_FIXED` is set; high mappings grow down from
+/// Anonymous, file and device mappings live in the high user region. The
+/// address is a hint unless `MAP_FIXED` is set; high mappings grow down from
 /// [`USER_HIGH_MMAP_TOP`] and never cross the low window or the future dynamic
 /// stack. `PROT_NONE` creates the VMA without frames; a later `mprotect`
 /// materializes the pages. Read-only mappings of immutable files share the page
 /// cache through pinned PTEs; writable mappings keep private copies.
 /// Writability plus execution is `EINVAL`.
+///
+/// A character-device descriptor that implements `mmap` accepts only
+/// `MAP_SHARED` and never `PROT_EXEC`; the driver supplies the physical pages
+/// and the VMA is marked as a device mapping so teardown releases the token.
 pub fn mmap(
     address: u64,
     length: u64,
@@ -104,6 +119,7 @@ pub fn mmap(
     fd: i64,
     offset: u64,
 ) -> KernelResult<u64> {
+    let _mem = MEM_LOCK.lock();
     if length == 0 {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
@@ -120,10 +136,6 @@ pub fn mmap(
     } else {
         let sharing = flags & (MAP_PRIVATE | MAP_SHARED);
         if sharing == 0 || sharing == (MAP_PRIVATE | MAP_SHARED) {
-            return Err(KernelError::Abi(Errno::EINVAL));
-        }
-        if flags & MAP_SHARED != 0 && protection & PROT_WRITE != 0 {
-            // MAP_SHARED writable needs writeback and page-cache coherence.
             return Err(KernelError::Abi(Errno::EINVAL));
         }
         if !offset.is_multiple_of(PAGE) {
@@ -148,11 +160,43 @@ pub fn mmap(
     }
     let slot = crate::process::current_resource_slot().ok_or(KernelError::WouldBlock)?;
 
+    // A character device that supports mmap owns the physical pages. Ask it
+    // before the generic file path; a non-character descriptor returns
+    // `None`. Device mappings are shared-only in F4.1: there is no
+    // MAP_PRIVATE snapshot of a dumb buffer.
+    let mut device_mapping: Option<(u64, Arc<dyn DeviceMapping>)> = None;
+    let mut device_guard: Option<DeviceMapGuard> = None;
+    if !anonymous && let Some(mapping) = crate::fd::fd_char_mmap(slot, fd as u64, offset, length)? {
+        let pages = length / PAGE;
+        // The driver already referenced these pages for the failed request;
+        // release them before returning so a rejected MAP_PRIVATE/EXEC or a
+        // short mapping cannot leak the device mapping count.
+        if flags & MAP_SHARED == 0 {
+            mapping.release(0, pages);
+            return Err(KernelError::Abi(Errno::EINVAL));
+        }
+        if protection & PROT_EXEC != 0 {
+            mapping.release(0, pages);
+            return Err(KernelError::Abi(Errno::EINVAL));
+        }
+        if mapping.len() < length {
+            mapping.release(0, pages);
+            return Err(KernelError::Abi(Errno::EINVAL));
+        }
+        let token = kernel_fs::char::register_device_mapping(&mapping, pages);
+        device_guard = Some(DeviceMapGuard::new(token, pages));
+        device_mapping = Some((token, mapping));
+    }
+
     // Resolve the file before taking the process lock where possible. The
     // returned inode stays alive through the mapping operation.
-    let file = if anonymous {
+    let file = if anonymous || device_mapping.is_some() {
         None
     } else {
+        if flags & MAP_SHARED != 0 && protection & PROT_WRITE != 0 {
+            // MAP_SHARED writable needs writeback and page-cache coherence.
+            return Err(KernelError::Abi(Errno::EINVAL));
+        }
         let inode = crate::vfs::fd_inode(slot, fd as u64)?;
         if inode.file_type() != FileType::File {
             return Err(KernelError::Abi(Errno::EINVAL));
@@ -178,11 +222,12 @@ pub fn mmap(
     let share_pages = file.as_ref().is_some_and(|(inode, _)| {
         protection != 0 && protection & PROT_WRITE == 0 && inode.cache_sharable()
     });
-    let make_vma = |start: u64, end: u64| match &file {
-        Some((_, id)) => Vma::file(start, end, protection as u8, *id, offset)
+    let make_vma = |start: u64, end: u64| match (&device_mapping, &file) {
+        (Some((token, _)), _) => Vma::device(start, end, protection as u8, *token, 0),
+        (None, Some((_, id))) => Vma::file(start, end, protection as u8, *id, offset)
             .with_pinned(share_pages)
             .with_shared(flags & MAP_SHARED != 0),
-        None => Vma::anon(start, end, protection as u8),
+        (None, None) => Vma::anon(start, end, protection as u8),
     };
     let (start, end) = if fixed {
         let end = address
@@ -197,7 +242,7 @@ pub fn mmap(
             .ok_or(KernelError::WouldBlock)??;
         // The old leaves may still be cached even with no new mapping.
         user_space::flush_tlb_range(address, end);
-        unpin_removed(&removed);
+        release_removed(&removed);
         with_table(index, |vmas| vmas.insert(make_vma(address, end)))
             .ok_or(KernelError::WouldBlock)??;
         (address, end)
@@ -216,6 +261,11 @@ pub fn mmap(
         })
         .ok_or(KernelError::WouldBlock)??
     };
+    // The VMA table now owns the mapping token. A later failure is rolled
+    // back by `rollback_mapping`, which removes the VMA and releases it.
+    if let Some(guard) = device_guard.as_mut() {
+        guard.disarm();
+    }
 
     if let Some((inode, id)) = &file {
         // Register even for PROT_NONE: a later mprotect needs the inode to
@@ -224,28 +274,32 @@ pub fn mmap(
     }
 
     if protection != 0 {
-        let result = match &file {
-            Some((inode, id)) => materialize_file(
-                root,
-                start,
-                end,
-                offset,
-                *id,
-                inode,
-                protection,
-                share_pages,
-            ),
-            None => crate::user::map_anon(root, start, end)
-                .ok_or(KernelError::NoMemory)
-                .and_then(|()| {
-                    user_space::protect_user_range(
-                        &mut IdentityPageMemory,
-                        root,
-                        start,
-                        end,
-                        page_flags(protection),
-                    )
-                }),
+        let result = if let Some((_, mapping)) = &device_mapping {
+            materialize_device(root, start, end, mapping, protection)
+        } else {
+            match &file {
+                Some((inode, id)) => materialize_file(
+                    root,
+                    start,
+                    end,
+                    offset,
+                    *id,
+                    inode,
+                    protection,
+                    share_pages,
+                ),
+                None => crate::user::map_anon(root, start, end)
+                    .ok_or(KernelError::NoMemory)
+                    .and_then(|()| {
+                        user_space::protect_user_range(
+                            &mut IdentityPageMemory,
+                            root,
+                            start,
+                            end,
+                            page_flags(protection),
+                        )
+                    }),
+            }
         };
         if let Err(error) = result {
             rollback_mapping(index, root, start, end);
@@ -328,6 +382,7 @@ fn rollback_mapping(index: usize, root: kernel_core::mem::Frame, start: u64, end
 /// successful no-op behavior; an unaligned or out-of-range request is
 /// `EINVAL`.
 pub fn munmap(address: u64, length: u64) -> KernelResult<()> {
+    let _mem = MEM_LOCK.lock();
     if length == 0 {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
@@ -364,7 +419,7 @@ pub fn munmap(address: u64, length: u64) -> KernelResult<()> {
     let removed = with_table(index, |vmas| vmas.remove_range_reporting(address, end))
         .ok_or(KernelError::WouldBlock)??;
     user_space::flush_tlb_range(address, end);
-    unpin_removed(&removed);
+    release_removed(&removed);
     Ok(())
 }
 
@@ -375,6 +430,7 @@ pub fn munmap(address: u64, length: u64) -> KernelResult<()> {
 /// that grants permissions. Writable plus executable is `EINVAL`. Low-window
 /// ranges keep the previous successful no-op behavior.
 pub fn mprotect(address: u64, length: u64, protection: u64) -> KernelResult<()> {
+    let _mem = MEM_LOCK.lock();
     if length == 0 {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
@@ -427,17 +483,44 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> KernelResult<()> 
     })
     .ok_or(KernelError::WouldBlock)??;
 
-    // A writable shared mapping needs writeback and cache coherence, which F2
-    // does not implement. Reject the transition instead of privatizing pages
-    // behind the caller's back.
-    if protection & PROT_WRITE != 0 && segments.iter().any(|(vma, _, _)| vma.shared) {
+    // A writable shared *file* mapping needs writeback and cache coherence,
+    // which F2 does not implement. Reject the transition instead of
+    // privatizing pages behind the caller's back. Device mappings are shared
+    // by construction and may change protection.
+    if protection & PROT_WRITE != 0
+        && segments
+            .iter()
+            .any(|(vma, _, _)| vma.shared && vma.kind == VmaKind::File)
+    {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
 
-    // Preflight every file segment that will read or pin pages.
+    // Device pages are mapped read/write and never executable.
+    if protection & PROT_EXEC != 0
+        && segments
+            .iter()
+            .any(|(vma, _, _)| vma.kind == VmaKind::Device)
+    {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+
+    // Preflight every file segment that will read or pin pages, and every
+    // device segment that still needs its mapping token.
     for (vma, _, _) in &segments {
-        if let Some(id) = vma.file {
-            let _ = crate::page_cache::inode(id).ok_or(KernelError::NoMemory)?;
+        match vma.kind {
+            VmaKind::File => {
+                if let Some(id) = vma.file {
+                    let _ = crate::page_cache::inode(id).ok_or(KernelError::NoMemory)?;
+                }
+            }
+            VmaKind::Device => {
+                let token = vma
+                    .file
+                    .map(|(token, _)| token)
+                    .ok_or(KernelError::NoMemory)?;
+                let _ = kernel_fs::char::device_mapping(token).ok_or(KernelError::NoMemory)?;
+            }
+            VmaKind::Anon => {}
         }
     }
 
@@ -448,6 +531,17 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> KernelResult<()> 
     }
 
     for (vma, segment_start, segment_end) in segments {
+        if vma.kind == VmaKind::Device {
+            super::mm_device::mprotect_device(
+                root,
+                index,
+                &vma,
+                segment_start,
+                segment_end,
+                protection,
+            )?;
+            continue;
+        }
         let wants_share = protection != 0
             && protection & PROT_WRITE == 0
             && vma
@@ -617,17 +711,10 @@ fn remap_shared_range(
     true
 }
 
-/// Release the page-cache pins of removed VMAs.
-fn unpin_removed(removed: &[Vma]) {
+/// Release the page-cache pins and device mapping tokens of removed VMAs.
+fn release_removed(removed: &[Vma]) {
     for vma in removed {
-        if !vma.pinned {
-            continue;
-        }
-        let Some(id) = vma.file else {
-            continue;
-        };
-        let count = (vma.end - vma.start) / PAGE;
-        crate::page_cache::unpin_range(id, vma.file_offset / PAGE, count);
+        release_vma(vma);
     }
 }
 
@@ -696,7 +783,7 @@ fn vma_at(vmas: &VmaTable, addr: u64) -> Option<Vma> {
         .copied()
 }
 
-fn page_flags(protection: u64) -> PageFlags {
+pub(super) fn page_flags(protection: u64) -> PageFlags {
     let mut flags = PageFlags::USER;
     if protection & PROT_READ != 0 {
         flags = flags.union(PageFlags::READ);

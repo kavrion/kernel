@@ -20,7 +20,7 @@ mod process;
 mod select;
 mod signal;
 mod time;
-mod user;
+pub(crate) mod user;
 mod xattr;
 
 #[cfg(test)]
@@ -57,8 +57,8 @@ use misc::{sys_arch_prctl, sys_eventfd, sys_eventfd2, sys_getrandom, sys_prctl, 
 use mm::{sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_munmap};
 use net::{
     sys_accept, sys_bind, sys_connect, sys_getpeername, sys_getsockname, sys_getsockopt,
-    sys_listen, sys_recvfrom, sys_recvmsg, sys_sendmsg, sys_sendto, sys_shutdown, sys_socket,
-    sys_socketpair,
+    sys_listen, sys_recvfrom, sys_recvmsg, sys_sendmsg, sys_sendto, sys_setsockopt, sys_shutdown,
+    sys_socket, sys_socketpair,
 };
 use poll::{
     sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait, sys_epoll_wait, sys_poll, sys_ppoll,
@@ -153,8 +153,12 @@ const TIOCSPTLCK: u64 = 0x4004_5431;
 /// The timer is not calibrated, so this value only produces plausible,
 /// ever-increasing timestamps. It must not be used for realtime deadlines.
 pub const TIMER_TICKS_PER_SEC: u64 = 100;
-/// Fixed realtime epoch: 2026-01-01T00:00:00Z.
-pub const REALTIME_EPOCH: i64 = 1_767_225_600;
+/// Fallback realtime epoch: 2026-01-01T00:00:00Z.
+///
+/// The boot path installs the epoch read from the CMOS RTC through
+/// [`kernel_core::time::set_realtime_epoch`]; this constant remains the
+/// documented value when the RTC is missing or invalid.
+pub const REALTIME_EPOCH: i64 = kernel_core::time::FALLBACK_REALTIME_EPOCH;
 /// Nominal `clock_getres` resolution: one millisecond.
 const CLOCK_RESOLUTION_NS: i64 = 1_000_000;
 /// `TIMER_ABSTIME` flag accepted by `clock_nanosleep`.
@@ -233,15 +237,17 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::SENDFILE => sys_sendfile(a1, a2, a3, a4),
         nr::SOCKET => sys_socket(a1, a2, a3),
         nr::CONNECT => sys_connect(a1, a2, a3),
-        nr::ACCEPT => sys_accept(),
+        nr::ACCEPT => sys_accept(a1, a2, a3, 0),
+        nr::ACCEPT4 => sys_accept(a1, a2, a3, a4),
         nr::SENDTO => sys_sendto(a1, a2, a3, a4, a5, a6),
         nr::RECVFROM => sys_recvfrom(a1, a2, a3, a4, a5, a6),
         nr::SENDMSG => sys_sendmsg(),
         nr::RECVMSG => sys_recvmsg(),
         nr::SHUTDOWN => sys_shutdown(a1, a2),
         nr::BIND => sys_bind(a1, a2, a3),
+        nr::SETSOCKOPT => sys_setsockopt(a1, a2, a3, a4, a5),
         nr::GETSOCKOPT => sys_getsockopt(a1, a2, a3, a4, a5),
-        nr::LISTEN => sys_listen(),
+        nr::LISTEN => sys_listen(a1, a2),
         nr::GETSOCKNAME => sys_getsockname(a1, a2, a3),
         nr::GETPEERNAME => sys_getpeername(a1, a2, a3),
         nr::SOCKETPAIR => sys_socketpair(),

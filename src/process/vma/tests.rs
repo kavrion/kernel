@@ -7,13 +7,13 @@ use crate::process::MAX_PROCESSES;
 
 use super::*;
 
-const PAGE: u64 = 4096;
-const READ: u8 = 0x1;
-const WRITE: u8 = 0x2;
+pub(super) const PAGE: u64 = 4096;
+pub(super) const READ: u8 = 0x1;
+pub(super) const WRITE: u8 = 0x2;
 const EXEC: u8 = 0x4;
 
 /// Serializes tests that touch the global per-slot table.
-static VMA_TEST_LOCK: SpinLock<()> = SpinLock::new(());
+pub(super) static VMA_TEST_LOCK: SpinLock<()> = SpinLock::new(());
 
 const FILE_ID: (u64, u64) = (7, 42);
 

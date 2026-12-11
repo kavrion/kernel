@@ -609,6 +609,18 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if let Some((pair, side)) = crate::fd::fd_pty(slot, fd) {
         return pty_ioctl(&pair, side, request, arg);
     }
+    // Dynamic character devices (for example /dev/dri/card0) receive the raw
+    // request and argument and validate user pointers with the copy helpers
+    // themselves. A non-character descriptor falls through to the terminal
+    // path below.
+    let Ok(request32) = u32::try_from(request) else {
+        return Errno::ENOTTY.as_i64();
+    };
+    match crate::fd::fd_char_ioctl(slot, fd, request32, arg) {
+        Ok(Some(result)) => return result,
+        Ok(None) => {}
+        Err(error) => return error.as_errno().as_i64(),
+    }
     match crate::vfs::is_tty(fd) {
         Some(true) => {}
         Some(false) => return Errno::ENOTTY.as_i64(),

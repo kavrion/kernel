@@ -286,6 +286,7 @@ fn maps_for(slot: usize) -> (Vec<u8>, u64) {
             let path = match vma.kind {
                 process::VmaKind::Anon => "[anon]",
                 process::VmaKind::File => "[file]",
+                process::VmaKind::Device => "[dev]",
             };
             let inode = vma.file.map_or(0, |(_, ino)| ino);
             let _ = writeln!(

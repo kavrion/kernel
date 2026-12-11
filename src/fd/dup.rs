@@ -1,0 +1,85 @@
+//! `dup`/`dup2`/`dup3` descriptor duplication.
+
+use alloc::sync::Arc;
+
+use kernel_abi::Errno;
+use kernel_core::{KernelError, KernelResult};
+
+use super::table::{FD_MAX, FD_TABLES, FdSlot, fd_index, table_mut};
+
+/// Duplicate `old` into the lowest free descriptor at or above `min`.
+///
+/// The new descriptor shares the file object (and therefore its offset) but
+/// is not close-on-exec. `EINVAL` when `min` is out of range, `EBADF` when
+/// `old` is closed and `EMFILE` when no descriptor at or above `min` is free.
+pub fn fd_dup(slot: usize, old: u64, min: u64) -> KernelResult<u64> {
+    fd_dup_min(slot, old, min, false)
+}
+
+pub(super) fn fd_dup_min(slot: usize, old: u64, min: u64, cloexec: bool) -> KernelResult<u64> {
+    let min = usize::try_from(min).map_err(|_| KernelError::InvalidArgument)?;
+    if min >= FD_MAX {
+        return Err(KernelError::InvalidArgument);
+    }
+    let old_index = fd_index(old)?;
+    let mut tables = FD_TABLES.lock();
+    let table = table_mut(&mut tables, slot)?;
+    let Some(source) = table.slots[old_index].as_ref() else {
+        return Err(KernelError::Abi(Errno::EBADF));
+    };
+    let object = Arc::clone(&source.object);
+    let Some(index) = table
+        .slots
+        .iter()
+        .enumerate()
+        .skip(min)
+        .find_map(|(index, entry)| entry.is_none().then_some(index))
+    else {
+        return Err(KernelError::Abi(Errno::EMFILE));
+    };
+    table.slots[index] = Some(FdSlot { object, cloexec });
+    Ok(index as u64)
+}
+
+/// `dup2`: make `new` refer to the same object as `old`.
+///
+/// `old == new` on an open descriptor is a successful no-op. The destination
+/// is closed first, `old` must be open and `new` must be in `0..FD_MAX`.
+pub fn fd_dup2(slot: usize, old: u64, new: u64) -> KernelResult<u64> {
+    fd_dup_to(slot, old, new, false, false)
+}
+
+/// `dup3`: like [`fd_dup2`] but rejects `old == new` and records close-on-exec.
+pub fn fd_dup3(slot: usize, old: u64, new: u64, cloexec: bool) -> KernelResult<u64> {
+    fd_dup_to(slot, old, new, cloexec, true)
+}
+
+fn fd_dup_to(
+    slot: usize,
+    old: u64,
+    new: u64,
+    cloexec: bool,
+    reject_same: bool,
+) -> KernelResult<u64> {
+    let old_index = fd_index(old)?;
+    let new_index = fd_index(new)?;
+    let removed = {
+        let mut tables = FD_TABLES.lock();
+        let table = table_mut(&mut tables, slot)?;
+        let Some(source) = table.slots[old_index].as_ref() else {
+            return Err(KernelError::Abi(Errno::EBADF));
+        };
+        if old_index == new_index {
+            return if reject_same {
+                Err(KernelError::InvalidArgument)
+            } else {
+                Ok(new)
+            };
+        }
+        let object = Arc::clone(&source.object);
+        table.slots[new_index].replace(FdSlot { object, cloexec })
+    };
+    // Replacing the destination may drop the last pipe end reference.
+    drop(removed);
+    Ok(new)
+}

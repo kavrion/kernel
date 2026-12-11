@@ -34,6 +34,8 @@ pub enum VmaKind {
     Anon,
     /// File-backed mapping.
     File,
+    /// Device-memory mapping backed by a `kernel_fs::char::DeviceMapping`.
+    Device,
 }
 
 /// One user mapping.
@@ -96,6 +98,24 @@ impl Vma {
             file_offset: offset,
             pinned: false,
             shared: false,
+        }
+    }
+
+    /// Device-memory mapping anchored at page `offset` inside `token`.
+    ///
+    /// `token` comes from `kernel_fs::char::register_device_mapping`; the
+    /// `file` field stores it and `file_offset` stores the page-aligned start
+    /// inside the mapping. Teardown calls the registry with the same range.
+    pub const fn device(start: u64, end: u64, prot: u8, token: u64, offset: u64) -> Self {
+        Self {
+            start,
+            end,
+            prot,
+            kind: VmaKind::Device,
+            file: Some((token, 0)),
+            file_offset: offset,
+            pinned: false,
+            shared: true,
         }
     }
 
@@ -398,7 +418,7 @@ impl VmaTable {
                     return Err(KernelError::InvalidArgument);
                 }
             }
-            VmaKind::File => {
+            VmaKind::File | VmaKind::Device => {
                 if vma.file.is_none() || !vma.file_offset.is_multiple_of(PAGE) {
                     return Err(KernelError::InvalidArgument);
                 }
@@ -425,7 +445,7 @@ impl Default for VmaTable {
 }
 
 fn sliced(vma: Vma, start: u64, end: u64) -> Vma {
-    let file_offset = if matches!(vma.kind, VmaKind::File) {
+    let file_offset = if matches!(vma.kind, VmaKind::File | VmaKind::Device) {
         vma.file_offset
             .saturating_add(start.saturating_sub(vma.start))
     } else {
@@ -452,22 +472,46 @@ fn highest_start(upper: u64, lower: u64, len: u64) -> Option<u64> {
 pub(super) static VMA_TABLES: SpinLock<[VmaTable; MAX_PROCESSES]> =
     SpinLock::new([VmaTable::new(); MAX_PROCESSES]);
 
-/// Clear the table of `slot`, releasing its page-cache pins.
+/// Release the backing reference held by one VMA piece.
+///
+/// File VMAs release page-cache pins; device VMAs release the page range in
+/// their mapping token. Anonymous VMAs have no reference. The caller must not
+/// hold a page-table lock that the release path needs.
+pub(crate) fn release_vma(vma: &Vma) {
+    let pages = (vma.end - vma.start) / PAGE;
+    if pages == 0 {
+        return;
+    }
+    match vma.kind {
+        VmaKind::File if vma.pinned => {
+            if let Some(id) = vma.file {
+                crate::page_cache::unpin_range(id, vma.file_offset / PAGE, pages);
+            }
+        }
+        VmaKind::Device => {
+            if let Some((token, _)) = vma.file {
+                // A token may already be gone when teardown races with the
+                // last owner; every other error is ignored for the same
+                // reason and must not abort exit or munmap.
+                let _ =
+                    kernel_fs::char::release_device_mapping(token, vma.file_offset / PAGE, pages);
+            }
+        }
+        VmaKind::Anon | VmaKind::File => {}
+    }
+}
+
+/// Clear the table of `slot`, releasing its page-cache pins and device
+/// mappings.
 ///
 /// Out-of-range slots are ignored. The VMA table is the pin ledger, so this is
-/// the single place that guarantees an exec, exit or reap does not leak pins.
+/// the single place that guarantees an exec, exit or reap does not leak pins
+/// or device-mapping references.
 pub fn reset_slot(slot: usize) {
     let mut tables = VMA_TABLES.lock();
     if let Some(table) = tables.get_mut(slot) {
         for vma in table.as_slice().iter().flatten() {
-            if !vma.pinned {
-                continue;
-            }
-            let Some(id) = vma.file else {
-                continue;
-            };
-            let count = (vma.end - vma.start) / PAGE;
-            crate::page_cache::unpin_range(id, vma.file_offset / PAGE, count);
+            release_vma(vma);
         }
         table.reset();
     }
@@ -475,13 +519,25 @@ pub fn reset_slot(slot: usize) {
 
 /// Copy the parent table into the child slot for `fork`.
 ///
-/// Out-of-range slots are ignored. The caller holds `PROCESSES`, so the order
-/// is `PROCESSES -> VMA_TABLES`.
+/// Out-of-range slots are ignored. Device VMAs take one mapping reference in
+/// the child, matching the shared PTEs copied by `clone_user_space`. The caller
+/// holds `PROCESSES`, so the order is `PROCESSES -> VMA_TABLES`.
 pub fn copy_slot(parent: usize, child: usize) {
     let mut tables = VMA_TABLES.lock();
     let Some(source) = tables.get(parent).copied() else {
         return;
     };
+    for vma in source.as_slice().iter().flatten() {
+        if vma.kind == VmaKind::Device
+            && let Some((token, _)) = vma.file
+        {
+            let _ = kernel_fs::char::retain_device_mapping(
+                token,
+                vma.file_offset / PAGE,
+                (vma.end - vma.start) / PAGE,
+            );
+        }
+    }
     if let Some(destination) = tables.get_mut(child) {
         *destination = source;
     }
@@ -496,5 +552,7 @@ pub fn with_table<R>(slot: usize, f: impl FnOnce(&mut VmaTable) -> R) -> Option<
     tables.get_mut(slot).map(f)
 }
 
+#[cfg(test)]
+mod device_tests;
 #[cfg(test)]
 mod tests;

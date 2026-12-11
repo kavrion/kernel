@@ -31,6 +31,7 @@ loader → kernel_main(BootInfo)
   → arch::early_init()
   → arch::init_syscall() + handler
   → console
+  → draw_test_pattern() + gfx::fbcon::init() (banda superior del GOP)
   → mm (frames, page tables, heap)
   → irq/timers
   → vfs::init() (tmpfs raíz + contenido demo + targets /proc, /mnt, /host y /persist + demo overlay /overlay)
@@ -49,7 +50,10 @@ loader → kernel_main(BootInfo)
 
 Hoy `kernel_main` valida el `BootInfo`, imprime `kernel: boot ok`, inicializa
 GDT/TSS/IDT y la entrada de syscalls, dibuja un patrón de bandas en el
-framebuffer GOP, inicializa el frame allocator bitmap, parsea FADT/MADT/MCFG,
+framebuffer GOP, publica `kernel: framebuffer ...`, inicializa la consola de
+texto del tercio superior (`gfx::fbcon`, que reclama la ventana con
+`kernel_core::fb::FbMem` y puede quedar en serie con `kernel: fbcon off`),
+inicializa el frame allocator bitmap, parsea FADT/MADT/MCFG,
 construye las page tables, monta el tmpfs y la demo overlay, activa CR3,
 inicializa virtio-blk, registra `vda`/`vdaN` en `/dev`, intenta montar su imagen
 ext4 read-only en `/mnt`, inicializa virtio-rng y virtio-net (si existen),

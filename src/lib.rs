@@ -8,10 +8,14 @@
 extern crate alloc;
 
 pub mod console;
+pub mod drm;
 mod dynamic;
 pub mod exec;
 pub mod fd;
+pub mod gfx;
 pub mod init;
+pub(crate) mod input;
+pub(crate) mod mmio_mapper;
 pub mod net;
 pub mod page_cache;
 pub mod proc_backend;
@@ -24,6 +28,7 @@ pub mod user;
 pub mod vfs;
 pub mod virtio_9p;
 pub mod virtio_blk;
+pub(crate) mod virtio_gpu;
 pub mod virtio_net;
 pub mod virtio_rng;
 
@@ -35,7 +40,7 @@ pub use init::kernel_main;
 /// Service crates composed by the kernel.
 pub use kernel_drivers as drivers;
 pub use kernel_fs as fs;
-pub use kernel_gfx as gfx;
+pub use kernel_gfx as gfx_api;
 pub use kernel_net as net_api;
 
 /// Kernel identity reported by `uname`.
