@@ -39,7 +39,10 @@ en el mismo cambio.
 
 - **F0 completo**: stub UEFI PE, `BootInfo`, GDT/TSS/IDT, excepciones,
   page tables propias, frame allocator, ACPI, LAPIC/timer y entrada nativa
-  `syscall`/`iretq`; `int 0x80` sigue como puente.
+  `syscall`/`iretq`; `int 0x80` sigue como puente. El initramfs puede venir
+  embebido en el KBI (sección `.kavrion` del PE, copiada antes de
+  `ExitBootServices`) o del fichero `EFI\BOOT\initramfs.cpio`; el arranque KBI
+  está verificado en QEMU/OVMF con la ESP sin cpio externo.
 - **F1 funcionalmente cerrado**: initramfs cpio, ELF64 estático, ring 3,
   procesos, scheduler fair con preempción por timer, señales POSIX básicas,
   VFS/tmpfs/devtmpfs, tabla de fds por proceso, pipes bloqueantes, `wait4`
@@ -114,13 +117,18 @@ en el mismo cambio.
   `FbSurface` de `kernel-gfx`, espejo serie-primero best-effort y la línea
   `kernel: fbcon ok width=... height=... cols=... rows=...`. La línea media del
   patrón de arranque sigue intacta para `cargo xtask screenshot`.
-- **Aparcado**: SMP, higher-half, crecimiento/contabilidad del heap y
-  calibración real del timer.
+- **F5 gate (ADR-0021)**: las APs se aparcan tras `ExitBootServices` con un
+trampoline real-mode/protected/long, `INIT`-`SIPI`-`SIPI` y `cli; hlt`; con
+`-smp 4` el arranque registra `kernel: ap parked=3` y sigue en userland. El
+planificador sigue siendo uniprocessor: no hay per-CPU, scheduling en APs ni
+IPIs de reschedule/TLB. El smoke `qemu/smp-park-smoke.py` lo cubre en TCG/KVM.
+- **Aparcado**: scheduling SMP/per-CPU, higher-half, crecimiento/contabilidad
+del heap y calibración real del timer.
 
-Referencia de la última revisión: 1363 tests de host en el workspace, 498 en
+Referencia de la última revisión: 1393 tests de host en el workspace, 498 en
 este crate; el total incluye `kernel-fs` (168), `kernel-drivers` (134),
-`kernel-net` (106), `ext4-ro` (108), `kernel-core` (139) y `kernel-gfx` (103),
-y el resto de crates no cambia.
+`kernel-net` (106), `kernel-libs` (61), `ext4-ro` (108), `kernel-core` (154) y
+`kernel-gfx` (103), y el resto de crates no cambia.
 Los conteos por archivo cambian; ejecuta `cargo test -p kernel` para el número
 real.
 
@@ -133,7 +141,8 @@ implementa y cómo se verifica. La tabla exhaustiva de archivos está en
 
 | Necesito... | Documento y sección | Código | Verificación |
 |---|---|---|---|
-| Seguir el arranque UEFI, el initramfs y la entrada a ring 3 | [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#flujo-de-arranque-objetivo); `estructura.md` §1-2 | [`src/bin/uefi.rs`](../src/bin/uefi.rs), [`src/init.rs`](../src/init.rs), [`src/user.rs`](../src/user.rs) | `boot-smoke.sh esp`, `interactive-smoke.py esp` |
+| Seguir el arranque UEFI, el initramfs/KBI y la entrada a ring 3 | [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#stub-uefi-initramfs-y-kbi); `estructura.md` §1-2 | [`src/bin/uefi.rs`](../src/bin/uefi.rs), [`src/init.rs`](../src/init.rs), [`src/user.rs`](../src/user.rs); [`kernel-libs/src/pe.rs`](../../kernel-libs/src/pe.rs) | `boot-smoke.sh esp`, `build-kbi.sh` + `boot-smoke.sh`, `interactive-smoke.py esp` |
+| Cargar/ejecutar el módulo KMA-M0 o depurar `kernel: kma` | [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#kma-m0-en-el-arranque); [`kernel-core/docs/tecnica/05-kma-m0.md`](../../kernel-core/docs/tecnica/05-kma-m0.md) | [`src/kma.rs`](../src/kma.rs), [`kernel-core/src/kma.rs`](../../kernel-core/src/kma.rs), [`repos/kernel-libs/kma`](../../../repos/kernel-libs/kma) | `cargo test -p kernel-core`; `python3 repos/kernel-tests/qemu/kma-smoke.py esp`; `KMA=1` en la matriz |
 | Ver o cambiar la consola de framebuffer (F4.0 preview) | `../README.md` §Consola de framebuffer; `estructura.md` §2 | [`src/gfx/fbcon.rs`](../src/gfx/fbcon.rs), [`src/console.rs`](../src/console.rs), [`src/init.rs`](../src/init.rs) | `cargo test -p kernel`, `fbcon-smoke.py esp`, `cargo xtask screenshot` |
 | Añadir o cambiar una syscall | `estructura.md` §4 (checklist); [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md#tabla-de-syscalls) | [`src/syscall/mod.rs`](../src/syscall/mod.rs), dominio en [`src/syscall/`](../src/syscall/), validación en [`src/syscall/user.rs`](../src/syscall/user.rs), ABI en [`kernel-abi`](../../kernel-abi/docs/README.md) | `cargo test -p kernel`; smoke del dominio afectado |
 | Entender `fork`, `clone`, hilos, `execve`, `wait4` y `exit` | [`tecnica/02-procesos-scheduler-senales.md`](tecnica/02-procesos-scheduler-senales.md#fork-y-hilos); `estructura.md` §2 | [`src/process/fork.rs`](../src/process/fork.rs), [`src/exec.rs`](../src/exec.rs), [`src/process/wait.rs`](../src/process/wait.rs), [`src/process/exit.rs`](../src/process/exit.rs) | `ash-smoke.py esp`, `pthread-smoke.py esp`, `dyn-smoke.py esp`, `bash-smoke.py esp`, `job-smoke.py esp` |
@@ -160,7 +169,7 @@ Este mapa agrupa por subsistema para localizar rápido el punto de entrada.
 
 | Subsistema | Archivos principales | Responsabilidad | Límite o nota |
 |---|---|---|---|
-| Raíz y arranque | [`src/lib.rs`](../src/lib.rs), [`src/init.rs`](../src/init.rs), [`src/panic.rs`](../src/panic.rs), [`src/bin/uefi.rs`](../src/bin/uefi.rs) | Declarar módulos, orquestar `kernel_main`, validar `BootInfo`, construir page tables, montar el VFS y entrar en ring 3 | `init.rs` contiene `unsafe` acotado de TCB |
+| Raíz y arranque | [`src/lib.rs`](../src/lib.rs), [`src/init.rs`](../src/init.rs), [`src/panic.rs`](../src/panic.rs), [`src/bin/uefi.rs`](../src/bin/uefi.rs) | Declarar módulos, orquestar `kernel_main`, validar `BootInfo`, resolver el initramfs KBI/fichero, construir page tables, montar el VFS y entrar en ring 3 | `init.rs` contiene `unsafe` acotado de TCB; el stub copia la sección PE antes de `ExitBootServices` |
 | Carga de usuario | [`src/exec.rs`](../src/exec.rs), [`src/user.rs`](../src/user.rs), [`src/dynamic.rs`](../src/dynamic.rs) | `execve`, carga ELF/cpio, stack SysV, ventanas alta/baja y loader dinámico con main `ET_DYN` grande | `exec.rs` y `dynamic.rs` superan el límite duro de 800 líneas; divide por responsabilidad al tocarlos |
 | Procesos y scheduler | [`src/process/`](../src/process/), [`src/sched.rs`](../src/sched.rs) | Tabla de 8 slots, `fork`/`clone`, hilos, `exit`/`wait4`, `Pending`, VMAs, FPU, futex, sesiones, terminal de control, stop/reanudación y hooks de planificación | `process/tests.rs` supera el límite duro; dividir por dominio al tocarlo |
 | Señales | [`src/signals.rs`](../src/signals.rs), [`src/process/signal.rs`](../src/process/signal.rs) | Acciones, máscaras, frame de 200 bytes en pila baja o alta, entrega, `sigreturn`, `kill`/`tgkill`, stop/reanudación y grupos | `signals.rs` supera el límite duro de 800 líneas |
@@ -413,9 +422,9 @@ variables (`NET`, `TCP`, `EXT4`, `PARTITION`, `DYN`, `BASH`, `PTY`, `PTYJOB`,
   IPv4; `getsockopt` solo cubre `SOL_SOCKET`, TCP acepta un MSS por `send` y la
   pila usa configuración estática de QEMU user-mode. `recv` bloquea con
   `Pending::NetRead`.
-- **Aparcado de F1**: SMP (APs, per-CPU, IPIs, TLB shootdown), higher-half,
+- **Aparcado de F1**: scheduling SMP (per-CPU, IPIs, TLB shootdown), higher-half,
   crecimiento del heap por frames, contabilidad del heap y calibración del
-  timer.
+  timer. Las APs ya se aparcan y no ejecutan código de kernel tras el parking.
 - **Límites actuales**: 8 slots de proceso/hilo, 64 fds por proceso, 256 VMAs
   por proceso, pipes de 4 KiB, heap estático de 64 MiB, región alta de 256 MiB
   de VA (intérprete 8 MiB, main `ET_DYN` 16 MiB, pila dinámica 8 MiB y el resto

@@ -33,6 +33,8 @@ kernel/
     │   ├── mod.rs          # integración local con kernel-gfx
     │   └── fbcon.rs        # consola de texto GOP en el tercio superior
     ├── init.rs             # kernel_main: arranque, page tables y entrada a ring 3
+    ├── smp.rs              # parking de APs (INIT-SIPI-SIPI) tras ExitBootServices
+    ├── kma.rs              # KMA-M0: embebe el fixture, carga/ejecuta/descarga y logs
     ├── page_cache.rs       # page cache read-through con PageBuf, pins y stats
     ├── net.rs              # pila IPv4 global, sockets UDP y poll/wake
     ├── net/
@@ -52,7 +54,7 @@ kernel/
     ├── virtio_net.rs       # driver legacy virtio-net 0.9 y NetDevice
     ├── virtio_9p.rs        # driver legacy virtio-9p 0.9 y NinePChannel
     ├── bin/
-    │   └── uefi.rs         # stub UEFI: BootInfo, initramfs y handoff
+    │   └── uefi.rs         # stub UEFI: BootInfo, KBI/initramfs y handoff
     ├── fd/                 # tabla de descriptores, pipes, FIFOs, PTY, sockets, eventfd, poll y flock
     │   ├── mod.rs          # declaraciones, re-exports y orden de locks
     │   ├── table.rs        # FD_MAX, FdObject (Socket y Eventfd), FdSlot y tablas
@@ -113,8 +115,10 @@ kernel/
 |---|---|---|
 | `src/lib.rs` | Declara los módulos públicos, re-exporta `kernel_drivers`, `kernel_fs`, `kernel_gfx` (como `gfx_api`) y `kernel_net`, declara el módulo local `gfx` y define `KERNEL_NAME`/`KERNEL_RELEASE`. | Punto de entrada de la API del crate; no debe contener lógica. El alias `gfx_api` evita confundir el servicio con el módulo local `gfx`. |
 | `src/panic.rs` | `#[panic_handler]` de bare metal: escribe `kernel: panic: ...` y detiene la CPU. | Solo se compila en `target_os = "none"`; en host usa el panic de `std`. |
-| `src/bin/uefi.rs` | Stub UEFI: `ExitBootServices`, mapa de memoria, GOP, RSDP, rango de imagen, initramfs desde `EFI\BOOT\initramfs.cpio` y salto a `kernel_main`. | Usa el crate externo `uefi = "=0.42.0"` (vendorizado) y una arena estática de 64 MiB con el allocator free-list de `libs/free-list-alloc` (lazy init y `GlobalAlloc` con spinlock). Es la única dependencia externa permitida. |
-| `src/init.rs` | `kernel_main`: valida `BootInfo`, inicializa arch/syscall, dibuja el patrón de framebuffer, inicializa `gfx::fbcon`, el frame allocator, ACPI, page tables, VFS, timer, virtio (blk/rng/net/9p) y procesos; registra `vda`/`vdaN`, monta ext4 y 9p, y entra en ring 3 o queda en `idle`. También expone `with_frames`, `initramfs` y `clone_address_space`. | Orquesta el arranque; no implementa políticas de servicio. Contiene `unsafe` acotado con `// SAFETY:` para el mapa de memoria, CR3, el patrón de framebuffer y la entrada a ring 3. |
+| `src/bin/uefi.rs` | Stub UEFI: `ExitBootServices`, mapa de memoria, GOP, RSDP, rango `LoadedImage`, initramfs embebido del KBI (`.kavrion`) con fallback a `EFI\BOOT\initramfs.cpio`, y salto a `kernel_main`. | Usa `kernel_libs::pe` para validar el PE cargado y copia la sección a un `Vec` antes de salir de boot services. Usa el crate externo `uefi = "=0.42.0"` (vendorizado) y una arena estática de 64 MiB con el allocator free-list de `libs/free-list-alloc` (lazy init y `GlobalAlloc` con spinlock). Es la única dependencia externa permitida. |
+| `src/init.rs` | `kernel_main`: valida `BootInfo`, inicializa arch/syscall, dibuja el patrón de framebuffer, inicializa `gfx::fbcon`, el frame allocator, ACPI, page tables, VFS, timer, aparca las APs, virtio (blk/rng/net/9p) y procesos; registra `vda`/`vdaN`, monta ext4 y 9p, y entra en ring 3 o queda en `idle`. También expone `with_frames`, `initramfs` y `clone_address_space`. | Orquesta el arranque; no implementa políticas de servicio. Contiene `unsafe` acotado con `// SAFETY:` para el mapa de memoria, CR3, el patrón de framebuffer y la entrada a ring 3. |
+| `src/smp.rs` | Lee la lista de CPUs de la MADT, filtra el BSP, clona un address space estable para las APs, instala un trampoline por AP, envía `INIT`-`SIPI`-`SIPI` y espera el contador `kernel: ap parked=N`. | Solo parking: no hay scheduling, timer ni IPIs de reschedule en APs. Un fallo se registra y el arranque sigue; las APs quedan en `cli; hlt`. |
+| `src/kma.rs` | Integración KMA-M0: embebe `repos/kernel-libs/kma/fixtures/demo.kmod` con `include_bytes!`, llama a `kernel_core::kma::run` bajo `with_frames` y escribe `kernel: kma loaded/init/exit/unload` o `kernel: kma error`. | Se ejecuta tras CR3/APs y antes de virtio-blk. No verifica firma, no resuelve imports y no soporta descarga en caliente; los límites están en `kernel-core/docs/tecnica/05-kma-m0.md`. |
 
 ### Userland, VFS, memoria y consola
 
@@ -213,7 +217,7 @@ No hay dependencias circulares a nivel de crate.
 ```text
 lib.rs
 ├── init.rs
-│   ├── kernel-core (arch, paging, frame, cpu, pe, sync)
+│   ├── kernel-core (arch, paging, frame, cpu, pe, sync, kma)
 │   ├── kernel-boot (BootInfo)
 │   ├── kernel-drivers (acpi)
 │   ├── vfs.rs -> kernel-fs, virtio_blk (VirtioBlockDevice)
@@ -255,6 +259,7 @@ lib.rs
 ├── page_cache.rs -> kernel-fs (Inode), kernel-core sync
 ├── net.rs -> kernel-net (NetStack, NetDevice), virtio_net, process
 ├── net/tcp_socket.rs -> net, kernel-net (TcpState), process
+├── bin/uefi.rs -> kernel-libs pe, kernel-boot BootInfo, uefi crate
 ├── exec.rs -> init, user, process, kernel-core paging, kernel-libs cpio
 ├── user.rs -> kernel-core paging/mem, kernel-libs cpio/elf
 ├── sched.rs -> kernel-core task
@@ -273,7 +278,7 @@ Reglas:
   depender de `kernel`.
 - `kernel-core` no depende de servicios; `kernel-abi`/`kernel-boot` no dependen
   de nadie.
-- Los parsers reutilizables (cpio, ELF) viven en `kernel-libs`, no aquí.
+- Los parsers reutilizables (cpio, ELF, PE) viven en `kernel-libs`, no aquí.
 - `unsafe` nuevo solo se admite en `kernel-core`/`arch`; las excepciones
   actuales de `kernel` están marcadas con `// SAFETY:` y son deuda técnica.
 
@@ -329,7 +334,7 @@ Checklist rápida para una syscall:
   persist, interactive, ash, signal, poll, preempt, fpu, filemap, job, ptyjob,
   screenshot). No se ejecutan aquí.
 
-El crate suma 445 tests de host (1012 en el workspace). La distribución por
+El crate suma 498 tests de host (1393 en el workspace). La distribución por
 archivo cambia al añadir casos; los grupos actuales son:
 
 | Dominio | Archivos principales |
@@ -362,8 +367,8 @@ se ejecutan en el workspace, no con `cargo test -p kernel`.
   legacy `virtio_net`/`virtio_9p` son las excepciones documentadas de F3.2/F3.3.
 - Structs y constantes ABI nuevas: van a `kernel-abi`; el contrato de arranque,
   a `kernel-boot`.
-- Parsers/allocators reutilizables (cpio, ELF, ext4, AML, virtqueue, free-list):
-  `kernel-libs` o `libs/`, no `kernel`. El adaptador VFS de ext4 vive en `kernel-fs`
+- Parsers/allocators reutilizables (cpio, ELF, PE, ext4, AML, virtqueue,
+  free-list): `kernel-libs` o `libs/`, no `kernel`. El adaptador VFS de ext4 vive en `kernel-fs`
   (`block.rs`/`ext4_fs.rs`); este crate crea `VirtioBlockDevice`, monta y
   escribe sectores bajo demanda del filesystem.
 - Scripts de test, imágenes QEMU y fixtures: `kernel-tests`.

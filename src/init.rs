@@ -125,7 +125,7 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     }
     drop(allocator);
 
-    let apic_base = match boot.rsdp {
+    let acpi_info = match boot.rsdp {
         Some(rsdp) => probe_acpi(rsdp),
         None => {
             console.write_str("kernel: acpi none\n");
@@ -134,8 +134,8 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     };
 
     let mut timer_ok = false;
-    if let Some(base) = apic_base {
-        if kernel_core::arch::init_timer(base).is_ok() {
+    if let Some(info) = acpi_info {
+        if kernel_core::arch::init_timer(info.apic_base).is_ok() {
             console.write_str("kernel: apic ok\n");
             kernel_core::arch::wait_ticks(3);
             console.write_str("kernel: timer ok\n");
@@ -166,6 +166,19 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
             kernel_core::arch::wait_ticks(3);
             console.write_str("kernel: timer post-cr3\n");
         }
+        // Park the firmware-started APs before any driver probe. The kernel is
+        // still uniprocessor, but with every AP in `cli; hlt` it is safe to
+        // boot with more than one vCPU. A missing MADT or timer leaves the
+        // system in the documented UP/-smp 1 configuration.
+        match (acpi_info, timer_ok) {
+            (Some(info), true) => crate::smp::park(&info, regions, setup.root, console),
+            _ => console.write_str("kernel: ap parked=0\n"),
+        }
+        // KMA-M0: run the embedded demo module in a private W^X window. The
+        // loader validates the ELF, rejects imports, applies local
+        // relocations, calls init/exit and releases the window. A failure is
+        // logged and never blocks the boot path.
+        crate::kma::run_demo(console, setup.root);
         // Legacy virtio-blk: read-only probe and sector-0 self-test. A missing
         // or unsupported device never blocks the boot path.
         match crate::virtio_blk::init() {
@@ -594,9 +607,9 @@ fn draw_test_pattern(fb: &FramebufferInfo) {
     }
 }
 
-fn probe_acpi(rsdp_addr: u64) -> Option<u32> {
+fn probe_acpi(rsdp_addr: u64) -> Option<crate::smp::AcpiInfo> {
     let console = &crate::console::EARLY_CONSOLE;
-    let mut apic_base = None;
+    let mut acpi_info = None;
 
     // SAFETY: the RSDP address comes from the UEFI configuration table and the
     // first 20 bytes are the ACPI 1.0 structure.
@@ -653,12 +666,26 @@ fn probe_acpi(rsdp_addr: u64) -> Option<u32> {
         match &table_header.signature {
             b"APIC" => match acpi::Madt::parse(table) {
                 Ok(madt) => {
-                    apic_base = Some(madt.local_apic_address());
+                    let mut info = crate::smp::AcpiInfo::new(madt.local_apic_address());
+                    let mut entries = 0usize;
+                    for entry in madt.entries() {
+                        entries += 1;
+                        match entry {
+                            acpi::MadtEntry::LocalApic { apic_id, flags, .. } if flags & 1 != 0 => {
+                                info.push(u32::from(apic_id));
+                            }
+                            acpi::MadtEntry::X2Apic { apic_id, flags, .. } if flags & 1 != 0 => {
+                                info.push(apic_id);
+                            }
+                            _ => {}
+                        }
+                    }
                     console.write_str("kernel: acpi madt cpus=");
-                    console.write_u64(madt.local_apic_count() as u64);
+                    console.write_u64(info.count as u64);
                     console.write_str(" entries=");
-                    console.write_u64(madt.entry_count() as u64);
+                    console.write_u64(entries as u64);
                     console.write_str("\n");
+                    acpi_info = Some(info);
                 }
                 Err(_) => console.write_str("kernel: acpi madt error\n"),
             },
@@ -677,7 +704,7 @@ fn probe_acpi(rsdp_addr: u64) -> Option<u32> {
             _ => {}
         }
     }
-    apic_base
+    acpi_info
 }
 
 fn read_table(addr: u64) -> Option<(&'static [u8], acpi::TableHeader)> {

@@ -9,6 +9,7 @@ stub UEFI.
 |---|---|
 | `init` | `kernel_main(BootInfo)`: valida el handoff, construye page tables, inicializa virtio, registra los nodos de bloque, monta ext4/9p, registra `/dev/dri/card0` (F4.1) con `drm::init()`, crea PID 1 y entra en ring 3; guarda el initramfs y presta el frame allocator |
 | `exec` | `execve`: resuelve el programa y sus symlinks en el initramfs, clona el address space, carga el ELF y activa el nuevo root |
+| `kma` | KMA-M0: embebe `repos/kernel-libs/kma/fixtures/demo.kmod`, lo carga tras paging/APs, aplica relocaciones locales, ejecuta `init`/`exit` con W^X y libera la ventana; un fallo se registra y no bloquea el arranque |
 | `user` | loader de ELF/cpio, stack inicial SysV y ventanas de usuario: baja, intérprete dinámico, main `ET_DYN` grande, mmap y pila alta |
 | `process` | tabla de procesos con hilos (`tgid`/`group_leader`/`clear_child_tid`), `fork`/`clone(CLONE_THREAD)`/`exit`/`exit_group`/`wait4` bloqueante, tabla global de operaciones pendientes por slot (`Pending` en `pending.rs`, con `pending/complete.rs` y `pending/tests.rs`) para syscalls dormidas (`wait4`, pipes, PTY, eventfd con `EventfdRead`, red con `NetRead`, futex privado, `poll`/`ppoll`, `epoll_wait`/`epoll_pwait` con deadline por tick y `flock`), robust list guardada en `Process`, `current_root`/`set_current_root`, FS base y estado FPU/SSE (`FpuState`) por proceso, memoria de usuario (`brk` bajo, `mmap` anónimo y file-backed alto con tabla de 256 VMAs y `munmap`/`mprotect`), terminal de control por sesión (`tty.rs`), estado `Stopped` con stop/reanudación de grupos, tabla global de acciones por slot, `sig_pending`/`sig_blocked`, `kill`/`tgkill`/pgrp, hooks de salida de syscall, timer y page fault, y scheduler fair por `vruntime` con preempción |
 | `sched` | helpers CFS-like puros: `NICE_0_LOAD`, `weight_for_nice` (tabla Linux `prio_to_weight`), `vruntime_delta`, `advance` y `pick_next`; sin deadline/EEVDF todavía |
@@ -29,13 +30,13 @@ stub UEFI.
 | `console` | consola serie COM1 en bare metal/UEFI; `KernelConsole` escribe primero la serie y después intenta el espejo de `gfx::fbcon` sin bloquear |
 | `gfx` | integración local con `kernel-gfx`: `fbcon` monta un `TextGrid` sobre el tercio superior del framebuffer GOP y espeja la salida de consola; el servicio se re-exporta como `gfx_api` |
 | `panic` | `#[panic_handler]` solo en `target_os = "none"`; salida serie primero y espejo fbcon best-effort |
-| `src/bin/uefi.rs` | stub UEFI: ExitBootServices + BootInfo + handoff |
+| `src/bin/uefi.rs` | stub UEFI: lee el initramfs embebido del KBI (`.kavrion`) o el fichero `EFI\BOOT\initramfs.cpio`, construye `BootInfo` y hace el handoff tras ExitBootServices |
 
 ## Dependencias
 
 `kernel-abi`, `kernel-boot`, `kernel-core`, `kernel-fs`, `kernel-net`,
-`kernel-drivers`, `kernel-gfx`, `kernel-libs` (cpio/ELF) y
-`libs/free-list-alloc` (heap del stub). Es el único crate que compone
+`kernel-drivers`, `kernel-gfx`, `kernel-libs` (cpio/ELF en userland y PE en el
+stub) y `libs/free-list-alloc` (heap del stub). Es el único crate que compone
 servicios. El alias del crate de red es `kernel::net_api`; `kernel::net` es el
 módulo local que integra la pila global y los sockets. El alias del crate de
 gráficos es `kernel::gfx_api`; `kernel::gfx` es el módulo local que conecta
@@ -71,6 +72,8 @@ smoke `xpm-net`; F3.3-a cerró los nodos de bloque, F3.3-b el 9p RO y F3.3-c el
 
 ```text
 kernel-uefi: start
+initrd: embedded none
+initrd: file size=21504
 kernel-uefi: boot services exited
 kernel-uefi: handoff
 kernel: boot ok
@@ -91,6 +94,10 @@ kernel: vfs ok
 kernel: paging activating
 kernel: paging active
 kernel: timer post-cr3
+kernel: kma loaded name=kma-demo relocs=3
+kernel: kma init=0x4b4d41
+kernel: kma exit=ok
+kernel: kma unload ok
 kernel: virtio-blk none
 kernel: ext4 none
 kernel: virtio-rng none
@@ -112,7 +119,8 @@ el LAPIC/timer, monta el tmpfs raíz, inicializa virtio-blk, registra `vda` y
 virtio-rng, prueba virtio-net, publica la pila de red si hay NIC, monta el share
 9p en `/host` y el overlay persistente en `/persist` si existe, crea PID 1 en la
 tabla de procesos con una pila de kernel de 64 KiB en el heap y entra en ring 3
-a una shell interactiva.
+a una shell interactiva. Antes de la primera sonda de driver, `kma` carga el
+módulo de demostración KMA-M0 y lo descarga.
 La aceptación F1
 (busybox/ash, señales, scheduler preemptivo, VFS/fds y virtio legacy) está
 cubierta por los smokes de `kernel-tests`; F2 cubre terminal, metadatos,
@@ -1389,12 +1397,29 @@ procesar y `clone3`. Límites de hilos: máximo 8 slots, exec solo desde el
 líder. Higher-half y SMP siguen pendientes; el heap tiene `alloc`/`free` reales
 y el reaping/exec liberan address spaces.
 
+### KMA-M0: módulo de demostración
+
+El crate embebe `repos/kernel-libs/kma/fixtures/demo.kmod` y lo ejecuta una vez, después de
+activar CR3 y aparcar las APs, antes de virtio-blk. `kernel-core::kma` parsea
+con `repos/kernel-libs/kma`, exige ABI 1.0, `vermagic = 0x4b4d4130`, cero imports y un único
+`kma_module`; mapea `.text` RX, `.rodata`/`.kma.meta` R y `.data`/`.bss` RW en
+una ventana propia (slot PML4 288), aplica las relocaciones locales, llama a
+`init` (debe devolver `0x4b4d41`), llama a `exit` y libera tablas y frames. No
+hay firmas Ed25519 (KMA-M1), imports, scheduling de módulos ni descarga en
+caliente real.
+
+Logs: `kernel: kma loaded name=kma-demo relocs=3`, `kernel: kma
+init=0x4b4d41`, `kernel: kma exit=ok`, `kernel: kma unload ok`; un fallo emite
+`kernel: kma error <motivo>` y el arranque continúa. Contrato completo en
+`kernel-core/docs/tecnica/05-kma-m0.md`; smoke en
+`repos/kernel-tests/qemu/kma-smoke.py`.
+
 ## Build y test
 
 ```bash
 source scripts/env.sh
 
-# Host (lib + tests, 445 tests de host; 1012 en el workspace)
+# Host (lib + tests, 498 tests de host; 1393 en el workspace)
 cargo test -p kernel
 
 # Kernel bare-metal (librería)
@@ -1405,7 +1430,22 @@ cargo clippy -p kernel --target x86_64-unknown-none -- -D warnings
 cargo xtask uefi
 cargo xtask image
 cargo xtask run
+
+# KBI: initramfs embebido en la sección .kavrion del propio PE
+repos/kernel-tests/qemu/build-kbi.sh esp/EFI/BOOT/BOOTX64.EFI \
+  repos/kernel-tests/userland/build/initramfs.cpio /tmp/kbi.efi
+mkdir -p /tmp/kbi-esp/EFI/BOOT
+cp /tmp/kbi.efi /tmp/kbi-esp/EFI/BOOT/BOOTX64.EFI
+repos/kernel-tests/qemu/boot-smoke.sh /tmp/kbi-esp
 ```
+
+El arranque KBI no necesita `initramfs.cpio` en la ESP: el stub copia la
+sección `.kavrion` a su heap antes de `ExitBootServices` y el kernel registra
+`kernel: initrd len=<n>`. Sin sección embebida se mantiene el camino anterior
+(`EFI\BOOT\initramfs.cpio`, con `initrd: file size=<n>` en serie). El contrato
+completo y el comando `objcopy` con VMA ajustada están en
+[`kernel-libs/docs/tecnica.md`](../kernel-libs/docs/tecnica.md) §6 y en
+[`kernel-tests/qemu/README.md`](../kernel-tests/qemu/README.md).
 
 El boot smoke está en `../kernel-tests/qemu/boot-smoke.sh ../../esp`; el de la
 consola de framebuffer, que exige `kernel: fbcon ok`, `kernel> ` y el eco de

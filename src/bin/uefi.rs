@@ -22,6 +22,7 @@ use kernel_boot::{
     BOOT_MAGIC, BOOT_VERSION, BootInfo, ByteSlice, FramebufferInfo, MemoryKind, MemoryMap,
     MemoryRegion, PixelFormat,
 };
+use kernel_libs::pe::{KAVRION_INITRD_SECTION, PeImage};
 use uefi::cstr16;
 use uefi::fs::FileSystem;
 use uefi::mem::memory_map::{MemoryMap as _, MemoryType};
@@ -159,8 +160,12 @@ fn main() -> Status {
     // Probe firmware interfaces while boot services are still available.
     let framebuffer = probe_framebuffer();
     let rsdp = probe_rsdp();
-    let kernel_image = probe_image();
-    let initrd = probe_initrd();
+    let loaded_image = probe_loaded_image();
+    let kernel_image = loaded_image.map(|(start, len)| kernel_boot::PhysRange {
+        start,
+        len: len as u64,
+    });
+    let initrd = probe_initrd(loaded_image);
 
     // SAFETY: after this call we never touch UEFI boot services again. The
     // stub only uses raw serial I/O, the framebuffer and the memory map.
@@ -272,7 +277,58 @@ fn probe_rsdp() -> Option<u64> {
     })
 }
 
-fn probe_initrd() -> Option<Vec<u8>> {
+/// Prefer the KBI embedded initramfs, then fall back to the ESP file.
+///
+/// The embedded section lives inside the loaded PE image, which the firmware
+/// unmaps (or reuses) after `ExitBootServices`. It is copied to the bootstrap
+/// heap here, before the exit, and the kernel receives that copy through
+/// `BootInfo`.
+fn probe_initrd(image: Option<(u64, usize)>) -> Option<Vec<u8>> {
+    if let Some(bytes) = probe_embedded_initrd(image) {
+        return Some(bytes);
+    }
+    probe_initrd_file()
+}
+
+fn probe_embedded_initrd(image: Option<(u64, usize)>) -> Option<Vec<u8>> {
+    let (base, size) = image?;
+    // SAFETY: the `LoadedImage` protocol reports the base and mapped size of
+    // our own image. The range is loader-owned and stays valid until we exit
+    // boot services; this function only reads it and copies the section now.
+    let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, size) };
+    let pe = match PeImage::parse(bytes) {
+        Ok(pe) => pe,
+        Err(_) => {
+            serial_write(b"initrd: embedded none\n");
+            return None;
+        }
+    };
+    let range = match pe.find_section(KAVRION_INITRD_SECTION) {
+        Ok(range) => range,
+        Err(_) => {
+            serial_write(b"initrd: embedded none\n");
+            return None;
+        }
+    };
+    if range.size == 0 {
+        serial_write(b"initrd: embedded empty\n");
+        return None;
+    }
+    let Some(end) = range.offset.checked_add(range.size) else {
+        serial_write(b"initrd: embedded error\n");
+        return None;
+    };
+    let Some(data) = bytes.get(range.offset..end) else {
+        serial_write(b"initrd: embedded error\n");
+        return None;
+    };
+    serial_write(b"initrd: embedded size=");
+    serial_write_u64(data.len() as u64);
+    serial_write(b"\n");
+    Some(data.to_vec())
+}
+
+fn probe_initrd_file() -> Option<Vec<u8>> {
     let fs = match uefi::boot::get_image_file_system(uefi::boot::image_handle()) {
         Ok(fs) => fs,
         Err(_) => {
@@ -282,7 +338,12 @@ fn probe_initrd() -> Option<Vec<u8>> {
     };
     let mut fs = FileSystem::new(fs);
     match fs.read(cstr16!("EFI\\BOOT\\initramfs.cpio")) {
-        Ok(bytes) => Some(bytes),
+        Ok(bytes) => {
+            serial_write(b"initrd: file size=");
+            serial_write_u64(bytes.len() as u64);
+            serial_write(b"\n");
+            Some(bytes)
+        }
         Err(_) => {
             serial_write(b"initrd: read error\n");
             None
@@ -290,17 +351,28 @@ fn probe_initrd() -> Option<Vec<u8>> {
     }
 }
 
-fn probe_image() -> Option<kernel_boot::PhysRange> {
+fn probe_loaded_image() -> Option<(u64, usize)> {
     let handle = uefi::boot::image_handle();
     let loaded = uefi::boot::open_protocol_exclusive::<LoadedImage>(handle).ok()?;
     let (base, size) = loaded.info();
     if base.is_null() || size == 0 {
         return None;
     }
-    Some(kernel_boot::PhysRange {
-        start: base as u64,
-        len: size,
-    })
+    Some((base as u64, usize::try_from(size).ok()?))
+}
+
+fn serial_write_u64(mut value: u64) {
+    let mut buffer = [0u8; 20];
+    let mut index = buffer.len();
+    loop {
+        index -= 1;
+        buffer[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    serial_write(&buffer[index..]);
 }
 
 fn serial_write(bytes: &[u8]) {

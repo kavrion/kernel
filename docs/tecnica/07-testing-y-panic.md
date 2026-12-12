@@ -10,8 +10,8 @@ no se compila el handler (evita conflicto con `std`).
 
 ## Tests de host
 
-**445 tests de host en este crate** (1012 en el workspace a fecha de
-2026-12-10). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
+**498 tests de host en este crate** (1393 en el workspace a fecha de
+2026-12-11). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
 eventfd, red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
 punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
@@ -19,11 +19,13 @@ punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 `stat_to_abi`, la resolución `AT_FDCWD`/absoluta/`AT_EMPTY_PATH`, el rechazo
 de punteros inválidos de `stat`/`fstat`/`newfstatat`/`access`/`faccessat`,
 los valores nominales de los relojes y sus errores (`-EINVAL`/`-EFAULT`), y
-número desconocido (`-ENOSYS`). El total de 1012 incluye 445 tests en `kernel`,
-156 en `kernel-fs`, 83 en `kernel-net` (49 unitarios + 34 de integración) y 63
-en `ext4-ro` (55 unitarios + 8 de integración); el resto de crates no cambia.
-Los tests de `kernel-net`, `kernel-fs` y `ext4-ro` se ejecutan aparte y no
-forman parte de los 445 de este crate.
+número desconocido (`-ENOSYS`). El total de 1393 incluye 498 tests en `kernel`,
+168 en `kernel-fs`, 134 en `kernel-drivers`, 106 en `kernel-net`, 103 en
+`kernel-gfx`, 154 en `kernel-core`, 108 en `ext4-ro`, 61 en `kernel-libs` y 61
+entre `kernel-abi` (23), `kernel-boot` (3), `kernel-user` (23) y
+`free-list-alloc` (12).
+Los tests de los demás crates se ejecutan aparte y no forman parte de los 498
+de este crate.
 
 ### Scheduler y procesos
 

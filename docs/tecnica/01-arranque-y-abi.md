@@ -34,6 +34,8 @@ loader → kernel_main(BootInfo)
   → draw_test_pattern() + gfx::fbcon::init() (banda superior del GOP)
   → mm (frames, page tables, heap)
   → irq/timers
+  → smp::park() (INIT-SIPI-SIPI; APs en cli;hlt, solo tras CR3/timer)
+  → kma::run_demo() (KMA-M0: fixture embebido, W^X, init/exit, unload)
   → vfs::init() (tmpfs raíz + contenido demo + targets /proc, /mnt, /host y /persist + demo overlay /overlay)
   → virtio_blk::init() (I/O BAR legacy + self-test de sector 0, tras CR3)
   → virtio_blk::register_block_devices() (vda/vdaN en /dev desde MBR/GPT)
@@ -54,14 +56,75 @@ framebuffer GOP, publica `kernel: framebuffer ...`, inicializa la consola de
 texto del tercio superior (`gfx::fbcon`, que reclama la ventana con
 `kernel_core::fb::FbMem` y puede quedar en serie con `kernel: fbcon off`),
 inicializa el frame allocator bitmap, parsea FADT/MADT/MCFG,
-construye las page tables, monta el tmpfs y la demo overlay, activa CR3,
-inicializa virtio-blk, registra `vda`/`vdaN` en `/dev`, intenta montar su imagen
+construye las page tables, monta el tmpfs y la demo overlay, activa CR3, aparca
+las APs de la MADT (`smp::park`: trampoline bajo, GDT/IDT, `cli;hlt`), inicializa
+virtio-blk, registra `vda`/`vdaN` en `/dev`, intenta montar su imagen
 ext4 read-only en `/mnt`, inicializa virtio-rng y virtio-net (si existen),
 publica la pila de red con `net::init`, monta el share 9p en `/host` y el
 overlay persistente en `/persist`, y crea PID 1 antes de entrar en ring 3. El
 stub UEFI
 (`src/bin/uefi.rs`, feature `uefi`) produce el `BootInfo` a partir del mapa de
 memoria, GOP y RSDP de UEFI, y llama `ExitBootServices`.
+
+## Stub UEFI, initramfs y KBI
+
+El stub obtiene una sola vez el rango `LoadedImage` (base y tamaño) antes de
+salir de boot services. Ese rango sirve para dos cosas: publicar
+`kernel_image` y parsear el propio PE con `kernel_libs::pe::PeImage`. El
+initramfs se resuelve en este orden:
+
+1. **Sección embebida (KBI)**: busca `KAVRION_INITRD_SECTION` (`.kavrion`, el
+   nombre de ocho bytes que cabe en el campo PE para el lógico
+   `.kavrion.initrd`). Si existe y no está vacía, copia los bytes a un `Vec`
+   del heap estático del stub y registra `initrd: embedded size=<n>`. La copia
+   ocurre antes de `ExitBootServices`, así que la imagen del firmware puede
+   desaparecer sin perder el initramfs; el `Vec` se publica como
+   `BootInfo.initrd`.
+2. **Fichero externo (compatibilidad)**: si no hay sección, lee
+   `EFI\BOOT\initramfs.cpio` con `FileSystem` y registra
+   `initrd: file size=<n>`; los fallos siguen siendo `initrd: no fs` o
+   `initrd: read error`.
+3. El kernel registra `kernel: initrd len=<n>` o `kernel: initrd none` antes
+   de construir las page tables.
+
+Un KBI es el propio PE `BOOTX64.EFI` con la sección `.kavrion` que contiene el
+initramfs `newc`, y arranca sin `initramfs.cpio` en la ESP. El comando de
+construcción (usado por `cargo xtask image` + `build-kbi.sh`) es:
+
+```sh
+objcopy \
+  --add-section .kavrion.initrd=initramfs.cpio \
+  --set-section-flags .kavrion.initrd=alloc,load,readonly,data \
+  --change-section-vma .kavrion.initrd=<ImageBase + align_up(SizeOfImage, SectionAlignment)> \
+  esp/EFI/BOOT/BOOTX64.EFI /tmp/kbi.efi
+```
+
+Sin `--change-section-vma`, GNU objcopy deja la sección en una VMA inválida
+(por debajo de la base) y no actualiza `SizeOfImage`; OVMF no la mapea. Con la
+VMA al final de la imagen, objcopy reordena la sección, actualiza
+`SizeOfImage` y mantiene `Subsystem = EFI application`. Los detalles del
+parser y del contrato están en
+[`kernel-libs/docs/tecnica.md`](../../../kernel-libs/docs/tecnica.md) §6 y el
+constructor reproducible en
+[`kernel-tests/qemu/build-kbi.sh`](../../../kernel-tests/qemu/build-kbi.sh).
+
+## KMA-M0 en el arranque
+
+`kernel/src/kma.rs` embebe `repos/kernel-libs/kma/fixtures/demo.kmod` y llama a
+`kernel_core::kma::run` bajo `with_frames` justo después de `smp::park` y antes
+de virtio-blk. El cargador del TCB parsea el ELF con `repos/kernel-libs/kma`, exige ABI 1.0,
+`vermagic = 0x4b4d4130`, cero imports y un único `kma_module`; planifica
+`.text`/`.rodata`/`.data`/`.bss`/`.kma.meta`, aplica las relocaciones locales y
+mapea la imagen en una ventana propia del slot PML4 288 con `.text` RX,
+`.rodata`/`.kma.meta` R y `.data`/`.bss` RW. Después llama a `init` (debe
+devolver `0x4b4d41`), llama a `exit` y libera tablas y frames.
+
+El arranque no depende del módulo: un error de parseo, relocación, mapeo o
+`init` se registra como `kernel: kma error ...` y el kernel continúa. No hay
+firma Ed25519 (KMA-M1), imports, dependencias ni descarga en caliente real. El
+contrato completo y los límites están en
+`kernel-core/docs/tecnica/05-kma-m0.md`; el smoke es
+`repos/kernel-tests/qemu/kma-smoke.py`.
 
 ## Entrada de syscalls
 
