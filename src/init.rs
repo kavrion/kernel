@@ -167,13 +167,17 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
             kernel_core::arch::wait_ticks(3);
             console.write_str("kernel: timer post-cr3\n");
         }
+        crate::iommu::init(regions, console);
         // Park the firmware-started APs before any driver probe. The kernel is
         // still uniprocessor, but with every AP in `cli; hlt` it is safe to
         // boot with more than one vCPU. A missing MADT or timer leaves the
         // system in the documented UP/-smp 1 configuration.
         match (acpi_info, timer_ok) {
             (Some(info), true) => crate::smp::park(&info, regions, setup.root, console),
-            _ => console.write_str("kernel: ap parked=0\n"),
+            _ => {
+                console.write_str("kernel: ap parked=0\n");
+                console.write_str("kernel: ap online=0\n");
+            }
         }
         // KMA-M0: run the embedded demo module in a private W^X window. The
         // loader validates the ELF, rejects imports, applies local
@@ -275,6 +279,11 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
                 console.write_str(crate::net::device_kind().unwrap_or("unknown"));
                 console.write_str("\n");
                 console.write_str("kernel: net ok\n");
+                if crate::net::device_kind() == Some("e1000e") {
+                    console.write_str("kernel: e1000e irq=");
+                    console.write_u64(crate::e1000e::irq_count());
+                    console.write_str("\n");
+                }
                 write_resolv_conf(console);
             }
             Ok(()) => console.write_str("kernel: net none\n"),

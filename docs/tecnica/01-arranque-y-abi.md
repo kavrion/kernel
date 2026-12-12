@@ -147,7 +147,8 @@ con el fallback UP documentado. Un RSDP ausente escribe `kernel: acpi none` y
 `acpi invalid`/`rsdp error`/`root error` de siempre.
 
 Límites: de FACP, DSDT y SSDT solo se conserva dirección y longitud validada;
-sus payloads son AML y **no hay intérprete AML**. Del DMAR se parsean DRHD,
+sus payloads se escanean con el intérprete AML mínimo (`kernel-drivers`),
+que resuelve `\_S5` y los objetos simples. Del DMAR se parsean DRHD,
 RMRR, ATSR, `include_pci_all`, segmentos y device scopes, pero el IOMMU **no se
 programa**: no hay context tables, tablas de segundo nivel, fault queues, IOTLB,
 remapping de interrupciones, reserva efectiva de RMRR ni passthrough de

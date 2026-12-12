@@ -22,10 +22,15 @@ el gate F5 de entrada añade el fallback xHCI para `/dev/input/event0`
 (`qemu-xhci` + `usb-kbd`, `xhci-input-smoke`), conservando virtio-input cuando
 está presente, y el fallback de red e1000e (`8086:10d3`, `NetStack<Nic>`,
 `e1000e-smoke` sin virtio-net) manteniendo virtio-net como primera opción;
-el inventario ACPI/DMAR integra `AcpiTables` (FACP/DSDT/SSDT) y el parser
-`Dmar` (DRHD/RMRR/ATSR) en el arranque y el smoke `iommu-smoke.py` arranca con
-y sin `-device intel-iommu`; sigue sin programarse el IOMMU (sin context
-tables, fault queues, IOTLB ni IRQ remapping);
+el inventario ACPI/DMAR integra `AcpiTables` (FACP/DSDT/SSDT), el parser
+`Dmar` (DRHD/RMRR/ATSR) y el remapping VT-d real: `kernel/src/iommu.rs` crea
+root/context tables y un SLPT identidad de 48 bits, habilita TE y registra
+faults; `iommu-smoke.py` exige `iommu remap ok` y `nvme-smoke.py` con
+`IOMMU_DEV=1` valida DMA traducido. Además, AML mínimo resuelve `\_S5` y el
+kernel apaga por ACPI (`poweroff`, `aml-poweroff-smoke.py`), e1000e usa MSI-X
+(vector 0x50) con IRQ real, y las APs quedan online con IPIs y TLB shootdown
+(`ap online`, `ap ipi ok`, `tlb shootdown ok`). Sin interrupt remapping ni
+remapping por dispositivo;
 TLS/GPG se validan con smokes locales y `xpm-aur` tiene cobertura tier 0. El
 servidor TCP pasivo expone `listen`/`accept`/`accept4` sobre `kernel-net`; DHCP,
 ext4 RW y `/persist` también están integrados. El AUR real, los builds en

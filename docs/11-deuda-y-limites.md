@@ -79,14 +79,21 @@ estado verificado, en [docs/README.md](README.md).
   ocupado (8 procesos como máximo). El reaping y `execve` liberan el root y los
   frames privados; las hojas `SHARED` las posee el page cache y solo se
   desenlazan.
-- El inventario ACPI/DMAR es de solo lectura. De FACP, DSDT y SSDT solo se
-  guarda dirección y longitud validada: no hay intérprete AML, evaluación de
-  `_CRS`/`_PRT` ni namespace. Del DMAR se parsean DRHD/RMRR/ATSR, segmentos y
-  device scopes, pero el IOMMU no se programa: faltan context tables, tablas de
-  segundo nivel, fault queues, IOTLB, remapping de interrupciones, reserva
-  efectiva de RMRR y traducción DMA. Los drivers (virtio, NVMe, e1000e, xHCI)
-  siguen usando direcciones físicas directas. `IOMMU=1` solo activa el smoke
-  de inventario `iommu-smoke.py`, no un modo de aislamiento.
+- ACPI/AML cubre namespace mínimo y `\_S5`/`_CRS`/`_PRT`/`_DSM` simples; faltan
+  Embedded Controller, power resources, `_PRT` completo y métodos AML
+  arbitrarios. `_S5` y `_CRS` de QEMU/OVMF funcionan.
+- VT-d programa un dominio identidad global: root/context tables, SLPT de 48
+  bits, fault records e IOTLB por QI. Faltan interrupt remapping, ATS, dominios
+  por dispositivo, reserva efectiva de RMRR y liberación dinámica de dominios.
+  Los drivers (virtio, NVMe, e1000e, xHCI) usan direcciones físicas, pero el
+  IOMMU las traduce en modo passthrough; `IOMMU=1` valida remapping real y
+  `nvme+iommu` valida DMA traducido.
+- MSI-X está implementado y e1000e lo usa; NVMe y xHCI siguen en polling y
+  virtio no negocia MSI-X. El reparto de vectores es fijo (0x50-0x5F) y el
+  destino es el BSP.
+- Las APs están online con IPIs y TLB shootdown, pero el scheduler y las
+  runqueues siguen en el BSP, sin timer ni TSS/GS por CPU y con el root clonado
+  de arranque (los mapeos nuevos no se propagan a las APs).
 - `munmap`/`mprotect` son reales en la región alta y `brk` al decrecer sigue sin
   liberar frames. La ventana baja es de 4 MiB, la región alta de 256 MiB, el
   intérprete de 8 MiB, el main alto de 16 MiB y `mmap` cubre el tramo hasta

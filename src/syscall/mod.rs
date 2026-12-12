@@ -53,7 +53,9 @@ use io::{
     sys_fcntl, sys_ioctl, sys_lseek, sys_pipe, sys_pipe2, sys_pread64, sys_read, sys_readv,
     sys_sendfile, sys_write, sys_writev,
 };
-use misc::{sys_arch_prctl, sys_eventfd, sys_eventfd2, sys_getrandom, sys_prctl, sys_uname};
+use misc::{
+    sys_arch_prctl, sys_eventfd, sys_eventfd2, sys_getrandom, sys_prctl, sys_reboot, sys_uname,
+};
 use mm::{sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_munmap};
 use net::{
     sys_accept, sys_bind, sys_connect, sys_getpeername, sys_getsockname, sys_getsockopt,
@@ -257,6 +259,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::UNLINKAT => sys_unlinkat(a1, a2, a3),
         nr::MKDIR => sys_mkdir(a1, a2),
         nr::MKDIRAT => sys_mkdirat(a1, a2, a3),
+        nr::REBOOT => sys_reboot(a1, a2, a3, a4),
         nr::MKNOD => sys_mknod(a1, a2, a3),
         nr::MKNODAT => sys_mknodat(a1, a2, a3, a4),
         nr::RMDIR => sys_rmdir(a1),

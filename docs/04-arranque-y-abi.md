@@ -17,9 +17,9 @@ virtio-rng, prueba virtio-net, publica la pila de red si hay NIC, monta el share
 9p en `/host` y el overlay persistente en `/persist` si existe, crea PID 1 en la
 tabla de procesos con una pila de kernel de 64 KiB en el heap y entra en ring 3
 a una shell interactiva. Antes de la primera sonda de driver, `kma` carga el
-módulo de demostración KMA-M0 y lo descarga.
+módulo de demostración KMA-M1 (firma Ed25519 verificada) y lo descarga.
 
-## KMA-M0: módulo de demostración
+## KMA-M1: módulo de demostración
 
 El crate embebe `repos/kernel-libs/kma/fixtures/demo.kmod` y lo ejecuta una vez, después de
 activar CR3 y aparcar las APs, antes de virtio-blk. `kernel-core::kma` parsea

@@ -7,22 +7,82 @@
 //! [`kernel_drivers::acpi::AcpiTables`], which owns the FACP/DSDT/SSDT
 //! inventory and the DMAR (VT-d) view.
 //!
-//! Limits: only the address and validated length of FACP, DSDT and SSDT are
-//! retained; their payloads are AML and this kernel has no AML interpreter.
-//! The DMAR parser exposes DRHD/RMRR/ATSR structures, but the IOMMU is not
-//! programmed: there are no context tables, second-level page tables, fault
-//! queues, IOTLB invalidation, interrupt remapping or device passthrough.
-//! Every parse failure is logged as `kernel: acpi error ...` /
-//! `kernel: iommu error ...` and boot continues.
+//! The DSDT/SSDT payloads are scanned with the minimal AML namespace in
+//! `kernel-drivers` to obtain `\_S5` and other named objects. The DMAR parser
+//! exposes the DRHD register bases used by [`crate::iommu`]; every parse
+//! failure is logged as `kernel: acpi error ...` / `kernel: iommu error ...`
+//! and boot continues.
 
-use kernel_core::KernelError;
+use kernel_core::arch::x86_64::port::{outb, outw};
 use kernel_core::console::Console;
+use kernel_core::sync::SpinLock;
+use kernel_core::{KernelError, KernelResult};
+use kernel_drivers::acpi::aml::AmlMachine;
 use kernel_drivers::acpi::{
-    self as driver, AcpiTables, Fadt, Madt, MadtEntry, Mcfg, Rsdp, TableHeader,
+    self as driver, AcpiTables, DmarUnit, Fadt, GenericAddress, Madt, MadtEntry, Mcfg, Rsdp,
+    TableHeader,
 };
 
 use crate::console::KernelConsole;
 use crate::smp::AcpiInfo;
+
+/// Maximum DRHD units retained for IOMMU programming.
+pub(crate) const MAX_DMAR_UNITS: usize = 4;
+/// Maximum SSDTs scanned by the AML namespace builder.
+const MAX_AML_SSDT: usize = 8;
+
+/// Platform data extracted from the ACPI tables during [`probe`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlatformInfo {
+    pub dmar_bases: [u64; MAX_DMAR_UNITS],
+    pub dmar_count: usize,
+    pub s5_sleep_type: Option<u8>,
+    pub pm1a_control: u32,
+    pub pm1b_control: u32,
+    pub reset_register: Option<GenericAddress>,
+    pub reset_value: u8,
+}
+
+static PLATFORM: SpinLock<Option<PlatformInfo>> = SpinLock::new(None);
+
+/// Return the platform data captured during ACPI discovery.
+pub(crate) fn platform() -> Option<PlatformInfo> {
+    *PLATFORM.lock()
+}
+
+/// Power the machine off through the FADT PM1 control blocks and `\_S5`.
+pub(crate) fn poweroff() -> KernelResult<()> {
+    let platform = platform().ok_or(KernelError::NotFound)?;
+    let sleep_type = platform.s5_sleep_type.ok_or(KernelError::NotSupported)?;
+    if platform.pm1a_control == 0 && platform.pm1b_control == 0 {
+        return Err(KernelError::NotSupported);
+    }
+    crate::console::EARLY_CONSOLE.write_str("kernel: acpi poweroff\n");
+    let value = (u16::from(sleep_type) << 10) | (1 << 13);
+    if platform.pm1a_control != 0 {
+        outw(platform.pm1a_control as u16, value);
+    }
+    if platform.pm1b_control != 0 {
+        outw(platform.pm1b_control as u16, value);
+    }
+    Ok(())
+}
+
+/// Reset the machine through the FADT reset register or the keyboard
+/// controller.
+pub(crate) fn reset() -> KernelResult<()> {
+    let platform = platform().ok_or(KernelError::NotFound)?;
+    crate::console::EARLY_CONSOLE.write_str("kernel: acpi reset\n");
+    if let Some(register) = platform.reset_register
+        && register.address_space == 1
+        && register.address <= u64::from(u16::MAX)
+    {
+        outb(register.address as u16, platform.reset_value);
+        return Ok(());
+    }
+    outb(0x64, 0xfe);
+    Ok(())
+}
 
 /// Upper bound applied to any ACPI table image read through [`read_table`].
 const MAX_ACPI_TABLE: usize = driver::MAX_ACPI_TABLE_SIZE;
@@ -170,6 +230,74 @@ fn scan_tables(rsdp: &Rsdp, console: &KernelConsole) -> (Option<AcpiInfo>, bool)
     (acpi_info, dmar_seen)
 }
 
+/// Extract the FADT power fields, the `\_S5` sleep type and the DRHD bases.
+fn build_platform(tables: &AcpiTables<'_>, console: &KernelConsole) -> PlatformInfo {
+    let fadt = tables
+        .fadt
+        .and_then(|reference| read_table(reference.address))
+        .and_then(|(bytes, _)| Fadt::parse(bytes).ok());
+    let dsdt = tables
+        .dsdt
+        .and_then(|reference| read_table(reference.address))
+        .map(|(bytes, _)| bytes);
+    let mut ssdts: [&[u8]; MAX_AML_SSDT] = [&[]; MAX_AML_SSDT];
+    let mut ssdt_count = 0;
+    for reference in tables.ssdt.iter().take(MAX_AML_SSDT) {
+        if let Some((bytes, _)) = read_table(reference.address) {
+            ssdts[ssdt_count] = bytes;
+            ssdt_count += 1;
+        }
+    }
+    let machine = dsdt.map(|dsdt| AmlMachine::parse_lenient(dsdt, &ssdts[..ssdt_count]));
+    let s5_sleep_type = machine
+        .as_ref()
+        .and_then(|machine| machine.s5_sleep_type().ok());
+    console.write_str("kernel: acpi aml objects=");
+    console.write_u64(machine.as_ref().map_or(0, AmlMachine::len) as u64);
+    console.write_str(" s5=");
+    console.write_str(if s5_sleep_type.is_some() { "yes" } else { "no" });
+    console.write_str("\n");
+
+    let mut dmar_bases = [0u64; MAX_DMAR_UNITS];
+    let mut dmar_count = 0;
+    if let Some(dmar) = tables.dmar {
+        for unit in dmar.units() {
+            if let DmarUnit::Drhd(drhd) = unit
+                && dmar_count < MAX_DMAR_UNITS
+            {
+                dmar_bases[dmar_count] = drhd.register_base;
+                dmar_count += 1;
+            }
+        }
+    }
+
+    let (pm1a_control, pm1b_control, reset_register, reset_value) = match fadt {
+        Some(fadt) => {
+            let reset = if fadt.reset_register.is_empty() {
+                None
+            } else {
+                Some(fadt.reset_register)
+            };
+            (
+                fadt.pm1a_control,
+                fadt.pm1b_control,
+                reset,
+                fadt.reset_value,
+            )
+        }
+        None => (0, 0, None, 0),
+    };
+    PlatformInfo {
+        dmar_bases,
+        dmar_count,
+        s5_sleep_type,
+        pm1a_control,
+        pm1b_control,
+        reset_register,
+        reset_value,
+    }
+}
+
 /// Run the shared [`AcpiTables`] discovery and log the inventory/DMAR lines.
 ///
 /// The reader closure reuses [`read_table`], so the kernel validates exactly
@@ -195,6 +323,8 @@ fn inventory(rsdp_bytes: &'static [u8], dmar_seen: bool, console: &KernelConsole
                 }
                 None => console.write_str("kernel: iommu dmar none\n"),
             }
+            let platform = build_platform(&tables, console);
+            *PLATFORM.lock() = Some(platform);
         }
         Err(error) => {
             console.write_str("kernel: acpi error tables ");
@@ -210,7 +340,7 @@ fn inventory(rsdp_bytes: &'static [u8], dmar_seen: bool, console: &KernelConsole
 }
 
 /// Stable short tag for a discovery failure; the serial line stays one token.
-const fn error_tag(error: KernelError) -> &'static str {
+pub(crate) const fn error_tag(error: KernelError) -> &'static str {
     match error {
         KernelError::NoMemory => "no-memory",
         KernelError::InvalidArgument => "invalid",

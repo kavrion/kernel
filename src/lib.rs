@@ -17,6 +17,7 @@ pub mod fd;
 pub mod gfx;
 pub mod init;
 pub(crate) mod input;
+pub(crate) mod iommu;
 mod kma;
 pub(crate) mod mmio_mapper;
 pub mod net;

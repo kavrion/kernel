@@ -162,3 +162,43 @@ fn next_random() -> u64 {
         }
     }
 }
+
+/// Linux reboot(2) magic values.
+const LINUX_REBOOT_MAGIC1: u64 = 0xfee1dead;
+const LINUX_REBOOT_MAGIC2: u64 = 0x28121969;
+const LINUX_REBOOT_MAGIC2A: u64 = 0x05121996;
+const LINUX_REBOOT_MAGIC2B: u64 = 0x16041998;
+const LINUX_REBOOT_CMD_RESTART: u64 = 0x01234567;
+const LINUX_REBOOT_CMD_HALT: u64 = 0xcdef0123;
+const LINUX_REBOOT_CMD_POWER_OFF: u64 = 0x4321fedc;
+
+/// `reboot(magic1, magic2, cmd, arg)`: power off, restart or halt.
+pub(super) fn sys_reboot(magic1: u64, magic2: u64, cmd: u64, _arg: u64) -> i64 {
+    let magic_ok = magic1 == LINUX_REBOOT_MAGIC1
+        && matches!(
+            magic2,
+            LINUX_REBOOT_MAGIC2 | LINUX_REBOOT_MAGIC2A | LINUX_REBOOT_MAGIC2B
+        );
+    if !magic_ok {
+        return Errno::EINVAL.as_i64();
+    }
+    match cmd {
+        LINUX_REBOOT_CMD_POWER_OFF => match crate::acpi::poweroff() {
+            Ok(()) => halt_forever(),
+            Err(error) => error.as_errno().as_i64(),
+        },
+        LINUX_REBOOT_CMD_RESTART => match crate::acpi::reset() {
+            Ok(()) => halt_forever(),
+            Err(error) => error.as_errno().as_i64(),
+        },
+        LINUX_REBOOT_CMD_HALT => halt_forever(),
+        _ => Errno::EINVAL.as_i64(),
+    }
+}
+
+fn halt_forever() -> ! {
+    loop {
+        // SAFETY: halting the CPU is always safe in the kernel idle path.
+        unsafe { core::arch::asm!("cli", "hlt") };
+    }
+}
