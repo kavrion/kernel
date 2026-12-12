@@ -1,8 +1,11 @@
 //! Red IPv4 global del kernel y sockets UDP/TCP.
 //!
-//! [`init`] takes the [`VirtioNet`] already probed by [`crate::virtio_net`],
-//! runs a bounded synchronous DHCP probe before exposing the network to
-//! userland, and publishes a single [`NetStack`] guarded by [`SpinLock`]. When
+//! [`init`] selects the first available NIC in a fixed order (legacy
+//! virtio-net, then e1000e), runs a bounded synchronous DHCP probe before
+//! exposing the network to userland, and publishes a single [`NetStack`]
+//! guarded by [`SpinLock`]. The stack is generic over [`NetDevice`]; [`Nic`] is
+//! the enum wrapper that dispatches to [`VirtioNet`] or
+//! [`crate::e1000e::E1000eNet`] without duplicating ARP/IPv4/UDP/TCP. When
 //! a lease arrives the interface uses the IP, mask, gateway and DNS from the
 //! ACK; when the probe fails the static QEMU user-mode configuration
 //! (`10.0.2.15/24`, gateway `10.0.2.2` and DNS `10.0.2.3`) is kept as the
@@ -49,6 +52,7 @@ pub use kernel_net::*;
 // `TCP_MAX_BACKLOG` lives in `kernel_net::stack`, not at the crate root.
 pub use kernel_net::stack::TCP_MAX_BACKLOG;
 
+use crate::e1000e::E1000eNet;
 use crate::virtio_net::VirtioNet;
 
 mod boot_dhcp;
@@ -63,7 +67,7 @@ pub use sockopt::{
 };
 pub use tcp_socket::TcpSocket;
 
-/// Dirección IPv4 asignada a la interfaz virtio-net.
+/// Dirección IPv4 asignada a la interfaz de red activa.
 pub const NET_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 /// Longitud de prefijo de la interfaz.
 pub const NET_PREFIX_LEN: u8 = 24;
@@ -92,34 +96,104 @@ const UNCONFIGURED: NetConfig = NetConfig {
 /// cuando el ARP del siguiente salto aún no está resuelto.
 const ARP_POLL_LIMIT: u32 = 10_000;
 
+/// NIC concreta publicada por [`init`].
+///
+/// El wrapper implementa [`NetDevice`] para que [`NetStack`] sea el mismo para
+/// virtio-net y e1000e; no contiene lógica de protocolos.
+enum Nic {
+    Virtio(Arc<VirtioNet>),
+    E1000e(Arc<E1000eNet>),
+}
+
+impl NetDevice for Nic {
+    fn name(&self) -> &str {
+        match self {
+            Self::Virtio(device) => device.name(),
+            Self::E1000e(device) => device.name(),
+        }
+    }
+
+    fn mac(&self) -> MacAddr {
+        match self {
+            Self::Virtio(device) => device.mac(),
+            Self::E1000e(device) => device.mac(),
+        }
+    }
+
+    fn mtu(&self) -> usize {
+        match self {
+            Self::Virtio(device) => device.mtu(),
+            Self::E1000e(device) => device.mtu(),
+        }
+    }
+
+    fn flags(&self) -> NetdevFlags {
+        match self {
+            Self::Virtio(device) => device.flags(),
+            Self::E1000e(device) => device.flags(),
+        }
+    }
+
+    fn send(&self, frame: &[u8]) -> KernelResult<()> {
+        match self {
+            Self::Virtio(device) => device.send(frame),
+            Self::E1000e(device) => device.send(frame),
+        }
+    }
+
+    fn recv(&self, buf: &mut [u8]) -> KernelResult<Option<usize>> {
+        match self {
+            Self::Virtio(device) => device.recv(buf),
+            Self::E1000e(device) => device.recv(buf),
+        }
+    }
+}
+
 /// Pila IPv4/UDP única del kernel, creada por [`init`].
-static STACK: SpinLock<Option<NetStack<VirtioNet>>> = SpinLock::new(None);
+static STACK: SpinLock<Option<NetStack<Nic>>> = SpinLock::new(None);
+
+/// Driver de la NIC activa, para el log `kernel: net device=...`.
+static DEVICE_KIND: SpinLock<Option<&'static str>> = SpinLock::new(None);
 
 /// Effective boot configuration: DHCP lease or static fallback.
 static BOOT: SpinLock<Option<boot_dhcp::BootNetwork>> = SpinLock::new(None);
 
 /// Initialize the global stack exactly once.
 ///
-/// Before publishing the stack it runs a bounded synchronous DHCP probe over a
-/// temporary stack without an IP; a lease is applied, and otherwise the static
-/// QEMU user-mode configuration is kept. The line `kernel: dhcp lease ...` or
-/// `kernel: dhcp fallback static` is written to the boot log. Returns `Ok(())`
-/// whether or not a device exists; the caller distinguishes both cases with
-/// [`is_up`]. A present but invalid device propagates the error from
-/// [`crate::virtio_net::init`] and leaves the stack unpublished.
+/// Probing order is fixed: legacy virtio-net first and e1000e as the fallback
+/// when virtio is absent. Before publishing the stack it runs a bounded
+/// synchronous DHCP probe over a temporary stack without an IP; a lease is
+/// applied, and otherwise the static QEMU user-mode configuration is kept. The
+/// line `kernel: dhcp lease ...` or `kernel: dhcp fallback static` is written
+/// to the boot log. Returns `Ok(())` whether or not a device exists; the caller
+/// distinguishes both cases with [`is_up`]. A present but invalid device
+/// propagates the error from [`crate::virtio_net::init`] or
+/// [`crate::e1000e::init`] and leaves the stack unpublished.
 pub fn init() -> KernelResult<()> {
     let mut slot = STACK.lock();
     if slot.is_some() {
         return Ok(());
     }
-    let Some(device) = crate::virtio_net::init()? else {
-        return Ok(());
+    let device = match crate::virtio_net::init()? {
+        Some(device) => {
+            *DEVICE_KIND.lock() = Some("virtio");
+            Nic::Virtio(device)
+        }
+        None => match crate::e1000e::init()? {
+            Some(device) => {
+                *DEVICE_KIND.lock() = Some("e1000e");
+                Nic::E1000e(device)
+            }
+            None => return Ok(()),
+        },
     };
     // The probe uses a disposable stack without an IP (source 0.0.0.0) and
     // port 68; it is dropped afterwards and the final stack is built with the
     // chosen configuration, before userland can open sockets.
+    let device = Arc::new(device);
+    let mac = device.mac();
     let mut probe_stack = NetStack::new(Arc::clone(&device), UNCONFIGURED);
-    let lease = boot_dhcp::probe(&mut probe_stack, device.mac());
+    let lease = boot_dhcp::probe(&mut probe_stack, mac);
     drop(probe_stack);
     let boot = boot_dhcp::BootNetwork::decide(lease, NET_CONFIG);
     crate::console::EARLY_CONSOLE.write_str(&boot.log_line());
@@ -128,6 +202,11 @@ pub fn init() -> KernelResult<()> {
     drop(slot);
     preload_arp(boot.config);
     Ok(())
+}
+
+/// Driver de la interfaz activa (`virtio` o `e1000e`), si hay pila.
+pub fn device_kind() -> Option<&'static str> {
+    *DEVICE_KIND.lock()
 }
 
 /// Prime the ARP cache for the gateway and the DNS server.
@@ -200,7 +279,8 @@ pub fn resolv_conf() -> Option<String> {
 /// Drena una vez el dispositivo y procesa las tramas recibidas.
 ///
 /// No bloquea: [`crate::virtio_net::VirtioNet::recv`] solo consulta el anillo
-/// `used`. Devuelve `true` si al menos una trama fue procesada; en ese caso,
+/// `used` y [`crate::e1000e::E1000eNet::recv`] recicla TX y consulta el anillo
+/// RX. Devuelve `true` si al menos una trama fue procesada; en ese caso,
 /// después de soltar el lock de la pila, despierta a los waiters de red.
 /// Sin pila es un no-op que devuelve `false`.
 pub fn poll() -> bool {
@@ -215,7 +295,7 @@ pub fn poll() -> bool {
 }
 
 /// Ejecuta `f` con la pila global bloqueada.
-fn with_stack<R>(f: impl FnOnce(&mut NetStack<VirtioNet>) -> KernelResult<R>) -> KernelResult<R> {
+fn with_stack<R>(f: impl FnOnce(&mut NetStack<Nic>) -> KernelResult<R>) -> KernelResult<R> {
     let mut slot = STACK.lock();
     let stack = slot.as_mut().ok_or(KernelError::Abi(Errno::ENETDOWN))?;
     f(stack)

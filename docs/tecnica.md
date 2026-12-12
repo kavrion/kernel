@@ -9,7 +9,7 @@ lectura y enlaza cada bloque. El mapa de código está en
 
 | Archivo | Contenido | Cuándo usarlo |
 |---|---|---|
-| [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md) | Propósito, arranque UEFI/initramfs/ring 3, KMA-M0, entrada nativa, tabla y semántica de syscalls (`*at` con `dirfd`, `mknod`/FIFOs, xattrs, `flock`, `fsync`/`fdatasync`, `futimens`, `getrandom` con flags, eventfd, sockets 41-53 y `getsockopt`), mutaciones locales, `ioctl`/`termios2`, `Metadata`/`stat`/`statx` y relojes | Arranque, ABI, flags, errores o relojes |
+| [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md) | Propósito, arranque UEFI/initramfs/ring 3, inventario ACPI/DMAR, KMA-M0, entrada nativa, tabla y semántica de syscalls (`*at` con `dirfd`, `mknod`/FIFOs, xattrs, `flock`, `fsync`/`fdatasync`, `futimens`, `getrandom` con flags, eventfd, sockets 41-53 y `getsockopt`), mutaciones locales, `ioctl`/`termios2`, `Metadata`/`stat`/`statx` y relojes | Arranque, ACPI/DMAR, ABI, flags, errores o relojes |
 | [`tecnica/02-procesos-scheduler-senales.md`](tecnica/02-procesos-scheduler-senales.md) | Tabla de procesos, scheduler y preempción, CFS-like, FPU, `fork`/`clone`/hilos, cwd, señales y stop/continue, grupos y sesiones, `execve`, TLS, stack SysV y `exit`/`wait4` | Procesos, planificación, señales o `execve` |
 | [`tecnica/03-memoria-y-page-cache.md`](tecnica/03-memoria-y-page-cache.md) | Ventanas de usuario (región alta de 256 MiB, intérprete, main `ET_DYN` alto, mmap y pila), `brk`, `mmap`/VMAs (256) con lock de colocación e inserción, `munmap`/`mprotect`, `PROT_NONE`, page cache compartida con pins y PTEs `SHARED`, loader dinámico | Memoria de usuario, mapeos o page cache |
 | [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md) | `poll`/`ppoll`/`epoll`, readiness de eventfd, `Pending::NetRead`, wake de red, futex privado, pipes, PTY y job control, `/dev/tty`, `/proc` dinámico y límites de IPC/terminal | Espera, red, IPC, terminal o `/proc` |
@@ -18,6 +18,7 @@ lectura y enlaza cada bloque. El mapa de código está en
 | [`tecnica/07-testing-y-panic.md`](tecnica/07-testing-y-panic.md) | Panic handler, tests de host, smokes QEMU (`fbcon`, `net`, `tcp`, `9p` RW, `partition`, `nvme`, `mknod`, `fsat`, `xattrflock`, overlay, `xpm` local, `xpm-net` y `persist`), matriz y criterios de aceptación | Añadir tests o validar un cambio |
 | [`tecnica/08-proximos-pasos.md`](tecnica/08-proximos-pasos.md) | Hoja de ruta por dominio tras F2.1, estado de F3 y cierre de F3.1-a/b/c, F3.2 (red virtual), F3.2-a (sync/búsqueda HTTP de xpm), F3.3-a/b/c y F3.4 (xpm local y `/persist`); siguiente ext4 RW, virtio-fs, descarga/instalación HTTP de paquetes, TLS/GPG, `xpm-aur` y deuda de red/servidor TCP | Planificar el siguiente bloque |
 | [`tecnica/09-nvme.md`](tecnica/09-nvme.md) | F5: contrato del controlador NVMe (PCI/BAR0, admin/I/O queues, Identify, PRP, polling, read/write/flush), integración `/dev/nvme0n1`, montaje ext4 RW, límites y comandos de validación | Trabajar en NVMe o depurar `nvme-smoke.py` |
+| [`tecnica/10-xhci-input.md`](tecnica/10-xhci-input.md) | F5: fallback xHCI del nodo evdev (clase PCI `0c:03:30`, BAR0, reset, command/event rings, ERST, DCBAA/scratchpads, slots, contextos, puertos, teclado boot HID), logs, límites y smokes | Trabajar en xHCI, teclado USB o depurar `xhci-input-smoke.py` |
 
 ## Orden de lectura
 
@@ -36,6 +37,8 @@ lectura y enlaza cada bloque. El mapa de código está en
 7. [`08-proximos-pasos.md`](tecnica/08-proximos-pasos.md): deuda y hoja de
    ruta.
 8. [`09-nvme.md`](tecnica/09-nvme.md): NVMe real sobre QEMU.
+9. [`10-xhci-input.md`](tecnica/10-xhci-input.md): xHCI real y teclado USB
+   sobre QEMU.
 
 ## Mantenimiento
 

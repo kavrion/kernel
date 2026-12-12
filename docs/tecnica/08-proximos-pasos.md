@@ -4,10 +4,13 @@ Hoja de ruta técnica tras F2.1 y estado de F3. F3.1 (metadatos, enlaces,
 `dirfd`, xattrs, `flock`, `mknod`/FIFOs y overlay), F3.2 (virtio-net, pila
 IPv4/ARP/ICMP/UDP/TCP cliente y sockets), F3.2-a (sincronización y búsqueda HTTP
 de la base de datos de `xpm`), F3.3-a/b/c (nodos de bloque, 9p RO y 9p RW) y
-F3.4 (xpm local y `/persist`) están cerrados. El siguiente bloque es ext4 RW,
-virtio-fs, la descarga/instalación de paquetes `xpm` por HTTP (hoy falla después
-de la extracción), TLS/GPG, `xpm-aur` y la deuda de red/servidor TCP (DHCP,
-`listen`/`accept`). Los límites vigentes están en los archivos 01 a 07.
+F3.4 (xpm local y `/persist`) están cerrados; F5 integró NVMe, el fallback
+e1000e sin virtio-net y el inventario ACPI/DMAR (`AcpiTables` + `Dmar`). El
+siguiente bloque es ext4 RW, virtio-fs, la
+descarga/instalación de paquetes `xpm` por HTTP (hoy falla después de la
+extracción), TLS/GPG, `xpm-aur` y la deuda de red (renovación DHCP, DNS
+runtime, varias interfaces y ventana TCP). Los límites vigentes están en los
+archivos 01 a 07.
 
 ## Syscalls y userland
 
@@ -18,9 +21,10 @@ de la extracción), TLS/GPG, `xpm-aur` y la deuda de red/servidor TCP (DHCP,
    `mknod`/`mknodat` (133/259) y los FIFOs con nombre. El overlay añade hard
    links con copy-up, rename de ficheros con whiteouts y xattrs; el rename de
    directorios sigue en `-EXDEV`.
-2. F3.2 cerró la red: virtio-net legacy, `NetStack` con ARP, IPv4, ICMP echo
-   reply, UDP y TCP cliente; la pila global con configuración fija de QEMU
-   user-mode (`10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`); y los sockets
+2. F3.2 cerró la red: virtio-net legacy y el fallback e1000e (F5), `NetStack`
+   con ARP, IPv4, ICMP echo reply, UDP y TCP cliente; la pila global con
+   configuración DHCP/estática de QEMU user-mode (`10.0.2.15/24`, gw
+   `10.0.2.2`, DNS `10.0.2.3`); y los sockets
    41-53 (`socket`, `bind`, `connect`, `sendto`, `recvfrom`, `shutdown`,
    `getsockname`, `getpeername`) sobre `FdObject::Socket`. Después se añadieron
    eventfd/eventfd2 (284/290), `getsockopt` 55 (`SOL_SOCKET`, `SO_ERROR`/
@@ -68,15 +72,16 @@ de la extracción), TLS/GPG, `xpm-aur` y la deuda de red/servidor TCP (DHCP,
 - TCP completo: retransmisión con RTO/backoff, temporizadores, ventana
   dinámica y reensamblado de segmentos fuera de orden. Hoy un segmento futuro
   solo provoca un ACK con `rcv_nxt` y no se reensambla.
-- Servidor TCP: `listen`/`accept` con backlog y sockets pasivos; hoy `accept` y
-  `listen` devuelven `EOPNOTSUPP`.
+- Servidor TCP: `listen`/`accept` con backlog y sockets pasivos ya existen;
+  faltan retransmisión/RTO, temporizadores y ventana dinámica.
 - `O_NONBLOCK` y `MSG_DONTWAIT` por descriptor de socket, `sendmsg`/`recvmsg`
   con `iovec` y `socketpair`; hoy `recv` siempre duerme y los vectores de socket
   no existen.
 - Checksum UDP de salida, reensamblado de fragmentos IPv4 y errores ICMP.
-- IPv6, DHCP, resolución DNS en kernel, rutas múltiples, `setsockopt` y varias
-  interfaces. `getsockopt` ya cubre las cuatro opciones `SOL_SOCKET` que usa un
-  cliente HTTP; la pila actual tiene una sola interfaz y configuración estática.
+- IPv6, renovación DHCP, resolución DNS en kernel, rutas múltiples,
+  `setsockopt` y varias interfaces. `getsockopt` ya cubre las cuatro opciones
+  `SOL_SOCKET` que usa un cliente HTTP; la pila actual tiene una sola interfaz
+  (virtio-net o e1000e) y configuración de arranque.
 - netlink con `KOBJECT_UEVENT`/`ROUTE` y fuzzing de los parsers
   ARP/IPv4/TCP/pila.
 
@@ -114,6 +119,30 @@ de la extracción), TLS/GPG, `xpm-aur` y la deuda de red/servidor TCP (DHCP,
 - Quantum configurable; el bloqueo de `wait4`, pipes, PTY, futex privado y red
   ya usa `Pending`.
 - Scheduler fair y SMP como cierre de la línea de planificación.
+
+## ACPI, DMAR e IOMMU (deuda F5)
+
+El inventario ACPI está integrado: `src/acpi.rs` conserva el recorrido
+MADT/MCFG/FACP del timer/APs y ejecuta `AcpiTables::parse` para publicar
+`kernel: acpi tables=N dsdt=yes|no ssdt=N` y el DMAR
+(`kernel: iommu dmar units=N|none`). `iommu-smoke.py` cubre QEMU q35 con y sin
+`-device intel-iommu`. Límites y siguiente trabajo:
+
+1. No hay intérprete AML: DSDT/SSDT solo aportan dirección y longitud. Faltan
+   namespace, `_CRS`/`_PRT`/`_DSM`, evaluación de métodos y reserva de regiones
+   desde `_CRS`.
+2. El IOMMU no se programa. El siguiente paso es mapear el MMIO de cada DRHD,
+   verificar la versión/capabilities, crear una unidad de dominio con context
+   tables y tablas de segundo nivel, habilitar translation y montar una fault
+   queue; después, IOTLB invalidation y remapping de interrupciones (con
+   `DMAR_FLAG_INTERRUPT_REMAP`), y reservar RMRR antes de asignar DMA.
+3. Los device scopes se parsean pero no se usan para identificar el BDF de cada
+   dispositivo ni para validar `include_pci_all`; hoy virtio, NVMe, e1000e y
+   xHCI siguen usando direcciones físicas directas. Tampoco hay
+   `IOMMU_FLAG`/passthrough por dispositivo, ni ATS/PRI, ni hotplug.
+4. `iommu-smoke.py` demuestra inventario, no aislamiento DMA: no inyecta
+   faults, no prueba IOTLB y no comprueba que un dispositivo no autorizado no
+   pueda escribir memoria.
 
 ## Virtio, block layer y F3.3
 

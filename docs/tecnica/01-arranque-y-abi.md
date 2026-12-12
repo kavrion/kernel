@@ -55,7 +55,8 @@ GDT/TSS/IDT y la entrada de syscalls, dibuja un patrón de bandas en el
 framebuffer GOP, publica `kernel: framebuffer ...`, inicializa la consola de
 texto del tercio superior (`gfx::fbcon`, que reclama la ventana con
 `kernel_core::fb::FbMem` y puede quedar en serie con `kernel: fbcon off`),
-inicializa el frame allocator bitmap, parsea FADT/MADT/MCFG,
+inicializa el frame allocator bitmap, parsea la MADT/MCFG/FADT y el inventario
+ACPI/DMAR (ver más abajo),
 construye las page tables, monta el tmpfs y la demo overlay, activa CR3, aparca
 las APs de la MADT (`smp::park`: trampoline bajo, GDT/IDT, `cli;hlt`), inicializa
 virtio-blk, registra `vda`/`vdaN` en `/dev`, intenta montar su imagen
@@ -107,6 +108,52 @@ parser y del contrato están en
 [`kernel-libs/docs/tecnica.md`](../../../kernel-libs/docs/tecnica.md) §6 y el
 constructor reproducible en
 [`kernel-tests/qemu/build-kbi.sh`](../../../kernel-tests/qemu/build-kbi.sh).
+
+## Inventario ACPI y DMAR (F5)
+
+`kernel/src/acpi.rs` es el único consumidor de ACPI del arranque. `kernel_main`
+lo llama una vez, después de construir las page tables y antes de inicializar el
+timer:
+
+```text
+kernel: acpi rsdp=0x...
+kernel: acpi fadt ok
+kernel: acpi madt cpus=N entries=N
+kernel: acpi mcfg entries=N
+kernel: acpi tables=N dsdt=yes|no ssdt=N
+kernel: iommu dmar units=N        (con -device intel-iommu)
+kernel: iommu dmar none           (sin DMAR)
+```
+
+`probe(rsdp)` lee el RSDP desde el mapa físico identidad (20 bytes para ACPI
+1.0, 36 para ACPI 2.0+, según el byte de revisión 15) y hace dos recorridos del
+mismo XSDT/RSDT con `read_table`, que valida longitud (≤ 1 MiB) y checksum:
+
+1. El recorrido histórico de MADT/MCFG/FACP que alimenta `smp::park` y el
+   timer. No cambia: `kernel: acpi madt cpus=... entries=...`,
+   `kernel: acpi mcfg entries=...` y `kernel: acpi fadt ok` conservan su
+   semántica. El recorrido también anota si existe una entrada DMAR.
+2. `AcpiTables::parse(rsdp, |addr| read_table(addr))` de `kernel-drivers`.
+   Publica `kernel: acpi tables=N dsdt=yes|no ssdt=N` (tablas de raíz con
+   cabecera válida, DSDT resuelto por `X_DSDT`/DSDT/raíz y número de SSDT) y
+   `kernel: iommu dmar units=N`, donde `N` es el número de DRHD. Sin DMAR
+   escribe `kernel: iommu dmar none`.
+
+Un fallo de descubrimiento no detiene el arranque: se registra
+`kernel: acpi error tables <tag>` (y `kernel: iommu error dmar` si la entrada
+DMAR existía) y el kernel sigue con el timer/APs que hubiera podido obtener o
+con el fallback UP documentado. Un RSDP ausente escribe `kernel: acpi none` y
+`kernel: iommu dmar none`; un RSDP/raíz inválidos dejan las líneas
+`acpi invalid`/`rsdp error`/`root error` de siempre.
+
+Límites: de FACP, DSDT y SSDT solo se conserva dirección y longitud validada;
+sus payloads son AML y **no hay intérprete AML**. Del DMAR se parsean DRHD,
+RMRR, ATSR, `include_pci_all`, segmentos y device scopes, pero el IOMMU **no se
+programa**: no hay context tables, tablas de segundo nivel, fault queues, IOTLB,
+remapping de interrupciones, reserva efectiva de RMRR ni passthrough de
+dispositivos. Los drivers siguen haciendo DMA con direcciones físicas directas.
+El gate de QEMU es `qemu/iommu-smoke.py` (arranque con y sin
+`-device intel-iommu`); `IOMMU=1` lo añade a la matriz.
 
 ## KMA-M0 en el arranque
 

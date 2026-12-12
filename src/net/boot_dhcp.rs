@@ -1,7 +1,7 @@
 //! Synchronous boot DHCP probe and configuration decision.
 //!
-//! The probe runs inside [`super::init`], after the virtio-net device is
-//! probed and before the stack is published to userland. It sends DISCOVER
+//! The probe runs inside [`super::init`], after the NIC is selected
+//! (virtio-net or e1000e) and before the stack is published to userland. It sends DISCOVER
 //! from UDP port 68 to the broadcast address `255.255.255.255:67` through the
 //! real stack (with no IP configured), drains the NIC in a bounded loop,
 //! completes REQUEST/ACK with [`DhcpClient`](kernel_net::DhcpClient) and
@@ -18,9 +18,9 @@ use alloc::string::String;
 
 use kernel_core::KernelResult;
 use kernel_core::arch::x86_64::ticks;
-use kernel_net::{DhcpClient, DhcpEvent, DhcpLease, Ipv4Addr, MacAddr, NetConfig, NetStack};
-
-use crate::virtio_net::VirtioNet;
+use kernel_net::{
+    DhcpClient, DhcpEvent, DhcpLease, Ipv4Addr, MacAddr, NetConfig, NetDevice, NetStack,
+};
 
 /// Nominal probe window (about 2 s with the 100 Hz clock).
 const PROBE_TICKS: u64 = 200;
@@ -121,7 +121,7 @@ pub(crate) fn prefix_from_mask(mask: Ipv4Addr) -> Option<u8> {
 /// Returns the lease from the ACK, or `None` when the probe cannot emit the
 /// message, receives a NAK or exhausts the window. The caller decides the
 /// fallback.
-pub(crate) fn probe(stack: &mut NetStack<VirtioNet>, mac: MacAddr) -> Option<DhcpLease> {
+pub(crate) fn probe<D: NetDevice>(stack: &mut NetStack<D>, mac: MacAddr) -> Option<DhcpLease> {
     if stack.udp_bind(DHCP_CLIENT_PORT).is_err() {
         return None;
     }
@@ -194,7 +194,7 @@ fn transaction_id(mac: MacAddr, now: u64) -> u32 {
 }
 
 /// Send one DHCP message from port 68 to the server broadcast address.
-fn send(stack: &mut NetStack<VirtioNet>, payload: &[u8]) -> KernelResult<()> {
+fn send<D: NetDevice>(stack: &mut NetStack<D>, payload: &[u8]) -> KernelResult<()> {
     stack.udp_send(
         DHCP_CLIENT_PORT,
         Ipv4Addr::BROADCAST,

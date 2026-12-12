@@ -33,7 +33,7 @@ fn info() -> InputInfo {
 
 fn install() {
     *INPUT.lock() = Some(Input {
-        device: None,
+        backend: None,
         queue: EventQueue::with_who(INPUT_WHO),
         info: info(),
     });

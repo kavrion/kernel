@@ -10,7 +10,7 @@ no se compila el handler (evita conflicto con `std`).
 
 ## Tests de host
 
-**503 tests de host en este crate** (1460 en el workspace a fecha de
+**503 tests de host en este crate** (1516 en el workspace a fecha de
 2026-12-11). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
 eventfd, red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
@@ -19,7 +19,7 @@ punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 `stat_to_abi`, la resolución `AT_FDCWD`/absoluta/`AT_EMPTY_PATH`, el rechazo
 de punteros inválidos de `stat`/`fstat`/`newfstatat`/`access`/`faccessat`,
 los valores nominales de los relojes y sus errores (`-EINVAL`/`-EFAULT`), y
-número desconocido (`-ENOSYS`). El total de 1460 incluye 503 tests en `kernel`,
+número desconocido (`-ENOSYS`). El total de 1516 incluye 503 tests en `kernel`,
 168 en `kernel-fs`, 134 en `kernel-drivers`, 106 en `kernel-net`, 103 en
 `kernel-gfx`, 154 en `kernel-core`, 108 en `ext4-ro`, 61 en `kernel-libs` y 61
 entre `kernel-abi` (23), `kernel-boot` (3), `kernel-user` (23) y
@@ -505,6 +505,7 @@ de este crate.
 | `xpm-smoke.py` | Instalación local con el binario `xpm` 0.1.1 en `/tmp/xpmsmoke/root`: versión, `install`, symlink y payload | `xpm 0.1.1`, `XPM-VERSION=0`, `XPM-INSTALL=0`, `xaudit-link -> xaudit-hello`, `payload` |
 | `xpm-net-smoke.py` | HTTP xpm: `-Sy` descarga `xaudit.db` y `-Ss` busca `xaudit-hello` contra un mirror local en QEMU user-net; no cubre instalar paquetes | `XPM-NET-SYNC=0`, `XPM-NET-SEARCH=0`, `xaudit/xaudit-hello 1.0.0-1`, `XPM-NET-SMOKE-DONE` |
 | `persist-smoke.py` | Overlay persistente `/persist` sobre 9p RW: escritura en el primer arranque, comprobación en `root/upper/file.txt` y lectura tras el reinicio | `kernel: persist overlay ok`, `persist-ok`, `ls /persist` |
+| `iommu-smoke.py` | Inventario ACPI y DMAR: arranque q35 con `-device intel-iommu` y segundo arranque sin él | `kernel: acpi tables=N dsdt=yes|no ssdt=N`, `kernel: iommu dmar units>0` con IOMMU y `none`/ausencia sin él; sin `acpi error`/`iommu error` |
 | `matrix-smoke.sh` | Orquesta todos los anteriores (TCG, KVM si existe; la captura de pantalla se valida aparte) | Resultado agregado de la matriz |
 
 La matriz completa de scripts, variables (`NET`, `TCP`, `EXT4`, `PARTITION`,
@@ -540,6 +541,9 @@ QEMU/OVMF vive en
   entrada `xaudit/xaudit-hello 1.0.0-1` y `XPM-NET-SMOKE-DONE` (sin cubrir la
   instalación de paquetes por HTTP); `persist-smoke.py` exige
   `kernel: persist overlay ok` y la lectura del fichero tras el segundo arranque.
+  `iommu-smoke.py` exige `kernel: acpi tables=`, `kernel: iommu dmar units>0`
+  con `-device intel-iommu` y `none`/ausencia sin él, sin `acpi error` ni
+  `iommu error`; con `IOMMU=1` la matriz lo ejecuta.
   La última matriz funcional completa (TCG y arranque KVM, incluidos `xpm`,
   `xpm-net`, `persist`, `NET`, `TCP` y `NINEP`) quedó en verde; la captura de
   pantalla se valida aparte.

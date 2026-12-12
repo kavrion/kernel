@@ -15,12 +15,12 @@ use kernel_core::mem::{Frame, PAGE_SIZE, PageFlags, PhysAddr, VirtAddr};
 use kernel_core::paging::{DIRECT_MAP_BASE, HUGE_PAGE_SIZE, IdentityPageMemory, PageTableBuilder};
 use kernel_core::pe::PeHeaders;
 use kernel_core::sync::SpinLock;
-use kernel_drivers::acpi;
+
+use crate::acpi::phys_slice;
 
 static FRAME_ALLOCATOR: SpinLock<BitmapFrameAllocator> = SpinLock::new(BitmapFrameAllocator::new());
 static INITRAMFS: SpinLock<Option<&'static [u8]>> = SpinLock::new(None);
 
-const MAX_ACPI_TABLE: usize = 1 << 20;
 const PAGE_BYTES: u64 = PAGE_SIZE as u64;
 
 /// Boot the kernel from a validated boot block.
@@ -126,9 +126,10 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     drop(allocator);
 
     let acpi_info = match boot.rsdp {
-        Some(rsdp) => probe_acpi(rsdp),
+        Some(rsdp) => crate::acpi::probe(rsdp),
         None => {
             console.write_str("kernel: acpi none\n");
+            console.write_str("kernel: iommu dmar none\n");
             None
         }
     };
@@ -256,7 +257,13 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
                 }
                 console.write_str("\n");
             }
-            Ok(None) => console.write_str("kernel: virtio-net none\n"),
+            Ok(None) => {
+                console.write_str("kernel: virtio-net none\n");
+                // F5 fallback: an image without virtio-net may still expose
+                // the Intel 82574L. init() caches the result and writes
+                // `kernel: e1000e mac=... link=...` or `none`/`error`.
+                let _ = crate::e1000e::init();
+            }
             Err(_) => console.write_str("kernel: virtio-net error\n"),
         }
         // Pila IPv4/UDP sobre el mismo dispositivo. No publica nada si el NIC
@@ -264,6 +271,9 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
         // userland sigue sin red.
         match crate::net::init() {
             Ok(()) if crate::net::is_up() => {
+                console.write_str("kernel: net device=");
+                console.write_str(crate::net::device_kind().unwrap_or("unknown"));
+                console.write_str("\n");
                 console.write_str("kernel: net ok\n");
                 write_resolv_conf(console);
             }
@@ -310,9 +320,11 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
             Ok(()) => console.write_str("kernel: drm ok\n"),
             Err(_) => console.write_str("kernel: drm error\n"),
         }
-        // F4.2b: the virtio-input event node. The probe logs its own
-        // `virtio-input name|none|error` line and publishes /dev/input/event0
-        // only when a modern keyboard function is present.
+        // F4.2b/F5: the evdev keyboard node. virtio-input is probed first and
+        // keeps /dev/input/event0 when present; otherwise the xHCI
+        // boot-keyboard fallback (`qemu-xhci` + `usb-kbd` or real hardware)
+        // publishes the same node. Each probe logs its own line and never
+        // blocks the boot path when no keyboard exists.
         let _ = crate::input::init();
         // Civil time for CLOCK_REALTIME and TLS certificate validation. The
         // CMOS RTC is read once after the ACPI timer and virtio setup; a
@@ -630,130 +642,4 @@ fn draw_test_pattern(fb: &FramebufferInfo) {
             }
         }
     }
-}
-
-fn probe_acpi(rsdp_addr: u64) -> Option<crate::smp::AcpiInfo> {
-    let console = &crate::console::EARLY_CONSOLE;
-    let mut acpi_info = None;
-
-    // SAFETY: the RSDP address comes from the UEFI configuration table and the
-    // first 20 bytes are the ACPI 1.0 structure.
-    let Some(first) = (unsafe { phys_slice(rsdp_addr, 20) }) else {
-        console.write_str("kernel: acpi invalid\n");
-        return None;
-    };
-    let length = if first[9] >= 2 { 36 } else { 20 };
-    // SAFETY: same firmware-owned ACPI region; `length` is 20 or 36.
-    let Some(bytes) = (unsafe { phys_slice(rsdp_addr, length) }) else {
-        console.write_str("kernel: acpi invalid\n");
-        return None;
-    };
-    let Ok(rsdp) = acpi::Rsdp::parse(bytes) else {
-        console.write_str("kernel: acpi rsdp error\n");
-        return None;
-    };
-
-    console.write_str("kernel: acpi rsdp=");
-    console.write_hex(rsdp_addr);
-    console.write_str("\n");
-
-    let (root_addr, entry_size) = match (rsdp.xsdt_address, rsdp.rsdt_address) {
-        (Some(xsdt), _) => (xsdt, 8),
-        (None, Some(rsdt)) => (rsdt as u64, 4),
-        _ => {
-            console.write_str("kernel: acpi no root table\n");
-            return None;
-        }
-    };
-
-    let Some((root, header)) = read_table(root_addr) else {
-        console.write_str("kernel: acpi root error\n");
-        return None;
-    };
-    if !header.has_signature(b"XSDT") && !header.has_signature(b"RSDT") {
-        console.write_str("kernel: acpi root signature\n");
-        return None;
-    }
-
-    let entries_len = header.length as usize - 36;
-    let entries = &root[36..36 + entries_len];
-    for chunk in entries.chunks_exact(entry_size) {
-        let table_addr = if entry_size == 8 {
-            u64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ])
-        } else {
-            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64
-        };
-        let Some((table, table_header)) = read_table(table_addr) else {
-            continue;
-        };
-        match &table_header.signature {
-            b"APIC" => match acpi::Madt::parse(table) {
-                Ok(madt) => {
-                    let mut info = crate::smp::AcpiInfo::new(madt.local_apic_address());
-                    let mut entries = 0usize;
-                    for entry in madt.entries() {
-                        entries += 1;
-                        match entry {
-                            acpi::MadtEntry::LocalApic { apic_id, flags, .. } if flags & 1 != 0 => {
-                                info.push(u32::from(apic_id));
-                            }
-                            acpi::MadtEntry::X2Apic { apic_id, flags, .. } if flags & 1 != 0 => {
-                                info.push(apic_id);
-                            }
-                            _ => {}
-                        }
-                    }
-                    console.write_str("kernel: acpi madt cpus=");
-                    console.write_u64(info.count as u64);
-                    console.write_str(" entries=");
-                    console.write_u64(entries as u64);
-                    console.write_str("\n");
-                    acpi_info = Some(info);
-                }
-                Err(_) => console.write_str("kernel: acpi madt error\n"),
-            },
-            b"MCFG" => match acpi::Mcfg::parse(table) {
-                Ok(mcfg) => {
-                    console.write_str("kernel: acpi mcfg entries=");
-                    console.write_u64(mcfg.entry_count() as u64);
-                    console.write_str("\n");
-                }
-                Err(_) => console.write_str("kernel: acpi mcfg error\n"),
-            },
-            b"FACP" => match acpi::Fadt::parse(table) {
-                Ok(_) => console.write_str("kernel: acpi fadt ok\n"),
-                Err(_) => console.write_str("kernel: acpi fadt error\n"),
-            },
-            _ => {}
-        }
-    }
-    acpi_info
-}
-
-fn read_table(addr: u64) -> Option<(&'static [u8], acpi::TableHeader)> {
-    // SAFETY: ACPI table addresses are firmware-reserved and identity-mapped.
-    let header_bytes = unsafe { phys_slice(addr, 36) }?;
-    let header = acpi::TableHeader::decode(header_bytes).ok()?;
-    let length = header.length as usize;
-    if !(36..=MAX_ACPI_TABLE).contains(&length) {
-        return None;
-    }
-    // SAFETY: same firmware-owned table; the length was read from its header
-    // and bounded by MAX_ACPI_TABLE.
-    let table = unsafe { phys_slice(addr, length) }?;
-    if !acpi::checksum_ok(table) {
-        return None;
-    }
-    Some((table, header))
-}
-
-/// # Safety
-/// `addr..addr+len` must be firmware-reserved, identity-mapped memory.
-unsafe fn phys_slice(addr: u64, len: usize) -> Option<&'static [u8]> {
-    if addr == 0 || len == 0 || addr > u64::MAX - len as u64 {
-        return None;
-    }
-    Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
 }

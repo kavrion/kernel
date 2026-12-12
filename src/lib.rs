@@ -7,9 +7,11 @@
 
 extern crate alloc;
 
+mod acpi;
 pub mod console;
 pub mod drm;
 mod dynamic;
+pub mod e1000e;
 pub mod exec;
 pub mod fd;
 pub mod gfx;

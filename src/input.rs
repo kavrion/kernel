@@ -1,11 +1,14 @@
-//! Virtio-input keyboard and the `/dev/input/event0` evdev subset.
+//! Virtio-input / xHCI keyboards and the `/dev/input/event0` evdev subset.
 //!
 //! [`init`] probes the modern virtio-pci function `1af4:1052`, programs the
 //! event split queue over a contiguous DMA window, negotiates
 //! `VIRTIO_F_VERSION_1`, and reads the device name, `EV_BITS` and device ids
-//! from the device-configuration capability. A device that is present is
-//! published as `/dev/input/event0` (major 13, minor 64, mode `0600`); a
-//! missing or broken device leaves the node absent and the boot path intact.
+//! from the device-configuration capability. When no virtio-input device is
+//! found (or its probe fails), the xHCI boot-keyboard fallback in [`xhci`]
+//! enumerates `qemu-xhci`/`usb-kbd` or a real xHCI controller and publishes the
+//! same node. A device that is present is published as `/dev/input/event0`
+//! (major 13, minor 64, mode `0600`); a missing or broken device leaves the
+//! node absent and the boot path intact.
 //!
 //! The driver is polled, not interrupt driven. [`poll`] drains completed event
 //! buffers into a shared [`kernel_gfx::input::EventQueue`] and is called from
@@ -21,7 +24,9 @@
 //!
 //! Limits: one keyboard event node only, no mouse/absolute axes, no repeat
 //! timer, no LED/status queue, no `EVIOCGRAB`/`EVIOCSCLOCKID`, no multi-node
-//! evdev enumeration, and no MSI-X/IRQ (polling only).
+//! evdev enumeration, and no MSI-X/IRQ (polling only). The xHCI fallback adds
+//! its own limits: one boot-protocol keyboard on a root port, no hubs, no
+//! streams/isochronous transfers and no hot-unplug recovery.
 
 #![cfg_attr(not(all(target_arch = "x86_64", not(test))), allow(dead_code))]
 
@@ -40,6 +45,7 @@ use kernel_gfx::input::{EventQueue, InputEvent, PushOutcome};
 
 mod probe;
 mod queue;
+mod xhci;
 
 use queue::ModernInputQueue;
 
@@ -108,23 +114,30 @@ impl InputInfo {
     }
 }
 
-/// One probed device plus the shared event queue.
+/// One probed virtio-input device plus its event ring.
 struct InputDevice {
     virtio: VirtioInput,
     ring: ModernInputQueue,
 }
 
-/// Global input state: the optional device and the kernel-gfx queue.
+/// Installed input backend. virtio-input always wins when present; xHCI is the
+/// fallback used when no virtio keyboard is published.
+enum Backend {
+    Virtio(InputDevice),
+    Xhci(xhci::XhciInput),
+}
+
+/// Global input state: the optional backend and the kernel-gfx queue.
 struct Input {
-    device: Option<InputDevice>,
+    backend: Option<Backend>,
     queue: EventQueue,
     info: InputInfo,
 }
 
 impl Input {
-    fn new(device: InputDevice, info: InputInfo) -> Self {
+    fn new(backend: Backend, info: InputInfo) -> Self {
         Self {
-            device: Some(device),
+            backend: Some(backend),
             queue: EventQueue::with_who(INPUT_WHO),
             info,
         }
@@ -138,23 +151,46 @@ impl Input {
     /// producing events instead of spamming the console.
     fn drain(&mut self) -> bool {
         let Input {
-            device,
+            backend,
             queue,
             info: _,
         } = self;
-        let Some(device) = device.as_mut() else {
+        let Some(backend) = backend.as_mut() else {
             return false;
         };
         let (sec, usec) = split_ticks(kernel_core::arch::x86_64::timer::ticks());
         queue.set_now(sec, usec);
-        let mut sink = QueueSink { queue };
-        let InputDevice { virtio, ring } = device;
-        let queued = match virtio.poll_events(ring, &mut sink) {
-            Ok(report) => report.events != 0,
-            Err(_) => false,
-        };
-        let _ = ring.flush();
-        queued
+        match backend {
+            Backend::Virtio(device) => {
+                let mut sink = QueueSink { queue };
+                let InputDevice { virtio, ring } = device;
+                let queued = match virtio.poll_events(ring, &mut sink) {
+                    Ok(report) => report.events != 0,
+                    Err(_) => false,
+                };
+                let _ = ring.flush();
+                queued
+            }
+            Backend::Xhci(device) => {
+                let mut sink = XhciQueueSink { queue };
+                match device.poll(&mut sink) {
+                    Ok(report) => report.events != 0,
+                    Err(_) => false,
+                }
+            }
+        }
+    }
+}
+
+/// [`xhci::HostEventSink`] adapter feeding the shared queue.
+struct XhciQueueSink<'a> {
+    queue: &'a mut EventQueue,
+}
+
+impl kernel_drivers::xhci::HostEventSink for XhciQueueSink<'_> {
+    fn push_event(&mut self, type_: u16, code: u16, value: i32) -> bool {
+        let input = InputEvent::raw(type_, code, value);
+        matches!(self.queue.push_now(input), PushOutcome::Queued)
     }
 }
 
@@ -172,10 +208,11 @@ impl virtio_input::EventSink for QueueSink<'_> {
 
 /// Probe and publish `/dev/input/event0` when a device is present.
 ///
-/// Logs `kernel: virtio-input name=<name>` on success and
-/// `kernel: virtio-input none`/`kernel: virtio-input error` otherwise. A
-/// missing device is `NotFound`, a present but unusable one is the probe error;
-/// neither stops the boot path.
+/// virtio-input is probed first and keeps its node when present; otherwise the
+/// xHCI boot-keyboard fallback is probed. The logs are
+/// `kernel: virtio-input name=<name>` or `kernel: virtio-input none|error`,
+/// followed by `kernel: xhci ...`/`kernel: xhci none|error` only when the
+/// fallback runs. A missing device is `NotFound` and never stops the boot path.
 pub(crate) fn init() -> KernelResult<()> {
     #[cfg(all(target_arch = "x86_64", not(test)))]
     {
@@ -185,31 +222,14 @@ pub(crate) fn init() -> KernelResult<()> {
             return Err(KernelError::AlreadyExists);
         }
         match probe::probe() {
-            Ok((device, info)) => {
-                let console = &crate::console::EARLY_CONSOLE;
-                console.write_str("kernel: virtio-input name=");
-                let name = core::str::from_utf8(&info.name[..info.name_len]).unwrap_or("?");
-                console.write_str(name);
-                console.write_str("\n");
-                *INPUT.lock() = Some(Input::new(device, info));
-                PRESENT.store(true, Ordering::Release);
-                let node: Arc<dyn CharDevice> = Arc::new(InputNode);
-                if let Err(error) =
-                    devfs::register_char_device("input/event0", INPUT_MAJOR, INPUT_MINOR, node)
-                {
-                    *INPUT.lock() = None;
-                    PRESENT.store(false, Ordering::Release);
-                    return Err(error);
+            Ok((device, info)) => install(Backend::Virtio(device), info),
+            Err(virtio_error) => {
+                if virtio_error == KernelError::NotFound {
+                    crate::console::EARLY_CONSOLE.write_str("kernel: virtio-input none\n");
+                } else {
+                    crate::console::EARLY_CONSOLE.write_str("kernel: virtio-input error\n");
                 }
-                Ok(())
-            }
-            Err(KernelError::NotFound) => {
-                crate::console::EARLY_CONSOLE.write_str("kernel: virtio-input none\n");
-                Err(KernelError::NotFound)
-            }
-            Err(error) => {
-                crate::console::EARLY_CONSOLE.write_str("kernel: virtio-input error\n");
-                Err(error)
+                init_xhci()
             }
         }
     }
@@ -217,6 +237,54 @@ pub(crate) fn init() -> KernelResult<()> {
     {
         Err(KernelError::NotSupported)
     }
+}
+
+/// Publish the xHCI backend after the virtio-input probe did not publish one.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn init_xhci() -> KernelResult<()> {
+    use kernel_core::console::Console;
+
+    let probe = match xhci::probe() {
+        Ok(probe) => probe,
+        Err(KernelError::NotFound) => {
+            crate::console::EARLY_CONSOLE.write_str("kernel: xhci none\n");
+            return Err(KernelError::NotFound);
+        }
+        Err(error) => {
+            crate::console::EARLY_CONSOLE.write_str("kernel: xhci error\n");
+            return Err(error);
+        }
+    };
+    xhci::log_probe(&probe);
+    let info = probe.info;
+    let device = xhci::XhciInput::new(probe.controller);
+    install(Backend::Xhci(device), info)?;
+    crate::console::EARLY_CONSOLE.write_str("kernel: xhci ready\n");
+    Ok(())
+}
+
+/// Install an evdev backend and register `/dev/input/event0`.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn install(backend: Backend, info: InputInfo) -> KernelResult<()> {
+    use kernel_core::console::Console;
+
+    if let Backend::Virtio(_) = backend {
+        let console = &crate::console::EARLY_CONSOLE;
+        console.write_str("kernel: virtio-input name=");
+        let name = core::str::from_utf8(&info.name[..info.name_len]).unwrap_or("?");
+        console.write_str(name);
+        console.write_str("\n");
+    }
+    *INPUT.lock() = Some(Input::new(backend, info));
+    PRESENT.store(true, Ordering::Release);
+    let node: Arc<dyn CharDevice> = Arc::new(InputNode);
+    if let Err(error) = devfs::register_char_device("input/event0", INPUT_MAJOR, INPUT_MINOR, node)
+    {
+        *INPUT.lock() = None;
+        PRESENT.store(false, Ordering::Release);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Drain the device and wake `poll`/`epoll` waiters when events arrived.
