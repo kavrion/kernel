@@ -176,7 +176,7 @@ desmontar (`-EBUSY`).
 contra el cwd. En ext4 devuelven `EROFS`; en overlay, `unlink` crea el whiteout
 si la entrada solo existe en lower y `rmdir` exige un directorio vacío en la
 vista fusionada. El montaje ext4 y la demo overlay se detallan en
-`06-virtio.md` y la documentación de `kernel-fs`.
+[`06-virtio/01-blk.md`](06-virtio/01-blk.md) y la documentación de `kernel-fs`.
 
 ## Mutaciones, enlaces y metadatos
 
@@ -432,7 +432,7 @@ usuario; `optlen` debe apuntar a un `socklen_t` legible de al menos 4 bytes y se
 reescribe a 4. La única opción de error modelada es `SO_ERROR = 0`; no hay
 cola de errores pendiente ni `setsockopt`. La semántica de bloqueo y wake de
 `NetRead` está en `04-ipc-terminal-proc.md`; la pila y el driver, en
-`06-virtio.md` y en la documentación de `kernel-net`.
+[`06-virtio/04-net.md`](06-virtio/04-net.md) y en la documentación de `kernel-net`.
 
 ## FIFOs con nombre
 

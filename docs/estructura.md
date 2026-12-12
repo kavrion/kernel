@@ -18,12 +18,12 @@ tests de host viven en `src/` y los smokes de guest en `kernel-tests`.
 kernel/
 ├── Cargo.toml              # crate, dependencias, feature `uefi` y binario
 ├── rust-toolchain.toml     # Rust 1.100.0 y targets
-├── README.md               # propósito, syscalls, estado y uso
+├── README.md               # índice de documentación
 ├── LICENSE / NOTICE        # Doble licencia GPL-3.0-or-later/comercial y atribución
 ├── docs/
 │   ├── README.md           # portal de documentación
 │   ├── tecnica.md          # índice técnico
-│   ├── tecnica/            # detalle por dominio (01..08)
+│   ├── tecnica/            # detalle por dominio (01..08; 06 en subpáginas)
 │   └── estructura.md       # este documento
 └── src/
     ├── lib.rs              # raíz: módulos, re-exports de servicios y constantes
@@ -33,6 +33,8 @@ kernel/
     │   ├── mod.rs          # integración local con kernel-gfx
     │   └── fbcon.rs        # consola de texto GOP en el tercio superior
     ├── init.rs             # kernel_main: arranque, page tables y entrada a ring 3
+    ├── smp.rs              # parking de APs (INIT-SIPI-SIPI) tras ExitBootServices
+    ├── kma.rs              # KMA-M0: embebe el fixture, carga/ejecuta/descarga y logs
     ├── page_cache.rs       # page cache read-through con PageBuf, pins y stats
     ├── net.rs              # pila IPv4 global, sockets UDP y poll/wake
     ├── net/
@@ -48,11 +50,14 @@ kernel/
     ├── vfs/
     │   └── tests.rs        # tests de host del VFS y de la demo overlay
     ├── virtio_blk.rs       # driver legacy virtio-blk 0.9 y registro vda/vdaN
+    ├── nvme.rs             # probe PCI, BAR0/MMIO, block device nvme0n1
+    ├── nvme/
+    │   └── tests.rs        # tests host del adaptador de bloque NVMe
     ├── virtio_rng.rs       # driver legacy virtio-rng 0.9
     ├── virtio_net.rs       # driver legacy virtio-net 0.9 y NetDevice
     ├── virtio_9p.rs        # driver legacy virtio-9p 0.9 y NinePChannel
     ├── bin/
-    │   └── uefi.rs         # stub UEFI: BootInfo, initramfs y handoff
+    │   └── uefi.rs         # stub UEFI: BootInfo, KBI/initramfs y handoff
     ├── fd/                 # tabla de descriptores, pipes, FIFOs, PTY, sockets, eventfd, poll y flock
     │   ├── mod.rs          # declaraciones, re-exports y orden de locks
     │   ├── table.rs        # FD_MAX, FdObject (Socket y Eventfd), FdSlot y tablas
@@ -113,8 +118,10 @@ kernel/
 |---|---|---|
 | `src/lib.rs` | Declara los módulos públicos, re-exporta `kernel_drivers`, `kernel_fs`, `kernel_gfx` (como `gfx_api`) y `kernel_net`, declara el módulo local `gfx` y define `KERNEL_NAME`/`KERNEL_RELEASE`. | Punto de entrada de la API del crate; no debe contener lógica. El alias `gfx_api` evita confundir el servicio con el módulo local `gfx`. |
 | `src/panic.rs` | `#[panic_handler]` de bare metal: escribe `kernel: panic: ...` y detiene la CPU. | Solo se compila en `target_os = "none"`; en host usa el panic de `std`. |
-| `src/bin/uefi.rs` | Stub UEFI: `ExitBootServices`, mapa de memoria, GOP, RSDP, rango de imagen, initramfs desde `EFI\BOOT\initramfs.cpio` y salto a `kernel_main`. | Usa el crate externo `uefi = "=0.42.0"` (vendorizado) y una arena estática de 64 MiB con el allocator free-list de `libs/free-list-alloc` (lazy init y `GlobalAlloc` con spinlock). Es la única dependencia externa permitida. |
-| `src/init.rs` | `kernel_main`: valida `BootInfo`, inicializa arch/syscall, dibuja el patrón de framebuffer, inicializa `gfx::fbcon`, el frame allocator, ACPI, page tables, VFS, timer, virtio (blk/rng/net/9p) y procesos; registra `vda`/`vdaN`, monta ext4 y 9p, y entra en ring 3 o queda en `idle`. También expone `with_frames`, `initramfs` y `clone_address_space`. | Orquesta el arranque; no implementa políticas de servicio. Contiene `unsafe` acotado con `// SAFETY:` para el mapa de memoria, CR3, el patrón de framebuffer y la entrada a ring 3. |
+| `src/bin/uefi.rs` | Stub UEFI: `ExitBootServices`, mapa de memoria, GOP, RSDP, rango `LoadedImage`, initramfs embebido del KBI (`.kavrion`) con fallback a `EFI\BOOT\initramfs.cpio`, y salto a `kernel_main`. | Usa `kernel_libs::pe` para validar el PE cargado y copia la sección a un `Vec` antes de salir de boot services. Usa el crate externo `uefi = "=0.42.0"` (vendorizado) y una arena estática de 64 MiB con el allocator free-list de `libs/free-list-alloc` (lazy init y `GlobalAlloc` con spinlock). Es la única dependencia externa permitida. |
+| `src/init.rs` | `kernel_main`: valida `BootInfo`, inicializa arch/syscall, dibuja el patrón de framebuffer, inicializa `gfx::fbcon`, el frame allocator, ACPI, page tables, VFS, timer, aparca las APs, virtio (blk/rng/net/9p), NVMe y procesos; registra `vda`/`vdaN` y `nvme0n1`, monta ext4 y 9p, y entra en ring 3 o queda en `idle`. También expone `with_frames`, `initramfs` y `clone_address_space`. | Orquesta el arranque; no implementa políticas de servicio. Contiene `unsafe` acotado con `// SAFETY:` para el mapa de memoria, CR3, el patrón de framebuffer y la entrada a ring 3. |
+| `src/smp.rs` | Lee la lista de CPUs de la MADT, filtra el BSP, clona un address space estable para las APs, instala un trampoline por AP, envía `INIT`-`SIPI`-`SIPI` y espera el contador `kernel: ap parked=N`. | Solo parking: no hay scheduling, timer ni IPIs de reschedule en APs. Un fallo se registra y el arranque sigue; las APs quedan en `cli; hlt`. |
+| `src/kma.rs` | Integración KMA-M0: embebe `repos/kernel-libs/kma/fixtures/demo.kmod` con `include_bytes!`, llama a `kernel_core::kma::run` bajo `with_frames` y escribe `kernel: kma loaded/init/exit/unload` o `kernel: kma error`. | Se ejecuta tras CR3/APs y antes de virtio-blk. No verifica firma, no resuelve imports y no soporta descarga en caliente; los límites están en `kernel-core/docs/tecnica/05-kma-m0.md`. |
 
 ### Userland, VFS, memoria y consola
 
@@ -126,8 +133,10 @@ kernel/
 | `src/pty.rs` | Pares PTY para `/dev/ptmx` y `/dev/pts/N`: buffers, termios/termios2/winsize/pgrp/sesión, canónico, eco, ISIG/EOF, `TOSTOP`, `SIGTTIN`/`SIGTTOU`, `SIGWINCH` y poll readiness. | El bloqueo se completa con `Pending::PtyRead/PtyWrite`; el terminal de control se resuelve en `process/tty.rs` y `/dev/tty` en `fd/ops.rs`. |
 | `src/proc_backend.rs` | Backend de `/proc`: uptime, meminfo, mounts, procesos, VMA, fds, cmdline y readlink. | Snapshots cortos bajo `PROCESSES`; `meminfo` incluye `PageCachePages`/`PageCachePinned`/`PageCacheRefs`; datos aproximados donde el kernel no lleva contador. |
 | `src/net.rs` | Pila IPv4 global sobre `VirtioNet`: `NET_IP`/`NET_PREFIX_LEN`/`NET_GATEWAY`/`NET_DNS`, `NetStack` bajo `SpinLock`, `UdpSocket`, `poll` que drena la NIC y `wake_net_waiters`, y re-export de `kernel_net::*`. | Configuración estática de QEMU user-mode; `poll` se llama desde los hooks; `recv` devuelve `WouldBlock` para que `fd` instale `Pending::NetRead`. Tests host propios. |
-| `src/net/tcp_socket.rs` | `TcpSocket` (connect TCP acotado, send de un MSS, read, shutdown), `NetSocket` (unión UDP/TCP para `FdObject::Socket`), auto-bind y `Drop` que libera el puerto. | `TCP_CONNECT_POLL_LIMIT = 20_000`; un ARP pendiente se tolera con `ARP_POLL_LIMIT`; `listen`/`accept` no existen. |
+| `src/net/tcp_socket.rs` | `TcpSocket` (connect TCP acotado, send de un MSS, read, shutdown), `NetSocket` (unión UDP/TCP para `FdObject::Socket`), auto-bind y `Drop` que libera el puerto. | `TCP_CONNECT_POLL_LIMIT = 20_000`; un ARP pendiente se tolera con `ARP_POLL_LIMIT`; `listen`/`accept` se cablean desde `syscall/net.rs` con `Pending::NetAccept`. |
 | `src/user.rs` | Loader de userland: parsea cpio, valida y carga ELF64, construye el stack SysV (`argc/argv/envp/auxv`), mapea ventana baja y región alta y expone `map_anon`, `map_zero_page`, `map_page_bytes`, `map_page_phys`, `page_align_up` y `USER_*`. | Usa `kernel_libs::cpio`/`elf`; contiene `unsafe` de mapeo con `FrameSource`/`PageTableMemory` documentado como deuda del TCB. `map_page_phys` materializa páginas `SHARED` del page cache. |
+| `src/nvme.rs` | Probe PCI de la clase `01:08:02`, BAR0 de 64 bits, mapeo MMIO, tres `DmaBuffer` (admin/I/O/data), arranque de `NvmeController`, logs `kernel: nvme ...` y registro `/dev/nvme0n1`; adaptador `NvmeBlockDevice` (512 B, RW, troceo 64 KiB, flush). | Nunca bloquea el arranque: `NotFound` se registra como `kernel: nvme none`. Sin MSI-X/IOMMU/SGL, un namespace y polling; los frames DMA no se liberan. |
+| `src/nvme/tests.rs` | Tests host del adaptador: tamaño de bloque, alineación, overflow, rango de capacidad y `NotFound` sin hardware. | No toca MMIO ni DMA reales. |
 | `src/vfs.rs` | Estado global del VFS: monta el tmpfs raíz, `/dev` devtmpfs, `CpioFs` en `/usr`/`/lib`/`/lib64`, crea `/proc`, `/mnt`, `/host`, `/persist` y `/overlay`, monta la demo overlay, instala el hook de invalidación del page cache y expone `mount` (ext4 por `/dev/vda1` o `vda1`), `mount_ext4`/`mount_ext4_disk` (escaneo MBR/GPT y fallback whole-disk), `mount_9p` (9P2000.L read-write en `/host` con `MountFlags::empty`) y `mount_persistent_overlay` (overlay en `/persist` sobre `/host/root/{lower,upper,work}`, con el adaptador que normaliza `ENOENT`/`EEXIST` y trata el listado de xattrs no soportado como vacío). También compone `mkdir`/`rmdir`/`unlink`, `symlink`/`link`/`rename` (delegado al driver), `readlink`, `chmod`/`chown`/`set_times`, `inode_at`/`target_for_mutation`, `Metadata`, el guard `RDONLY` de las mutaciones de ruta y `open_file` con `O_CREAT`. | Re-exporta las operaciones de `fd`; el filesystem real vive en `kernel-fs`. La invalidación de tmpfs respeta las páginas pinned. `block_device_from_source` resuelve el registro de devfs. `link` compara `filesystem_id` y `rename` llama a `Inode::rename`. Logs `kernel: ext4 mounted [partition=N]`, `kernel: 9p mounted rw tag=...`, `kernel: cpio ok/error`, `kernel: overlay ok/error` y `kernel: persist overlay ok/error/none`. |
 | `src/vfs/tests.rs` | Tests de host del VFS: init, open/read, metadatos, devtmpfs, nodos de bloque registrados, montaje ext4 por fuente, montajes, `unlink`/`rmdir`, demo `/overlay` (lower, copy-up y whiteout) y `symlink`/`link`/`rename`/`chmod`/`chown`/`set_times` sobre tmpfs. | Usa `TEST_LOCK`, un registro de bloque mock y no toca hardware ni CR3. |
 | `src/console.rs` | Consola serie COM1 y estado global de terminal: `Termios`, `WinSize`, pgrp de consola, `ISIG` y helpers de escritura. `SerialConsole` es el sumidero de bytes; `KernelConsole` (el `EARLY_CONSOLE` global) escribe primero la serie y después llama a `gfx::fbcon::write` best-effort. | El estado es único para todos los descriptores de consola y nodos devtmpfs `console`/`tty`. El orden serie -> espejo mantiene intacta la salida de COM1 y el `panic_handler` no puede bloquearse en fbcon. |
@@ -190,7 +199,7 @@ kernel/
 | `src/syscall/signal.rs` | `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`, `rt_sigreturn`, `kill` y `tgkill`. | Valida `sigset_t` de 8 bytes y el `struct sigaction` de 32 bytes. |
 | `src/syscall/time.rs` | `clock_gettime`, `clock_getres`, `gettimeofday`, `time`, `nanosleep` y `clock_nanosleep`. | Relojes nominales con `TIMER_TICKS_PER_SEC = 100` y epoch fijo; los sleeps no duermen. |
 | `src/syscall/misc.rs` | `uname`, `prctl`, `arch_prctl`, `getrandom`, `eventfd` (284) y `eventfd2` (290). | `getrandom` usa virtio-rng si existe y cae a xorshift64*; no es CSPRNG. `eventfd2` valida `EFD_SEMAPHORE`/`EFD_NONBLOCK`/`EFD_CLOEXEC` y usa el slot del líder en hilos. |
-| `src/syscall/net.rs` | `socket`, `bind`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername` y `getsockopt` (41-53 y 55); `accept`/`listen`/`sendmsg`/`recvmsg`/`socketpair` devuelven `EOPNOTSUPP`; `decode_sockaddr`/`encode_sockaddr` y validación de buf/addrlen. | Solo `AF_INET`; `socket` acepta `SOCK_CLOEXEC`/`SOCK_NONBLOCK` e `IPPROTO_TCP`/`IPPROTO_UDP`; `getsockopt` cubre `SOL_SOCKET`; `recvfrom` bloquea con `Pending::NetRead` y escribe el origen en el completion; TCP `sendto`/`recvfrom` con dirección nula usan el stream. |
+| `src/syscall/net.rs` | `socket`, `bind`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername` y `getsockopt` (41-53 y 55); `sendmsg`/`recvmsg`/`socketpair` devuelven `EOPNOTSUPP`; `listen`/`accept`/`accept4` están cableados; `decode_sockaddr`/`encode_sockaddr` y validación de buf/addrlen. | Solo `AF_INET`; `socket` acepta `SOCK_CLOEXEC`/`SOCK_NONBLOCK` e `IPPROTO_TCP`/`IPPROTO_UDP`; `getsockopt` cubre `SOL_SOCKET`; `recvfrom` bloquea con `Pending::NetRead` y escribe el origen en el completion; TCP `sendto`/`recvfrom` con dirección nula usan el stream. |
 | `src/syscall/futex.rs` | `futex` privado (`WAIT`/`WAKE` y bitsets, con o sin `FUTEX_PRIVATE_FLAG`), `set_robust_list` y `get_robust_list`. | `timeout != 0` en `WAIT` y el resto de operaciones devuelven `-ENOSYS`; `WAIT_BITSET` acepta un deadline nulo/cero sin usarlo. |
 | `src/syscall/tests.rs` | Tests de host del dispatcher y de los dominios: punteros inválidos, flags, errores, relojes, señales, futex, memoria, pipes, `resolve_dirfd` y dispatch de xattrs. | No escribe en memoria de usuario válida salvo casos controlados; no mapea frames reales. |
 
@@ -203,6 +212,14 @@ kernel/
 | `src/virtio_net.rs` | Driver legacy virtio-net 0.9 sobre PCI I/O BAR (`1AF4:1000`): scan del bus 0, colas RX/TX en dos `DmaBuffer` de 4 páginas, cabecera virtio-net de 10 bytes, MAC de device config, MTU 1500 y `NetDevice`. | Polling sin IRQ, una operación en vuelo, sin offloads ni buffers fusionables; los 8 frames DMA no se liberan. Tests de layout y constantes. |
 | `src/virtio_9p.rs` | Driver legacy virtio-9p 0.9 sobre PCI I/O BAR (`1AF4:1009`): una cola split de 7 páginas, dos descriptores, polling, mount tag y `NinePChannel` para `kernel_fs::NinePFs`. | Sin IRQ ni virtio-fs; `MAX_MSIZE = 8192`, una petición en vuelo y DMA de 7 frames sin liberar. `vfs::mount_9p` lo monta en `/host`. |
 
+El detalle técnico está en [`tecnica/06-virtio.md`](tecnica/06-virtio.md)
+(subpáginas [`01-blk`](tecnica/06-virtio/01-blk.md),
+[`02-rng`](tecnica/06-virtio/02-rng.md),
+[`03-9p`](tecnica/06-virtio/03-9p.md),
+[`04-net`](tecnica/06-virtio/04-net.md) y
+[`05-gpu`](tecnica/06-virtio/05-gpu.md)); la guía de uso, en
+[`08-drivers-y-red.md`](08-drivers-y-red.md).
+
 ## 3. Mapa de módulos y dependencias internas
 
 Dirección permitida: `init`/`syscall` -> dominios -> `vfs`/`fd`/`process` ->
@@ -213,7 +230,7 @@ No hay dependencias circulares a nivel de crate.
 ```text
 lib.rs
 ├── init.rs
-│   ├── kernel-core (arch, paging, frame, cpu, pe, sync)
+│   ├── kernel-core (arch, paging, frame, cpu, pe, sync, kma)
 │   ├── kernel-boot (BootInfo)
 │   ├── kernel-drivers (acpi)
 │   ├── vfs.rs -> kernel-fs, virtio_blk (VirtioBlockDevice)
@@ -255,6 +272,7 @@ lib.rs
 ├── page_cache.rs -> kernel-fs (Inode), kernel-core sync
 ├── net.rs -> kernel-net (NetStack, NetDevice), virtio_net, process
 ├── net/tcp_socket.rs -> net, kernel-net (TcpState), process
+├── bin/uefi.rs -> kernel-libs pe, kernel-boot BootInfo, uefi crate
 ├── exec.rs -> init, user, process, kernel-core paging, kernel-libs cpio
 ├── user.rs -> kernel-core paging/mem, kernel-libs cpio/elf
 ├── sched.rs -> kernel-core task
@@ -273,7 +291,7 @@ Reglas:
   depender de `kernel`.
 - `kernel-core` no depende de servicios; `kernel-abi`/`kernel-boot` no dependen
   de nadie.
-- Los parsers reutilizables (cpio, ELF) viven en `kernel-libs`, no aquí.
+- Los parsers reutilizables (cpio, ELF, PE) viven en `kernel-libs`, no aquí.
 - `unsafe` nuevo solo se admite en `kernel-core`/`arch`; las excepciones
   actuales de `kernel` están marcadas con `// SAFETY:` y son deuda técnica.
 
@@ -281,7 +299,7 @@ Reglas:
 
 | Cambio | Dónde | Pasos |
 |---|---|---|
-| Nueva syscall | `src/syscall/<dominio>.rs` | Añade el handler con la firma `pub(super) fn sys_*`, usa los helpers de `syscall/user.rs` para memoria de usuario, declara el `match` en `dispatch` (`syscall/mod.rs`) y añade tests en `syscall/tests.rs`. Actualiza la tabla de syscalls de `README.md` y el archivo de dominio en `docs/tecnica/`. |
+| Nueva syscall | `src/syscall/<dominio>.rs` | Añade el handler con la firma `pub(super) fn sys_*`, usa los helpers de `syscall/user.rs` para memoria de usuario, declara el `match` en `dispatch` (`syscall/mod.rs`) y añade tests en `syscall/tests.rs`. Actualiza la tabla de syscalls de `docs/04-arranque-y-abi.md` y el archivo de dominio en `docs/tecnica/`. |
 | Nueva readiness de descriptor | `src/fd/poll.rs` | Añade el caso a `fd_poll` con los bits Linux (`POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP`/`POLLNVAL`) y cubre datos, EOF y peer cerrado en `fd/poll.rs`; los waiters de `poll`/`epoll` se despiertan desde el dominio que cambia el estado (por ejemplo `pipe.rs` o `eventfd.rs`). |
 | Nueva operación epoll | `src/fd/epoll.rs` + `src/syscall/poll.rs` | La lista de intereses y `epoll_collect` viven en `fd/epoll.rs`; el ABI, los flags y el bloqueo en `syscall/poll.rs` con `Pending::Epoll`. Mantén el evento packed de 12 bytes y los errores `EBADF`/`EEXIST`/`ENOENT`/`EINVAL`. |
 | Nueva operación de descriptor | `src/fd/ops.rs` | Reutiliza `FdSlot`/`FdObject` de `table.rs`; si el objeto es nuevo, añádelo a `FdObject`; si bloquea, usa `process::pending`; tests en `fd/tests.rs`. |
@@ -310,7 +328,7 @@ Checklist rápida para una syscall:
 2. Valida todos los punteros con `syscall/user.rs` antes de escribir.
 3. Devuelve `-ENOSYS` solo si la operación no existe; documenta el caso.
 4. Añade tests de éxito, `EFAULT`, `EINVAL` y `EBADF`/`ESRCH` cuando aplique.
-5. Actualiza `README.md`, el archivo de dominio en `docs/tecnica/` y, si hay
+5. Actualiza `docs/04-arranque-y-abi.md`, el archivo de dominio en `docs/tecnica/` y, si hay
    módulo nuevo, `docs/estructura.md`.
 
 ## 5. Dónde van los tests
@@ -329,7 +347,7 @@ Checklist rápida para una syscall:
   persist, interactive, ash, signal, poll, preempt, fpu, filemap, job, ptyjob,
   screenshot). No se ejecutan aquí.
 
-El crate suma 445 tests de host (1012 en el workspace). La distribución por
+El crate suma 503 tests de host (1460 en el workspace). La distribución por
 archivo cambia al añadir casos; los grupos actuales son:
 
 | Dominio | Archivos principales |
@@ -362,8 +380,8 @@ se ejecutan en el workspace, no con `cargo test -p kernel`.
   legacy `virtio_net`/`virtio_9p` son las excepciones documentadas de F3.2/F3.3.
 - Structs y constantes ABI nuevas: van a `kernel-abi`; el contrato de arranque,
   a `kernel-boot`.
-- Parsers/allocators reutilizables (cpio, ELF, ext4, AML, virtqueue, free-list):
-  `kernel-libs` o `libs/`, no `kernel`. El adaptador VFS de ext4 vive en `kernel-fs`
+- Parsers/allocators reutilizables (cpio, ELF, PE, ext4, AML, virtqueue,
+  free-list): `kernel-libs` o `libs/`, no `kernel`. El adaptador VFS de ext4 vive en `kernel-fs`
   (`block.rs`/`ext4_fs.rs`); este crate crea `VirtioBlockDevice`, monta y
   escribe sectores bajo demanda del filesystem.
 - Scripts de test, imágenes QEMU y fixtures: `kernel-tests`.

@@ -905,6 +905,16 @@ pub(super) fn sys_rmdir(ptr: u64) -> i64 {
     }
 }
 
+/// `sync()`: flush all filesystems.
+///
+/// Every writable filesystem in this kernel writes through synchronously and
+/// ext4 barriers reach the block device as soon as a mutation completes, so a
+/// global sync has no dirty state left to flush and returns success. The
+/// syscall exists so userland tools (`sync`, fixtures) observe the Linux ABI.
+pub(super) fn sys_sync() -> i64 {
+    0
+}
+
 /// `fsync(fd)` / `fdatasync(fd)`.
 ///
 /// The kernel writes through to the underlying filesystem synchronously, so a

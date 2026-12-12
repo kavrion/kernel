@@ -34,6 +34,8 @@ loader → kernel_main(BootInfo)
   → draw_test_pattern() + gfx::fbcon::init() (banda superior del GOP)
   → mm (frames, page tables, heap)
   → irq/timers
+  → smp::park() (INIT-SIPI-SIPI; APs en cli;hlt, solo tras CR3/timer)
+  → kma::run_demo() (KMA-M0: fixture embebido, W^X, init/exit, unload)
   → vfs::init() (tmpfs raíz + contenido demo + targets /proc, /mnt, /host y /persist + demo overlay /overlay)
   → virtio_blk::init() (I/O BAR legacy + self-test de sector 0, tras CR3)
   → virtio_blk::register_block_devices() (vda/vdaN en /dev desde MBR/GPT)
@@ -54,14 +56,75 @@ framebuffer GOP, publica `kernel: framebuffer ...`, inicializa la consola de
 texto del tercio superior (`gfx::fbcon`, que reclama la ventana con
 `kernel_core::fb::FbMem` y puede quedar en serie con `kernel: fbcon off`),
 inicializa el frame allocator bitmap, parsea FADT/MADT/MCFG,
-construye las page tables, monta el tmpfs y la demo overlay, activa CR3,
-inicializa virtio-blk, registra `vda`/`vdaN` en `/dev`, intenta montar su imagen
+construye las page tables, monta el tmpfs y la demo overlay, activa CR3, aparca
+las APs de la MADT (`smp::park`: trampoline bajo, GDT/IDT, `cli;hlt`), inicializa
+virtio-blk, registra `vda`/`vdaN` en `/dev`, intenta montar su imagen
 ext4 read-only en `/mnt`, inicializa virtio-rng y virtio-net (si existen),
 publica la pila de red con `net::init`, monta el share 9p en `/host` y el
 overlay persistente en `/persist`, y crea PID 1 antes de entrar en ring 3. El
 stub UEFI
 (`src/bin/uefi.rs`, feature `uefi`) produce el `BootInfo` a partir del mapa de
 memoria, GOP y RSDP de UEFI, y llama `ExitBootServices`.
+
+## Stub UEFI, initramfs y KBI
+
+El stub obtiene una sola vez el rango `LoadedImage` (base y tamaño) antes de
+salir de boot services. Ese rango sirve para dos cosas: publicar
+`kernel_image` y parsear el propio PE con `kernel_libs::pe::PeImage`. El
+initramfs se resuelve en este orden:
+
+1. **Sección embebida (KBI)**: busca `KAVRION_INITRD_SECTION` (`.kavrion`, el
+   nombre de ocho bytes que cabe en el campo PE para el lógico
+   `.kavrion.initrd`). Si existe y no está vacía, copia los bytes a un `Vec`
+   del heap estático del stub y registra `initrd: embedded size=<n>`. La copia
+   ocurre antes de `ExitBootServices`, así que la imagen del firmware puede
+   desaparecer sin perder el initramfs; el `Vec` se publica como
+   `BootInfo.initrd`.
+2. **Fichero externo (compatibilidad)**: si no hay sección, lee
+   `EFI\BOOT\initramfs.cpio` con `FileSystem` y registra
+   `initrd: file size=<n>`; los fallos siguen siendo `initrd: no fs` o
+   `initrd: read error`.
+3. El kernel registra `kernel: initrd len=<n>` o `kernel: initrd none` antes
+   de construir las page tables.
+
+Un KBI es el propio PE `BOOTX64.EFI` con la sección `.kavrion` que contiene el
+initramfs `newc`, y arranca sin `initramfs.cpio` en la ESP. El comando de
+construcción (usado por `cargo xtask image` + `build-kbi.sh`) es:
+
+```sh
+objcopy \
+  --add-section .kavrion.initrd=initramfs.cpio \
+  --set-section-flags .kavrion.initrd=alloc,load,readonly,data \
+  --change-section-vma .kavrion.initrd=<ImageBase + align_up(SizeOfImage, SectionAlignment)> \
+  esp/EFI/BOOT/BOOTX64.EFI /tmp/kbi.efi
+```
+
+Sin `--change-section-vma`, GNU objcopy deja la sección en una VMA inválida
+(por debajo de la base) y no actualiza `SizeOfImage`; OVMF no la mapea. Con la
+VMA al final de la imagen, objcopy reordena la sección, actualiza
+`SizeOfImage` y mantiene `Subsystem = EFI application`. Los detalles del
+parser y del contrato están en
+[`kernel-libs/docs/tecnica.md`](../../../kernel-libs/docs/tecnica.md) §6 y el
+constructor reproducible en
+[`kernel-tests/qemu/build-kbi.sh`](../../../kernel-tests/qemu/build-kbi.sh).
+
+## KMA-M0 en el arranque
+
+`kernel/src/kma.rs` embebe `repos/kernel-libs/kma/fixtures/demo.kmod` y llama a
+`kernel_core::kma::run` bajo `with_frames` justo después de `smp::park` y antes
+de virtio-blk. El cargador del TCB parsea el ELF con `repos/kernel-libs/kma`, exige ABI 1.0,
+`vermagic = 0x4b4d4130`, cero imports y un único `kma_module`; planifica
+`.text`/`.rodata`/`.data`/`.bss`/`.kma.meta`, aplica las relocaciones locales y
+mapea la imagen en una ventana propia del slot PML4 288 con `.text` RX,
+`.rodata`/`.kma.meta` R y `.data`/`.bss` RW. Después llama a `init` (debe
+devolver `0x4b4d41`), llama a `exit` y libera tablas y frames.
+
+El arranque no depende del módulo: un error de parseo, relocación, mapeo o
+`init` se registra como `kernel: kma error ...` y el kernel continúa. No hay
+firma Ed25519 (KMA-M1), imports, dependencias ni descarga en caliente real. El
+contrato completo y los límites están en
+`kernel-core/docs/tecnica/05-kma-m0.md`; el smoke es
+`repos/kernel-tests/qemu/kma-smoke.py`.
 
 ## Entrada de syscalls
 
@@ -118,6 +181,7 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `lseek` (8) | `lseek(fd, offset i64, whence)`; `SET`/`CUR`/`END`; fichero VFS; consola y pipes `-ESPIPE`; posición negativa `-EINVAL` |
 | `sendfile` (40) | `in_fd` y `out_fd` deben estar abiertos; copia en trozos de 4 KiB con `fd_read`/`fd_write` (consola o fichero según el objeto); `count` limitado a 1 MiB; si `offset != NULL` lee en esa posición, restaura el cursor del descriptor y escribe la nueva posición en `*offset` (i64 LE); si es nulo usa y avanza el cursor; `-EBADF`/`-EFAULT`/`-EINVAL`; tras transferencia parcial devuelve el total |
 | `fsync` (74), `fdatasync` (75) | validan el fd con `fd_inode`: un fichero devuelve 0, un fd cerrado `-EBADF` y un descriptor sin inodo (consola, pipe, PTY o socket) `-EINVAL`; no hay flush explícito porque el VFS escribe de forma síncrona y no se envía `Tfsync` al 9p |
+| `sync` (162) | devuelve 0: todos los filesystems soportados escriben de forma síncrona y los barriers de ext4 alcanzan el `BlockDevice::flush` (NVMe emite FLUSH); existe para `sync(1)` y fixtures |
 | `socket` (41) | `AF_INET` (2); `SOCK_DGRAM` (2) instala un `UdpSocket` y `SOCK_STREAM` (1) un `TcpSocket` en `FdObject::Socket`; acepta `SOCK_CLOEXEC` (0o2000000) y `SOCK_NONBLOCK` (0o4000) en `type` (solo se registra CLOEXEC porque los sockets siguen bloqueando); `protocol` 0 o el `IPPROTO_TCP`/`IPPROTO_UDP` que corresponda, otro `-EPROTONOSUPPORT`; otra familia `-EAFNOSUPPORT`, otro tipo `-EINVAL`; devuelve el fd |
 | `connect` (42) | `sockaddr_in` de 16 bytes (`sin_family` en orden de host, `sin_port`/`sin_addr` en red); UDP fija el peer y enlaza un puerto efímero si hace falta; TCP hace apertura activa y drena la pila hasta el handshake con un límite acotado (`-EAGAIN`/`-ECONNREFUSED`); longitud corta `-EINVAL`, puntero nulo `-EFAULT`, familia distinta `-EAFNOSUPPORT`, fd no socket `-ENOTSOCK` |
 | `accept` (43) | `-EOPNOTSUPP`: no hay servidor TCP |
@@ -216,7 +280,7 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 - `getrandom` acepta `GRND_NONBLOCK`/`GRND_RANDOM`/`GRND_INSECURE` (1/2/4)
   porque ambos caminos pueden surtir la petición; solo los bits desconocidos
   devuelven `-EINVAL`. Prefiere el dispositivo virtio-rng (ver
-  `06-virtio.md`); sin él mantiene un estado xorshift64* estático
+  [`06-virtio/02-rng.md`](06-virtio/02-rng.md)); sin él mantiene un estado xorshift64* estático
   (`AtomicU64`) sembrado una vez con `rdtsc() ^ current_pid() ^ puntero` y una
   semilla de reserva no nula. Ninguno de los dos caminos usa `RDRAND`; el
   fallback es un generador de relleno, no un CSPRNG.
