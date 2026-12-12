@@ -16,7 +16,9 @@ use super::ops::{
     fd_read, fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags, fd_write,
 };
 use super::pipe::{PipeReadEnd, PipeWriteEnd};
+use super::signalfd::Signalfd;
 use super::table::active_slot;
+use super::timerfd::Timerfd;
 
 /// Slot-less [`fd_open`] using the running process.
 pub fn open(path: &str, flags: OpenFlags, mode: Mode) -> KernelResult<u64> {
@@ -131,6 +133,16 @@ pub fn access(fd: u64) -> Option<(bool, bool)> {
 /// Slot-less eventfd lookup using the running process.
 pub fn eventfd(fd: u64) -> Option<Arc<Eventfd>> {
     super::eventfd::fd_eventfd_object(active_slot(), fd)
+}
+
+/// Slot-less signalfd lookup using the running process.
+pub fn signalfd(fd: u64) -> Option<Arc<Signalfd>> {
+    super::signalfd::fd_signalfd_object(active_slot(), fd)
+}
+
+/// Slot-less timerfd lookup using the running process.
+pub fn timerfd(fd: u64) -> Option<Arc<Timerfd>> {
+    super::timerfd::fd_timerfd_object(active_slot(), fd)
 }
 
 /// Slot-less pipe read-end lookup using the running process.

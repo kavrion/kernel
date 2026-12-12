@@ -1972,10 +1972,14 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
     setup_vfs();
 
     // Dominio, tipo y protocolo se validan antes de tocar descriptores.
+    // AF_UNIX is supported now; AF_INET6 still reaches the family check.
     assert_eq!(
-        dispatch(nr::SOCKET, 1, 2, 0, 0, 0, 0),
+        dispatch(nr::SOCKET, 10, 2, 0, 0, 0, 0),
         Errno::EAFNOSUPPORT.as_i64()
     );
+    let unix = dispatch(nr::SOCKET, 1, 2, 0, 0, 0, 0);
+    assert!(unix >= 0, "AF_UNIX datagram socket: {unix}");
+    dispatch(nr::CLOSE, unix as u64, 0, 0, 0, 0, 0);
     assert_eq!(
         dispatch(nr::SOCKET, 2, 2, 1, 0, 0, 0),
         Errno::EPROTONOSUPPORT.as_i64()
@@ -2161,7 +2165,7 @@ fn socket_type_flags_and_protocols_follow_the_linux_abi() {
         Errno::EINVAL.as_i64()
     );
     assert_eq!(
-        dispatch(nr::SOCKET, 1, 1 | SOCK_CLOEXEC, 0, 0, 0, 0),
+        dispatch(nr::SOCKET, 10, 1 | SOCK_CLOEXEC, 0, 0, 0, 0),
         Errno::EAFNOSUPPORT.as_i64()
     );
     setup_vfs();
@@ -2263,5 +2267,210 @@ fn eventfd_syscalls_validate_flags_and_install_descriptors() {
         KernelError::WouldBlock
     );
 
+    setup_vfs();
+}
+
+#[test]
+fn statfs_magics_and_capacity_are_coherent() {
+    use kernel_abi::statfs as magic;
+
+    assert_eq!(
+        super::fs::statfs_for_name("tmpfs", false).f_type,
+        magic::TMPFS_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("devtmpfs", false).f_type,
+        magic::TMPFS_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("proc", true).f_type,
+        magic::PROC_SUPER_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("ext4", false).f_type,
+        magic::EXT4_SUPER_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("rootfs", false).f_type,
+        magic::RAMFS_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("pipe", false).f_type,
+        magic::PIPEFS_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("sockfs", false).f_type,
+        magic::SOCKFS_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("anon_inodefs", false).f_type,
+        magic::ANON_INODE_FS_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("proc", true).f_flags & magic::st::RDONLY,
+        magic::st::RDONLY
+    );
+
+    for (name, readonly) in [
+        ("tmpfs", false),
+        ("devtmpfs", false),
+        ("proc", true),
+        ("ext4", false),
+        ("rootfs", false),
+        ("overlay", false),
+    ] {
+        let statfs = super::fs::statfs_for_name(name, readonly);
+        assert_ne!(statfs.f_type, 0);
+        assert!(statfs.f_bsize > 0 && statfs.f_frsize > 0);
+        assert_eq!(statfs.f_frsize, statfs.f_bsize);
+        assert!(statfs.f_namelen > 0);
+        assert!(statfs.f_bfree <= statfs.f_blocks);
+        assert!(statfs.f_bavail <= statfs.f_bfree);
+        assert!(statfs.f_ffree <= statfs.f_files);
+    }
+}
+
+#[test]
+fn statfs_and_fstatfs_validate_descriptors_and_pointers() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    assert_eq!(
+        dispatch(nr::STATFS, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::STATFS, USER_LIMIT, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FSTATFS, 63, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    // Valid descriptors with a null output buffer fail after classification.
+    for fd in [0u64, 1, 2] {
+        assert_eq!(
+            dispatch(nr::FSTATFS, fd, 0, 0, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::FSTATFS, fd, USER_LIMIT, 0, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+    }
+
+    let (read_fd, write_fd) = crate::fd::fd_pipe(0, false, false).unwrap();
+    let epfd = crate::fd::fd_epoll_create(0, false).unwrap();
+    let event_fd = crate::fd::fd_eventfd(0, 0, crate::fd::EFD_NONBLOCK).unwrap();
+    let signal_fd = crate::fd::fd_signalfd(0, 1 << 9, crate::fd::SFD_NONBLOCK).unwrap();
+    let timer_fd =
+        crate::fd::fd_timerfd_create(0, CLOCK_MONOTONIC, crate::fd::TFD_NONBLOCK).unwrap();
+    let socket_fd = crate::fd::fd_socket_alloc(0, false).unwrap();
+
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, 0),
+        Ok(crate::fd::FdFsClass::Console)
+    ));
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, read_fd),
+        Ok(crate::fd::FdFsClass::Pipe)
+    ));
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, epfd),
+        Ok(crate::fd::FdFsClass::Epoll)
+    ));
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, event_fd),
+        Ok(crate::fd::FdFsClass::Eventfd)
+    ));
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, signal_fd),
+        Ok(crate::fd::FdFsClass::Signalfd)
+    ));
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, timer_fd),
+        Ok(crate::fd::FdFsClass::Timerfd)
+    ));
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, socket_fd),
+        Ok(crate::fd::FdFsClass::Socket)
+    ));
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, 0),
+        Ok(crate::fd::FdFsClass::Console)
+    ));
+    assert_eq!(
+        crate::fd::fd_fs_class(0, 63).err(),
+        Some(KernelError::Abi(Errno::EBADF))
+    );
+
+    for fd in [
+        read_fd, write_fd, epfd, event_fd, signal_fd, timer_fd, socket_fd,
+    ] {
+        assert_eq!(
+            dispatch(nr::FSTATFS, fd, 0, 0, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        crate::fd::fd_close(0, fd).unwrap();
+    }
+    setup_vfs();
+}
+
+#[test]
+fn signalfd4_and_timerfd_syscalls_validate_arguments() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    let signal_bit = crate::signals::signal_bit(crate::signals::SIGUSR1);
+
+    assert_eq!(
+        dispatch(nr::SIGNALFD4, u64::MAX, USER_BASE, 4, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SIGNALFD4, u64::MAX, USER_BASE, 8, 0x10, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SIGNALFD4, u64::MAX, 0, 8, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+
+    assert_eq!(
+        dispatch(nr::TIMERFD_CREATE, 99, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TIMERFD_CREATE, CLOCK_MONOTONIC as u64, 0x40, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TIMERFD_SETTIME, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TIMERFD_SETTIME, 0, 0x8, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TIMERFD_GETTIME, 63, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TIMERFD_GETTIME, 0, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+
+    // A valid timerfd with a missing output buffer reaches the copy helper.
+    let timer_fd =
+        crate::fd::fd_timerfd_create(0, CLOCK_MONOTONIC, crate::fd::TFD_NONBLOCK).unwrap();
+    assert_eq!(
+        dispatch(nr::TIMERFD_GETTIME, timer_fd, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    crate::fd::fd_close(0, timer_fd).unwrap();
+
+    // The synthetic signal bit is only used to check the mask constant is
+    // available to userspace-facing tests.
+    assert_eq!(signal_bit, 1 << 9);
     setup_vfs();
 }

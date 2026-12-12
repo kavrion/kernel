@@ -22,6 +22,8 @@ use crate::pty::PtyEnd;
 use super::epoll::EpollState;
 use super::eventfd::Eventfd;
 use super::pipe::{PipeReadEnd, PipeWriteEnd};
+use super::signalfd::Signalfd;
+use super::timerfd::Timerfd;
 
 /// Maximum number of descriptors per process.
 pub const FD_MAX: usize = 64;
@@ -120,6 +122,10 @@ pub enum FdObject {
     Epoll(Arc<EpollState>),
     /// Eventfd counter shared by every duplicate of this descriptor.
     Eventfd(Arc<Eventfd>),
+    /// Signalfd mask shared by every duplicate of this descriptor.
+    Signalfd(Arc<Signalfd>),
+    /// Timerfd timer shared by every duplicate of this descriptor.
+    Timerfd(Arc<Timerfd>),
     /// Master end of a pseudo-terminal.
     PtyMaster(PtyEnd),
     /// Slave end of a pseudo-terminal.

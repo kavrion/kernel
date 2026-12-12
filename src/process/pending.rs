@@ -36,7 +36,7 @@ use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};
 
-use crate::fd::{EpollState, Eventfd, Pipe, PipeReadEnd, PipeWriteEnd};
+use crate::fd::{EpollState, Eventfd, Pipe, PipeReadEnd, PipeWriteEnd, Signalfd, Timerfd};
 use crate::net::NetSocket;
 use crate::pty::{PtyPair, PtySide};
 use kernel_fs::vfs::CacheId;
@@ -83,6 +83,18 @@ pub enum Pending {
     /// An eventfd read blocked on a zero counter.
     EventfdRead {
         eventfd: Arc<Eventfd>,
+        ptr: u64,
+        len: u64,
+    },
+    /// A signalfd read blocked with no masked signal pending.
+    SignalfdRead {
+        signalfd: Arc<Signalfd>,
+        ptr: u64,
+        len: u64,
+    },
+    /// A timerfd read blocked until the next expiration.
+    TimerfdRead {
+        timerfd: Arc<Timerfd>,
         ptr: u64,
         len: u64,
     },
@@ -203,6 +215,38 @@ impl PartialEq for Pending {
                 },
             ) => {
                 Arc::ptr_eq(left_eventfd, right_eventfd)
+                    && left_ptr == right_ptr
+                    && left_len == right_len
+            }
+            (
+                Self::SignalfdRead {
+                    signalfd: left_signalfd,
+                    ptr: left_ptr,
+                    len: left_len,
+                },
+                Self::SignalfdRead {
+                    signalfd: right_signalfd,
+                    ptr: right_ptr,
+                    len: right_len,
+                },
+            ) => {
+                Arc::ptr_eq(left_signalfd, right_signalfd)
+                    && left_ptr == right_ptr
+                    && left_len == right_len
+            }
+            (
+                Self::TimerfdRead {
+                    timerfd: left_timerfd,
+                    ptr: left_ptr,
+                    len: left_len,
+                },
+                Self::TimerfdRead {
+                    timerfd: right_timerfd,
+                    ptr: right_ptr,
+                    len: right_len,
+                },
+            ) => {
+                Arc::ptr_eq(left_timerfd, right_timerfd)
                     && left_ptr == right_ptr
                     && left_len == right_len
             }
@@ -447,6 +491,42 @@ pub(crate) fn block_on_eventfd_read(eventfd: Arc<Eventfd>, ptr: u64, len: u64) -
     result
 }
 
+/// Block the current process on a signalfd read.
+///
+/// The descriptor must be blocking and no masked signal pending. A signal
+/// queued by `kill`/`tgkill` wakes the slot; completion re-evaluates the mask.
+pub(crate) fn block_on_signalfd_read(
+    signalfd: Arc<Signalfd>,
+    ptr: u64,
+    len: u64,
+) -> KernelResult<()> {
+    let result = block_on_io(Pending::SignalfdRead {
+        signalfd: Arc::clone(&signalfd),
+        ptr,
+        len,
+    });
+    if result.is_ok() {
+        // A signal arriving between the failed read and the block must not be
+        // lost.
+        let mut table = PROCESSES.lock();
+        let slot = table.current;
+        let pending = table
+            .slots
+            .get(slot)
+            .and_then(|slot| slot.as_ref())
+            .is_some_and(|process| process.sig_pending & signalfd.mask() != 0);
+        if pending {
+            wake_signalfd_waiters(&mut table);
+        }
+    }
+    result
+}
+
+/// Block the current process on a timerfd read.
+pub(crate) fn block_on_timerfd_read(timerfd: Arc<Timerfd>, ptr: u64, len: u64) -> KernelResult<()> {
+    block_on_io(Pending::TimerfdRead { timerfd, ptr, len })
+}
+
 /// Block the current process on a PTY read.
 pub(crate) fn block_on_pty_read(
     pair: Arc<PtyPair>,
@@ -652,6 +732,30 @@ fn wake_eventfd_waiters_locked(table: &mut ProcessTable, eventfd: &Arc<Eventfd>)
     }
 }
 
+/// Mark signalfd readers and readiness waiter slots runnable after a signal is
+/// queued.
+///
+/// Any signalfd reader may be satisfied by the new pending bit; completion
+/// re-evaluates its mask and consumes a record or blocks again. `poll`/`epoll`
+/// waiters are woken too because they may watch the signalfd descriptor.
+pub(crate) fn wake_signalfd_waiters(table: &mut ProcessTable) {
+    let pending = PENDING.lock();
+    for (slot, entry) in pending.iter().enumerate() {
+        let matches = matches!(
+            entry,
+            Some(Pending::SignalfdRead { .. } | Pending::Poll { .. } | Pending::Epoll { .. })
+        );
+        if !matches {
+            continue;
+        }
+        if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
+            && process.state == TaskState::Blocked
+        {
+            process.state = TaskState::Runnable;
+        }
+    }
+}
+
 /// Wake every blocked socket reader and every `poll`/`epoll` waiter.
 ///
 /// A processed frame can satisfy any socket (`NetRead`) and any readiness set
@@ -754,25 +858,48 @@ pub(super) fn wake_pty_waiters_locked(table: &mut ProcessTable, pair: &Arc<PtyPa
     }
 }
 
-/// Earliest tick deadline among blocked `Poll`/`Epoll` waiters.
+/// Earliest tick deadline among blocked `Poll`/`Epoll`/`TimerfdRead` waiters.
 ///
 /// The syscall-exit hook uses this when no task is runnable: instead of
 /// halting forever it idles with interrupts enabled until the first timeout
-/// and then re-runs completion, so a lone process can still time out.
+/// and then re-runs completion, so a lone process can still time out. Timerfd
+/// descriptors watched by `poll`/`epoll` contribute their next expiration even
+/// when the caller asked for an infinite wait.
 pub(crate) fn next_io_deadline(table: &ProcessTable) -> Option<u64> {
     let pending = PENDING.lock();
     let mut earliest = None;
     for (slot, entry) in pending.iter().enumerate() {
         let deadline = match entry {
             Some(Pending::Poll {
-                deadline: Some(deadline),
-                ..
-            })
-            | Some(Pending::Epoll {
-                deadline: Some(deadline),
-                ..
-            }) => *deadline,
+                fds_ptr,
+                nfds,
+                deadline,
+            }) => {
+                let timerfd = table
+                    .slots
+                    .get(slot)
+                    .and_then(|slot| slot.as_ref())
+                    .and_then(|process| {
+                        crate::syscall::poll_timerfd_deadline_for(
+                            process.root,
+                            slot,
+                            *fds_ptr,
+                            *nfds,
+                        )
+                    });
+                min_deadline(*deadline, timerfd)
+            }
+            Some(Pending::Epoll {
+                state, deadline, ..
+            }) => min_deadline(
+                *deadline,
+                crate::fd::timerfd_epoll_next_deadline(slot, state),
+            ),
+            Some(Pending::TimerfdRead { timerfd, .. }) => timerfd.next_tick_deadline(),
             _ => continue,
+        };
+        let Some(deadline) = deadline else {
+            continue;
         };
         let blocked = table
             .slots
@@ -786,23 +913,51 @@ pub(crate) fn next_io_deadline(table: &ProcessTable) -> Option<u64> {
     earliest
 }
 
-/// Wake `Poll`/`Epoll` waiters whose tick deadline has expired.
+fn min_deadline(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
+    }
+}
+
+/// Wake `Poll`/`Epoll`/`TimerfdRead` waiters whose deadline has expired.
 ///
 /// Called from the timer hook with `PROCESSES` held. Completion sees the same
-/// deadline and returns 0 if no descriptor became ready in the meantime.
+/// deadline and returns 0 (or the ready events) if no descriptor became ready
+/// in the meantime.
 pub(crate) fn wake_expired_io(table: &mut ProcessTable) {
     let now = timer::ticks();
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {
         let expired = match entry {
             Some(Pending::Poll {
-                deadline: Some(deadline),
-                ..
-            })
-            | Some(Pending::Epoll {
-                deadline: Some(deadline),
-                ..
-            }) => *deadline <= now,
+                fds_ptr,
+                nfds,
+                deadline,
+            }) => {
+                let timerfd = table
+                    .slots
+                    .get(slot)
+                    .and_then(|slot| slot.as_ref())
+                    .and_then(|process| {
+                        crate::syscall::poll_timerfd_deadline_for(
+                            process.root,
+                            slot,
+                            *fds_ptr,
+                            *nfds,
+                        )
+                    });
+                min_deadline(*deadline, timerfd).is_some_and(|deadline| deadline <= now)
+            }
+            Some(Pending::Epoll {
+                state, deadline, ..
+            }) => {
+                let timerfd = crate::fd::timerfd_epoll_next_deadline(slot, state);
+                min_deadline(*deadline, timerfd).is_some_and(|deadline| deadline <= now)
+            }
+            Some(Pending::TimerfdRead { timerfd, .. }) => timerfd
+                .next_tick_deadline()
+                .is_some_and(|deadline| deadline <= now),
             _ => false,
         };
         if !expired {

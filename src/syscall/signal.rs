@@ -7,6 +7,46 @@ use super::decode_pid;
 use super::user::{read_user_u64, user_slice_mut, write_user, write_user_u64};
 use super::{KERNEL_SIGSET_SIZE, SIGACTION_SIZE};
 
+/// `signalfd4(fd, mask, sizemask, flags)`: create or update a signalfd.
+///
+/// `sizemask` must be the 8-byte kernel `sigset_t`; `flags` may only contain
+/// `SFD_CLOEXEC` and `SFD_NONBLOCK`. `fd == -1` installs a new descriptor,
+/// while an existing signalfd replaces its mask and ignores the flags.
+pub(super) fn sys_signalfd4(fd: u64, mask_ptr: u64, sizemask: u64, flags: u64) -> i64 {
+    if sizemask != KERNEL_SIGSET_SIZE {
+        return Errno::EINVAL.as_i64();
+    }
+    let allowed = crate::fd::SFD_CLOEXEC | crate::fd::SFD_NONBLOCK;
+    if flags & !allowed != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    let mask = match read_user_u64(mask_ptr) {
+        Ok(mask) => mask,
+        Err(errno) => return errno.as_i64(),
+    };
+    let slot = crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0);
+    let fd = fd as u32 as i32;
+    if fd == -1 {
+        return match crate::fd::fd_signalfd(slot, mask, flags) {
+            Ok(fd) => match i64::try_from(fd) {
+                Ok(fd) => fd,
+                Err(_) => Errno::EOVERFLOW.as_i64(),
+            },
+            Err(error) => error.as_errno().as_i64(),
+        };
+    }
+    if fd < 0 {
+        return Errno::EBADF.as_i64();
+    }
+    let fd = fd as u64;
+    match crate::fd::fd_signalfd_update(slot, fd, mask) {
+        Ok(()) => i64::try_from(fd).unwrap_or(Errno::EOVERFLOW.as_i64()),
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
 /// Read the kernel `struct sigaction` at `ptr` (32 bytes).
 ///
 /// Layout: handler at 0, flags at 8, restorer at 16 and mask at 24. Every field

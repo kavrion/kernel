@@ -14,11 +14,14 @@
 //! and draining with activity wakes the waiters with
 //! [`crate::process::wake_net_waiters`].
 //!
-//! [`UdpSocket`] y [`TcpSocket`] añaden el contrato de descriptor Linux que la
-//! pila no modela: puerto local efímero, peer conectado, filtrado de origen,
-//! liberación del puerto en `Drop` y, en TCP, el bucle acotado de `connect`
-//! hasta el handshake. [`NetSocket`] unifica ambos tipos detrás de
-//! [`crate::fd::FdObject::Socket`]. Los errores de una pila ausente se traducen
+//! [`UdpSocket`], [`TcpSocket`] y [`UnixSocket`] añaden el contrato de
+//! descriptor Linux que la pila no modela: puerto local efímero, peer
+//! conectado, filtrado de origen, liberación del puerto en `Drop` y, en TCP,
+//! el bucle acotado de `connect` hasta el handshake. [`NetSocket`] unifica los
+//! tres tipos detrás de [`crate::fd::FdObject::Socket`]; `AF_UNIX` cubre
+//! `socketpair(2)`, pathname/abstract, `listen`/`accept` y datagramas. Los
+//! bloqueos de lectura/aceptación usan `Pending::NetRead`/`NetAccept` y los
+//! `write`/`connect`/`shutdown` locales despiertan a los waiters. Los errores de una pila ausente se traducen
 //! a `ENETDOWN`; un puerto no enlazado en `send` es `EADDRNOTAVAIL`/`ENOTCONN`.
 //!
 //! Current limits: `recv`/`recvfrom` sleep until a datagram or segment
@@ -59,13 +62,16 @@ mod boot_dhcp;
 mod net_socket;
 mod sockopt;
 mod tcp_socket;
-pub use net_socket::NetSocket;
+mod unix_socket;
+pub use net_socket::{AcceptedSocket, NetSocket};
 pub use sockopt::{
-    DEFAULT_SOCKET_BUF, IP_TOS, IPPROTO_IP, SO_DOMAIN, SO_ERROR, SO_KEEPALIVE, SO_PROTOCOL,
-    SO_RCVBUF, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDBUF, SO_SNDTIMEO, SO_TYPE, SOCKOPT_INT_LEN,
-    SOCKOPT_TIMEVAL_LEN, SOL_SOCKET, SockOptValue, SockOptions, TCP_NODELAY,
+    DEFAULT_SOCKET_BUF, IP_TOS, IPPROTO_IP, SO_ACCEPTCONN, SO_DOMAIN, SO_ERROR, SO_KEEPALIVE,
+    SO_PASSCRED, SO_PROTOCOL, SO_RCVBUF, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDBUF, SO_SNDTIMEO,
+    SO_TYPE, SOCKOPT_INT_LEN, SOCKOPT_TIMEVAL_LEN, SOL_SOCKET, SockOptValue, SockOptions,
+    TCP_NODELAY,
 };
 pub use tcp_socket::TcpSocket;
+pub use unix_socket::UnixSocket;
 
 /// Dirección IPv4 asignada a la interfaz de red activa.
 pub const NET_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);

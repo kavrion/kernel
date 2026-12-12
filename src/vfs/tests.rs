@@ -411,6 +411,46 @@ fn mount_and_umount_proc() {
 }
 
 #[test]
+fn mount_sysfs_exposes_class_tty_and_devpts_aliases_the_pty_layer() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    let _ = umount("/sys");
+    let _ = umount("/dev/pts");
+    let _ = mkdir("/sys", Mode::new(0o555));
+
+    mount("/sys", "sysfs", "sysfs", 0).unwrap();
+    let dev = stat_path("/sys/class/tty/ttyS0/dev").unwrap();
+    assert_eq!(dev.mode, kernel_fs::vfs::S_IFREG | 0o444);
+    assert!(dev.size > 0);
+    let fd = open(
+        "/sys/class/tty/ttyS0/dev",
+        OpenFlags::RDONLY,
+        Mode::new(0o444),
+    )
+    .unwrap();
+    let mut buffer = [0u8; 16];
+    let read = read(fd, &mut buffer).unwrap();
+    assert_eq!(&buffer[..read], b"4:64\n");
+    close(fd).unwrap();
+    assert_eq!(
+        VFS.lock()
+            .mounts()
+            .iter()
+            .find(|point| point.target() == "/sys")
+            .map(|point| point.flags()),
+        Some(MountFlags::RDONLY)
+    );
+    umount("/sys").unwrap();
+
+    mount("/dev/pts", "devpts", "devpts", 0).unwrap();
+    let ptmx = stat_path("/dev/pts/ptmx").unwrap();
+    assert_eq!(ptmx.mode, kernel_fs::vfs::S_IFCHR | 0o666);
+    let slave = stat_path("/dev/pts/3").unwrap();
+    assert_eq!(slave.mode, kernel_fs::vfs::S_IFCHR | 0o620);
+    umount("/dev/pts").unwrap();
+}
+
+#[test]
 fn mount_rejects_unknown_filesystems_and_bad_targets() {
     let _guard = TEST_LOCK.lock();
     setup();
@@ -519,7 +559,7 @@ fn symlink_link_rename_and_metadata_operations() {
 
     symlink("/t-file", "/t-link").unwrap();
     assert_eq!(readlink("/t-link").unwrap(), b"/t-file");
-    let link_meta = stat_path("/t-link").unwrap();
+    let link_meta = lstat_path("/t-link").unwrap();
     assert_eq!(link_meta.mode & S_IFMT, S_IFLNK);
     assert_eq!(link_meta.size, 7);
 

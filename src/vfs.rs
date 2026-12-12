@@ -38,7 +38,7 @@ use kernel_fs::vfs::S_IFCHR;
 use kernel_fs::vfs::{
     DirEntry, FileType, Inode, InodeFile, InodeRef, S_IFDIR, S_IFMT, S_IFREG, Vfs,
 };
-use kernel_fs::{CpioEntrySpec, CpioFs, DevFs, OverlayFs, ProcFs, SysFs};
+use kernel_fs::{CpioEntrySpec, CpioFs, DevFs, DevPtsFs, OverlayFs, ProcFs, SysFs};
 use kernel_libs::cpio::CpioArchive;
 
 #[cfg(test)]
@@ -138,7 +138,7 @@ fn setup() -> KernelResult<()> {
     let mut vfs = VFS.lock();
     vfs.mount_fs("/", &tmpfs, "tmpfs", MountFlags::empty())?;
     for directory in [
-        "/etc", "/tmp", "/bin", "/overlay", "/persist", "/usr", "/lib", "/lib64", "/host",
+        "/etc", "/tmp", "/bin", "/overlay", "/persist", "/usr", "/lib", "/lib64", "/host", "/sys",
     ] {
         vfs.mkdir(directory, Mode::new(0o755))?;
     }
@@ -272,11 +272,11 @@ fn mount_flags_from_ms(flags: u32) -> MountFlags {
 /// El destino debe ser una ruta absoluta a un directorio existente. Los
 /// drivers soportados son `proc` (siempre de solo lectura), `tmpfs`,
 /// `devtmpfs` (nodos de caracteres fijos más dispositivos de bloque
-/// registrados), `sysfs` (todavía un marcador de posición) y `ext4`
-/// (dispositivo de bloque resuelto por el registro de devfs); cualquier otro
-/// devuelve `ENODEV`. `flags` usa los bits Linux `MS_*`; los bits no
-/// soportados se ignoran. Un destino que ya tiene un montaje devuelve
-/// `AlreadyExists` (`EEXIST`).
+/// registrados), `devpts` (vista mínima del registro PTY nativo), `sysfs`
+/// (solo lectura; `class/tty`), `overlay` y `ext4` (dispositivo de bloque
+/// resuelto por el registro de devfs); cualquier otro devuelve `ENODEV`.
+/// `flags` usa los bits Linux `MS_*`; los bits no soportados se ignoran. Un
+/// destino que ya tiene un montaje devuelve `AlreadyExists` (`EEXIST`).
 ///
 /// Para `ext4`, `source` acepta `/dev/vda1` o el nombre desnudo del registro
 /// `vda1`. Una fuente vacía o no registrada devuelve `ENODEV`. Sin
@@ -312,9 +312,18 @@ pub fn mount(target: &str, source: &str, fstype: &str, flags: u32) -> KernelResu
         "devtmpfs" => VFS
             .lock()
             .mount_fs(&target, &DevFs::new(), source, mount_flags),
-        "sysfs" => VFS
-            .lock()
-            .mount_fs(&target, &SysFs::new(), source, mount_flags),
+        "devpts" => VFS.lock().mount_fs(
+            &target,
+            &DevPtsFs::new(),
+            source,
+            mount_flags | MountFlags::NOSUID | MountFlags::NOEXEC,
+        ),
+        "sysfs" => VFS.lock().mount_fs(
+            &target,
+            &SysFs::new(),
+            source,
+            mount_flags | MountFlags::RDONLY,
+        ),
         "ext4" => {
             let device = block_device_from_source(source)?;
             // Construye la instancia ext4 antes de tomar el candado del VFS:
@@ -599,6 +608,106 @@ pub(crate) fn metadata_for(inode: &dyn Inode) -> Metadata {
     }
 }
 
+/// Translate a global cwd into the path the logical-root walker expects.
+///
+/// The walker interprets its `cwd` argument relative to the logical root, so a
+/// process chrooted to `/mnt` with cwd `/mnt/usr` must present `/usr` to it.
+/// A cwd that is not below the root falls back to `/`, which keeps resolution
+/// inside the root instead of escaping it.
+fn logical_cwd(root: &str, cwd: &str) -> String {
+    if root == "/" {
+        return String::from(cwd);
+    }
+    if cwd == root {
+        return String::from("/");
+    }
+    match cwd.strip_prefix(root) {
+        Some(rest) if rest.starts_with('/') => String::from(rest),
+        _ => String::from("/"),
+    }
+}
+
+/// Build the absolute logical path for `cwd` + `path`.
+///
+/// Lexical only: `.` and `..` are collapsed and an absolute result clamps at
+/// `/`. This is the path an absolute symlink target is anchored to.
+fn logical_absolute(cwd: &str, path: &str) -> KernelResult<String> {
+    if path.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if path.starts_with('/') {
+        return path::normalize(path);
+    }
+    let base = path::normalize(cwd)?;
+    let joined = if base == "/" {
+        format!("/{path}")
+    } else {
+        format!("{base}/{path}")
+    };
+    path::normalize(&joined)
+}
+
+/// Resolve `path` as seen from inside the logical root `root`.
+///
+/// The result is the canonical *global* VFS path (for example
+/// `/mnt/usr/lib/...` for `/lib/...` inside a root mounted at `/mnt`).
+/// `cwd` is the global working directory; it is translated to the root view
+/// before walking. When `follow_final` is false the final symlink is kept.
+///
+/// A missing final component is accepted so callers such as `open(O_CREAT)`
+/// and `mkdir` can create it: the canonical parent is resolved inside the
+/// root and the validated final name is appended. A dangling final symlink is
+/// reported as `ENOENT` instead of being bypassed, because the global walker
+/// would otherwise follow its target outside the root.
+pub(crate) fn resolve_root_path(
+    root: &str,
+    cwd: &str,
+    path: &str,
+    follow_final: bool,
+) -> KernelResult<String> {
+    let cwd = logical_cwd(root, cwd);
+    let vfs = VFS.lock();
+    match vfs.resolve_from_root_with(root, &cwd, path, follow_final) {
+        Ok((_, canonical)) => Ok(canonical),
+        Err(KernelError::NotFound) => {
+            if follow_final && vfs.resolve_from_root_with(root, &cwd, path, false).is_ok() {
+                return Err(KernelError::NotFound);
+            }
+            let logical = logical_absolute(&cwd, path)?;
+            let (parent, name) = match path::split_parent(&logical) {
+                Ok(split) => split,
+                Err(_) => return Err(KernelError::NotFound),
+            };
+            let canonical_parent = vfs.resolve_from_root(root, "/", parent)?;
+            if canonical_parent == "/" {
+                Ok(format!("/{name}"))
+            } else {
+                Ok(format!("{canonical_parent}/{name}"))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Express a canonical global path as a path inside the logical root.
+///
+/// `execve` uses this to look up initramfs fallbacks by their in-root name:
+/// the root prefix is stripped and the result starts with `/`. A path outside
+/// the root is returned unchanged, clamped at `/`.
+pub(crate) fn root_relative_global(root: &str, path: &str) -> KernelResult<String> {
+    let normalized = path::normalize(path)?;
+    if root == "/" {
+        return Ok(normalized);
+    }
+    if normalized == root {
+        return Ok(String::from("/"));
+    }
+    match normalized.strip_prefix(root) {
+        Some(rest) if rest.starts_with('/') => Ok(String::from(rest)),
+        _ => Ok(normalized),
+    }
+}
+
 /// Report metadata for `path`.
 ///
 /// Direct callers and tests get relative paths resolved against `/`; the
@@ -614,6 +723,20 @@ pub fn stat_path(path: &str) -> KernelResult<Metadata> {
         vfs.mount_snapshot(&absolute)?
     };
     let inode = kernel_fs::vfs::walk_mount(&mount, &normalized)?;
+    Ok(metadata_for(&*inode))
+}
+
+/// Report metadata for `path` without following a final symbolic link.
+pub fn lstat_path(path: &str) -> KernelResult<Metadata> {
+    if path.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let absolute = path::resolve_at("/", path)?;
+    let (mount, normalized) = {
+        let vfs = VFS.lock();
+        vfs.mount_snapshot(&absolute)?
+    };
+    let inode = kernel_fs::vfs::walk_mount_nofollow(&mount, &normalized)?;
     Ok(metadata_for(&*inode))
 }
 
@@ -633,7 +756,7 @@ pub fn readlink(path: &str) -> KernelResult<Vec<u8>> {
         let vfs = VFS.lock();
         vfs.mount_snapshot(&absolute)?
     };
-    let inode = kernel_fs::vfs::walk_mount(&mount, &normalized)?;
+    let inode = kernel_fs::vfs::walk_mount_nofollow(&mount, &normalized)?;
     if inode.file_type() != FileType::Symlink {
         return Err(KernelError::Abi(Errno::EINVAL));
     }

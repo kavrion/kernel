@@ -116,6 +116,9 @@ pub(super) struct Process {
     pub(super) mmap_base: u64,
     /// Current working directory, inherited by fork and preserved by exec.
     pub(super) cwd: Cwd,
+    /// Logical filesystem root (`chroot`), inherited by fork and preserved by
+    /// exec. It is a global VFS path such as `/mnt`; `/` means the real root.
+    pub(super) fs_root: Cwd,
     /// Blocked signal mask; delivery skips every set bit.
     pub(super) sig_blocked: u64,
     /// Pending signals; signal `n` is bit `n - 1`.
@@ -224,6 +227,7 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
                 brk,
                 mmap_base: USER_STACK_BOTTOM,
                 cwd: Cwd::root(),
+                fs_root: Cwd::root(),
                 sig_blocked: 0,
                 sig_pending: 0,
                 in_sigsuspend: false,
@@ -448,6 +452,28 @@ pub fn set_current_cwd(path: &str) -> KernelResult<()> {
     set_cwd(&mut table, path)
 }
 
+/// Logical filesystem root of the running process, or `/` before init.
+pub fn current_fs_root() -> Cwd {
+    if !INIT_OK.load(Ordering::Acquire) {
+        return Cwd::root();
+    }
+    let table = PROCESSES.lock();
+    process_fs_root(&table)
+}
+
+/// Replace the logical filesystem root of the running process.
+///
+/// The path must be absolute and NUL-free; callers resolve it and require a
+/// directory first. The value is stored verbatim as a global VFS path and
+/// inherited by fork. Returns `EAGAIN` before the process table exists.
+pub fn set_current_fs_root(path: &str) -> KernelResult<()> {
+    if !INIT_OK.load(Ordering::Acquire) {
+        return Err(KernelError::WouldBlock);
+    }
+    let mut table = PROCESSES.lock();
+    set_fs_root(&mut table, path)
+}
+
 /// File-creation mask of the running process, or [`DEFAULT_UMASK`] before init.
 pub fn current_umask() -> u32 {
     if !INIT_OK.load(Ordering::Acquire) {
@@ -568,6 +594,15 @@ pub(super) fn process_cwd(table: &ProcessTable) -> Cwd {
 pub(super) fn set_cwd(table: &mut ProcessTable, path: &str) -> KernelResult<()> {
     let process = resource_process_mut(table).ok_or(KernelError::WouldBlock)?;
     process.cwd.set(path)
+}
+
+pub(super) fn process_fs_root(table: &ProcessTable) -> Cwd {
+    resource_process(table).map_or(Cwd::root(), |process| process.fs_root)
+}
+
+pub(super) fn set_fs_root(table: &mut ProcessTable, path: &str) -> KernelResult<()> {
+    let process = resource_process_mut(table).ok_or(KernelError::WouldBlock)?;
+    process.fs_root.set(path)
 }
 
 pub(super) fn process_umask(table: &ProcessTable) -> u32 {

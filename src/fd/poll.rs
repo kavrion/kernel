@@ -37,6 +37,21 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
         return POLLNVAL;
     };
     let entry = object.lock();
+    // Signalfd readiness needs the process pending set, which is protected by
+    // `PROCESSES`; release the object lock before taking it.
+    let signalfd = match &*entry {
+        FdObject::Signalfd(signalfd) => Some(alloc::sync::Arc::clone(signalfd)),
+        _ => None,
+    };
+    if let Some(signalfd) = signalfd {
+        drop(entry);
+        let (readable, _) = signalfd.poll(slot);
+        return if readable && events & POLLIN != 0 {
+            POLLIN
+        } else {
+            0
+        };
+    }
     match &*entry {
         FdObject::Console { read, write } => {
             let mut revents = 0;
@@ -87,6 +102,15 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
             }
             revents
         }
+        // Readiness of a signalfd was handled above without the object lock.
+        FdObject::Signalfd(_) => 0,
+        FdObject::Timerfd(timerfd) => {
+            let mut revents = 0;
+            if timerfd.poll().0 && events & POLLIN != 0 {
+                revents |= POLLIN;
+            }
+            revents
+        }
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => pty_revents(end.ready(), events),
         FdObject::Socket(socket) => {
             let readable = socket.readable();
@@ -97,6 +121,9 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
             }
             if writable && events & POLLOUT != 0 {
                 revents |= POLLOUT;
+            }
+            if socket.hangup() {
+                revents |= POLLHUP;
             }
             revents
         }

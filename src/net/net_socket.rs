@@ -1,22 +1,80 @@
-//! UDP/TCP union behind [`crate::fd::FdObject::Socket`].
+//! UDP/TCP/UNIX union behind [`crate::fd::FdObject::Socket`].
 //!
-//! The concrete types live in their own modules ([`UdpSocket`] in [`super`]
-//! and [`TcpSocket`] in [`super::tcp_socket`]); this enum only dispatches the
-//! common descriptor semantics. Accepted handles are created with
-//! [`super::TcpSocket::from_accepted`] and installed through
+//! The concrete types live in their own modules ([`UdpSocket`] in [`super`],
+//! [`TcpSocket`] in [`super::tcp_socket`] and [`UnixSocket`] in
+//! [`super::unix_socket`]); this enum only dispatches the common descriptor
+//! semantics. Accepted handles are created with [`super::TcpSocket::from_accepted`]
+//! or the `AF_UNIX` accept queue and installed through
 //! [`crate::fd::fd_tcp_accepted`].
 
 use kernel_abi::Errno;
 use kernel_core::{KernelError, KernelResult};
 
-use super::{Ipv4Addr, SockOptValue, TcpSocket, UdpSocket};
+use kernel_net::unix::{UnixAddr, UnixSocketType};
 
-/// Network socket behind one descriptor: UDP datagrams or a TCP stream.
+use super::{Ipv4Addr, SockOptValue, TcpSocket, UdpSocket, UnixSocket};
+
+/// Network socket behind one descriptor: UDP datagrams, a TCP stream or a
+/// local `AF_UNIX` socket.
 pub enum NetSocket {
     /// Datagram socket.
     Udp(UdpSocket),
     /// Stream socket (client, listener or accepted connection).
     Tcp(TcpSocket),
+    /// Local socket (pair, datagram or stream listener/connection).
+    Unix(UnixSocket),
+}
+
+/// A connection returned by [`NetSocket::accept`].
+///
+/// The completion path of `Pending::NetAccept` is shared by TCP and UNIX; the
+/// enum keeps the concrete handle typed while `peer_addr()` preserves the
+/// `(IPv4, port)` shape that path already writes for TCP. UNIX peers report
+/// the placeholder `0.0.0.0:0`; the syscall layer branches on the family and
+/// writes a real `sockaddr_un` when it installs the descriptor immediately.
+pub enum AcceptedSocket {
+    /// Accepted TCP connection.
+    Tcp(TcpSocket),
+    /// Accepted UNIX stream connection.
+    Unix(UnixSocket),
+}
+
+impl AcceptedSocket {
+    /// Connected peer for the TCP completion path.
+    pub fn peer_addr(&self) -> Option<(Ipv4Addr, u16)> {
+        match self {
+            Self::Tcp(socket) => socket.peer_addr(),
+            Self::Unix(_) => Some((Ipv4Addr::ANY, 0)),
+        }
+    }
+
+    /// UNIX peer address, `None` for an unnamed peer.
+    pub fn peer_unix(&self) -> Option<UnixAddr> {
+        match self {
+            Self::Tcp(_) => None,
+            Self::Unix(socket) => socket.peer_addr(),
+        }
+    }
+
+    /// Convert into the object stored behind the new descriptor.
+    pub fn into_net_socket(self) -> NetSocket {
+        match self {
+            Self::Tcp(socket) => NetSocket::Tcp(socket),
+            Self::Unix(socket) => NetSocket::Unix(socket),
+        }
+    }
+}
+
+impl From<TcpSocket> for AcceptedSocket {
+    fn from(socket: TcpSocket) -> Self {
+        Self::Tcp(socket)
+    }
+}
+
+impl From<UnixSocket> for AcceptedSocket {
+    fn from(socket: UnixSocket) -> Self {
+        Self::Unix(socket)
+    }
 }
 
 impl NetSocket {
@@ -31,34 +89,58 @@ impl NetSocket {
                 None => Err(KernelError::WouldBlock),
             },
             Self::Tcp(socket) => socket.read(buf),
+            Self::Unix(socket) => socket.read(buf),
         }
     }
 
-    /// UDP datagram with its source; `EOPNOTSUPP` on TCP.
+    /// UDP datagram with its source; `EOPNOTSUPP` on TCP/UNIX.
     ///
-    /// Complements [`read`](Self::read) for `recvfrom`: the
-    /// [`crate::process::Pending::NetRead`] completion uses this method to
-    /// write the sender `sockaddr_in`.
+    /// UNIX `recvfrom` uses [`recv_unix_from`](Self::recv_unix_from) because
+    /// its source address is a `sockaddr_un`, not an IPv4 pair.
     pub fn recv_from(&self, buf: &mut [u8]) -> KernelResult<Option<(Ipv4Addr, u16, usize)>> {
         match self {
             Self::Udp(socket) => socket.recv_from(buf),
-            Self::Tcp(_) => Err(KernelError::Abi(Errno::EOPNOTSUPP)),
+            Self::Tcp(_) | Self::Unix(_) => Err(KernelError::Abi(Errno::EOPNOTSUPP)),
         }
     }
 
-    /// Put a TCP socket in passive mode; `EOPNOTSUPP` on UDP.
+    /// UNIX message with its optional source address.
+    pub fn recv_unix_from(
+        &self,
+        buf: &mut [u8],
+    ) -> KernelResult<Option<(Option<UnixAddr>, usize)>> {
+        match self {
+            Self::Unix(socket) => socket.recv_from(buf),
+            Self::Udp(_) | Self::Tcp(_) => Err(KernelError::Abi(Errno::EOPNOTSUPP)),
+        }
+    }
+
+    /// Put a stream socket in passive mode; `EOPNOTSUPP` on datagrams.
     pub fn listen(&self, backlog: usize) -> KernelResult<()> {
         match self {
             Self::Udp(_) => Err(KernelError::Abi(Errno::EOPNOTSUPP)),
             Self::Tcp(socket) => socket.listen(backlog),
+            Self::Unix(socket) => socket.listen(backlog),
         }
     }
 
-    /// Pop an accepted connection; `EOPNOTSUPP` on UDP.
-    pub fn accept(&self, nonblock: bool) -> KernelResult<Option<TcpSocket>> {
+    /// Pop an accepted connection; `EOPNOTSUPP` on datagrams.
+    pub fn accept(&self, nonblock: bool) -> KernelResult<Option<AcceptedSocket>> {
         match self {
             Self::Udp(_) => Err(KernelError::Abi(Errno::EOPNOTSUPP)),
-            Self::Tcp(socket) => socket.accept(nonblock),
+            Self::Tcp(socket) => socket
+                .accept(nonblock)
+                .map(|accepted| accepted.map(AcceptedSocket::Tcp)),
+            Self::Unix(socket) => match socket.accept(nonblock)? {
+                Some(accepted) => {
+                    // `accept4`'s SOCK_NONBLOCK applies to the new socket; a
+                    // non-blocking listener alone does not make it inherit
+                    // the flag (Linux resets file-status flags on accept).
+                    accepted.set_nonblock(nonblock);
+                    Ok(Some(AcceptedSocket::Unix(accepted)))
+                }
+                None => Ok(None),
+            },
         }
     }
 
@@ -70,6 +152,24 @@ impl NetSocket {
                 Ok(data.len())
             }
             Self::Tcp(socket) => socket.send(data),
+            Self::Unix(socket) => socket.write(data),
+        }
+    }
+
+    /// UNIX datagram send to an explicit `sockaddr_un`.
+    pub fn send_unix_to(&self, addr: &UnixAddr, data: &[u8]) -> KernelResult<usize> {
+        match self {
+            Self::Unix(socket) => socket.send_to(addr, data),
+            Self::Udp(_) | Self::Tcp(_) => Err(KernelError::Abi(Errno::EOPNOTSUPP)),
+        }
+    }
+
+    /// `shutdown(2)` dispatched to the concrete socket.
+    pub fn shutdown(&self, how: u64) -> KernelResult<()> {
+        match self {
+            Self::Udp(_) => Ok(()),
+            Self::Tcp(socket) => socket.shutdown(how),
+            Self::Unix(socket) => socket.shutdown(how),
         }
     }
 
@@ -78,6 +178,7 @@ impl NetSocket {
         match self {
             Self::Udp(socket) => socket.readable(),
             Self::Tcp(socket) => socket.readable(),
+            Self::Unix(socket) => socket.readable(),
         }
     }
 
@@ -86,38 +187,108 @@ impl NetSocket {
         match self {
             Self::Udp(socket) => socket.writable(),
             Self::Tcp(socket) => socket.writable(),
+            Self::Unix(socket) => socket.writable(),
         }
     }
 
-    /// Bound local address.
+    /// `POLLHUP` readiness; only local streams report a peer close.
+    pub fn hangup(&self) -> bool {
+        match self {
+            Self::Udp(_) | Self::Tcp(_) => false,
+            Self::Unix(socket) => socket.hangup(),
+        }
+    }
+
+    /// Bound local address (IPv4 sockets only).
     pub fn local_addr(&self) -> Option<(Ipv4Addr, u16)> {
         match self {
             Self::Udp(socket) => socket.local_addr(),
             Self::Tcp(socket) => socket.local_addr(),
+            Self::Unix(_) => None,
         }
     }
 
-    /// Connected peer.
+    /// Connected peer (IPv4 sockets only).
     pub fn peer_addr(&self) -> Option<(Ipv4Addr, u16)> {
         match self {
             Self::Udp(socket) => socket.peer_addr(),
             Self::Tcp(socket) => socket.peer_addr(),
+            Self::Unix(_) => None,
         }
     }
 
-    /// Store one `setsockopt` value on the concrete UDP/TCP socket.
+    /// Bound local `sockaddr_un`, `None` for other families.
+    pub fn local_unix(&self) -> Option<UnixAddr> {
+        match self {
+            Self::Unix(socket) => socket.local_addr(),
+            Self::Udp(_) | Self::Tcp(_) => None,
+        }
+    }
+
+    /// Connected peer `sockaddr_un`, `None` for other families or unnamed.
+    pub fn peer_unix(&self) -> Option<UnixAddr> {
+        match self {
+            Self::Unix(socket) => socket.peer_addr(),
+            Self::Udp(_) | Self::Tcp(_) => None,
+        }
+    }
+
+    /// Whether a local socket completed a connection.
+    pub fn is_connected(&self) -> bool {
+        match self {
+            Self::Udp(_) => false,
+            Self::Tcp(socket) => socket.peer_addr().is_some(),
+            Self::Unix(socket) => socket.is_connected(),
+        }
+    }
+
+    /// Whether a stream socket is listening.
+    pub fn is_listening(&self) -> bool {
+        match self {
+            Self::Udp(_) => false,
+            Self::Tcp(socket) => socket.is_listening(),
+            Self::Unix(socket) => socket.is_listening(),
+        }
+    }
+
+    /// UNIX socket type, `None` for the IP families.
+    pub fn unix_kind(&self) -> Option<UnixSocketType> {
+        match self {
+            Self::Unix(socket) => Some(socket.kind()),
+            Self::Udp(_) | Self::Tcp(_) => None,
+        }
+    }
+
+    /// Stored non-blocking state; only local sockets model it so far.
+    pub fn nonblock(&self) -> bool {
+        match self {
+            Self::Unix(socket) => socket.nonblock(),
+            Self::Udp(_) | Self::Tcp(_) => false,
+        }
+    }
+
+    /// Store `O_NONBLOCK`/`SOCK_NONBLOCK`; a no-op for IP sockets.
+    pub fn set_nonblock(&self, nonblock: bool) {
+        if let Self::Unix(socket) = self {
+            socket.set_nonblock(nonblock);
+        }
+    }
+
+    /// Store one `setsockopt` value on the concrete socket.
     pub fn set_option(&self, level: u64, optname: u64, value: SockOptValue) -> Result<(), Errno> {
         match self {
             Self::Udp(socket) => socket.set_option(level, optname, value),
             Self::Tcp(socket) => socket.set_option(level, optname, value),
+            Self::Unix(socket) => socket.set_option(level, optname, value),
         }
     }
 
-    /// Read one stored `getsockopt` value from the concrete UDP/TCP socket.
+    /// Read one stored `getsockopt` value from the concrete socket.
     pub fn get_option(&self, level: u64, optname: u64) -> Result<SockOptValue, Errno> {
         match self {
             Self::Udp(socket) => socket.get_option(level, optname),
             Self::Tcp(socket) => socket.get_option(level, optname),
+            Self::Unix(socket) => socket.get_option(level, optname),
         }
     }
 }
@@ -127,6 +298,7 @@ impl core::fmt::Debug for NetSocket {
         match self {
             Self::Udp(_) => f.write_str("NetSocket::Udp"),
             Self::Tcp(_) => f.write_str("NetSocket::Tcp"),
+            Self::Unix(_) => f.write_str("NetSocket::Unix"),
         }
     }
 }

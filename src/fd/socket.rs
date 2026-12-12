@@ -1,9 +1,9 @@
-//! Descriptors for accepted TCP sockets.
+//! Descriptors for accepted TCP and UNIX sockets.
 //!
-//! `accept(2)` obtains a [`TcpSocket`] already bound to the handle returned by
-//! `kernel-net`; this module installs it as [`FdObject::Socket`] in the lowest
-//! free descriptor of the process. Keeping the install here avoids another
-//! circular dependency in `ops.rs` and preserves the lock order documented in
+//! `accept(2)` obtains a [`TcpSocket`] or [`UnixSocket`] already connected to
+//! its peer; this module installs it as [`FdObject::Socket`] in the lowest free
+//! descriptor of the process. Keeping the install here avoids another circular
+//! dependency in `ops.rs` and preserves the lock order documented in
 //! [`super`]: accept completion runs with `PROCESSES` held and only touches
 //! `FD_TABLES` afterwards.
 
@@ -11,26 +11,36 @@ use alloc::sync::Arc;
 
 use kernel_core::KernelResult;
 
-use crate::net::{NetSocket, TcpSocket};
+use crate::net::{AcceptedSocket, NetSocket};
 
 use super::table::{FdObject, fd_insert};
 
+/// Install an arbitrary connected socket in `slot`.
+///
+/// Used by `socketpair(2)`, `accept(2)` and `accept4(2)`. `cloexec` mirrors
+/// the `SOCK_CLOEXEC` flag. If no descriptor is free the socket is destroyed
+/// and its `Drop` releases the connection and any bound name.
+pub fn fd_socket_install(slot: usize, socket: NetSocket, cloexec: bool) -> KernelResult<u64> {
+    fd_insert(slot, FdObject::Socket(Arc::new(socket)), cloexec)
+}
+
 /// Install an accepted connection in `slot`.
 ///
-/// `cloexec` mirrors `accept4`'s `SOCK_CLOEXEC`. If no descriptor is free, the
-/// [`TcpSocket`] is destroyed and its `Drop` releases the accepted handle.
-pub fn fd_tcp_accepted(slot: usize, socket: TcpSocket, cloexec: bool) -> KernelResult<u64> {
-    fd_insert(
-        slot,
-        FdObject::Socket(Arc::new(NetSocket::Tcp(socket))),
-        cloexec,
-    )
+/// `cloexec` mirrors `accept4`'s `SOCK_CLOEXEC`. The argument accepts either a
+/// bare [`TcpSocket`] (older callers) or the [`AcceptedSocket`] returned by
+/// [`NetSocket::accept`].
+pub fn fd_tcp_accepted(
+    slot: usize,
+    accepted: impl Into<AcceptedSocket>,
+    cloexec: bool,
+) -> KernelResult<u64> {
+    fd_socket_install(slot, accepted.into().into_net_socket(), cloexec)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::{Ipv4Addr, TcpAccepted};
+    use crate::net::{Ipv4Addr, TcpAccepted, TcpSocket};
 
     #[test]
     fn accepted_socket_keeps_the_wire_port_and_peer() {

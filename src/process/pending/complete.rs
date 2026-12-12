@@ -54,6 +54,12 @@ pub(crate) fn complete_pending(
         Pending::EventfdRead { eventfd, ptr, len } => {
             complete_eventfd_read(table, slot, frame, &eventfd, ptr, len)
         }
+        Pending::SignalfdRead { signalfd, ptr, len } => {
+            complete_signalfd_read(table, slot, frame, &signalfd, ptr, len)
+        }
+        Pending::TimerfdRead { timerfd, ptr, len } => {
+            complete_timerfd_read(table, slot, frame, &timerfd, ptr, len)
+        }
         Pending::PtyRead {
             pair,
             side,
@@ -354,6 +360,124 @@ fn complete_eventfd_read(
         }
         Err(KernelError::WouldBlock) => {
             if eventfd.nonblock() {
+                set_frame_result(frame, Errno::EAGAIN.as_i64());
+                set_slot_state(table, slot, TaskState::Running);
+                PendingOutcome::Ready
+            } else {
+                set_slot_state(table, slot, TaskState::Blocked);
+                PendingOutcome::Blocked
+            }
+        }
+        Err(error) => {
+            set_frame_result(frame, error.as_errno().as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+    }
+}
+
+/// Retry a blocked signalfd read in the target address space.
+fn complete_signalfd_read(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    signalfd: &crate::fd::Signalfd,
+    ptr: u64,
+    len: u64,
+) -> PendingOutcome {
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let root = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(Frame::default(), |process| process.root);
+    let Ok(len) = usize::try_from(len) else {
+        set_frame_result(frame, Errno::EINVAL.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    if len < crate::fd::SIGNALFD_SIGINFO_SIZE {
+        set_frame_result(frame, Errno::EINVAL.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let Some(buffer) = crate::syscall::user_slice_mut_for(root, ptr, len) else {
+        set_frame_result(frame, Errno::EFAULT.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    let mask = signalfd.mask();
+    match crate::process::signal::take_pending_signal_in(table, slot, mask) {
+        Some(signal) => {
+            let ready = crate::process::signal::pending_signal_in(table, slot, mask).is_some();
+            signalfd.set_ready(ready);
+            crate::fd::signalfd_store_siginfo(
+                &mut buffer[..crate::fd::SIGNALFD_SIGINFO_SIZE],
+                signal,
+            );
+            set_frame_result(frame, crate::fd::SIGNALFD_SIGINFO_SIZE as i64);
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+        None => {
+            if signalfd.nonblock() {
+                set_frame_result(frame, Errno::EAGAIN.as_i64());
+                set_slot_state(table, slot, TaskState::Running);
+                PendingOutcome::Ready
+            } else {
+                set_slot_state(table, slot, TaskState::Blocked);
+                PendingOutcome::Blocked
+            }
+        }
+    }
+}
+
+/// Retry a blocked timerfd read in the target address space.
+fn complete_timerfd_read(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    timerfd: &Arc<crate::fd::Timerfd>,
+    ptr: u64,
+    len: u64,
+) -> PendingOutcome {
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let root = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(Frame::default(), |process| process.root);
+    let Ok(len) = usize::try_from(len) else {
+        set_frame_result(frame, Errno::EINVAL.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    if len < 8 {
+        set_frame_result(frame, Errno::EINVAL.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let Some(buffer) = crate::syscall::user_slice_mut_for(root, ptr, len) else {
+        set_frame_result(frame, Errno::EFAULT.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    match timerfd.read_without_wake(buffer) {
+        Ok(read) => {
+            set_frame_result(frame, read as i64);
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+        Err(KernelError::WouldBlock) => {
+            if timerfd.nonblock() {
                 set_frame_result(frame, Errno::EAGAIN.as_i64());
                 set_slot_state(table, slot, TaskState::Running);
                 PendingOutcome::Ready

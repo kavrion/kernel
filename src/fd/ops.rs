@@ -9,9 +9,11 @@ use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::{Mode, Off, seek};
 use kernel_core::console::Console;
 use kernel_core::{KernelError, KernelResult};
-use kernel_fs::vfs::{CacheId, DirEntry, FileType, InodeRef, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK};
+use kernel_fs::vfs::{
+    CacheId, DirEntry, FileType, InodeRef, S_IFCHR, S_IFIFO, S_IFMT, S_IFREG, S_IFSOCK,
+};
 
-use crate::net::{NetSocket, TcpSocket, UdpSocket};
+use crate::net::{NetSocket, TcpSocket, UdpSocket, UnixSocket};
 use crate::pty::{self, PtyEnd, PtyPath, PtySide};
 use crate::signals::SIGPIPE;
 use crate::vfs::Metadata;
@@ -286,6 +288,25 @@ pub fn fd_tcp_socket_alloc(slot: usize, cloexec: bool) -> KernelResult<u64> {
     )
 }
 
+/// Instala un socket `AF_UNIX` nuevo (`SOCK_STREAM` o `SOCK_DGRAM`).
+///
+/// `nonblock` reflects `SOCK_NONBLOCK` at creation; `cloexec` is the slot's
+/// close-on-exec bit. The socket starts unbound and unconnected.
+pub fn fd_unix_socket_alloc(
+    slot: usize,
+    kind: crate::net::UnixSocketType,
+    nonblock: bool,
+    cloexec: bool,
+) -> KernelResult<u64> {
+    let socket = UnixSocket::new(kind);
+    socket.set_nonblock(nonblock);
+    fd_insert(
+        slot,
+        FdObject::Socket(Arc::new(NetSocket::Unix(socket))),
+        cloexec,
+    )
+}
+
 /// Clona el socket (UDP o TCP) que hay detrás de `fd`.
 ///
 /// Un descriptor cerrado o fuera de rango conserva el `EBADF` de
@@ -312,9 +333,19 @@ pub fn fd_close(slot: usize, fd: u64) -> KernelResult<()> {
             .and_then(|entry| entry.take())
             .ok_or(KernelError::Abi(Errno::EBADF))?
     };
+    // Closing one socketpair endpoint must wake a blocked reader or acceptor
+    // on the peer. The wake takes `PROCESSES`, so it runs only after the
+    // descriptor table and object locks are gone.
+    let socket = {
+        let entry = removed.object.lock();
+        matches!(&*entry, FdObject::Socket(_))
+    };
     // The end `Drop` may wake waiters through `PROCESSES`; never run it under
     // the descriptor table lock.
     drop(removed);
+    if socket {
+        crate::process::wake_net_waiters();
+    }
     Ok(())
 }
 
@@ -347,6 +378,8 @@ pub fn fd_inode(slot: usize, fd: u64) -> KernelResult<InodeRef> {
         | FdObject::PipeWrite(_)
         | FdObject::Epoll(_)
         | FdObject::Eventfd(_)
+        | FdObject::Signalfd(_)
+        | FdObject::Timerfd(_)
         | FdObject::PtyMaster(_)
         | FdObject::PtySlave(_)
         | FdObject::Socket(_) => return Err(KernelError::Abi(Errno::EINVAL)),
@@ -471,6 +504,16 @@ pub fn fd_read(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
             drop(entry);
             eventfd.read(buffer)
         }
+        FdObject::Signalfd(signalfd) => {
+            let signalfd = Arc::clone(signalfd);
+            drop(entry);
+            signalfd.read(slot, buffer)
+        }
+        FdObject::Timerfd(timerfd) => {
+            let timerfd = Arc::clone(timerfd);
+            drop(entry);
+            timerfd.read(buffer)
+        }
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.read(buffer),
         FdObject::Socket(socket) => {
             let socket = Arc::clone(socket);
@@ -496,6 +539,8 @@ pub fn fd_pread(slot: usize, fd: u64, buffer: &mut [u8], offset: u64) -> KernelR
         | FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
         | FdObject::Eventfd(_)
+        | FdObject::Signalfd(_)
+        | FdObject::Timerfd(_)
         | FdObject::PtyMaster(_)
         | FdObject::PtySlave(_)
         | FdObject::Socket(_) => Err(KernelError::Abi(Errno::ESPIPE)),
@@ -545,6 +590,7 @@ pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
             drop(entry);
             eventfd.write(data)
         }
+        FdObject::Signalfd(_) | FdObject::Timerfd(_) => Err(KernelError::Abi(Errno::EINVAL)),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.write(data),
         FdObject::Socket(socket) => {
             let socket = Arc::clone(socket);
@@ -566,6 +612,8 @@ pub fn fd_lseek(slot: usize, fd: u64, offset: i64, whence: i32) -> KernelResult<
         | FdObject::PipeWrite(_)
         | FdObject::Epoll(_)
         | FdObject::Eventfd(_)
+        | FdObject::Signalfd(_)
+        | FdObject::Timerfd(_)
         | FdObject::PtyMaster(_)
         | FdObject::PtySlave(_)
         | FdObject::Socket(_) => Err(KernelError::Abi(Errno::ESPIPE)),
@@ -669,6 +717,12 @@ pub fn fd_stat(slot: usize, fd: u64) -> KernelResult<Metadata> {
             size: 0,
             ..Metadata::default()
         }),
+        FdObject::Signalfd(_) | FdObject::Timerfd(_) => Ok(Metadata {
+            ino: fd + 1,
+            mode: S_IFREG | 0o600,
+            size: 0,
+            ..Metadata::default()
+        }),
         FdObject::Socket(_) => Ok(Metadata {
             ino: fd + 1,
             mode: S_IFSOCK | 0o600,
@@ -724,7 +778,10 @@ pub fn fd_status_flags(slot: usize, fd: u64) -> KernelResult<u32> {
         FdObject::PipeWrite(end) => end.nonblock(),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.nonblock(),
         FdObject::Eventfd(eventfd) => eventfd.nonblock(),
+        FdObject::Signalfd(signalfd) => signalfd.nonblock(),
+        FdObject::Timerfd(timerfd) => timerfd.nonblock(),
         FdObject::CharDevice(object) => object.nonblock,
+        FdObject::Socket(socket) => socket.nonblock(),
         _ => false,
     };
     Ok(if nonblock {
@@ -748,7 +805,10 @@ pub fn fd_set_status_flags(slot: usize, fd: u64, flags: u32) -> KernelResult<()>
         FdObject::PipeWrite(end) => end.set_nonblock(nonblock),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.set_nonblock(nonblock),
         FdObject::Eventfd(eventfd) => eventfd.set_nonblock(nonblock),
+        FdObject::Signalfd(signalfd) => signalfd.set_nonblock(nonblock),
+        FdObject::Timerfd(timerfd) => timerfd.set_nonblock(nonblock),
         FdObject::CharDevice(object) => object.nonblock = nonblock,
+        FdObject::Socket(socket) => socket.set_nonblock(nonblock),
         _ => {}
     }
     Ok(())
@@ -784,6 +844,8 @@ pub fn fd_is_tty(slot: usize, fd: u64) -> Option<bool> {
         | FdObject::PipeWrite(_)
         | FdObject::Epoll(_)
         | FdObject::Eventfd(_)
+        | FdObject::Signalfd(_)
+        | FdObject::Timerfd(_)
         | FdObject::Socket(_) => false,
     })
 }
@@ -800,9 +862,56 @@ pub fn fd_access(slot: usize, fd: u64) -> Option<(bool, bool)> {
         FdObject::PipeWrite(_) => Some((false, true)),
         FdObject::Epoll(_) => Some((false, false)),
         FdObject::Eventfd(_) => Some((true, true)),
+        FdObject::Signalfd(_) | FdObject::Timerfd(_) => Some((true, false)),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => {
             Some((end.readable(), end.writable()))
         }
         FdObject::Socket(socket) => Some((socket.readable(), socket.writable())),
     }
+}
+
+/// Filesystem class of an open descriptor, used by `fstatfs`.
+///
+/// File descriptors carry the absolute path they were opened through when the
+/// VFS knows it; every other object maps to the synthetic filesystem that
+/// Linux reports for it (`pipefs`, `sockfs`, `anon_inodefs`, devtmpfs, devpts).
+pub enum FdFsClass {
+    /// A VFS file with its recorded absolute path, if known.
+    File(Option<String>),
+    /// The serial console, backed by devtmpfs.
+    Console,
+    /// A dynamic character device from devtmpfs.
+    CharDevice,
+    /// An anonymous pipe.
+    Pipe,
+    /// An epoll instance (anonymous inode).
+    Epoll,
+    /// An eventfd (anonymous inode).
+    Eventfd,
+    /// A signalfd (anonymous inode).
+    Signalfd,
+    /// A timerfd (anonymous inode).
+    Timerfd,
+    /// A pseudo-terminal endpoint (devpts).
+    Pty,
+    /// A UDP/TCP socket.
+    Socket,
+}
+
+/// Classify `fd` for `fstatfs` without exposing the descriptor object.
+pub fn fd_fs_class(slot: usize, fd: u64) -> KernelResult<FdFsClass> {
+    let object = fd_object(slot, fd)?;
+    let entry = object.lock();
+    Ok(match &*entry {
+        FdObject::File(file) => FdFsClass::File(file.path().map(String::from)),
+        FdObject::Console { .. } => FdFsClass::Console,
+        FdObject::CharDevice(_) => FdFsClass::CharDevice,
+        FdObject::PipeRead(_) | FdObject::PipeWrite(_) => FdFsClass::Pipe,
+        FdObject::Epoll(_) => FdFsClass::Epoll,
+        FdObject::Eventfd(_) => FdFsClass::Eventfd,
+        FdObject::Signalfd(_) => FdFsClass::Signalfd,
+        FdObject::Timerfd(_) => FdFsClass::Timerfd,
+        FdObject::PtyMaster(_) | FdObject::PtySlave(_) => FdFsClass::Pty,
+        FdObject::Socket(_) => FdFsClass::Socket,
+    })
 }

@@ -30,8 +30,13 @@ pub const SO_SNDBUF: u64 = 7;
 pub const SO_RCVBUF: u64 = 8;
 /// `SO_KEEPALIVE`.
 pub const SO_KEEPALIVE: u64 = 9;
+/// `SO_PASSCRED` (accepted and stored; credential delivery itself is not
+/// implemented because `recvmsg` is still unsupported).
+pub const SO_PASSCRED: u64 = 16;
 /// `SO_RCVTIMEO`.
 pub const SO_RCVTIMEO: u64 = 20;
+/// `SO_ACCEPTCONN` (read-only).
+pub const SO_ACCEPTCONN: u64 = 30;
 /// `SO_SNDTIMEO`.
 pub const SO_SNDTIMEO: u64 = 21;
 /// `SO_PROTOCOL` (read-only).
@@ -86,6 +91,7 @@ pub struct SockOptions {
     recv_timeout: Timeval,
     send_timeout: Timeval,
     tcp_nodelay: bool,
+    passcred: bool,
     tos: i32,
 }
 
@@ -106,6 +112,7 @@ impl SockOptions {
                 tv_usec: 0,
             },
             tcp_nodelay: false,
+            passcred: false,
             tos: 0,
         }
     }
@@ -117,7 +124,7 @@ impl SockOptions {
     /// reports `ENOPROTOOPT` even when the value pointer is invalid.
     pub fn set_len(level: u64, optname: u64, is_tcp: bool) -> Result<u32, Errno> {
         match (level, optname) {
-            (SOL_SOCKET, SO_REUSEADDR | SO_KEEPALIVE | SO_RCVBUF | SO_SNDBUF) => {
+            (SOL_SOCKET, SO_REUSEADDR | SO_KEEPALIVE | SO_RCVBUF | SO_SNDBUF | SO_PASSCRED) => {
                 Ok(SOCKOPT_INT_LEN)
             }
             (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => Ok(SOCKOPT_TIMEVAL_LEN),
@@ -138,6 +145,7 @@ impl SockOptions {
         match (level, optname) {
             (SOL_SOCKET, SO_REUSEADDR) => self.reuse_addr = flag(value)?,
             (SOL_SOCKET, SO_KEEPALIVE) => self.keepalive = flag(value)?,
+            (SOL_SOCKET, SO_PASSCRED) => self.passcred = flag(value)?,
             (SOL_SOCKET, SO_RCVBUF) => self.recv_buf = buffer_size(value)?,
             (SOL_SOCKET, SO_SNDBUF) => self.send_buf = buffer_size(value)?,
             (SOL_SOCKET, SO_RCVTIMEO) => self.recv_timeout = timeout(value)?,
@@ -154,6 +162,7 @@ impl SockOptions {
         match (level, optname) {
             (SOL_SOCKET, SO_REUSEADDR) => Ok(SockOptValue::Int(i32::from(self.reuse_addr))),
             (SOL_SOCKET, SO_KEEPALIVE) => Ok(SockOptValue::Int(i32::from(self.keepalive))),
+            (SOL_SOCKET, SO_PASSCRED) => Ok(SockOptValue::Int(i32::from(self.passcred))),
             (SOL_SOCKET, SO_RCVBUF) => Ok(SockOptValue::Int(self.recv_buf)),
             (SOL_SOCKET, SO_SNDBUF) => Ok(SockOptValue::Int(self.send_buf)),
             (SOL_SOCKET, SO_RCVTIMEO) => Ok(SockOptValue::Timeval(self.recv_timeout)),

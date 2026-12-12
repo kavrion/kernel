@@ -56,23 +56,25 @@ pub use pending::{Pending, clear_pending, has_pending, pending, set_pending, tak
 pub(crate) use pending::{
     PipeWaiter, block_on_epoll, block_on_eventfd_read, block_on_flock, block_on_net_accept,
     block_on_net_read, block_on_pipe_read, block_on_pipe_write, block_on_poll, block_on_pty_read,
-    block_on_pty_write, completion_active, wake_eventfd_waiters, wake_flock_waiters,
-    wake_net_waiters, wake_pipe_waiters, wake_poll_waiters, wake_pty_waiters,
+    block_on_pty_write, block_on_signalfd_read, block_on_timerfd_read, completion_active,
+    wake_eventfd_waiters, wake_flock_waiters, wake_net_waiters, wake_pipe_waiters,
+    wake_poll_waiters, wake_pty_waiters,
 };
 pub use robust::{ROBUST_LIST_HEAD_SIZE, RobustList, current_robust_list, set_current_robust_list};
 pub use sched::{on_page_fault, on_syscall_exit, on_timer, preemptions, yield_current};
 pub use session::{current_pgid, current_sid, pgid_of, setpgid, setsid, sid_of};
 pub use signal::{
-    begin_sigsuspend, current_sig_blocked, current_sig_pending, pid_exists, reset_signals_for_exec,
-    send_console_signal, send_signal, set_current_sig_blocked, set_signal_action, signal_action,
-    signal_blocked_or_ignored, signal_mask_after, tgkill,
+    begin_sigsuspend, current_sig_blocked, current_sig_pending, pending_signal_for_slot,
+    pid_exists, reset_signals_for_exec, send_console_signal, send_signal, set_current_sig_blocked,
+    set_signal_action, signal_action, signal_blocked_or_ignored, signal_mask_after,
+    take_pending_signal_for_slot, tgkill, try_pending_signal_for_slot,
 };
 pub use table::{
-    Cwd, ProcessInfo, current_brk, current_cwd, current_fs_base, current_index, current_mmap_base,
-    current_pid, current_ppid, current_resource_slot, current_root, current_tgid, current_umask,
-    init, process_info, process_snapshot, set_current_brk, set_current_clear_child_tid,
-    set_current_cwd, set_current_fs_base, set_current_mmap_base, set_current_root,
-    set_current_umask,
+    Cwd, ProcessInfo, current_brk, current_cwd, current_fs_base, current_fs_root, current_index,
+    current_mmap_base, current_pid, current_ppid, current_resource_slot, current_root,
+    current_tgid, current_umask, init, process_info, process_snapshot, set_current_brk,
+    set_current_clear_child_tid, set_current_cwd, set_current_fs_base, set_current_fs_root,
+    set_current_mmap_base, set_current_root, set_current_umask,
 };
 pub(crate) use tty::{
     clear_current_tty, current_is_session_leader, current_tty, pgrp_in_session, set_current_tty,
@@ -85,10 +87,17 @@ pub const MAX_PROCESSES: usize = 8;
 /// Size of each process kernel stack.
 ///
 /// The stack lives on the kernel heap and is leaked for the process lifetime.
-/// 64 KiB keeps the address-space clone and exec paths of a busybox image well
-/// inside the guard; the older 16 KiB static pool overflowed during fork and
-/// clobbered the UEFI bootstrap heap and the adjacent GS area.
-pub const KERNEL_STACK_SIZE: usize = 64 * 1024;
+/// A dynamically linked `execve` followed by the loader's `mprotect` calls
+/// keeps VMA table copies and page-cache frames live at the same time; 64 KiB
+/// overflowed into the free heap block below PID 1's stack, poisoning the
+/// free list. 128 KiB leaves headroom for those paths; the older 16 KiB static
+/// pool overflowed during fork and clobbered the UEFI bootstrap heap and the
+/// adjacent GS area.
+pub const KERNEL_STACK_SIZE: usize = 128 * 1024;
+
+const _: () = assert!(KERNEL_STACK_SIZE >= 128 * 1024);
+const _: () = assert!(KERNEL_STACK_SIZE.is_multiple_of(16));
+
 /// Capacity of the inline per-process working directory.
 pub const CWD_MAX: usize = 256;
 /// Default file-creation mask, matching a conventional root umask.
@@ -146,6 +155,7 @@ pub(crate) mod test_support {
             brk: 0x0060_0000,
             mmap_base: USER_STACK_BOTTOM,
             cwd: Cwd::root(),
+            fs_root: Cwd::root(),
             sig_blocked: 0,
             sig_pending: 0,
             in_sigsuspend: false,

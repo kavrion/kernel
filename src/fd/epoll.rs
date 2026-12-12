@@ -59,6 +59,11 @@ impl EpollState {
     pub(crate) fn len(&self) -> usize {
         self.interests.lock().len()
     }
+
+    /// Copy the current interest list for deadline scans.
+    pub(crate) fn interests_snapshot(&self) -> Vec<(u64, u32, u64)> {
+        self.interests.lock().clone()
+    }
 }
 
 impl core::fmt::Debug for EpollState {

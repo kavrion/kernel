@@ -120,6 +120,35 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
                     Err(error) => error.as_errno().as_i64(),
                 };
             }
+            // A signalfd read blocks until a masked signal is pending. The
+            // read is retried with CR3 active after `kill`/`tgkill` wakes the
+            // slot.
+            if let Some(signalfd) = crate::fd::signalfd(fd) {
+                if signalfd.nonblock() {
+                    return Errno::EAGAIN.as_i64();
+                }
+                let Ok(len) = u64::try_from(len) else {
+                    return Errno::EINVAL.as_i64();
+                };
+                return match crate::process::block_on_signalfd_read(signalfd, ptr, len) {
+                    Ok(()) => 0,
+                    Err(error) => error.as_errno().as_i64(),
+                };
+            }
+            // A timerfd read blocks until the current expiration; the timer
+            // hook wakes the slot at the stored tick deadline.
+            if let Some(timerfd) = crate::fd::timerfd(fd) {
+                if timerfd.nonblock() {
+                    return Errno::EAGAIN.as_i64();
+                }
+                let Ok(len) = u64::try_from(len) else {
+                    return Errno::EINVAL.as_i64();
+                };
+                return match crate::process::block_on_timerfd_read(timerfd, ptr, len) {
+                    Ok(()) => 0,
+                    Err(error) => error.as_errno().as_i64(),
+                };
+            }
             let Some(slot) = crate::process::current_index() else {
                 return Errno::EAGAIN.as_i64();
             };
