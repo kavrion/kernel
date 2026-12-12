@@ -1,0 +1,177 @@
+# 05 — VFS, descriptores y terminal
+
+El detalle canónico del VFS y de los descriptores está en
+[tecnica/05-vfs-y-descriptores.md](tecnica/05-vfs-y-descriptores.md); el de la
+terminal, `poll`/`epoll` e IPC, en
+[tecnica/04-ipc-terminal-proc.md](tecnica/04-ipc-terminal-proc.md); el contrato
+`stat`/`statx` y `ioctl`, en
+[tecnica/01-arranque-y-abi.md](tecnica/01-arranque-y-abi.md).
+
+## Metadatos, cwd y relojes
+
+`kernel-abi` define `struct stat` con el layout x86_64 exacto (144 bytes,
+alineación 8):
+
+```text
+offset  campo       tipo          offset  campo       tipo
+0       st_dev      u64           8       st_ino      u64
+16      st_nlink    u64           24      st_mode     u32
+28      st_uid      u32           32      st_gid      u32
+36      __pad0      u32           40      st_rdev     u64
+48      st_size     i64           56      st_blksize  i64
+64      st_blocks   i64           72      st_atim     Timespec
+88      st_mtim     Timespec      104     st_ctim     Timespec
+120     __unused    [i64; 3]
+```
+
+`vfs::Metadata` es el subconjunto portable que produce `kernel-fs`:
+`{ ino, mode, size, uid, gid, nlink, atime, mtime, ctime }`. `metadata_for`
+consulta los getters del `Inode`; tmpfs guarda y devuelve los valores reales y
+overlay delega en upper o lower, mientras que cpio, ext4, devfs y procfs heredan
+los defaults del trait (`uid = gid = 0`, `nlink = 1`, timestamps a cero) hasta
+que implementen sus propios metadatos.
+
+`stat_to_abi` rellena `st_ino` y `st_mode` desde el inodo (el modo incluye los
+bits de tipo `S_IF*`), `st_nlink`/`st_uid`/`st_gid` y los tres timestamps desde
+`Metadata`, `st_blksize = 4096` y `st_blocks = (size + 511) / 512`.
+`st_dev`/`st_rdev` siguen siendo 0: no hay números de dispositivo en el VFS
+todavía. `statx_to_abi` aplica el mismo criterio a `stx_nlink`, `stx_uid`,
+`stx_gid`, `stx_atime`, `stx_mtime` y `stx_ctime`; `fstat` sobre consola, PTY,
+pipe y epoll mantiene la metadata sintética con esos defaults.
+
+Cada proceso guarda su cwd en un `Cwd` inline de 256 bytes (`CWD_MAX`), sin
+allocación: PID 1 arranca en `/`, `fork` lo copia y `execve` lo conserva, como
+Linux. `chdir` resuelve la ruta contra el cwd con
+`kernel_fs::path::resolve_at`, normaliza `.`/`..` sin escapar de `/`, exige que
+`vfs::stat_path` la vea como directorio (`S_IFMT == S_IFDIR`) y la guarda;
+`getcwd` escribe el cwd absoluto más NUL, devuelve el puntero y falla con
+`-ERANGE` si `size < len+1` o `-EFAULT` si el buffer no es válido. `fchdir`
+sigue en `-ENOSYS`.
+
+Las rutas de usuario sin `dirfd` pasan por `resolve_user_path`:
+`stat`/`lstat`/`access`, `unlink`/`mkdir`/`rmdir`, `chmod`/`chown`, `execve` y
+las variantes sin `*at`. `open`/`openat` y las variantes `*at` usan
+`resolve_dirfd`: `AT_FDCWD` resuelve contra el cwd, un descriptor de directorio
+real resuelve la ruta relativa contra su ruta absoluta guardada y una ruta
+absoluta ignora el descriptor aunque sea inválido. Un fd cerrado devuelve
+`-EBADF`, un descriptor que no es directorio `-ENOTDIR` y un `FileObject`
+interno sin ruta `-EINVAL`. `stat_path` mantiene además su resolución interna
+contra `/` para llamadas directas y tests. El path vacío solo se resuelve con
+`AT_EMPTY_PATH` (`0x1000`) sobre el propio `dirfd`.
+
+La ruta del `FileObject` se captura al abrir: si el directorio se renombra o se
+mueve el montaje después, la resolución relativa puede quedar obsoleta. Es la
+limitación conocida del `dirfd` actual; no hay `openat2` ni resolución por
+`dentry`. El VFS no sigue symlinks al recorrer un path: `stat` y `lstat`
+reportan el inodo del enlace, `open` abre ese inodo y solo `readlink` lee su
+payload; `execve` sigue resolviendo los symlinks del initramfs. Tampoco hay
+`fchdir` ni `statfs` todavía.
+
+Los relojes son nominales y no están calibrados: `ticks()` del LAPIC se divide
+por `TIMER_TICKS_PER_SEC = 100`. `CLOCK_REALTIME` suma el epoch fijo
+`1767225600` (2026-01-01T00:00:00Z); los monótonos parten de 0.
+`clock_getres` responde 1 ms para todos los clockid soportados.
+`nanosleep`/`clock_nanosleep` validan los argumentos pero no bloquean.
+
+`kernel_main` monta un tmpfs en `/` con contenido de demostración:
+
+| Ruta | Tipo | Modo | Contenido |
+|---|---|---|---|
+| `/` | directorio | 0o755 | raíz del tmpfs |
+| `/hello.txt` | fichero | 0o644 | `hello from tmpfs\n` |
+| `/motd` | fichero | 0o644 | `welcome to kavrion\n` |
+| `/etc`, `/tmp`, `/bin` | directorio | 0o755 | `/bin` expone metadatos ejecutables vacíos de los applets; el ELF real se carga del initramfs |
+| `/usr`, `/lib`, `/lib64` | cpio | 0o755 | initramfs read-only (`CpioFs`); con `cache/rootfs` incluye `hello-dyn`, `ld-linux` y `libc` |
+| `/dev` | devtmpfs | 0o755 | `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx`, `pts/` |
+| `/proc` | directorio | 0o555 | target de montaje; el procfs estático se adjunta con `mount` |
+| `/overlay` | overlay | 0o755 | demo read/write: lower tmpfs con `hello.txt` y `dir/a`, upper y work tmpfs; los logs son `kernel: overlay ok` o `kernel: overlay error` |
+
+`mkdir`/`mkdirat` no aplican el `umask` del proceso y `mkdir("/")` responde
+`-EEXIST` para que `mkdir -p /` de busybox funcione. tmpfs guarda
+uid/gid/nlink/timestamps, crea ficheros regulares y FIFOs con `mknod`, crea
+symlinks y hard links, renombra con `take_child`/`put_child`, aplica
+`chmod`/`chown`/`utimensat` y guarda xattrs `user.*`. Overlay añade symlinks,
+hard links, rename de ficheros y xattrs con copy-up de datos, metadatos y
+xattrs sobre su upper; el rename de directorios devuelve `EXDEV`. Ext4 sigue
+read-only y no implementa las operaciones nuevas. Las mutaciones de ruta nuevas
+comprueban `MountFlags::RDONLY` y devuelven `-EROFS`; `unlink`/`rmdir` siguen
+delegando en el driver. El `flock` es independiente del filesystem y se indexa
+por `cache_id`, así que overlay, devfs y procfs devuelven `-EOPNOTSUPP`.
+
+Cada proceso tiene su propia tabla de `FD_MAX = 64` descriptores; los hilos
+usan la tabla del líder del grupo (`current_resource_slot`), igual que sus VMAs
+y su root:
+
+| Rango | Uso |
+|---|---|
+| 0..=2 | consola inicial (0 lectura, 1/2 escritura), cerrables y duplicables |
+| 3..=63 | primer hueco libre para `open`/`dup`; el menor fd libre, incluidos 0..=2 |
+| >= 64 | inválido (`-EBADF`) |
+
+`FdSlot` guarda un `Arc<SpinLock<FdObject>>` y el bit close-on-exec.
+`FdObject` es `Console { read, write }`, `File(FileObject)`,
+`PipeRead(Arc<PipeReadEnd>)`, `PipeWrite(Arc<PipeWriteEnd>)`,
+`PtyMaster`/`PtySlave(PtyEnd)`, `Epoll(Arc<EpollState>)`,
+`Eventfd(Arc<Eventfd>)` o `Socket(Arc<NetSocket>)`. `FileObject` envuelve el
+`File` con su ruta absoluta (para `fd_dir_path`) y su owner de `flock`, de modo
+que `dup`/`fork` comparten ruta, offset y lock. El pipe usa un buffer de 4 KiB y
+extremos con contadores, `EpollState` guarda la lista de intereses compartida
+por los duplicados, `Eventfd` conserva el contador y los flags
+`EFD_SEMAPHORE`/`O_NONBLOCK` a través de `dup`/`fork` y `NetSocket` (UDP o TCP)
+conserva puerto y peer; su `Drop` libera el puerto cuando cae el último
+duplicado. `fork` clona los Arcs (padre e hijo comparten ficheros y offsets, no
+la tabla) y `exec` cierra solo los CLOEXEC. Un `read` de socket sin datos duerme
+con `Pending::NetRead`; el drenaje de la NIC (`net::poll`) despierta a los
+waiters con `wake_net_waiters`. Un eventfd (284/290) es un contador `u64` de
+8 bytes: `read` lo drena o consume 1 con `EFD_SEMAPHORE`, `write` lo incrementa
+y desbordar `u64::MAX - 1` devuelve `-EAGAIN`; un contador cero bloquea con
+`Pending::EventfdRead` salvo `EFD_NONBLOCK`, y `poll`/`epoll` informan
+`POLLIN`/`POLLOUT` según el contador.
+`dup`, `dup2` y `dup3` comparten el objeto y son la base de las redirecciones
+de ash (`echo hi > /tmp/x`, `echo x > /dev/null`). La tabla no se mantiene
+bloqueada durante la I/O bloqueante: se clona el Arc y se suelta el lock. La
+tabla de `flock` vive en `fd/flock.rs` y se indexa por `(fs_id, ino)`; el owner
+se libera en el `Drop` del último `FileObject`.
+
+El heap es una arena estática de 64 MiB gestionada por `libs/free-list-alloc`
+(lista libre ordenada, first-fit, split y coalescing; `alloc`/`dealloc` reales).
+Debe caber el initramfs completo (~1.2 MiB), las pilas de kernel (8 × 64 KiB) y
+las estructuras del VFS; los bloques liberados se reutilizan.
+
+## I/O vectorizado y terminal
+
+`readv`/`writev` reciben un array de `struct iovec` x86_64 de 16 bytes
+(`{ base: u64, len: u64 }`). Se valida `iovcnt <= 1024` (`-EINVAL`) y cada
+iovec se lee con `read_user_u64`, de modo que un array fuera de la ventana o un
+`base + len` que cruza `USER_LIMIT` devuelve `-EFAULT` sin desbordar. Los
+buffers se validan todos antes de transferir; después se recorren en orden y se
+acumula el total. Una transferencia corta corta el bucle: `writev` devuelve los
+bytes escritos y `readv` devuelve 0 solo si la primera lectura es 0.
+
+El objeto del fd decide la dirección: la consola 0 es legible, 1/2
+escribibles y un fichero admite ambos según `open`. Un fd redirigido con
+`dup2` cambia de objeto, así que `readv`/`writev` respetan la redirección sin
+mirar el número de fd.
+
+`fcntl` mantiene el bit `FD_CLOEXEC` (`F_GETFD`/`F_SETFD`), duplica con
+`F_DUPFD`/`F_DUPFD_CLOEXEC` desde `arg` y consulta o fija `O_NONBLOCK` en
+pipes/PTY; un fd cerrado devuelve `-EBADF` y el resto `-EINVAL`. Los locks
+POSIX (`F_SETLK`/`F_SETLKW`/`F_GETLK`) no están implementados; `flock` (73) es
+una llamada aparte con su propia tabla.
+
+`ioctl` atiende los descriptores de consola (aunque 1/2 se hayan redirigido a
+un fichero, el objeto manda), los nodos devtmpfs `console`/`tty` y los PTY. El
+estado de la consola es global; cada par PTY tiene su propio `termios`,
+`winsize`, pgrp y sesión. `TIOCGWINSZ`/`TIOCSWINSZ` leen o fijan el `winsize`
+(24x80 por defecto) y un cambio real emite `SIGWINCH` al pgrp de primer plano.
+`TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF` usan el `termios` x86_64 de 60 bytes;
+`TCGETS2`/`TCSETS2`/`TCSETSW2`/`TCSETSF2` usan el `termios2` de 44 bytes
+(`c_cc[19]`), y `TCSETSF*` vacía la entrada. `TIOCGPGRP`/`TIOCSPGRP` leen o
+fijan el pgrp; en un PTY se exige que el llamador pertenezca a la sesión y que
+el pgrp exista en ella. `TIOCSCTTY`/`TIOCNOTTY` instalan o retiran el terminal
+de control de la sesión y `setsid` lo limpia; `/dev/tty` se resuelve por la
+tabla de terminal de control (`src/process/tty.rs`) y cae al nodo de consola si
+no hay PTY. En el esclavo, una lectura de fondo genera `SIGTTIN` y una escritura
+`SIGTTOU` solo con `TOSTOP`; con la señal bloqueada o ignorada la lectura
+devuelve `-EIO` y la escritura continúa. Un fd de fichero normal devuelve
+`-ENOTTY`; uno cerrado `-EBADF`.

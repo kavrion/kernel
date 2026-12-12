@@ -10,7 +10,7 @@ no se compila el handler (evita conflicto con `std`).
 
 ## Tests de host
 
-**498 tests de host en este crate** (1393 en el workspace a fecha de
+**503 tests de host en este crate** (1460 en el workspace a fecha de
 2026-12-11). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
 eventfd, red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
@@ -19,7 +19,7 @@ punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 `stat_to_abi`, la resolución `AT_FDCWD`/absoluta/`AT_EMPTY_PATH`, el rechazo
 de punteros inválidos de `stat`/`fstat`/`newfstatat`/`access`/`faccessat`,
 los valores nominales de los relojes y sus errores (`-EINVAL`/`-EFAULT`), y
-número desconocido (`-ENOSYS`). El total de 1393 incluye 498 tests en `kernel`,
+número desconocido (`-ENOSYS`). El total de 1460 incluye 503 tests en `kernel`,
 168 en `kernel-fs`, 134 en `kernel-drivers`, 106 en `kernel-net`, 103 en
 `kernel-gfx`, 154 en `kernel-core`, 108 en `ext4-ro`, 61 en `kernel-libs` y 61
 entre `kernel-abi` (23), `kernel-boot` (3), `kernel-user` (23) y

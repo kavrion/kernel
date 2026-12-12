@@ -1,0 +1,252 @@
+# 08 — Drivers y red
+
+El detalle canónico de los drivers virtio, del block layer y de la pila de red
+está en [tecnica/06-virtio.md](tecnica/06-virtio.md), con una subpágina por
+driver ([blk](tecnica/06-virtio/01-blk.md), [rng](tecnica/06-virtio/02-rng.md),
+[9p](tecnica/06-virtio/03-9p.md), [net](tecnica/06-virtio/04-net.md) y
+[gpu](tecnica/06-virtio/05-gpu.md)), en
+[kernel-fs/docs/README.md](../../kernel-fs/docs/README.md) y en
+[kernel-net/docs/README.md](../../kernel-net/docs/README.md). La deuda de red
+vive en [tecnica/08-proximos-pasos.md](tecnica/08-proximos-pasos.md).
+
+## virtio-blk legacy
+
+`virtio_blk::init()` se ejecuta en `kernel_main` justo después de `paging
+active` y antes de crear procesos o entrar en userland. Nunca bloquea el boot:
+si no hay dispositivo, `NotFound` se traduce en `kernel: virtio-blk none`; un
+dispositivo moderno (`1AF4:1042`) o un BAR no utilizable se registra como
+`kernel: virtio-blk error`.
+
+El driver:
+
+- escanea el bus 0 (dispositivos 0..32 y funciones 0..8 si `header_type` tiene
+  el bit de multifunción) con `LegacyPciConfig` y busca `vendor=0x1AF4`,
+  `device=0x1001`;
+- exige BAR0 de I/O (`bit0=1`), toma la base `bar & !3` y activa I/O space y bus
+  master en el registro `command` (`0x04`);
+- resetea el dispositivo, hace `ACKNOWLEDGE|DRIVER`, lee e ignora las features
+  del dispositivo, negocia features de driver 0 y no usa `FEATURES_OK` (no
+  existe en legacy);
+- selecciona la cola 0, lee su tamaño máximo y publica el PFN del `DmaBuffer`
+  de 4 páginas (`phys >> 12`); lee la capacidad en sectores de 512 bytes y
+  escribe `DRIVER_OK`;
+- usa un layout de cola dimensionado con el `Queue Size` del dispositivo. QEMU
+  reporta 256 entradas para virtio-blk legacy y el transporte legacy no permite
+  negociar un tamaño menor, así que las 4 páginas se reparten como descriptor
+  table en `0`, avail ring tras `size*16` alineada a 2, used ring alineada a
+  4096, header de 16 bytes, área de datos de 4 KiB y status de 1 byte, todo sin
+  solapes (14.369 bytes para 256 descriptores);
+- por petición escribe la cadena `header -> data -> status`
+  (`NEXT`, `NEXT|WRITE` solo en lectura, `WRITE`), el header
+  `{type, reserved=0, sector}`, copia los datos, publica `avail.idx`, hace
+  fence, notifica la cola 0 y hace polling del `used.idx` con un límite de
+  10M iteraciones (`spin_loop`), sin IRQ;
+- interpreta el status `0=OK`, `1=IOERR`, `2=UNSUPP`;
+- `register_block_devices(capacity)` publica `vda` y las particiones primarias
+  `vdaN` en devfs, con `vda` primero para que un disco sin tabla siga visible.
+
+API pública: `init() -> KernelResult<(bus, device, capacity_sectors)>`
+(idempotente), `read_sectors(sector, &mut [u8])`,
+`write_sectors(sector, &[u8])`, `capacity_sectors()` y
+`register_block_devices(capacity) -> KernelResult<Vec<String>>`, todas sobre
+`SpinLock<Option<VirtioBlk>>`. Las transferencias exigen múltiplos de 512 bytes,
+como máximo 8 sectores (4 KiB) y rango válido dentro de la capacidad. El
+self-test de `init` lee el sector 0 y registra
+`kernel: virtio-blk sector0=<hex>` con sus primeros cuatro bytes; después el
+registro lee MBR/GPT y el driver no escribe nunca automáticamente.
+
+Limitaciones: sin IRQ (polling), protocolo legacy exclusivamente (no modern
+transport), solo LBA/sectores de 512, sin block layer genérico con buffer cache
+(ext4 usa el adaptador `VirtioBlockDevice`), sin flush/ro/segmentos, una
+petición en vuelo y el `DmaBuffer` no se libera (no hay API de free de frames
+todavía). Los nodos de bloque son de solo lectura, sin major/minor real ni
+eventos hotplug.
+
+## NVMe (F5)
+
+`kernel::nvme::init()` busca la clase PCI `01:08:02` en el bus 0, mapea BAR0
+(64 bits, cache-disabled) con `ActivePageTablesMapper` y arranca
+`NvmeController` sobre tres `DmaBuffer` contiguos (admin 2 páginas, I/O 2
+páginas y data 17 páginas). El controlador programa reset, `AQA`/`ASQ`/`ACQ`,
+Identify Controller/Namespace, crea la I/O CQ/SQ (QID 1, depth 16) y expone
+`read`/`write`/`flush` síncronos con PRP1/PRP2/PRP list simple y polling con
+timeout. El detalle canónico está en [tecnica/09-nvme.md](tecnica/09-nvme.md).
+
+El namespace 1 se publica como `/dev/nvme0n1` (sectores de 512 bytes,
+`BlockDevice` escribible, peticiones troceadas a 64 KiB) mediante el registro
+de devtmpfs. `mount -t ext4 /dev/nvme0n1 /mnt` usa exactamente el mismo camino
+del VFS que virtio-blk. Los logs de arranque son `kernel: nvme bus=...`,
+`kernel: nvme namespace ...`, `kernel: nvme ready`, `kernel: nvme capacity=...`
+y `kernel: nvme block devices nvme0n1`; sin dispositivo, `kernel: nvme none`.
+
+Limitaciones: solo polling (sin MSI-X), sin IOMMU/SGL, un namespace, bloques
+de 512 bytes, una petición en vuelo y DMA no liberado. El smoke
+`nvme-smoke.py` arranca QEMU con `-device nvme,serial=...`, monta la imagen
+ext4, hace `ls`/`cat`/`write`/`sync`/`umount` y verifica el huésped con
+`debugfs` y `e2fsck -fn`; la matriz lo activa con `NVME=1`.
+
+## ext4 read-only sobre virtio-blk
+
+F3 integra `libs/ext4-ro` como filesystem real de solo lectura:
+
+- `kernel-fs` expone `block::BlockDevice` y el adaptador `Ext4Fs`; el parser
+  `ext4-ro` se compila como miembro del workspace raíz.
+- `VirtioBlockDevice` implementa `BlockDevice` sobre el driver global: 512
+  bytes por bloque, valida múltiplo/overflow y trocea la lectura en peticiones
+  de <= 8 sectores (4 KiB).
+- `vfs::mount_ext4(device)` monta la raíz ext4 (`ino` 2) en `/mnt` con
+  `MountFlags::RDONLY`; `mount_ext4_disk` escanea MBR/GPT y prueba cada
+  partición antes de caer al disco completo. `vfs::mount` también acepta
+  `-t ext4 /dev/vda1 /dir` (o `vda1`) y resuelve la fuente en el registro de
+  devfs. La validación y el I/O ocurren antes de tomar el lock del VFS; el
+  `SpinLock` del parser protege dispositivo y metadatos.
+- `init` lo intenta justo después de `virtio_blk::init()` y antes de
+  `virtio_rng`/procesos: `kernel: ext4 mounted` (o `... mounted partition=N`) en
+  éxito, `kernel: ext4 none` sin disco o con imagen no ext4, `kernel: ext4
+  error` para fallos de I/O, timeout o memoria. Nunca bloquea el arranque.
+- `ls /mnt`, `cat`, `stat`, `getdents` y `open` funcionan por el VFS normal;
+  `write`/`create`/`mkdir`/`unlink`/`rmdir`/`truncate` devuelven `-EROFS`.
+
+Limitaciones: sin escritura ni journal replay, sin caché de inodos/extents; el
+auto-mount usa un solo dispositivo y una sola imagen, aunque `mount -t ext4`
+puede montar otra fuente registrada. Las lecturas normales de ext4 no pasan por
+el page cache (solo los mappings file-backed lo usan). El overlay es un driver
+aparte (`kernel-fs/src/overlay.rs` y `overlay/{copy,links,xattr}.rs`), no una
+capa sobre ext4. El smoke
+`repos/kernel-tests/qemu/ext4-smoke.py` crea una imagen real de 16 MiB con
+`mkfs.ext4 -d` y verifica `hello.txt`/`subdir` y `cat /mnt/hello.txt`.
+
+## 9p read-write sobre virtio-9p
+
+`virtio_9p::init()` busca el dispositivo legacy `1AF4:1009` (el moderno
+`1AF4:1049` se rechaza), negocia `F_MOUNT_TAG`, lee el tag del device config y
+publica una cola split de 7 páginas DMA con dos descriptores (request y
+response) en polling. `kernel-fs::NinePFs` implementa el cliente 9P2000.L
+read-write en `ninep.rs` (fachada), `ninep/proto.rs` (mensajes, reader/writer y
+fids temporales) y `ninep/inode.rs` (`NinePInode`). Cubre
+`Tversion`/`Tattach`/`Twalk`/`Tlopen`/`Tread`/`Treaddir`/`Tgetattr`/`Tclunk` y
+las mutaciones `Tlcreate`, `Tsymlink`, `Tmknod`, `Treadlink`, `Tsetattr`,
+`Tfsync`, `Tlink`, `Tmkdir`, `Trenameat`, `Tunlinkat` y `Twrite`, con `msize`
+máximo 8192, fids temporales y errores `Rlerror`. Cada `Twrite` se trocea a
+`msize - 23` bytes y cada `Tread` a `msize - 11`. El kernel monta la raíz en
+`/host` con `MountFlags::empty`, de modo que el VFS reenvía creates, writes,
+metadatos y rename al share. Sobre `/host`, `mount_persistent_overlay()` crea
+`/host/root/{lower,upper,work}` (ignora `EEXIST`) y monta un `OverlayFs` en
+`/persist`; el adaptador `OverlayBackingInode` normaliza `Abi(ENOENT)`/
+`Abi(EEXIST)` a `NotFound`/`AlreadyExists` y trata `list_xattrs` no soportado
+como lista vacía. El smoke `persist` arranca QEMU dos veces con el mismo share:
+la primera escritura de `/persist/file.txt` aparece en `root/upper/file.txt` del
+host y el segundo arranque la lee de vuelta.
+
+`NinePInode` implementa `create`, `mkdir`, `mknod` (solo `S_IFREG` y `S_IFIFO`),
+`unlink`, `rmdir`, `symlink`/`readlink`, `hard_link`, `rename`, `write`,
+`truncate`, `set_mode`, `set_owner` y `set_times`; los xattrs siguen en
+`NotSupported`. `rename` usa `Trenameat` y el par `filesystem_id` (el `fs_id`
+del cliente) para devolver `EXDEV` fuera del montaje; `hard_link` usa `Tlink`.
+La ruta de un `NinePInode` se captura al construir el wrapper: un rename no
+reescribe los handles anteriores, que a partir de ahí fallan con `ENOENT` o
+alcanzan el nombre nuevo si el servidor lo reutiliza (no hay dentry cache).
+
+Logs: `kernel: 9p mounted rw tag=<tag>`, `kernel: 9p none` (sin dispositivo),
+`kernel: 9p mount error`, `kernel: 9p error`, `kernel: persist overlay ok`,
+`kernel: persist overlay error` y `kernel: persist overlay none`. Nunca bloquea
+el arranque. Límites: sin xattrs nativos (el listado no soportado se ve como
+vacío), `mknod` solo REG/FIFO, un fid por operación (sin caché de fids),
+`UTIME_NOW` fija la época porque el VFS lo traduce a `{0,0}`, `fsync`/`fdatasync`
+validan el fd y devuelven 0 sin enviar `Tfsync` al servidor (solo
+`NinePFs::sync` lo hace sobre la raíz), sin page cache (`cache_id = None`,
+`cache_sharable = false`) y sin virtio-fs. El smoke
+`repos/kernel-tests/qemu/9p-smoke.py` primero lista y lee el share y después
+entra en ash para crear `rw.txt`, `rwdir`, un symlink, un hard link, una FIFO y
+`trunc.txt`, renombrar, aplicar `chmod 600` y `touch -d @1234567890`; al cerrar
+QEMU verifica en el host el contenido, modo, mtime, `nlink`, la FIFO, el
+directorio y la ausencia de los nombres viejos.
+
+## virtio-rng legacy
+
+`virtio_rng::init()` se ejecuta justo después de `virtio_blk::init()` y antes
+de `process::init`/userland. Nunca bloquea el boot: sin dispositivo registra
+`kernel: virtio-rng none`; un dispositivo moderno (`1AF4:1044`) o un BAR/cola
+no utilizables se registran como `kernel: virtio-rng error` (el moderno deja
+además `kernel: virtio-rng modern not supported`). El éxito se anuncia con
+`kernel: virtio-rng ok`.
+
+El driver:
+
+- escanea el bus 0 con `LegacyPciConfig` buscando `vendor=0x1AF4`,
+  `device=0x1005`; `0x1044` devuelve `NotSupported` con log y la ausencia de
+  ambos devuelve `NotFound`;
+- exige BAR0 de I/O (`bit0=1`), activa I/O space y bus master, resetea el
+  dispositivo, hace `ACKNOWLEDGE|DRIVER`, lee e ignora las features del
+  dispositivo, negocia features de driver 0 y selecciona la cola 0;
+- lee el `Queue Size` real (debe ser potencia de dos y caber en el layout) y
+  publica el PFN de un `DmaBuffer` contiguo de 2 páginas (8 KiB), con
+  descriptor table en `0`, avail ring alineado a 2, used ring alineado a 4096
+  y un buffer de datos de 256 bytes después del used ring, sin solapes
+  (128 descriptores ocupan hasta el byte 5392);
+- por petición escribe el descriptor 0 como `addr=data`, `len<=256`,
+  `WRITE` y sin `NEXT`, publica `avail.ring[avail_idx % size] = 0`,
+  incrementa `avail.idx`, hace fence, notifica la cola 0 y hace polling de
+  `used.idx` con un límite de 10M iteraciones; al completar exige
+  `used.len == len` e `id == 0` y copia los datos al buffer del llamante;
+- `fill_random(&mut [u8])` trocea en peticiones de 256 bytes, mantiene
+  `avail_idx`/`last_used` y devuelve `NotFound` si no se inicializó.
+
+`getrandom` (318) intenta primero `virtio_rng::fill_random`; si el dispositivo
+no existe o falla, usa el xorshift64* de siempre. No cambian `flags`, `EFAULT`
+ni el caso `len == 0`.
+
+Limitaciones: protocolo legacy exclusivamente (no `0x1044`/virtio 1.0), sin
+IRQ (polling), una sola petición en vuelo (el `SpinLock` global serializa),
+sin reutilización concurrente de la cola, sin CSPRNG certificado y el
+`DmaBuffer` de 2 páginas no se libera (no hay API de free de frames todavía).
+
+## Red: virtio-net, pila IPv4 y sockets
+
+`virtio_net::init()` se ejecuta después de `virtio_rng::init()` y antes de
+`net::init`/procesos. Busca `1AF4:1000` en el bus 0; un dispositivo moderno
+(`1AF4:1041`) registra `kernel: virtio-net modern not supported` y devuelve
+`NotSupported`. Exige BAR0 de I/O y bus master, negocia solo `VIRTIO_NET_F_MAC`,
+publica dos `DmaBuffer` de 4 páginas (cola 0 RX, cola 1 TX) y lee la MAC de los
+seis primeros bytes del device config. `init()` es idempotente. El wiring
+registra `kernel: virtio-net mac=...`, `kernel: virtio-net none` o
+`kernel: virtio-net error`; nunca bloquea el arranque.
+
+El driver es síncrono y sin IRQ:
+
+- la cabecera virtio-net legacy es de 10 bytes y se escribe a cero (sin
+  offloads, GSO ni checksum);
+- `send` publica un descriptor TX, notifica la cola 1 y hace polling del used
+  ring con un límite de 10M iteraciones; un timeout marca `FAILED`;
+- `recv` consulta el used ring RX, copia la trama sin los 10 bytes de cabecera,
+  rearma el descriptor y notifica la cola 0; un buffer corto no detiene la cola;
+- MTU 1500 y `MAX_FRAME_SIZE = 1514`; el layout se dimensiona con el Queue Size
+  real (QEMU anuncia 256) y una sola operación está en vuelo por el `SpinLock`.
+
+`net::init()` construye una única `NetStack<VirtioNet>` con la configuración
+fija de QEMU user-mode: `10.0.2.15/24`, gateway `10.0.2.2` y DNS `10.0.2.3`.
+`kernel: net ok` indica pila publicada; `kernel: net none` que no hay NIC;
+`kernel: net error` que la inicialización falló. La pila (en `kernel-net`)
+resuelve ARP, responde ICMP echo, mantiene colas UDP de 16 datagramas/64 KiB y
+conexiones TCP activas y pasivas; `kernel/src/net.rs` añade `UdpSocket`/
+`TcpSocket`/`NetSocket`, puerto efímero, peer, listeners, handles aceptados y
+`Drop` que libera el puerto/handle.
+
+Las syscalls 41-53 y 55 cubren `socket` (`AF_INET` `SOCK_DGRAM`/`SOCK_STREAM`,
+`SOCK_CLOEXEC`/`SOCK_NONBLOCK` e `IPPROTO_TCP`/`IPPROTO_UDP`), `bind`,
+`connect`, `listen`, `accept`/`accept4`, `sendto`, `recvfrom`, `shutdown`,
+`getsockname`, `getpeername` y `getsockopt` (`SOL_SOCKET`); `sendmsg`/
+`recvmsg`/`socketpair` devuelven `EOPNOTSUPP`. Sobre TCP, `sendto`/`recvfrom`
+con dirección nula usan el stream conectado (`sendto` con dirección no nula da
+`EISCONN`). `recv`/`read` bloquean con `Pending::NetRead` y `accept` con
+`Pending::NetAccept`; `send`/`write` no bloquean y TCP acepta como mucho un MSS
+por llamada. `kernel::net::poll` drena la NIC desde el timer, la salida de
+syscall y el idle del scheduler, y `wake_net_waiters` despierta `NetRead`/
+`NetAccept`/`Poll`/`Epoll`.
+
+Limitaciones de red: una sola interfaz con configuración estática (sin
+DHCP/DNS resuelto), sin `O_NONBLOCK`/`MSG_DONTWAIT` para sockets, sin
+retransmisión/RTO/ventana dinámica, TCP con un MSS por `send`, sin IPv6, sin
+`setsockopt` más allá de los valores guardados, `getsockopt` solo `SOL_SOCKET`
+y sin reensamblado de fragmentos IPv4. La deuda detallada está en
+`docs/tecnica/08-proximos-pasos.md`.

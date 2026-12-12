@@ -201,4 +201,4 @@ a entrada. La pila de kernel por proceso es de 64 KiB y varios
   (`cache_sharable`); tmpfs, overlay, devtmpfs y procfs usan copia privada en
   los mapeos RO.
 - El page cache se usa en mappings file-backed; las lecturas normales de ext4
-  no pasan por él (ver `06-virtio.md`).
+  no pasan por él (ver [`06-virtio/01-blk.md`](06-virtio/01-blk.md)).

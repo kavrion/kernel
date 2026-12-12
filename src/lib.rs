@@ -18,6 +18,7 @@ pub(crate) mod input;
 mod kma;
 pub(crate) mod mmio_mapper;
 pub mod net;
+pub mod nvme;
 pub mod page_cache;
 pub mod proc_backend;
 pub mod process;

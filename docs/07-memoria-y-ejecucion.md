@@ -1,0 +1,117 @@
+# 07 — Memoria y ejecución
+
+El detalle canónico del loader, la pila SysV y la memoria de usuario está en
+[tecnica/03-memoria-y-page-cache.md](tecnica/03-memoria-y-page-cache.md); el de
+`execve` y el stack inicial, en
+[tecnica/02-procesos-scheduler-senales.md](tecnica/02-procesos-scheduler-senales.md).
+
+## execve y stack SysV
+
+El initramfs contiene `init` (shell) en la raíz, el directorio `bin`,
+`bin/echo` (el binario de `echo`) y, cuando el fixture busybox está presente,
+`bin/busybox` más los symlinks de applets (`bin/ls`, `bin/sh`, ...). `execve(59)`
+copia `path` y los arrays `argv`/`envp` del usuario, normaliza la ruta quitando
+el `/` inicial y resuelve la entrada en el archivo cpio. Si la entrada es un
+symlink, su payload se decodifica como UTF-8 y se construye el siguiente nombre:
+un target absoluto se normaliza tal cual y uno relativo se une al directorio del
+link; en ambos casos `kernel_fs::path::normalize` trabaja sobre una ruta con `/`
+inicial, de modo que `..` se acota en la raíz del initramfs y nunca escapa de
+ella. El bucle sigue como máximo 8 links (`-ELOOP` al noveno). Una entrada
+inexistente devuelve `-ENOENT`, un directorio `-EACCES`, otra entrada no regular
+`-ENOEXEC`, un payload de symlink no UTF-8 `-EINVAL` y un `argv`/`envp` que no
+cabe en la pila `-E2BIG`.
+
+Flujo de una ejecución con éxito:
+
+1. Se lee el root actual con `process::current_root()` y se clona con
+   `init::clone_address_space` (hojas USER a frames nuevos, kernel compartido).
+2. `clear_user_window` borra la ventana del clon.
+3. `PageTableBuilder::with_root` reutiliza el root clonado; `user::load_elf`
+   valida el ELF, carga los segmentos con W^X, mapea cuatro páginas de pila y
+   escribe el stack inicial.
+4. Solo si todo lo anterior funciona: `process::set_current_root(new_root)`,
+   `cpu::switch_address_space(new_root)` (flush de TLB),
+   `process::set_current_fs_base(0)` (la imagen nueva arranca sin TLS) y
+   `reset_frame_for_exec(frame, entry, rsp)` dejan `rip = entry`,
+   `rsp = stack`, `cs = 0x23`, `ss = 0x1b`, `rflags = 0x202` y `rax = 0`.
+5. El dispatcher devuelve 0 e `iretq` entra en la nueva imagen. Cualquier
+   fallo anterior deja el root viejo intacto y devuelve `-errno`.
+
+El stack inicial x86_64 que construye `load_elf` (16 KiB en
+`USER_LIMIT - 16 KiB..USER_LIMIT`, RW|USER) es:
+
+```text
+rsp + 0                    argc (u64)
+rsp + 8                    argv[0] ... argv[argc-1], NULL
+                           envp[0] ... envp[n-1], NULL
+                           auxv: AT_NULL (0), 0
+                           padding
+                           cadenas argv/envp (NUL-terminadas)
+```
+
+`rsp` queda alineado a 16 bytes y todos los punteros apuntan a la misma pila
+de usuario, nunca a memoria del kernel. La shell invoca
+`execve("/bin/echo", ["echo", "hello", "from", "exec"], NULL)` en el hijo y el
+padre imprime el wait status.
+
+## Memoria de usuario: brk, mmap y page cache compartida
+
+Cada proceso conserva el `brk` bajo y usa la región alta para `mmap` e imágenes
+dinámicas grandes:
+
+```text
+0x0040_0000  USER_BASE
+             imagen ELF pequeña (ET_EXEC o ET_DYN) y brk -> crece hacia arriba
+0x007F_C000  USER_STACK_BOTTOM / pila SysV
+0x0080_0000  USER_LIMIT
+
+0x0010_0000_0000  USER_HIGH_BASE (región de 256 MiB; intérprete de 8 MiB)
+0x0010_0080_0000  USER_HIGH_INTERP_LIMIT
+0x0010_0100_0000  USER_HIGH_MAIN_BASE (main ET_DYN grande, ventana de 16 MiB)
+0x0010_0200_0000  USER_HIGH_MAIN_LIMIT / USER_HIGH_MMAP_FLOOR
+                  mmap anónimo/file-backed -> crece hacia abajo desde MMAP_TOP
+0x0010_0F7F_F000  USER_HIGH_MMAP_TOP (guard page bajo la pila)
+0x0010_0F80_0000  USER_HIGH_STACK_BOTTOM (pila dinámica de 8 MiB)
+0x0010_1000_0000  USER_HIGH_LIMIT
+```
+
+Un `ET_DYN` que no cabe en la ventana baja se coloca con bias
+`USER_HIGH_MAIN_BASE - align_down(min_vaddr)` y todos sus `PT_LOAD` deben quedar
+en la ventana de main; es el caso del binario `xpm` 0.1.1 de 8.5 MiB. El main
+alto conserva `brk = USER_BASE` para que `malloc`/`brk` sigan creciendo en la
+ventana baja; un `ET_DYN` pequeño mantiene el camino bajo. `MainPlan.high`
+transporta la decisión y `register_vmas` registra los `PT_LOAD` del main alto,
+el intérprete y la pila para que `ld.so` pueda aplicar RELRO con `mprotect`.
+
+`brk(12)` mantiene el comportamiento Linux: `0` consulta, crecer mapea páginas
+zeroed RW|USER|NX, decrecer solo mueve el puntero y una petición que no cabe
+devuelve el break actual. `mmap(9)` admite anónimo privado y fichero en la
+región alta, con `MAP_FIXED` y offset alineado; `munmap` y `mprotect` son reales
+allí y los rangos bajos siguen siendo no-op. W^X se rechaza en `mmap` y
+`mprotect`. La colocación top-down y la inserción de la VMA ocurren bajo el
+mismo lock de la tabla (`with_table`), así que dos `mmap` concurrentes no
+reservan el mismo hueco; la materialización posterior queda fuera del lock y
+revierte la VMA si falla.
+
+Para ficheros, `CpioFs` y ext4 read-only declaran `Inode::cache_sharable`:
+los mapeos RO/RX y `MAP_SHARED` RO comparten la página física del page cache y
+la fijan con un pin por PTE. `fork` duplica el pin de cada hoja `SHARED`; un
+`mprotect` a RW sobre un mapeo privado pinned copia la página a un frame
+privado y suelta el pin; `MAP_SHARED` escribible se rechaza con `-EINVAL`
+(no hay writeback). tmpfs, overlay, devtmpfs y procfs no son compartibles: sus
+mapeos RO usan copias privadas del page cache. No hay COW ni demand paging.
+
+La page cache (`src/page_cache.rs`) indexa `PageBuf` de 4 KiB alineados por
+`(fs_id, ino, página)`, con capacidad de 2048 páginas y LRU que solo desaloja
+entradas sin pin. `pin_page` rellena y fija, `pin_existing` fija una página ya
+residente (fork), `unpin`/`unpin_range` sueltan referencias; la invalidación
+también respeta los pins. `/proc/meminfo` expone `PageCachePages`,
+`PageCachePinned` y `PageCacheRefs` además de `Cached`.
+
+Límites: sin COW, sin writeback ni páginas sucias y sin `MAP_SHARED` escribible;
+la ventana baja es de 4 MiB, la región alta de 256 MiB, el intérprete tiene
+8 MiB, el main alto 16 MiB y `mmap` crece desde `USER_HIGH_MMAP_FLOOR` hasta
+`USER_HIGH_MMAP_TOP` (~216 MiB menos una guard page), con una guard page bajo la
+pila dinámica. La tabla de VMAs es de 256 entradas (`MAX_VMAS`): los tests usan
+esa constante y el tamaño cubre los más de 64 mappings que reqwest/tokio crean
+con sus hilos. El crecimiento de `brk` sigue limitado a la ventana baja.

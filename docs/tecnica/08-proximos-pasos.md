@@ -30,8 +30,8 @@ de la extracción), TLS/GPG, `xpm-aur` y la deuda de red/servidor TCP (DHCP,
    no bloquean. F3.2-a cerró la sincronización y búsqueda HTTP de la base de
    datos de `xpm` (`xpm -Sy` descarga `xaudit.db`, `xpm -Ss` lista
    `xaudit/xaudit-hello 1.0.0-1`, smoke `xpm-net`); la descarga/instalación de
-   paquetes por HTTP sigue pendiente y falla después de la extracción, y TLS/GPG
-   tampoco están implementados.
+   paquetes por HTTP está integrada (F3.2-b) y TLS/GPG se validan con smokes
+   locales.
 3. F3.3-a cerró los nodos de bloque en `/dev` (registro global, lectura
    alineada, `EROFS`) y el montaje ext4 por fuente (`/dev/vda1` o `vda1`).
    F3.3-b cerró el 9P2000.L de solo lectura con transporte virtio-9p legacy y
@@ -142,17 +142,16 @@ de la extracción), TLS/GPG, `xpm-aur` y la deuda de red/servidor TCP (DHCP,
 2. El siguiente bloque es ext4 RW con journal replay y caché; después,
    virtio-fs. El camino local de `xpm` ya está cerrado con el main `ET_DYN`
    alto, `fsync`/`futimens`, `getrandom` y el lock de VMAs, y F3.2-a cerró la
-   sincronización/búsqueda HTTP de la base de datos. Siguen pendientes la
-   descarga/instalación de paquetes por HTTP (falla después de la extracción),
-   TLS/GPG y `xpm-aur`, que aún necesita escritura real (ext4 RW o virtio-fs) y
-   servidor TCP, además de la deuda de red (retransmisión, `listen`/`accept`,
-   IPv6/DHCP/DNS).
+   sincronización/búsqueda HTTP de la base de datos. La descarga/instalación de
+   paquetes por HTTP (F3.2-b), TLS/GPG y `xpm-aur` tier 0 están integrados;
+   quedan el AUR real/builds en chroot, virtio-fs, IPv6 y la deuda de red
+   (retransmisión y ventana TCP).
 3. El overlay actual soporta whiteouts, copy-up de datos/metadatos/xattrs,
    symlink, hard links, rename de ficheros y `chmod`/`chown`/`utimensat`; no
    tiene ACLs, opaque dirs, redirect, rename de directorios ni workdir
    transaccional.
 4. Los drivers virtio siguen limitados al transporte legacy 0.9, polling, una
-   petición en vuelo y DMA sin liberación (ver `06-virtio.md`). virtio-net
+   petición en vuelo y DMA sin liberación (ver [`06-virtio.md`](06-virtio.md)). virtio-net
    comparte esas limitaciones y añade una sola cola RX/TX, MTU 1500 y una sola
    interfaz; virtio-9p usa una cola y no soporta virtio-fs ni el transporte
    moderno `0x1049`.

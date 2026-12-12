@@ -203,6 +203,31 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
             }
             Err(_) => console.write_str("kernel: virtio-blk error\n"),
         }
+        // F5: NVMe controller over BAR0 MMIO. The probe logs its own
+        // `kernel: nvme ...` details; a missing or failed device never blocks
+        // the boot path. The namespace is published as /dev/nvme0n1.
+        match crate::nvme::init() {
+            Ok((_bus, _device, capacity)) => {
+                console.write_str("kernel: nvme capacity=");
+                console.write_u64(capacity);
+                console.write_str("\n");
+                match crate::nvme::register_block_devices(capacity) {
+                    Ok(names) => {
+                        console.write_str("kernel: nvme block devices");
+                        for name in &names {
+                            console.write_str(" ");
+                            console.write_str(name.as_str());
+                        }
+                        console.write_str("\n");
+                    }
+                    Err(_) => console.write_str("kernel: nvme block devices error\n"),
+                }
+            }
+            Err(kernel_core::KernelError::NotFound) => {
+                console.write_str("kernel: nvme none\n");
+            }
+            Err(_) => console.write_str("kernel: nvme error\n"),
+        }
         // Read-only ext4 on the virtio-blk disk, mounted at /mnt. A missing
         // disk or a non-ext4 image is logged and never blocks the boot path.
         mount_ext4(console);

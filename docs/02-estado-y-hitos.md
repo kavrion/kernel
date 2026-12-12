@@ -1,0 +1,192 @@
+# 02 — Estado y hitos
+
+El detalle canónico por fase está en [docs/README.md](README.md) (Estado verificado)
+y la deuda viva en [tecnica/08-proximos-pasos.md](tecnica/08-proximos-pasos.md).
+
+## Estado
+
+**F0 completo; F1 funcionalmente cerrado; F2 y F2.1 cerrados; F3.1-a/b/c,
+F3.2 (red virtual), F3.2-a/b (sincronización, búsqueda e instalación HTTP de
+`xpm`), F3.3-a/b/c y F3.4 (xpm local y `/persist`) cerrados. F4.1 en curso:
+`/dev/dri/card0` con backend DRM de memoria, ioctl dumb-scanout y mmap
+`MAP_SHARED` de frames ya funciona en QEMU; virtio-gpu queda como siguiente
+backend detrás del mismo nodo.** El camino local
+de `xpm` quedó cerrado: el binario 0.1.1 (8.5 MiB, `ET_DYN` PIE) carga en la
+ventana alta de main, `fsync`/`fdatasync` y `futimens` funcionan, `getrandom`
+acepta los flags estándar y el overlay persistente `/persist` sobrevive a un
+reinicio; los smokes `xpm` local, `xpm-net` y `persist` están en verde. La
+sincronización y búsqueda HTTP de la base de datos también funciona (`xpm -Sy` descarga
+`xaudit.db` y `xpm -Ss` lista `xaudit/xaudit-hello 1.0.0-1` contra un mirror
+local en QEMU user-net), y la descarga/instalación de paquetes por HTTP está integrada (F3.2-b);
+TLS/GPG se validan con smokes locales y `xpm-aur` tiene cobertura tier 0. El
+servidor TCP pasivo expone `listen`/`accept`/`accept4` sobre `kernel-net`; DHCP,
+ext4 RW y `/persist` también están integrados. El AUR real, los builds en
+chroot, virtio-fs y el mirror HTTPS externo siguen pendientes. El stub compila
+como PE32+ y arranca en OVMF.
+F3.1 cerró metadatos, enlaces, `dirfd`, xattrs, `flock`, `mknod`/FIFOs y
+overlay escribible; F3.2 cerró virtio-net, la pila IPv4/ARP/ICMP/UDP con TCP
+cliente y los sockets `AF_INET` con smokes `net`, `tcp` y `tcp-server`; después se añadieron
+eventfd/eventfd2, `getsockopt` mínimo y `sendto`/`recvfrom` sobre TCP para
+reqwest/tokio, y F3.2-a/b cerró la sincronización, búsqueda e instalación HTTP de `xpm` con el
+smoke `xpm-net`; F3.3-a cerró los nodos de bloque, F3.3-b el 9p RO y F3.3-c el
+9p RW. Serial:
+
+```text
+kernel-uefi: start
+initrd: embedded none
+initrd: file size=21504
+kernel-uefi: boot services exited
+kernel-uefi: handoff
+kernel: boot ok
+kernel: arch ok
+kernel: syscall ok
+kernel: framebuffer 1280x800 stride=5120 format=2
+kernel: fbcon ok width=1280 height=800 cols=160 rows=16
+kernel: memory free_mib=1993 frames=510394
+kernel: initrd len=21504
+kernel: paging root=0x0000000000100000 pages=48 user=1
+kernel: acpi fadt ok
+kernel: acpi madt cpus=2 entries=9
+kernel: acpi mcfg entries=1
+kernel: apic ok
+kernel: timer ok
+kernel: overlay ok
+kernel: vfs ok
+kernel: paging activating
+kernel: paging active
+kernel: timer post-cr3
+kernel: kma loaded name=kma-demo relocs=3
+kernel: kma init=0x4b4d41
+kernel: kma exit=ok
+kernel: kma unload ok
+kernel: virtio-blk none
+kernel: ext4 none
+kernel: virtio-rng none
+kernel: virtio-net none
+kernel: net none
+kernel: 9p none
+kernel: persist overlay none
+kernel: processes ok
+kernel: entering userland
+kernel>
+```
+
+## Hitos por fase
+
+La aceptación F1
+(busybox/ash, señales, scheduler preemptivo, VFS/fds y virtio legacy) está
+cubierta por los smokes de `kernel-tests`; F2 cubre terminal, metadatos,
+`poll`/`ppoll`, la familia `epoll` básica, la región alta de usuario de 256 MiB
+(`USER_HIGH_SIZE`, `0x10_0000_0000`), `mmap`/`munmap`/`mprotect` con VMAs,
+validación por PTE y
+`SIGSEGV` en page faults de ring 3, page cache, `CpioFs`, `mmap` file-backed,
+carga `PT_INTERP`/`ET_DYN` con auxv y pila alta (incluidos `ET_DYN` grandes en
+la ventana alta de main), `ld.so`/`hello-dyn`, bash y coreutils dinámicos,
+`/proc` dinámico y PTY/`/dev/pts` básicos. F2.1 cierra la
+page cache compartida con pins por PTE, el ciclo fork/exec/exit/mprotect de las
+hojas `SHARED` y el job control completo de PTY: stop/reanudación con
+`SIGSTOP`/`SIGCONT`, `wait4(WUNTRACED|WCONTINUED)`, terminal de control por
+sesión (`/dev/tty`), termios2 y `SIGWINCH`. Bash interactivo cubre Ctrl-Z,
+`jobs`, `bg`, `fg`, Ctrl-C y `SIGWINCH` en el smoke `ptyjob`. F3 monta ext4
+read-only en `/mnt` y una demo overlay en `/overlay`. F3.1-a cerró la superficie
+local de metadatos y enlaces que necesita `xpm`: `stat`/`statx` reportan
+uid/gid/nlink y timestamps del inodo, y tmpfs soporta `mkdir`/`rmdir`, symlinks
+con `readlink`, hard links con `nlink`, `rename` vía `take_child`/`put_child`,
+`chmod`/`chown` y `utimensat`. F3.1-b añadió `dirfd` real en las variantes `*at`,
+xattrs `user.*` en tmpfs (syscalls 188-199, 64 KiB por inodo) y `flock`
+advisory (`SH`/`EX`/`UN`/`NB`, owner por open-file-description y bloqueo con
+`Pending::Flock`); el overlay ganó symlinks y copy-up de metadatos
+(`chmod`/`chown`/`utimensat`, con modo, owner y `atime`/`mtime` del lower).
+F3.1-c cerró `mknod`/`mknodat` (133/259) y los FIFOs con nombre: tmpfs crea
+ficheros regulares vacíos y FIFOs y rechaza char/block/socket con
+`EOPNOTSUPP`; el VFS aplica el guard `RDONLY` y `fd/fifo.rs` comparte un `Pipe`
+por inodo con `O_RDONLY`/`O_WRONLY` y `O_NONBLOCK` (`O_RDWR` `EINVAL`). El
+overlay soporta hard links con copy-up, rename de ficheros con whiteouts y
+xattrs; el rename de directorios sigue devolviendo `EXDEV`. F3.2 cerró la red:
+virtio-net legacy, `NetStack` con ARP/IPv4/ICMP echo/UDP/TCP cliente, la pila
+global con configuración fija de QEMU user-mode y los sockets 41-53 sobre
+`FdObject::Socket`, con smokes `net` y `tcp`. F3.3-a cerró los nodos de bloque:
+`kernel-fs::devfs` mantiene un registro global (`register_block_device`,
+`unregister_block_device`, `block_device`, `block_device_names` y
+`reset_block_devices`), publica nodos `S_IFBLK | 0o660` en `/dev` con lectura
+alineada a 512 bytes y `EROFS` en escritura/truncado, y `virtio_blk` registra
+`vda` y `vdaN` desde MBR/GPT con el log `kernel: block devices ...`; el
+auto-mount de `/mnt` sigue y `mount -t ext4 /dev/vda1 /dir` resuelve la fuente
+por nombre. F3.3-b cerró el 9P2000.L de solo lectura y F3.3-c lo amplió a
+read-write: el cliente de `kernel-fs` (dividido en `ninep.rs`,
+`ninep/proto.rs`, `ninep/inode.rs` y `ninep/tests.rs`) añade `Tlcreate`,
+`Tsymlink`, `Tmknod`, `Treadlink`, `Tsetattr`, `Tfsync`, `Tlink`, `Tmkdir`,
+`Trenameat`, `Tunlinkat` y `Twrite` (troceado a `msize - 23`); `NinePInode`
+implementa create, mkdir, mknod (solo REG/FIFO), unlink, rmdir, symlink,
+hard_link, rename, write, truncate, set_mode, set_owner y set_times, con
+`Trenameat` y `EXDEV` por `fs_id`. `vfs::mount_9p` monta `/host` con
+`MountFlags::empty` y registra `kernel: 9p mounted rw tag=<tag>`; `open_file`
+acepta `O_CREAT` cuando el walk devuelve `ENOENT`, `rename` delega en el driver
+y `link` usa `filesystem_id`. El smoke `9p` añade una fase RW real y verifica el
+share en el host tras QEMU. Sobre `/host`, `mount_persistent_overlay` crea
+`/host/root/{lower,upper,work}` (ignora `EEXIST`) y monta un overlay en
+`/persist`; un adaptador normaliza `Abi(ENOENT)`/`Abi(EEXIST)` y trata el
+listado de xattrs no soportado como vacío. El smoke `persist` arranca QEMU dos
+veces y verifica `root/upper/file.txt` en el host y su lectura tras el reinicio.
+El camino local de `xpm` queda cerrado con el main `ET_DYN` alto, `fsync`,
+`futimens`, `getrandom` y el lock de colocación/inserción de VMAs; el smoke
+`xpm` instala un paquete pequeño en `/tmp/xpmsmoke/root` y valida versión,
+salida de instalación, symlink y payload. La base de datos HTTP de `xpm`
+(F3.2-a/b) también funciona: `xpm -Sy` descarga `xaudit.db` de un mirror local, `-Ss` busca y `-S` instala el paquete con su DB local
+`xpm -Ss` lista `xaudit/xaudit-hello 1.0.0-1`; el smoke `xpm-net` lo cubre. La
+descarga/instalación de paquetes `.xp` por HTTP está integrada (F3.2-b);
+TLS/GPG se validan con smokes locales y `xpm-aur` tiene tier 0. Quedan el
+journal de ext4, virtio-fs y el AUR real; en 9p no hay xattrs nativos,
+`mknod` solo crea REG/FIFO, cada operación usa un fid temporal, `UTIME_NOW` fija
+la época (limitación del VFS), `fsync`/`fdatasync` validan el fd y devuelven 0
+sin enviar `Tfsync` al servidor, y los wrappers creados antes de un rename
+quedan obsoletos. En la superficie local siguen `O_RDWR` de FIFO, `mknod` de
+char/block/socket, el rename de directorios overlay, la unificación de alias
+lower no copiados, el `dirfd` con ruta obsoleta tras rename de directorio, los
+locks POSIX de `fcntl` y `faccessat2`/`openat2`/`fchmodat2`.
+
+## Cierre de F2, F2.1 y F3
+
+F3 integra ext4 read-only sobre virtio-blk en `/mnt`, con escaneo de
+particiones MBR/GPT (`PartitionDevice`) y fallback whole-disk, y una demo
+overlay en `/overlay` con whiteouts y copy-up. F3.1-a cierra la superficie local
+de metadatos y enlaces para `xpm`: tmpfs implementa symlink/readlink, hard links
+con `nlink`, rename vía `take_child`/`put_child`, `chmod`/`chown`/`utimensat` y
+`stat`/`statx` reportan esos campos; el smoke `fsmeta` lo valida con busybox.
+F3.1-b añade `dirfd` real en las variantes `*at`, xattrs `user.*` en tmpfs y
+`flock` advisory con bloqueo real; el overlay gana symlinks y copy-up de
+metadatos y el smoke `overlay` cubre `ln -s`, `readlink`, `chmod`, `chown` y
+`touch -d`. `fsat` valida el `dirfd` real y `xattrflock` los xattrs y `flock`
+(con wake entre padre e hijo). F3.1-c cierra `mknod`/`mknodat` y los FIFOs con
+nombre: el smoke `mknod` valida ficheros regulares, FIFOs, tipos con
+`newfstatat` e I/O no bloqueante; `overlay` amplía su cobertura con hard
+links/`nlink`, rename de ficheros y `setfattr`/`removexattr` tras copy-up.
+F3.2 cierra la red: virtio-net legacy, `NetStack` con ARP/IPv4/ICMP/UDP/TCP
+cliente, la pila global con configuración de QEMU user-mode, los sockets 41-53
+sobre `FdObject::Socket` y los smokes `net` (UDP echo) y `tcp` (TCP echo) con
+`-netdev user` y virtio-net; después se añadieron eventfd y el ABI de socket
+que necesita reqwest (`getsockopt`, flags de `socket`, `sendto`/`recvfrom`
+sobre TCP con dirección nula) y F3.2-a/b cerró la sincronización, búsqueda e instalación HTTP de
+`xpm` con el smoke `xpm-net`. F3.3-a cierra los nodos de bloque en el VFS
+(`S_IFBLK | 0o660`, `vda`/`vdaN` y montaje ext4 por fuente), F3.3-b el 9p RO y
+F3.3-c el 9p RW (`/host`, cliente 9P2000.L con create/write/rename y virtio-9p
+legacy); después se cerró el camino local de `xpm` (main `ET_DYN` alto,
+`fsync`/`futimens`, `getrandom` y lock de VMAs) y el overlay persistente
+`/persist`. Quedan ext4 RW con journal, virtio-fs, la descarga/instalación de
+paquetes `xpm` por HTTP (falla después de la extracción), TLS/GPG, `xpm-aur` y
+DHCP y el resto de la pila de red. El overlay mantiene `EXDEV`
+al renombrar directorios, no unifica alias lower que nunca se copiaron y no usa
+el workdir; los FIFOs no admiten `O_RDWR` y `mknod` solo crea ficheros regulares
+y FIFOs.
+
+F2 y F2.1 cubren `poll`/`ppoll`, la familia `epoll` básica, región alta, VMAs,
+`mmap`/`munmap`/`mprotect` reales, page cache compartida con pins por PTE,
+`CpioFs` en `/usr`/`/lib`/`/lib64`, block layer MBR/GPT, `mmap` file-backed
+compartido o con copia privada, loader dinámico (`PT_INTERP`, `AT_PHDR`/
+`AT_BASE`, ventana alta de main y pila alta de 8 MiB), bash/coreutils
+dinámicos, `/proc` dinámico,
+PTY/`/dev/pts` con bloqueo de E/S, job control completo de PTY y pthreads
+básicos. Quedan `epoll` avanzado, `rseq`/`pselect` completos, robust list sin
+procesar y `clone3`. Límites de hilos: máximo 8 slots, exec solo desde el
+líder. Higher-half y SMP siguen pendientes; el heap tiene `alloc`/`free` reales
+y el reaping/exec liberan address spaces.

@@ -103,7 +103,7 @@ de modo que un `poll` del usuario ve los paquetes ya recibidos. Un
 
 Limitaciones: la configuración es estática (`10.0.2.15/24`, gw `10.0.2.2`, DNS
 `10.0.2.3`), no hay `O_NONBLOCK`/`MSG_DONTWAIT` para sockets, `setsockopt`,
-`listen`/`accept`, `sendmsg`/`recvmsg` ni `socketpair`; TCP no retransmite, no
+`sendmsg`/`recvmsg` ni `socketpair`; TCP no retransmite, no
 estima RTT y usa una ventana fija. `recv` bloquea siempre y `send` no bloquea.
 `getsockopt` solo cubre las cuatro opciones `SOL_SOCKET` indicadas.
 
@@ -279,7 +279,7 @@ externo modifica el framebuffer.
 - La red está limitada a una interfaz virtio-net legacy con configuración
   estática de QEMU. `recv`/`read` bloquean con `Pending::NetRead` sin
   `O_NONBLOCK` ni `MSG_DONTWAIT`; `send`/`write` no duermen y TCP acepta como
-  mucho un MSS. No hay `listen`/`accept`, retransmisión/RTO/ventana dinámica,
+  mucho un MSS. Hay `listen`/`accept`/`accept4`; falta retransmisión/RTO/ventana dinámica,
   IPv6, DHCP, DNS en kernel, `setsockopt`, `sendmsg`/`recvmsg` ni `socketpair`;
   `getsockopt` solo cubre `SOL_SOCKET` (`SO_ERROR`, `SO_TYPE`, `SO_DOMAIN` y
   `SO_PROTOCOL`). La pila descarta fragmentos IPv4 y no calcula checksum UDP de

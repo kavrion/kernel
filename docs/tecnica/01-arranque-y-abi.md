@@ -181,6 +181,7 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `lseek` (8) | `lseek(fd, offset i64, whence)`; `SET`/`CUR`/`END`; fichero VFS; consola y pipes `-ESPIPE`; posición negativa `-EINVAL` |
 | `sendfile` (40) | `in_fd` y `out_fd` deben estar abiertos; copia en trozos de 4 KiB con `fd_read`/`fd_write` (consola o fichero según el objeto); `count` limitado a 1 MiB; si `offset != NULL` lee en esa posición, restaura el cursor del descriptor y escribe la nueva posición en `*offset` (i64 LE); si es nulo usa y avanza el cursor; `-EBADF`/`-EFAULT`/`-EINVAL`; tras transferencia parcial devuelve el total |
 | `fsync` (74), `fdatasync` (75) | validan el fd con `fd_inode`: un fichero devuelve 0, un fd cerrado `-EBADF` y un descriptor sin inodo (consola, pipe, PTY o socket) `-EINVAL`; no hay flush explícito porque el VFS escribe de forma síncrona y no se envía `Tfsync` al 9p |
+| `sync` (162) | devuelve 0: todos los filesystems soportados escriben de forma síncrona y los barriers de ext4 alcanzan el `BlockDevice::flush` (NVMe emite FLUSH); existe para `sync(1)` y fixtures |
 | `socket` (41) | `AF_INET` (2); `SOCK_DGRAM` (2) instala un `UdpSocket` y `SOCK_STREAM` (1) un `TcpSocket` en `FdObject::Socket`; acepta `SOCK_CLOEXEC` (0o2000000) y `SOCK_NONBLOCK` (0o4000) en `type` (solo se registra CLOEXEC porque los sockets siguen bloqueando); `protocol` 0 o el `IPPROTO_TCP`/`IPPROTO_UDP` que corresponda, otro `-EPROTONOSUPPORT`; otra familia `-EAFNOSUPPORT`, otro tipo `-EINVAL`; devuelve el fd |
 | `connect` (42) | `sockaddr_in` de 16 bytes (`sin_family` en orden de host, `sin_port`/`sin_addr` en red); UDP fija el peer y enlaza un puerto efímero si hace falta; TCP hace apertura activa y drena la pila hasta el handshake con un límite acotado (`-EAGAIN`/`-ECONNREFUSED`); longitud corta `-EINVAL`, puntero nulo `-EFAULT`, familia distinta `-EAFNOSUPPORT`, fd no socket `-ENOTSOCK` |
 | `accept` (43) | `-EOPNOTSUPP`: no hay servidor TCP |
@@ -279,7 +280,7 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 - `getrandom` acepta `GRND_NONBLOCK`/`GRND_RANDOM`/`GRND_INSECURE` (1/2/4)
   porque ambos caminos pueden surtir la petición; solo los bits desconocidos
   devuelven `-EINVAL`. Prefiere el dispositivo virtio-rng (ver
-  `06-virtio.md`); sin él mantiene un estado xorshift64* estático
+  [`06-virtio/02-rng.md`](06-virtio/02-rng.md)); sin él mantiene un estado xorshift64* estático
   (`AtomicU64`) sembrado una vez con `rdtsc() ^ current_pid() ^ puntero` y una
   semilla de reserva no nula. Ninguno de los dos caminos usa `RDRAND`; el
   fallback es un generador de relleno, no un CSPRNG.
