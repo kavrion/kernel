@@ -23,11 +23,12 @@ kernel/
 ├── docs/
 │   ├── README.md           # portal de documentación
 │   ├── tecnica.md          # índice técnico
-│   ├── tecnica/            # detalle por dominio (01..08; 06 en subpáginas)
+│   ├── tecnica/            # detalle por dominio (01..10; 06 en subpáginas)
 │   └── estructura.md       # este documento
 └── src/
     ├── lib.rs              # raíz: módulos, re-exports de servicios y constantes
     ├── panic.rs            # #[panic_handler] solo en target_os = "none"
+    ├── acpi.rs             # inventario ACPI (RSDP/XSDT/RSDT, FACP/DSDT/SSDT, DMAR)
     ├── console.rs          # consola serie COM1, KernelConsole composite y estado de terminal
     ├── gfx/
     │   ├── mod.rs          # integración local con kernel-gfx
@@ -36,9 +37,10 @@ kernel/
     ├── smp.rs              # parking de APs (INIT-SIPI-SIPI) tras ExitBootServices
     ├── kma.rs              # KMA-M0: embebe el fixture, carga/ejecuta/descarga y logs
     ├── page_cache.rs       # page cache read-through con PageBuf, pins y stats
-    ├── net.rs              # pila IPv4 global, sockets UDP y poll/wake
+    ├── net.rs              # pila IPv4 global sobre Nic (virtio-net/e1000e), sockets y poll
     ├── net/
     │   └── tcp_socket.rs   # TcpSocket, NetSocket y contrato de descriptor
+    ├── e1000e.rs           # adaptador Intel 82574L: PCI, BAR0, DMA y NetDevice
     ├── dynamic.rs          # loader ELF dinámico, PT_INTERP, main alto, auxv y stack alto
     ├── proc_backend.rs     # backend real de /proc
     ├── exec.rs             # execve desde el initramfs
@@ -56,6 +58,13 @@ kernel/
     ├── virtio_rng.rs       # driver legacy virtio-rng 0.9
     ├── virtio_net.rs       # driver legacy virtio-net 0.9 y NetDevice
     ├── virtio_9p.rs        # driver legacy virtio-9p 0.9 y NinePChannel
+    ├── input.rs            # nodo evdev /dev/input/event0 (virtio-input + fallback xHCI)
+    ├── input/
+    │   ├── probe.rs        # probe virtio-input moderno, capas, cola y metadata
+    │   ├── queue.rs        # adaptador split-ring DMA del event queue
+    │   ├── queue/tests.rs  # tests host de la cola
+    │   ├── tests.rs        # tests host de evdev, ioctls y routing
+    │   └── xhci.rs         # probe xHCI, BAR0/DMA, metadata y adaptador de poll
     ├── bin/
     │   └── uefi.rs         # stub UEFI: BootInfo, KBI/initramfs y handoff
     ├── fd/                 # tabla de descriptores, pipes, FIFOs, PTY, sockets, eventfd, poll y flock
@@ -120,6 +129,7 @@ kernel/
 | `src/panic.rs` | `#[panic_handler]` de bare metal: escribe `kernel: panic: ...` y detiene la CPU. | Solo se compila en `target_os = "none"`; en host usa el panic de `std`. |
 | `src/bin/uefi.rs` | Stub UEFI: `ExitBootServices`, mapa de memoria, GOP, RSDP, rango `LoadedImage`, initramfs embebido del KBI (`.kavrion`) con fallback a `EFI\BOOT\initramfs.cpio`, y salto a `kernel_main`. | Usa `kernel_libs::pe` para validar el PE cargado y copia la sección a un `Vec` antes de salir de boot services. Usa el crate externo `uefi = "=0.42.0"` (vendorizado) y una arena estática de 64 MiB con el allocator free-list de `libs/free-list-alloc` (lazy init y `GlobalAlloc` con spinlock). Es la única dependencia externa permitida. |
 | `src/init.rs` | `kernel_main`: valida `BootInfo`, inicializa arch/syscall, dibuja el patrón de framebuffer, inicializa `gfx::fbcon`, el frame allocator, ACPI, page tables, VFS, timer, aparca las APs, virtio (blk/rng/net/9p), NVMe y procesos; registra `vda`/`vdaN` y `nvme0n1`, monta ext4 y 9p, y entra en ring 3 o queda en `idle`. También expone `with_frames`, `initramfs` y `clone_address_space`. | Orquesta el arranque; no implementa políticas de servicio. Contiene `unsafe` acotado con `// SAFETY:` para el mapa de memoria, CR3, el patrón de framebuffer y la entrada a ring 3. |
+| `src/acpi.rs` | Descubrimiento ACPI del arranque: lee el RSDP identidad-mapeado, recorre XSDT/RSDT con `read_table` (longitud ≤ 1 MiB y checksum), conserva el recorrido MADT/MCFG/FACP de `smp::park` y ejecuta `AcpiTables::parse` para el inventario FACP/DSDT/SSDT y el parseo DMAR (DRHD/RMRR/ATSR). Escribe `kernel: acpi tables=... dsdt=... ssdt=...`, `kernel: iommu dmar units=...|none` y las líneas `acpi error`/`iommu error` sin bloquear el arranque. | Solo inventario: de DSDT/SSDT guarda dirección/longitud (sin intérprete AML) y del DMAR no programa el IOMMU (sin context tables, fault queues, IOTLB ni IRQ remapping). `phys_slice` es el `unsafe` acotado con `// SAFETY:` para la ventana ACPI del firmware. |
 | `src/smp.rs` | Lee la lista de CPUs de la MADT, filtra el BSP, clona un address space estable para las APs, instala un trampoline por AP, envía `INIT`-`SIPI`-`SIPI` y espera el contador `kernel: ap parked=N`. | Solo parking: no hay scheduling, timer ni IPIs de reschedule en APs. Un fallo se registra y el arranque sigue; las APs quedan en `cli; hlt`. |
 | `src/kma.rs` | Integración KMA-M0: embebe `repos/kernel-libs/kma/fixtures/demo.kmod` con `include_bytes!`, llama a `kernel_core::kma::run` bajo `with_frames` y escribe `kernel: kma loaded/init/exit/unload` o `kernel: kma error`. | Se ejecuta tras CR3/APs y antes de virtio-blk. No verifica firma, no resuelve imports y no soporta descarga en caliente; los límites están en `kernel-core/docs/tecnica/05-kma-m0.md`. |
 
@@ -132,7 +142,7 @@ kernel/
 | `src/page_cache.rs` | Page cache global por `(fs_id, ino, página)`: `PageBuf` alineado a 4 KiB, LRU de 2048 páginas, `read_page`/`pin_page`/`pin_existing`/`unpin(_range)`/`invalidate`, registro de inodos y `CacheStats`. | La evicción y la invalidación saltan entradas pinned; los inodos compartibles (CpioFs/ext4 RO) mapean la página física con `PageFlags::SHARED`; sin writeback ni estado `Loading`. |
 | `src/pty.rs` | Pares PTY para `/dev/ptmx` y `/dev/pts/N`: buffers, termios/termios2/winsize/pgrp/sesión, canónico, eco, ISIG/EOF, `TOSTOP`, `SIGTTIN`/`SIGTTOU`, `SIGWINCH` y poll readiness. | El bloqueo se completa con `Pending::PtyRead/PtyWrite`; el terminal de control se resuelve en `process/tty.rs` y `/dev/tty` en `fd/ops.rs`. |
 | `src/proc_backend.rs` | Backend de `/proc`: uptime, meminfo, mounts, procesos, VMA, fds, cmdline y readlink. | Snapshots cortos bajo `PROCESSES`; `meminfo` incluye `PageCachePages`/`PageCachePinned`/`PageCacheRefs`; datos aproximados donde el kernel no lleva contador. |
-| `src/net.rs` | Pila IPv4 global sobre `VirtioNet`: `NET_IP`/`NET_PREFIX_LEN`/`NET_GATEWAY`/`NET_DNS`, `NetStack` bajo `SpinLock`, `UdpSocket`, `poll` que drena la NIC y `wake_net_waiters`, y re-export de `kernel_net::*`. | Configuración estática de QEMU user-mode; `poll` se llama desde los hooks; `recv` devuelve `WouldBlock` para que `fd` instale `Pending::NetRead`. Tests host propios. |
+| `src/net.rs` | Pila IPv4 global sobre el enum `Nic` (`VirtioNet` o `E1000eNet`): `NET_IP`/`NET_PREFIX_LEN`/`NET_GATEWAY`/`NET_DNS`, `NetStack<Nic>` bajo `SpinLock`, `UdpSocket`, `poll` que drena la NIC, `device_kind()` y `wake_net_waiters`; re-export de `kernel_net::*`. | Selección virtio-net → e1000e; configuración DHCP o fallback estático de QEMU user-mode; `poll` se llama desde los hooks; `recv` devuelve `WouldBlock` para que `fd` instale `Pending::NetRead`. Tests host propios. |
 | `src/net/tcp_socket.rs` | `TcpSocket` (connect TCP acotado, send de un MSS, read, shutdown), `NetSocket` (unión UDP/TCP para `FdObject::Socket`), auto-bind y `Drop` que libera el puerto. | `TCP_CONNECT_POLL_LIMIT = 20_000`; un ARP pendiente se tolera con `ARP_POLL_LIMIT`; `listen`/`accept` se cablean desde `syscall/net.rs` con `Pending::NetAccept`. |
 | `src/user.rs` | Loader de userland: parsea cpio, valida y carga ELF64, construye el stack SysV (`argc/argv/envp/auxv`), mapea ventana baja y región alta y expone `map_anon`, `map_zero_page`, `map_page_bytes`, `map_page_phys`, `page_align_up` y `USER_*`. | Usa `kernel_libs::cpio`/`elf`; contiene `unsafe` de mapeo con `FrameSource`/`PageTableMemory` documentado como deuda del TCB. `map_page_phys` materializa páginas `SHARED` del page cache. |
 | `src/nvme.rs` | Probe PCI de la clase `01:08:02`, BAR0 de 64 bits, mapeo MMIO, tres `DmaBuffer` (admin/I/O/data), arranque de `NvmeController`, logs `kernel: nvme ...` y registro `/dev/nvme0n1`; adaptador `NvmeBlockDevice` (512 B, RW, troceo 64 KiB, flush). | Nunca bloquea el arranque: `NotFound` se registra como `kernel: nvme none`. Sin MSI-X/IOMMU/SGL, un namespace y polling; los frames DMA no se liberan. |
@@ -209,7 +219,8 @@ kernel/
 |---|---|---|
 | `src/virtio_blk.rs` | Driver legacy virtio-blk 0.9 sobre PCI I/O BAR (`1AF4:1001`): scan del bus 0, cola split en un `DmaBuffer` contiguo de 4 páginas, `read_sectors`/`write_sectors` por polling, self-test de sector 0, `VirtioBlockDevice` para `kernel-fs` y `register_block_devices` (`vda` + `vdaN` desde MBR/GPT). El adaptador y sus tests viven en `virtio_blk/{block,tests}.rs`. | Sin IRQ, block layer genérico ni transporte moderno. El DMA no se libera. El adaptador trocea en <= 8 sectores y valida rango; expone escritura por `REQ_OUT` para ext4 RW, mientras los ficheros de `/dev` siguen siendo read-only. |
 | `src/virtio_rng.rs` | Driver legacy virtio-rng 0.9 sobre PCI I/O BAR (`1AF4:1005`): cola split en 2 páginas, `fill_random` en bloques de 256 bytes por polling. | `getrandom` lo prefiere y cae al PRNG si falta. Sin CSPRNG ni liberación de DMA. |
-| `src/virtio_net.rs` | Driver legacy virtio-net 0.9 sobre PCI I/O BAR (`1AF4:1000`): scan del bus 0, colas RX/TX en dos `DmaBuffer` de 4 páginas, cabecera virtio-net de 10 bytes, MAC de device config, MTU 1500 y `NetDevice`. | Polling sin IRQ, una operación en vuelo, sin offloads ni buffers fusionables; los 8 frames DMA no se liberan. Tests de layout y constantes. |
+| `src/virtio_net.rs` | Driver legacy virtio-net 0.9 sobre PCI I/O BAR (`1AF4:1000`): scan del bus 0, colas RX/TX en dos `DmaBuffer` de 4 páginas, cabecera virtio-net de 10 bytes, MAC de device config, MTU 1500 y `NetDevice`. | Polling sin IRQ, una operación en vuelo, sin offloads ni buffers fusionables; los 8 frames DMA no se liberan. Tests de layout y constantes. Es la primera opción de `net::init`. |
+| `src/e1000e.rs` | Adaptador Intel 82574L (`8086:10d3/10f6/150c`): scan PCI del bus 0, `COMMAND.MEMORY\|BUS_MASTER`, BAR0 de 128 KiB con `ActivePageTablesMapper`/`MmioRegion`, `DmaBuffer` de 17 frames, `E1000eNet` con `SpinLock<E1000e<...>>` e `impl NetDevice` (`eth0`). | Fallback cuando no hay virtio-net; polling puro, `service()` en `recv` y reintento tras `QueueFull`; sin MSI-X/IRQ, IOMMU, VLAN, offloads, jumbo ni varias colas; el DMA no se libera. `init()` cachea `None` y el error. |
 | `src/virtio_9p.rs` | Driver legacy virtio-9p 0.9 sobre PCI I/O BAR (`1AF4:1009`): una cola split de 7 páginas, dos descriptores, polling, mount tag y `NinePChannel` para `kernel_fs::NinePFs`. | Sin IRQ ni virtio-fs; `MAX_MSIZE = 8192`, una petición en vuelo y DMA de 7 frames sin liberar. `vfs::mount_9p` lo monta en `/host`. |
 
 El detalle técnico está en [`tecnica/06-virtio.md`](tecnica/06-virtio.md)
@@ -236,7 +247,7 @@ lib.rs
 │   ├── vfs.rs -> kernel-fs, virtio_blk (VirtioBlockDevice)
 │   ├── vfs::mount_9p -> kernel-fs NinePChannel (virtio_9p)
 │   ├── process (init)
-│   └── virtio_blk / virtio_rng / virtio_9p -> kernel-core (dma, port, mem)
+│   └── virtio_blk / virtio_rng / virtio_9p / input -> kernel-core (dma, port, mem)
 ├── syscall/
 │   ├── user.rs -> kernel-core (USER_BASE/LIMIT)
 │   ├── fs.rs -> vfs.rs (resolve_dirfd -> fd)
@@ -270,7 +281,8 @@ lib.rs
 │   └── table.rs -> process (MAX_PROCESSES)
 ├── vfs.rs -> kernel-fs (Vfs, Ext4Fs), fd, console, process
 ├── page_cache.rs -> kernel-fs (Inode), kernel-core sync
-├── net.rs -> kernel-net (NetStack, NetDevice), virtio_net, process
+├── net.rs -> kernel-net (NetStack, NetDevice), virtio_net, e1000e, process
+├── e1000e.rs -> kernel-drivers e1000e/pci, kernel-core dma/mmio/sync, mmio_mapper, kernel-net netdev
 ├── net/tcp_socket.rs -> net, kernel-net (TcpState), process
 ├── bin/uefi.rs -> kernel-libs pe, kernel-boot BootInfo, uefi crate
 ├── exec.rs -> init, user, process, kernel-core paging, kernel-libs cpio
@@ -282,7 +294,9 @@ lib.rs
 ├── virtio_blk.rs -> kernel-drivers pci/port/virtio, kernel-core dma, kernel-fs block/devfs
 ├── virtio_rng.rs -> kernel-drivers pci/port, kernel-core dma
 ├── virtio_net.rs -> kernel-drivers pci/port/virtio, kernel-core dma, kernel-net netdev
-└── virtio_9p.rs -> kernel-drivers pci/port/virtio, kernel-core dma, kernel-fs NinePChannel
+├── virtio_9p.rs -> kernel-drivers pci/port/virtio, kernel-core dma, kernel-fs NinePChannel
+├── input.rs -> kernel-drivers virtio_input/xhci, kernel-core dma/mmio/sync, kernel-fs devfs, kernel-gfx input
+└── input/xhci.rs -> kernel-drivers pci/xhci, kernel-core dma/mmio, mmio_mapper
 ```
 
 Reglas:
@@ -314,7 +328,7 @@ Reglas:
 | Nueva syscall de FS o VFS | `src/syscall/fs.rs` + `src/vfs.rs` | La implementación del filesystem va en `kernel-fs`; aquí solo se envuelve y se valida el ABI. No dupliques inodos ni mounts. Los ejemplos F3 son `vfs::mount_ext4` + `VirtioBlockDevice`, `vfs::mount_9p` + `NinePFs` y la demo `setup_overlay` + `OverlayFs` de `kernel-fs`. |
 | Nuevo nodo de bloque o cambio de 9p | `kernel-fs/src/devfs.rs` y `kernel-fs/src/ninep/{proto,inode}.rs` + `src/virtio_blk.rs`/`virtio_9p.rs` | El registro de bloque y el cliente 9P viven en `kernel-fs`; el transporte y la publicación `vda`/`vdaN` en `kernel`. Mantén los nodos `S_IFBLK | 0o660` de solo lectura y no añadas un modelo hotplug sin eventos. En 9p conserva el fid temporal por operación, el troceado de `Twrite` a `msize - 23`, el `EXDEV` por `filesystem_id` y la semántica de wrappers obsoletos tras rename. Valida con `partition-smoke.py`/`9p-smoke.py` y los tests de `vfs/tests.rs`. |
 | Nueva syscall de socket o cambio de ABI | `src/syscall/net.rs` + `src/fd/ops.rs` + `src/process/pending*` | El socket vive en `FdObject::Socket`; `fd_socket` clona el `Arc` y `NetSocket` decide la semántica UDP/TCP. Si la operación bloquea, añade la variante a `Pending` y su completion. Actualiza la tabla de syscalls y `04`/`05`. |
-| Cambiar la pila de red o el driver | `kernel-net` (pila) + `src/net.rs` / `src/virtio_net.rs` (integración) | La pila, ARP, IPv4, UDP y TCP viven en `kernel-net`; aquí solo se compone `NetStack<VirtioNet>`, se fija la configuración y se conectan los descriptores. Valida `net-smoke.py`/`tcp-smoke.py` y los tests host de `kernel-net`. No dupliques protocolos en `kernel`. |
+| Cambiar la pila de red o el driver | `kernel-net` (pila) + `src/net.rs` / `src/virtio_net.rs` / `src/e1000e.rs` (integración) | La pila, ARP, IPv4, UDP y TCP viven en `kernel-net`; aquí solo se compone `NetStack<Nic>` con `VirtioNet`/`E1000eNet`, se fija la configuración y se conectan los descriptores. Valida `net-smoke.py`, `tcp-smoke.py`, `e1000e-smoke.py` y los tests host de `kernel-net`/`kernel-drivers`. No dupliques protocolos en `kernel`. |
 | Nuevo xattr o cambio de `flock` | `src/syscall/xattr.rs` / `src/syscall/flock.rs` + `src/fd/flock.rs` | Los xattrs se implementan en el `Inode` de `kernel-fs`; aquí se valida el ABI y se resuelve la ruta/fd. `flock` usa la tabla de `fd/flock.rs` y `Pending::Flock`; el owner debe vivir en `FileObject` para que `dup`/`fork` lo compartan. |
 | Nueva demo o montaje de FS | `src/vfs.rs` + `src/vfs/tests.rs` | Crea los nodos con `Tmpfs`/`InodeRef`, monta con `mount_fs` y registra el resultado (`kernel: <fs> ok` o `kernel: <fs> error`). Los tests de la demo van en `vfs/tests.rs`, no en `syscall/tests.rs`. |
 | Nuevo driver | `kernel-drivers` (otro repo) | Los drivers nuevos no entran aquí. La excepción actual son los virtio legacy (blk, rng, net y 9p), que necesitan `DmaBuffer`/port I/O al arrancar; cualquier excepción nueva debe documentarse y justificarse. |
@@ -347,7 +361,7 @@ Checklist rápida para una syscall:
   persist, interactive, ash, signal, poll, preempt, fpu, filemap, job, ptyjob,
   screenshot). No se ejecutan aquí.
 
-El crate suma 503 tests de host (1460 en el workspace). La distribución por
+El crate suma 503 tests de host (1516 en el workspace). La distribución por
 archivo cambia al añadir casos; los grupos actuales son:
 
 | Dominio | Archivos principales |
@@ -357,7 +371,7 @@ archivo cambia al añadir casos; los grupos actuales son:
 | Señales | `src/signals.rs` |
 | Memoria y page cache | `src/page_cache.rs`, `src/user.rs` |
 | VFS, descriptores y PTY | `src/vfs/tests.rs`, `src/fd/tests.rs`, `src/fd/poll.rs`, `src/fd/epoll.rs`, `src/fd/eventfd.rs`, `src/fd/flock.rs` |
-| Red | `src/net.rs`, `src/virtio_net.rs`, `src/syscall/net.rs`, `src/process/pending/tests.rs` |
+| Red | `src/net.rs`, `src/virtio_net.rs`, `src/e1000e.rs`, `src/syscall/net.rs`, `src/process/pending/tests.rs` |
 | Carga y miscelánea | `src/exec.rs`, `src/console.rs`, `src/gfx/fbcon.rs`, `src/proc_backend.rs`, `src/virtio_blk.rs`, `src/virtio_rng.rs`, `src/virtio_9p.rs` |
 
 Los tests de `kernel-core` (clone/clear con hojas `SHARED` y `PROT_NONE` altas)
@@ -402,7 +416,7 @@ se ejecutan en el workspace, no con `cargo test -p kernel`.
   `process/signal.rs` 750, `process/pending/complete.rs` 709,
   `process/mm.rs` 711, `virtio_9p.rs` 687, `process/table.rs` 665,
   `process/wait.rs` 558, `fd/poll.rs` 515, `process/vma.rs` 500,
-  `net.rs` 477, `net/tcp_socket.rs` 462, `process/exit.rs` 444,
+  `net.rs` ~700, `net/tcp_socket.rs` 462, `e1000e.rs` ~272, `process/exit.rs` 444,
   `fd/eventfd.rs` 439, `syscall/net.rs` 528, `process/fork.rs` 346,
   `syscall/xattr.rs` 306, `fd/table.rs` 200, `process/session.rs` 171,
   `syscall/misc.rs` 164, `fd/fifo.rs` 130, `process/tty.rs` 110,

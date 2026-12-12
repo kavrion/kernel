@@ -99,16 +99,20 @@ Logs del arranque:
 
 Ningún fallo bloquea el boot.
 
-`net::init()` toma el `Arc<VirtioNet>` y construye una única
-`NetStack<VirtioNet>` con `10.0.2.15/24`, gateway `10.0.2.2` y DNS
-`10.0.2.3`. Los logs son `kernel: net ok`, `kernel: net none` o
+`net::init()` prueba virtio-net y, si devuelve `Ok(None)`, el fallback e1000e
+(`kernel/src/e1000e.rs`); envuelve el `Arc` en el enum `Nic` y construye una
+única `NetStack<Nic>` con la configuración DHCP o el fallback estático
+`10.0.2.15/24`, gateway `10.0.2.2` y DNS `10.0.2.3`. Los logs son
+`kernel: e1000e mac=... link=...`/`none`/`error` cuando aplica,
+`kernel: net device=virtio|e1000e`, `kernel: net ok`, `kernel: net none` o
 `kernel: net error`. Sobre esa pila, `kernel/src/net.rs` implementa
 `UdpSocket`/`TcpSocket`/`NetSocket`, las syscalls 41-53 y 55, los flags de
 `socket` (`SOCK_CLOEXEC`/`SOCK_NONBLOCK`) e `IPPROTO_TCP`/`IPPROTO_UDP`;
 `getsockopt` cubre `SOL_SOCKET` y `sendto`/`recvfrom` sobre TCP con dirección
 nula usan el stream conectado. El bloqueo sigue siendo `Pending::NetRead` (ver
 `04-ipc-terminal-proc.md` y `05-vfs-y-descriptores.md`). El smoke `net-smoke.py`
-valida UDP echo, `tcp-smoke.py` el cliente TCP y `xpm-net-smoke.py` la
+valida UDP echo, `tcp-smoke.py` el cliente TCP, `e1000e-smoke.py` el fallback
+sin virtio-net (MAC/link/DHCP/resolv.conf/UDP) y `xpm-net-smoke.py` la
 sincronización/búsqueda HTTP de `xpm` con QEMU user-mode networking.
 
 ## Limitaciones
@@ -126,7 +130,7 @@ sincronización/búsqueda HTTP de `xpm` con QEMU user-mode networking.
 ## Guía de uso
 
 La guía de la pila y los smokes están en
-[08 — drivers y red](../../08-drivers-y-red.md#red-virtio-net-pila-ipv4-y-sockets);
+[08 — drivers y red](../../08-drivers-y-red.md#red-virtio-net-e1000e-pila-ipv4-y-sockets);
 el bloqueo y el wake de `Pending::NetRead`, en
 [04 — IPC, terminal y /proc](../04-ipc-terminal-proc.md#red-y-multiplexación);
 los sockets como descriptores, en

@@ -18,6 +18,14 @@ reinicio; los smokes `xpm` local, `xpm-net` y `persist` están en verde. La
 sincronización y búsqueda HTTP de la base de datos también funciona (`xpm -Sy` descarga
 `xaudit.db` y `xpm -Ss` lista `xaudit/xaudit-hello 1.0.0-1` contra un mirror
 local en QEMU user-net), y la descarga/instalación de paquetes por HTTP está integrada (F3.2-b);
+el gate F5 de entrada añade el fallback xHCI para `/dev/input/event0`
+(`qemu-xhci` + `usb-kbd`, `xhci-input-smoke`), conservando virtio-input cuando
+está presente, y el fallback de red e1000e (`8086:10d3`, `NetStack<Nic>`,
+`e1000e-smoke` sin virtio-net) manteniendo virtio-net como primera opción;
+el inventario ACPI/DMAR integra `AcpiTables` (FACP/DSDT/SSDT) y el parser
+`Dmar` (DRHD/RMRR/ATSR) en el arranque y el smoke `iommu-smoke.py` arranca con
+y sin `-device intel-iommu`; sigue sin programarse el IOMMU (sin context
+tables, fault queues, IOTLB ni IRQ remapping);
 TLS/GPG se validan con smokes locales y `xpm-aur` tiene cobertura tier 0. El
 servidor TCP pasivo expone `listen`/`accept`/`accept4` sobre `kernel-net`; DHCP,
 ext4 RW y `/persist` también están integrados. El AUR real, los builds en
@@ -48,6 +56,8 @@ kernel: paging root=0x0000000000100000 pages=48 user=1
 kernel: acpi fadt ok
 kernel: acpi madt cpus=2 entries=9
 kernel: acpi mcfg entries=1
+kernel: acpi tables=6 dsdt=yes ssdt=0
+kernel: iommu dmar none
 kernel: apic ok
 kernel: timer ok
 kernel: overlay ok

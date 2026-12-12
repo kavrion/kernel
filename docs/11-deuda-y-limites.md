@@ -32,9 +32,10 @@ estado verificado, en [docs/README.md](README.md).
   ni anidamiento de epoll; `eventfd` ya se puede observar con `epoll_ctl` y
   `epoll_wait`, y solo existen `epoll_create1`, `epoll_ctl` y
   `epoll_wait`/`epoll_pwait`.
-- La red usa una sola interfaz virtio-net legacy con configuración estática de
-  QEMU user-mode (`10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`): no hay DHCP,
-  DNS resuelto en kernel, IPv6, rutas múltiples ni `setsockopt`; `getsockopt`
+- La red usa una sola interfaz (virtio-net legacy o el fallback e1000e) con
+  configuración de QEMU user-mode (`10.0.2.15/24`, gw `10.0.2.2`, DNS
+  `10.0.2.3`). El DHCP solo se ejecuta en el arranque y no hay renovación, DNS
+  resuelto en kernel, IPv6, rutas múltiples ni `setsockopt`; `getsockopt`
   solo cubre `SOL_SOCKET` (`SO_ERROR`, `SO_TYPE`, `SO_DOMAIN` y `SO_PROTOCOL`).
   Los sockets son `AF_INET` `SOCK_DGRAM`/`SOCK_STREAM` cliente y servidor;
   `listen`/`accept`/`accept4` ya crean listeners y consumen handles aceptados
@@ -78,6 +79,14 @@ estado verificado, en [docs/README.md](README.md).
   ocupado (8 procesos como máximo). El reaping y `execve` liberan el root y los
   frames privados; las hojas `SHARED` las posee el page cache y solo se
   desenlazan.
+- El inventario ACPI/DMAR es de solo lectura. De FACP, DSDT y SSDT solo se
+  guarda dirección y longitud validada: no hay intérprete AML, evaluación de
+  `_CRS`/`_PRT` ni namespace. Del DMAR se parsean DRHD/RMRR/ATSR, segmentos y
+  device scopes, pero el IOMMU no se programa: faltan context tables, tablas de
+  segundo nivel, fault queues, IOTLB, remapping de interrupciones, reserva
+  efectiva de RMRR y traducción DMA. Los drivers (virtio, NVMe, e1000e, xHCI)
+  siguen usando direcciones físicas directas. `IOMMU=1` solo activa el smoke
+  de inventario `iommu-smoke.py`, no un modo de aislamiento.
 - `munmap`/`mprotect` son reales en la región alta y `brk` al decrecer sigue sin
   liberar frames. La ventana baja es de 4 MiB, la región alta de 256 MiB, el
   intérprete de 8 MiB, el main alto de 16 MiB y `mmap` cubre el tramo hasta

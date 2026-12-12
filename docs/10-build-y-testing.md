@@ -10,7 +10,7 @@ requisitos de QEMU/OVMF y los fixtures, en
 ```bash
 source scripts/env.sh
 
-# Host (lib + tests, 503 tests de host; 1460 en el workspace)
+# Host (lib + tests, 503 tests de host; 1516 en el workspace)
 cargo test -p kernel
 
 # Kernel bare-metal (librería)
@@ -46,7 +46,9 @@ por defecto con `FBCON=1` y lo omite con `FBCON=0`). La prueba interactiva
 (ls, cat, pid, fork/wait, fork/exec/wait y exit) en
 `python3 ../../kernel-tests/qemu/interactive-smoke.py ../../../esp`, el smoke ext4
 en `python3 ../../kernel-tests/qemu/ext4-smoke.py ../../../esp`, el de UDP sobre
-virtio-net en `python3 ../../kernel-tests/qemu/net-smoke.py ../../../esp`, el de TCP
+virtio-net en `python3 ../../kernel-tests/qemu/net-smoke.py ../../../esp`, el fallback
+e1000e sin virtio-net en `python3 ../../kernel-tests/qemu/e1000e-smoke.py
+../../../esp` (`E1000E=1` en la matriz), el de TCP
 cliente en `python3 ../../kernel-tests/qemu/tcp-smoke.py ../../../esp`, el de
 `poll`/`epoll` en `python3 ../../kernel-tests/qemu/poll-smoke.py ../../../esp`, el de
 overlay en
@@ -77,6 +79,7 @@ el mismo share 9p y verifica `root/upper/file.txt` en el host y su lectura tras
 el reinicio. La matriz ejecuta `net`, `tcp`, `fsmeta`, `fsat`, `xattrflock`,
 `mknod`, `9p`, `xpm`, `xpm-net` y `persist` por defecto (`NET=1`, `TCP=1`,
 `FSMETA=1`, `FSAT=1`, `XATTRFLOCK=1`, `MKNOD=1`, `NINEP=1`, `XPM=1`,
-`XPMNET=1`, `PERSIST=1`); el valor `0` omite cada uno. La última matriz
+`XPMNET=1`, `PERSIST=1`); `E1000E=1` añade el smoke e1000e sin virtio-net
+(por defecto 0 para no alargar la matriz); el valor `0` omite cada uno. La última matriz
 funcional completa (TCG y arranque KVM, incluidos `xpm`, `xpm-net`, `persist`,
 `net`, `tcp` y `9p`) quedó en verde; la captura de pantalla se valida aparte.

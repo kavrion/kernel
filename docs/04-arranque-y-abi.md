@@ -9,7 +9,8 @@ contrato binario, en [kernel-abi/docs/README.md](../../kernel-abi/docs/README.md
 `kernel_main` valida el `BootInfo`, carga GDT/TSS/IDT, programa la entrada de
 syscalls, dibuja el framebuffer, inicializa el frame allocator, construye page
 tables con permisos por sección PE (`.text` RX, `.data/.bss` RW),
-stack/framebuffer RW, direct map, parsea FADT/MADT/MCFG, activa CR3, inicializa
+stack/framebuffer RW, direct map, parsea FADT/MADT/MCFG y el inventario
+ACPI/DMAR (`AcpiTables` + `Dmar`), activa CR3, inicializa
 el LAPIC/timer, monta el tmpfs raíz, inicializa virtio-blk, registra `vda` y
 `vdaN` en `/dev` y, si hay imagen ext4, la monta read-only en `/mnt`, inicializa
 virtio-rng, prueba virtio-net, publica la pila de red si hay NIC, monta el share

@@ -9,6 +9,35 @@ driver ([blk](tecnica/06-virtio/01-blk.md), [rng](tecnica/06-virtio/02-rng.md),
 [kernel-net/docs/README.md](../../kernel-net/docs/README.md). La deuda de red
 vive en [tecnica/08-proximos-pasos.md](tecnica/08-proximos-pasos.md).
 
+## ACPI y DMAR (F5)
+
+`kernel/src/acpi.rs` sustituye el recorrido ACPI manual de `init.rs` sin cambiar
+el contrato de timer/APs. Recibe el RSDP del `BootInfo`, lee 20 o 36 bytes
+según la revisión y valida cada tabla con `read_table` (cabecera, longitud
+≤ 1 MiB y checksum) antes de usarla:
+
+- **MADT/MCFG/FACP**: se conserva el recorrido histórico. La MADT sigue
+  aportando `apic_base` y la lista de CPUs habilitadas a `smp::park`; MCFG y
+  FACP mantienen sus líneas `kernel: acpi mcfg entries=` y
+  `kernel: acpi fadt ok`.
+- **Inventario**: `AcpiTables::parse(rsdp, |addr| read_table(addr))` publica
+  `kernel: acpi tables=N dsdt=yes|no ssdt=N`. El DSDT se resuelve por
+  `X_DSDT`, el DSDT legacy o una entrada de raíz; de DSDT/SSDT solo se guarda
+  dirección y longitud (son AML, no hay intérprete).
+- **DMAR/VT-d**: el parser de `kernel-drivers` valida DRHD/RMRR/ATSR, segmentos,
+  `include_pci_all` y device scopes. El arranque escribe
+  `kernel: iommu dmar units=<DRHD>` o `kernel: iommu dmar none`. No programa el
+  IOMMU: no hay context tables, tablas de segundo nivel, fault queues, IOTLB,
+  remapping de interrupciones, reserva efectiva de RMRR ni traducción DMA; los
+  drivers siguen usando direcciones físicas directas.
+
+Un fallo de parseo se registra como `kernel: acpi error tables <tag>` (más
+`kernel: iommu error dmar` si había una entrada DMAR) y nunca detiene el
+arranque; sin RSDP se escribe `kernel: acpi none` e `kernel: iommu dmar none`.
+La verificación es `repos/kernel-tests/qemu/iommu-smoke.py`, que arranca QEMU
+q35 con y sin `-device intel-iommu` y exige el inventario, `units>0` en el
+primer caso y `none`/ausencia en el segundo; `IOMMU=1` lo añade a la matriz.
+
 ## virtio-blk legacy
 
 `virtio_blk::init()` se ejecuta en `kernel_main` justo después de `paging
@@ -201,7 +230,7 @@ IRQ (polling), una sola petición en vuelo (el `SpinLock` global serializa),
 sin reutilización concurrente de la cola, sin CSPRNG certificado y el
 `DmaBuffer` de 2 páginas no se libera (no hay API de free de frames todavía).
 
-## Red: virtio-net, pila IPv4 y sockets
+## Red: virtio-net, e1000e, pila IPv4 y sockets
 
 `virtio_net::init()` se ejecuta después de `virtio_rng::init()` y antes de
 `net::init`/procesos. Busca `1AF4:1000` en el bus 0; un dispositivo moderno
@@ -212,7 +241,25 @@ seis primeros bytes del device config. `init()` es idempotente. El wiring
 registra `kernel: virtio-net mac=...`, `kernel: virtio-net none` o
 `kernel: virtio-net error`; nunca bloquea el arranque.
 
-El driver es síncrono y sin IRQ:
+El fallback F5 es Intel 82574L (`e1000e`, `8086:10d3/10f6/150c`).
+`e1000e::init()` (en `src/e1000e.rs`) solo se ejecuta cuando virtio-net
+devolvió `Ok(None)`: escanea el bus 0 con `LegacyPciConfig`, exige BAR0 de
+memoria de 128 KiB, activa `COMMAND.MEMORY|BUS_MASTER` antes de tocar el
+dispositivo, mapea la BAR con `ActivePageTablesMapper`/`MmioRegion`, reserva 17
+frames DMA contiguos (`DmaBuffer`) y arranca
+`E1000e::init_with_options(..., allow_link_down())`. El adaptador `E1000eNet`
+usa un `SpinLock` y expone `eth0` como `NetDevice` (MAC de `RAL0/RAH0`, MTU
+1500, `UP|BROADCAST|MULTICAST|RUNNING`); `recv` llama a `service()` para
+reciclar TX y refrescar el link, y `send` reintenta una vez tras `QueueFull`.
+Los logs son `kernel: e1000e mac=<mac> link=up|down`, `kernel: e1000e none` o
+`kernel: e1000e error stage=...`, y `kernel: net device=virtio|e1000e`.
+
+La integración corrigió dos defectos del módulo: `STATUS.LU` es el bit 1
+(`0x2`, no `0x4`) y `TDBAL0/TDBAH0` apuntan a `dma.phys + 0x100`, no a la base
+compartida con el anillo RX. Sin esas correcciones QEMU reportaba link abajo y
+leía descriptores RX como TX.
+
+El driver virtio es síncrono y sin IRQ:
 
 - la cabecera virtio-net legacy es de 10 bytes y se escribe a cero (sin
   offloads, GSO ni checksum);
@@ -223,10 +270,14 @@ El driver es síncrono y sin IRQ:
 - MTU 1500 y `MAX_FRAME_SIZE = 1514`; el layout se dimensiona con el Queue Size
   real (QEMU anuncia 256) y una sola operación está en vuelo por el `SpinLock`.
 
-`net::init()` construye una única `NetStack<VirtioNet>` con la configuración
-fija de QEMU user-mode: `10.0.2.15/24`, gateway `10.0.2.2` y DNS `10.0.2.3`.
-`kernel: net ok` indica pila publicada; `kernel: net none` que no hay NIC;
-`kernel: net error` que la inicialización falló. La pila (en `kernel-net`)
+`net::init()` selecciona virtio-net primero y e1000e después, envuelve el
+dispositivo en el enum `Nic` (que implementa `NetDevice` despachando a
+`VirtioNet` o `E1000eNet`) y construye una única `NetStack<Nic>`. La sonda
+DHCP usa el mismo `NetStack` genérico y la configuración de QEMU user-mode
+(`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`). `kernel: net device=...`
+identifica el driver activo; `kernel: net ok` indica pila publicada,
+`kernel: net none` que no hay NIC y `kernel: net error` que la inicialización
+falló. La pila (en `kernel-net`)
 resuelve ARP, responde ICMP echo, mantiene colas UDP de 16 datagramas/64 KiB y
 conexiones TCP activas y pasivas; `kernel/src/net.rs` añade `UdpSocket`/
 `TcpSocket`/`NetSocket`, puerto efímero, peer, listeners, handles aceptados y
@@ -244,9 +295,11 @@ por llamada. `kernel::net::poll` drena la NIC desde el timer, la salida de
 syscall y el idle del scheduler, y `wake_net_waiters` despierta `NetRead`/
 `NetAccept`/`Poll`/`Epoll`.
 
-Limitaciones de red: una sola interfaz con configuración estática (sin
-DHCP/DNS resuelto), sin `O_NONBLOCK`/`MSG_DONTWAIT` para sockets, sin
+Limitaciones de red: una sola interfaz (virtio-net o e1000e, nunca ambas),
+sin `O_NONBLOCK`/`MSG_DONTWAIT` para sockets, sin
 retransmisión/RTO/ventana dinámica, TCP con un MSS por `send`, sin IPv6, sin
 `setsockopt` más allá de los valores guardados, `getsockopt` solo `SOL_SOCKET`
-y sin reensamblado de fragmentos IPv4. La deuda detallada está en
+y sin reensamblado de fragmentos IPv4. e1000e es polling puro: sin MSI-X/IRQ,
+IOMMU, VLAN, offloads, EEPROM/PHY avanzado, jumbo ni varias colas; el
+`DmaBuffer` de 17 frames no se libera. La deuda detallada está en
 `docs/tecnica/08-proximos-pasos.md`.
