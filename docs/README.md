@@ -160,7 +160,7 @@ valida DMA traducido. Faltan ATS y aislamiento DMA estricto por dispositivo.
 - **Aparcado**: scheduling SMP/per-CPU, higher-half, crecimiento/contabilidad
 del heap y calibración real del timer.
 
-Referencia de la última revisión: 1769 tests de host en el workspace, 503 en
+Referencia de la última revisión: 1790 tests de host en el workspace, 503 en
 este crate; el total incluye `kernel-fs` (168), `kernel-drivers` (134),
 `kernel-net` (106), `kernel-libs` (61), `kma` (38), `ext4-ro` (108), `kernel-core` (163) y
 `kernel-gfx` (103), y el resto de crates no cambia.
