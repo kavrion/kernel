@@ -361,7 +361,7 @@ Checklist rápida para una syscall:
   persist, interactive, ash, signal, poll, preempt, fpu, filemap, job, ptyjob,
   screenshot). No se ejecutan aquí.
 
-El crate suma 503 tests de host (1749 en el workspace). La distribución por
+El crate suma 503 tests de host (1769 en el workspace). La distribución por
 archivo cambia al añadir casos; los grupos actuales son:
 
 | Dominio | Archivos principales |
