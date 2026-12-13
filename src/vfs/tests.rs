@@ -471,6 +471,16 @@ fn mount_cgroup2_exposes_controllers_and_creates_slices() {
         MS_NOSUID | MS_NODEV | MS_NOEXEC,
     )
     .unwrap();
+    // mkdir on a mount root is EEXIST even when the parent filesystem (sysfs)
+    // is read-only; systemd relies on this while creating the root slice.
+    assert_eq!(
+        mkdir("/sys/fs/cgroup", Mode::new(0o755)).unwrap_err(),
+        KernelError::AlreadyExists
+    );
+    assert_eq!(
+        mkdir("/sys", Mode::new(0o755)).unwrap_err(),
+        KernelError::AlreadyExists
+    );
     let flags = VFS
         .lock()
         .mounts()

@@ -339,6 +339,18 @@ mod scratch {
         unsafe { (ptr as *const u32).read_unaligned() }
     }
 
+    pub fn write_u64(ptr: u64, value: u64) {
+        // SAFETY: `ptr` comes from `user_page` and stays inside that page.
+        unsafe { (ptr as *mut u64).write_unaligned(value) };
+    }
+
+    pub fn read_bytes(ptr: u64, bytes: &mut [u8]) {
+        // SAFETY: the caller passes a range inside the mapped test page.
+        unsafe {
+            core::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), bytes.len());
+        }
+    }
+
     pub fn write_timeval(ptr: u64, value: Timeval) {
         // SAFETY: `ptr` comes from `user_page` and stays inside that page;
         // `Timeval` is plain old data and the write is unaligned.
@@ -643,10 +655,17 @@ mod netlink {
 
         let fd = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
         let (addr, len) = sockaddr_nl(SOCKADDR, 4321, 0x3);
+        assert_eq!(
+            dispatch(nr::BIND, fd, addr, u64::from(len), 0, 0, 0),
+            Errno::EINVAL.as_i64(),
+            "KOBJECT_UEVENT only exposes group 1"
+        );
+
+        let (addr, len) = sockaddr_nl(SOCKADDR, 4321, 1);
         assert_eq!(dispatch(nr::BIND, fd, addr, u64::from(len), 0, 0, 0), 0);
 
         assert_eq!(getsockname(fd), 0);
-        assert_eq!(bound_pid_groups(), (4321, 0x3));
+        assert_eq!(bound_pid_groups(), (4321, 1));
         assert_eq!(
             scratch::read_u32(scratch::user_page() + SOCKADDR2 as u64),
             u32::from(AF_NETLINK)
@@ -661,6 +680,69 @@ mod netlink {
         assert_eq!(dispatch(nr::BIND, fd, addr, u64::from(len), 0, 0, 0), 0);
         assert_eq!(getsockname(fd), 0);
         assert_eq!(bound_pid_groups(), (4321, 0));
+
+        fd_close(0, fd).unwrap();
+        cleanup();
+    }
+
+    #[test]
+    fn netlink_recvmsg_scatters_uevent_and_writes_source() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+
+        let fd = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW | SOCK_NONBLOCK);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 0, 1);
+        assert_eq!(dispatch(nr::BIND, fd, addr, u64::from(len), 0, 0, 0), 0);
+
+        const MSG: u64 = 256;
+        const NAME: u64 = 128;
+        const IOV: u64 = 320;
+        const DATA: u64 = 512;
+        let page = scratch::user_page();
+        scratch::write_bytes(page + MSG, &[0u8; 56]);
+        scratch::write_bytes(page + NAME, &[0u8; 12]);
+        scratch::write_u64(page + MSG, page + NAME);
+        scratch::write_u32(page + MSG + 8, 12);
+        scratch::write_u64(page + MSG + 16, page + IOV);
+        scratch::write_u64(page + MSG + 24, 1);
+        scratch::write_u64(page + IOV, page + DATA);
+        scratch::write_u64(page + IOV + 8, 256);
+
+        let result = dispatch(nr::RECVMSG, fd, page + MSG, MSG_DONTWAIT, 0, 0, 0);
+        assert!(result > 0, "recvmsg: {result}");
+        assert_eq!(
+            scratch::read_u32(page + MSG + 40),
+            0,
+            "msg_controllen is cleared"
+        );
+        assert_eq!(
+            scratch::read_u32(page + MSG + 48),
+            0,
+            "msg_flags is cleared"
+        );
+        assert_eq!(
+            scratch::read_u32(page + MSG + 8),
+            u32::from(netlink::SOCKADDR_NL_LEN as u16),
+            "kernel sockaddr_nl length"
+        );
+        assert_eq!(
+            scratch::read_u32(page + NAME),
+            u32::from(AF_NETLINK),
+            "source family"
+        );
+        assert_eq!(scratch::read_u32(page + NAME + 4), 0, "kernel port id");
+        assert_eq!(scratch::read_u32(page + NAME + 8), 0, "kernel groups");
+        let mut payload = [0u8; 32];
+        scratch::read_bytes(page + DATA, &mut payload);
+        assert!(
+            payload.starts_with(b"add@/devices/virtual/"),
+            "payload: {:?}",
+            payload
+        );
+        assert_eq!(
+            dispatch(nr::RECVMSG, fd, 0, MSG_DONTWAIT, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
 
         fd_close(0, fd).unwrap();
         cleanup();

@@ -36,7 +36,7 @@ use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};
 
-use crate::fd::{EpollState, Eventfd, Pipe, PipeReadEnd, PipeWriteEnd, Signalfd, Timerfd};
+use crate::fd::{EpollState, Eventfd, Inotify, Pipe, PipeReadEnd, PipeWriteEnd, Signalfd, Timerfd};
 use crate::net::NetSocket;
 use crate::pty::{PtyPair, PtySide};
 use kernel_fs::vfs::CacheId;
@@ -66,6 +66,13 @@ pub enum Pending {
         pid: i64,
         options: i32,
     },
+    /// `waitid` blocked for a matching exited, stopped or continued child.
+    WaitId {
+        infop: u64,
+        idtype: i32,
+        id: i64,
+        options: i32,
+    },
     /// A private `FUTEX_WAIT` blocked on the 32-bit word at `key.uaddr`.
     Futex { key: FutexKey },
     /// A pipe read blocked because the buffer was empty and a writer existed.
@@ -89,6 +96,12 @@ pub enum Pending {
     /// A signalfd read blocked with no masked signal pending.
     SignalfdRead {
         signalfd: Arc<Signalfd>,
+        ptr: u64,
+        len: u64,
+    },
+    /// An inotify read blocked with an empty event queue.
+    InotifyRead {
+        inotify: Arc<Inotify>,
         ptr: u64,
         len: u64,
     },
@@ -169,6 +182,25 @@ impl PartialEq for Pending {
                     options: right_options,
                 },
             ) => left_ptr == right_ptr && left_pid == right_pid && left_options == right_options,
+            (
+                Self::WaitId {
+                    infop: left_infop,
+                    idtype: left_idtype,
+                    id: left_id,
+                    options: left_options,
+                },
+                Self::WaitId {
+                    infop: right_infop,
+                    idtype: right_idtype,
+                    id: right_id,
+                    options: right_options,
+                },
+            ) => {
+                left_infop == right_infop
+                    && left_idtype == right_idtype
+                    && left_id == right_id
+                    && left_options == right_options
+            }
             (Self::Futex { key: left }, Self::Futex { key: right }) => left == right,
             (
                 Self::PipeRead {
@@ -231,6 +263,22 @@ impl PartialEq for Pending {
                 },
             ) => {
                 Arc::ptr_eq(left_signalfd, right_signalfd)
+                    && left_ptr == right_ptr
+                    && left_len == right_len
+            }
+            (
+                Self::InotifyRead {
+                    inotify: left_inotify,
+                    ptr: left_ptr,
+                    len: left_len,
+                },
+                Self::InotifyRead {
+                    inotify: right_inotify,
+                    ptr: right_ptr,
+                    len: right_len,
+                },
+            ) => {
+                Arc::ptr_eq(left_inotify, right_inotify)
                     && left_ptr == right_ptr
                     && left_len == right_len
             }
@@ -522,6 +570,25 @@ pub(crate) fn block_on_signalfd_read(
     result
 }
 
+/// Block the current process on an inotify read.
+///
+/// The descriptor must be blocking and the queue empty. A mutation that
+/// queues an event wakes every inotify reader (and poller); completion
+/// re-evaluates the queue and serializes the records.
+pub(crate) fn block_on_inotify_read(inotify: Arc<Inotify>, ptr: u64, len: u64) -> KernelResult<()> {
+    let result = block_on_io(Pending::InotifyRead {
+        inotify: Arc::clone(&inotify),
+        ptr,
+        len,
+    });
+    if result.is_ok() && inotify.poll().0 {
+        // An event queued between the failed read and the block must not be
+        // lost.
+        wake_inotify_waiters();
+    }
+    result
+}
+
 /// Block the current process on a timerfd read.
 pub(crate) fn block_on_timerfd_read(timerfd: Arc<Timerfd>, ptr: u64, len: u64) -> KernelResult<()> {
     block_on_io(Pending::TimerfdRead { timerfd, ptr, len })
@@ -744,6 +811,31 @@ pub(crate) fn wake_signalfd_waiters(table: &mut ProcessTable) {
         let matches = matches!(
             entry,
             Some(Pending::SignalfdRead { .. } | Pending::Poll { .. } | Pending::Epoll { .. })
+        );
+        if !matches {
+            continue;
+        }
+        if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
+            && process.state == TaskState::Blocked
+        {
+            process.state = TaskState::Runnable;
+        }
+    }
+}
+
+/// Mark inotify readers and readiness waiter slots runnable after an event is
+/// queued.
+///
+/// Any inotify reader may be satisfied by the new record; completion
+/// re-evaluates its queue. `poll`/`epoll` waiters are woken too because they
+/// may watch the descriptor.
+pub(crate) fn wake_inotify_waiters() {
+    let mut table = PROCESSES.lock();
+    let pending = PENDING.lock();
+    for (slot, entry) in pending.iter().enumerate() {
+        let matches = matches!(
+            entry,
+            Some(Pending::InotifyRead { .. } | Pending::Poll { .. } | Pending::Epoll { .. })
         );
         if !matches {
             continue;

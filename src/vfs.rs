@@ -565,13 +565,19 @@ pub fn unlink(path: &str) -> KernelResult<()> {
         return Err(KernelError::InvalidArgument);
     }
     let (parent, name) = mutable_parent(path)?;
-    parent.unlink(&name)
+    parent.unlink(&name)?;
+    crate::fd::notify_delete(path, false);
+    Ok(())
 }
 
 /// Create the directory at `path`.
 pub fn mkdir(path: &str, mode: Mode) -> KernelResult<()> {
     let absolute = path::resolve_at("/", path)?;
-    if absolute == "/" {
+    if absolute == "/" || stat_path(&absolute).is_ok() {
+        // The target already exists, including the case where it is the root
+        // of a mounted filesystem (systemd calls mkdir on the cgroup root and
+        // expects EEXIST). Do not consult the parent mount: it may be
+        // read-only (sysfs) even when the mounted child is writable.
         return Err(KernelError::AlreadyExists);
     }
     let (mount, _) = {
@@ -582,6 +588,7 @@ pub fn mkdir(path: &str, mode: Mode) -> KernelResult<()> {
         return Err(KernelError::Abi(Errno::EROFS));
     }
     VFS.lock().mkdir(&absolute, mode)?;
+    crate::fd::notify_create(&absolute, true);
     Ok(())
 }
 
@@ -597,6 +604,7 @@ pub fn mknod(path: &str, mode: Mode, dev: u64) -> KernelResult<()> {
     }
     let (parent, name) = mutable_parent(path)?;
     parent.mknod(&name, mode, dev)?;
+    crate::fd::notify_create(path, mode.get() & S_IFMT == S_IFDIR);
     Ok(())
 }
 
@@ -608,7 +616,9 @@ pub fn rmdir(path: &str) -> KernelResult<()> {
         return Err(KernelError::InvalidArgument);
     }
     let (parent, name) = mutable_parent(path)?;
-    parent.rmdir(&name)
+    parent.rmdir(&name)?;
+    crate::fd::notify_delete(path, true);
+    Ok(())
 }
 
 pub(crate) fn metadata_for(inode: &dyn Inode) -> Metadata {
@@ -835,6 +845,7 @@ pub fn symlink(target: &str, link_path: &str) -> KernelResult<()> {
     }
     let (parent, name) = mutable_parent(link_path)?;
     parent.symlink(&name, target)?;
+    crate::fd::notify_create(link_path, false);
     Ok(())
 }
 
@@ -848,6 +859,7 @@ pub fn link(old_path: &str, new_path: &str) -> KernelResult<()> {
         return Err(KernelError::Abi(Errno::EXDEV));
     }
     parent.hard_link(&name, &target)?;
+    crate::fd::notify_create(new_path, false);
     Ok(())
 }
 
@@ -862,24 +874,35 @@ pub fn rename(old_path: &str, new_path: &str) -> KernelResult<()> {
     if old_absolute == new_absolute {
         return Ok(());
     }
+    let is_dir = inode_at(&old_absolute)
+        .map(|inode| inode.file_type().is_dir())
+        .unwrap_or(false);
     let (old_parent, old_name) = mutable_parent(&old_absolute)?;
     let (new_parent, new_name) = mutable_parent(&new_absolute)?;
-    old_parent.rename(&old_name, &new_parent, &new_name)
+    old_parent.rename(&old_name, &new_parent, &new_name)?;
+    crate::fd::notify_move(&old_absolute, &new_absolute, is_dir);
+    Ok(())
 }
 
 /// Change the permission bits of `path`; the file type bits are preserved.
 pub fn chmod(path: &str, mode: Mode) -> KernelResult<()> {
-    target_for_mutation(path)?.set_mode(mode)
+    target_for_mutation(path)?.set_mode(mode)?;
+    crate::fd::notify_attrib(path);
+    Ok(())
 }
 
 /// Change the owner of `path`.
 pub fn chown(path: &str, uid: u32, gid: u32) -> KernelResult<()> {
-    target_for_mutation(path)?.set_owner(uid, gid)
+    target_for_mutation(path)?.set_owner(uid, gid)?;
+    crate::fd::notify_attrib(path);
+    Ok(())
 }
 
 /// Update the access and modification times of `path`.
 pub fn set_times(path: &str, atime: Option<Timespec>, mtime: Option<Timespec>) -> KernelResult<()> {
-    target_for_mutation(path)?.set_times(atime, mtime)
+    target_for_mutation(path)?.set_times(atime, mtime)?;
+    crate::fd::notify_attrib(path);
+    Ok(())
 }
 
 /// Existence check used by `access`; there are no real permission bits yet.
@@ -919,6 +942,7 @@ pub(crate) fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResul
                 {
                     file.inode_ref().truncate(0)?;
                 }
+                crate::fd::notify_create(&absolute, false);
                 return Ok(file);
             }
             Err(KernelError::AlreadyExists) => {
@@ -926,9 +950,11 @@ pub(crate) fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResul
                     return Err(KernelError::AlreadyExists);
                 }
             }
-            // Device and pseudo-filesystem nodes may not implement create;
-            // O_CREAT on an existing node still has to open it normally.
-            Err(KernelError::NotSupported) => {}
+            // Device and pseudo-filesystem nodes may not implement create
+            // (or reject it with EROFS); O_CREAT on an existing node still has
+            // to open it normally. A missing node falls through to the ENOENT
+            // branch below, which reports EROFS on read-only mounts.
+            Err(KernelError::NotSupported) | Err(KernelError::Abi(Errno::EROFS)) => {}
             Err(error) => return Err(error),
         }
     }
@@ -955,6 +981,7 @@ pub(crate) fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResul
                 && file.inode_ref().mode().get() & S_IFMT == S_IFREG
             {
                 file.inode_ref().truncate(0)?;
+                crate::fd::notify_modify(&absolute);
             }
             Ok(file)
         }
@@ -966,7 +993,9 @@ pub(crate) fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResul
                 let vfs = VFS.lock();
                 vfs.create(&absolute, Mode::new(mode.get() & 0o7777))?
             };
-            InodeFile::open(inode, flags)
+            let file = InodeFile::open(inode, flags)?;
+            crate::fd::notify_create(&absolute, false);
+            Ok(file)
         }
         Err(error) => Err(error),
     }

@@ -332,3 +332,19 @@ y sin reensamblado de fragmentos IPv4. e1000e usa MSI-X (vector 0x50) con
 contador de IRQ; sin VLAN, offloads, EEPROM/PHY avanzado, jumbo ni varias
 colas, y su DMA pasa por el IOMMU. El `DmaBuffer` de 17 frames no se libera. La deuda detallada está en
 `docs/tecnica/08-proximos-pasos.md`.
+
+
+## F6: netlink de uevents y coherencia del used ring
+
+`kernel-net::netlink` mantiene una cola acotada por socket (64 mensajes/64 KiB),
+un registro de suscriptores `Weak` y `broadcast_uevent`; `KOBJECT_UEVENT` usa
+payloads crudos (sin `nlmsghdr`), grupo kernel 1 y `recv` no bloqueante. Al
+hacer bind del grupo 1, `kernel/src/net/uevent.rs` reproduce el inventario de
+devfs (block, char dinámicos, tty y red) como eventos `add` con DEVPATH
+`/devices/virtual/...`; `recvfrom` y `recvmsg` copian el datagrama y escriben un
+`sockaddr_nl` del kernel. `NETLINK_ROUTE` sigue discard-only.
+
+La lectura de `used.idx` del virtqueue legacy pasó a ser una carga de 16 bits
+alineada en `kernel-core::dma`; la lectura byte a byte se conserva solo para
+offsets impares. Esto elimina el tear que corrompía ext4 y page cache bajo
+carga.

@@ -24,9 +24,12 @@
 //! `write`/`connect`/`shutdown` locales despiertan a los waiters. Los errores de una pila ausente se traducen
 //! a `ENETDOWN`; un puerto no enlazado en `send` es `EADDRNOTAVAIL`/`ENOTCONN`.
 //! `AF_NETLINK` acepta `NETLINK_ROUTE` y `NETLINK_KOBJECT_UEVENT` para que
-//! systemd/udev abran sus sockets: `bind` guarda pid/grupos, los envíos al
-//! kernel se descartan y las recepciones devuelven `EAGAIN` (aún no se emiten
-//! uevents).
+//! systemd/udev abran sus sockets: `bind` guarda pid/grupos y los envíos al
+//! kernel se descartan. Un socket uevent unido al grupo kernel recibe una cola
+//! acotada de eventos: [`uevent::push_snapshot`] reproduce el inventario de
+//! dispositivos al enlazar y `broadcast_uevent` de `kernel-net` entrega a todos
+//! los suscriptores. Con la cola vacía la recepción devuelve `EAGAIN`; el
+//! descriptor es legible en `poll` mientras queden datagramas.
 //!
 //! Current limits: `recv`/`recvfrom` sleep until a datagram or segment
 //! arrives (or a signal cancels them with `EINTR`), except with `MSG_DONTWAIT`,
@@ -67,6 +70,7 @@ mod net_socket;
 mod netlink_socket;
 mod sockopt;
 mod tcp_socket;
+mod uevent;
 mod unix_socket;
 pub use net_socket::{AcceptedSocket, NetSocket};
 pub use netlink_socket::NetlinkSocket;
@@ -219,6 +223,17 @@ pub fn init() -> KernelResult<()> {
 /// Driver de la interfaz activa (`virtio` o `e1000e`), si hay pila.
 pub fn device_kind() -> Option<&'static str> {
     *DEVICE_KIND.lock()
+}
+
+/// Nombre de la interfaz activa (`eth0`), si [`init`] publicó una pila.
+///
+/// Copia el nombre del [`NetDevice`] para no exponer el `Arc` interno; el
+/// snapshot de uevents lo usa como `INTERFACE`.
+pub fn interface_name() -> Option<String> {
+    STACK
+        .lock()
+        .as_ref()
+        .map(|stack| String::from(stack.device().name()))
 }
 
 /// Prime the ARP cache for the gateway and the DNS server.

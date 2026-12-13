@@ -102,6 +102,13 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
             }
             revents
         }
+        FdObject::Inotify(inotify) => {
+            if inotify.poll().0 && events & POLLIN != 0 {
+                POLLIN
+            } else {
+                0
+            }
+        }
         // Readiness of a signalfd was handled above without the object lock.
         FdObject::Signalfd(_) => 0,
         FdObject::Timerfd(timerfd) => {

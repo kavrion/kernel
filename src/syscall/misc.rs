@@ -8,10 +8,11 @@ use kernel_abi::structs::UtsName;
 
 use crate::fd::{EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, fd_eventfd};
 
-use super::user::{user_slice_mut, write_user_u64};
+use super::user::{user_cstr, user_slice_mut, write_user_u64};
 use super::{
-    ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS, PR_SET_DUMPABLE, PR_SET_NAME,
-    PR_SET_NO_NEW_PRIVS, RANDOM_FALLBACK_SEED, RANDOM_STATE, XORSHIFT_MULTIPLIER,
+    ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS, PR_SET_CHILD_SUBREAPER, PR_SET_DUMPABLE,
+    PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG, RANDOM_FALLBACK_SEED, RANDOM_STATE,
+    XORSHIFT_MULTIPLIER,
 };
 
 /// `uname(buf)`: copy a Linux `struct utsname` into the user buffer.
@@ -56,6 +57,47 @@ fn set_uts_field(field: &mut [u8; 65], value: &str) {
     }
 }
 
+/// `memfd_create(name, flags)`: anonymous tmpfs-backed file descriptor.
+///
+/// The file is private (never linked into a mount) and supports the regular
+/// read/write/seek/truncate surface systemd uses for serialization. Accepted
+/// flags: `MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `MFD_NOEXEC_SEAL` and `MFD_EXEC`;
+/// huge-page memfds are `EINVAL` because the kernel has no hugetlb backend.
+pub(super) fn sys_memfd_create(name_ptr: u64, flags: u64) -> i64 {
+    const MFD_CLOEXEC: u64 = 0x0001;
+    const MFD_ALLOW_SEALING: u64 = 0x0002;
+    const MFD_HUGETLB: u64 = 0x0004;
+    const MFD_NOEXEC_SEAL: u64 = 0x0008;
+    const MFD_EXEC: u64 = 0x0010;
+    const MFD_HUGE_MASK: u64 = 0x3f << 26;
+    const MEMFD_NAME_MAX: usize = 249;
+    const ALLOWED: u64 = MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC;
+
+    if flags & (MFD_HUGETLB | MFD_HUGE_MASK) != 0 || flags & !ALLOWED != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    if flags & (MFD_EXEC | MFD_NOEXEC_SEAL) == MFD_EXEC | MFD_NOEXEC_SEAL {
+        return Errno::EINVAL.as_i64();
+    }
+    if let Err(errno) = user_cstr(name_ptr, MEMFD_NAME_MAX) {
+        return errno.as_i64();
+    }
+    let slot = crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0);
+    match crate::fd::fd_memfd_alloc(
+        slot,
+        flags & MFD_CLOEXEC != 0,
+        flags & MFD_ALLOW_SEALING != 0,
+    ) {
+        Ok(fd) => match i64::try_from(fd) {
+            Ok(fd) => fd,
+            Err(_) => Errno::EOVERFLOW.as_i64(),
+        },
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
 /// `eventfd(initval)`: `eventfd2` without flags.
 pub(super) fn sys_eventfd(initval: u64) -> i64 {
     sys_eventfd2(initval, 0)
@@ -88,7 +130,11 @@ pub(super) fn sys_eventfd2(initval: u64, flags: u64) -> i64 {
 /// not read user memory either.
 pub(super) fn sys_prctl(option: u64) -> i64 {
     match option {
-        PR_SET_DUMPABLE | PR_SET_NAME | PR_SET_NO_NEW_PRIVS => 0,
+        PR_SET_DUMPABLE
+        | PR_SET_NAME
+        | PR_SET_NO_NEW_PRIVS
+        | PR_SET_PDEATHSIG
+        | PR_SET_CHILD_SUBREAPER => 0,
         _ => Errno::EINVAL.as_i64(),
     }
 }

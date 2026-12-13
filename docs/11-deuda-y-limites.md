@@ -143,3 +143,40 @@ estado verificado, en [docs/README.md](README.md).
   una vez en `process::init` y no se libera). El loader usa un mapeador
   out-of-line (`user::map_page`) para no materializar varios `PageTable::new()`
   de 4 KiB en la pila.
+
+
+## F6: arranque de systemd y deuda viva (2026-12-13)
+
+Cerrado:
+
+- El EIO intermitente de virtio-blk era una lectura no atómica de `used.idx`:
+  `DmaBuffer::read_u16` hacía dos cargas de byte y el tear desincronizaba la
+  cola, corrompiendo metadatos y datos. Ahora la lectura es una única carga
+  `volatile` de 16 bits alineada con fences; el camino byte a byte solo queda
+  para offsets impares. Stress de 10 rondas por virtio (KVM) y NVMe limpios.
+- systemd 262 llega a Multi-User System sobre el rootfs Arch: `inotify`,
+  `waitid`, `memfd_create` + `ftruncate` + `F_ADD_SEALS`, netlink
+  `KOBJECT_UEVENT` con cola y snapshot, `recvfrom`/`recvmsg` de netlink,
+  `epoll_ctl` con `EPERM` para ficheros regulares, `mkdir` con `EEXIST` sobre
+  raíces de montaje y cgroup2 con `chmod`/`chown`/`O_TRUNC`.
+
+Pendiente:
+
+- Capabilities (`capget`/`capset`, ambient caps), namespaces y mount API,
+  seccomp y keyrings. Sin ellos `systemd-executor` falla con `EINVAL` al lanzar
+  servicios con sandbox; journald, dbus y logind no arrancan.
+- `/sys` real y device units: en modo contenedor systemd deshabilita
+  `.device`, así que `serial-getty@ttyS0` no llega a login serie. Hace falta
+  resolver la consulta XTGETTCAP de `/dev/console` para poder salir del modo
+  `container=docker` del laboratorio.
+- Atributos `memory.*`/`pids.*` de cgroup2: systemd los escribe y hoy recibe
+  `ENOENT`.
+- Netlink: no hay productor hotplug (el inventario se reproduce al bind),
+  `NETLINK_ROUTE` sigue discard-only y faltan fuzzers.
+- inotify identifica los watches por ruta canónica, no por `(fs_id, ino)`, y
+  `cgroup.events` interno no sintetiza eventos; un rename invalida la ruta.
+- memfd: sin hugetlb, sin efecto real de `MFD_EXEC` (solo se acepta el flag) y
+  sin aplicar `F_SEAL_FUTURE_WRITE` a mapeos.
+- El shim de laboratorio `f6-sysconf.so` sigue sustituyendo `inotify` por un
+  eventfd y falseando `statx`/`sysconf`; hay que retirarlo cuando el kernel
+  cubra esas rutas.

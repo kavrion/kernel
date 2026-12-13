@@ -569,3 +569,27 @@ tocarlos en `process/tests/{table,wait,sched,signal}.rs`,
 `signals/{action,frame,delivery}.rs`, y `page_cache.rs` en
 `page_cache/{buf,stats,pin}.rs` si crece. El resto de dominios ya usa `mod.rs` +
 submódulos por responsabilidad.
+
+
+## F6: inotify, memfd, epoll y mkdir
+
+- `fd/inotify.rs` implementa `inotify_init`/`init1`, `add_watch` y `rm_watch`
+  con una tabla `wd -> watch` por descriptor, cola acotada de 256 eventos,
+  `IN_Q_OVERFLOW`, merge de máscaras (`IN_MASK_ADD`, `IN_MASK_CREATE`) y
+  `IN_IGNORED` al eliminar un watch. `read` serializa
+  `{wd, mask, cookie, len, name}` con padding a 4 y bloquea con
+  `Pending::InotifyRead`; `poll` solo reporta `POLLIN`. Los hooks de
+  `vfs.rs`/`fd/ops.rs` emiten CREATE, DELETE, MOVED_FROM/MOVED_TO, MODIFY,
+  ATTRIB y CLOSE_WRITE. Los watches se identifican por ruta canónica.
+- `memfd_create` instala un fichero tmpfs privado con `FdObject::File`; el
+  descriptor soporta `read`/`write`/`lseek`/`ftruncate` y `F_ADD_SEALS`/
+  `F_GET_SEALS` (`F_SEAL_WRITE` bloquea escrituras y `SHRINK`/`GROW` bloquean
+  truncados). `MFD_HUGETLB` es `EINVAL`.
+- `epoll_ctl` devuelve `EPERM` para ficheros regulares, directorios y `O_PATH`,
+  como Linux; solo los ficheros anónimos de memfd se aceptan. Sin esta regla
+  systemd añadía `/proc/self/mountinfo` a epoll y giraba al ser siempre
+  legible.
+- `mkdir` comprueba primero si el destino ya existe y devuelve `EEXIST`,
+  incluida la raíz de un montaje (systemd hace `mkdir` sobre
+  `/sys/fs/cgroup`). Así no consulta el montaje padre, que puede ser de solo
+  lectura (sysfs).

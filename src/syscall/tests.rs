@@ -8,6 +8,7 @@ use kernel_abi::flags::{OpenFlags, StatxMask};
 use kernel_abi::signal::sig;
 use kernel_abi::structs::{Rlimit, Statx, StatxTimestamp, Timespec};
 use kernel_abi::syscall::nr;
+use kernel_abi::syscall::waitid as waitid_abi;
 use kernel_abi::time::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW,
     CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
@@ -16,9 +17,12 @@ use kernel_abi::types::{Mode, at, seek};
 use kernel_core::KernelError;
 use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT};
 use kernel_core::arch::x86_64::timer;
+use kernel_core::task::TaskState;
 use kernel_fs::path::MAX_PATH_LEN;
 
 use crate::console::{B38400, ECHO, ECHOE, ECHOK, ICANON, ICRNL, IEXTEN, ISIG, OPOST, VMIN, VTIME};
+use crate::process::{WaitIdEvent, WaitIdOutcome, waitid_siginfo, waitid_test};
+use crate::signals::{SIGCONT, SIGTSTP};
 use crate::vfs::Metadata;
 
 use super::fs::{
@@ -121,6 +125,44 @@ fn munmap_and_mprotect_validate_ranges_without_a_process_table() {
     assert_eq!(dispatch(nr::MPROTECT, USER_BASE, 0x1000, 0, 0, 0, 0), 0);
     assert_eq!(
         dispatch(nr::MPROTECT, u64::MAX, 0x1000, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+}
+
+#[test]
+fn memfd_create_validates_flags_and_the_name_pointer() {
+    for flags in [0x4, 0x20, 0x1_0000, 0x0400_0000, 0x8000_0000] {
+        assert_eq!(
+            dispatch(nr::MEMFD_CREATE, 0, flags, 0, 0, 0, 0),
+            Errno::EINVAL.as_i64(),
+            "flags {flags:#x}"
+        );
+    }
+    // MFD_EXEC and MFD_NOEXEC_SEAL are mutually exclusive.
+    assert_eq!(
+        dispatch(nr::MEMFD_CREATE, 0, 0x18, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    // Valid flags still need a readable name string.
+    assert_eq!(
+        dispatch(nr::MEMFD_CREATE, 0, 0x9, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn ftruncate_rejects_console_and_bad_lengths() {
+    setup_vfs();
+    assert_eq!(
+        dispatch(nr::FTRUNCATE, 0, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FTRUNCATE, 7, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FTRUNCATE, 0, i64::MAX as u64 + 1, 0, 0, 0, 0),
         Errno::EINVAL.as_i64()
     );
 }
@@ -2183,14 +2225,19 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
             "syscall {number}"
         );
     }
-    // Socket vectors remain unsupported and are not ENOSYS.
-    for number in [nr::SENDMSG, nr::RECVMSG, nr::SOCKETPAIR] {
+    // Socket vectors remain unsupported (except netlink recvmsg) and are not
+    // ENOSYS. A non-socket descriptor is ENOTSOCK in every case.
+    for number in [nr::SENDMSG, nr::SOCKETPAIR] {
         assert_eq!(
             dispatch(number, 0, 0, 0, 0, 0, 0),
             Errno::EOPNOTSUPP.as_i64(),
             "syscall {number}"
         );
     }
+    assert_eq!(
+        dispatch(nr::RECVMSG, 0, 0, 0, 0, 0, 0),
+        Errno::ENOTSOCK.as_i64()
+    );
 
     // Sin pila de red, leer/escribir los sockets es ENETDOWN y no bloquea.
     let mut buffer = [0u8; 4];
@@ -2591,4 +2638,352 @@ fn signalfd4_and_timerfd_syscalls_validate_arguments() {
     // available to userspace-facing tests.
     assert_eq!(signal_bit, 1 << 9);
     setup_vfs();
+}
+
+fn waitid_setup() {
+    crate::process::test_support::clear();
+    crate::process::test_support::install(0, 1, TaskState::Running);
+    crate::process::test_support::set_current(0);
+}
+
+fn waitid_cleanup() {
+    for slot in 0..crate::process::MAX_PROCESSES {
+        crate::process::clear_pending(slot);
+    }
+    crate::process::test_support::clear();
+}
+
+#[test]
+fn waitid_validates_selectors_options_and_infop() {
+    // At least one of WEXITED/WSTOPPED/WCONTINUED is required.
+    assert_eq!(
+        dispatch(nr::WAITID, 0, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    // Unknown option bits are rejected.
+    assert_eq!(
+        dispatch(
+            nr::WAITID,
+            0,
+            0,
+            USER_BASE,
+            (waitid_abi::WEXITED | 0x20) as u64,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    // Unknown idtype and the unsupported pidfd selector.
+    assert_eq!(
+        dispatch(
+            nr::WAITID,
+            7,
+            0,
+            USER_BASE,
+            waitid_abi::WEXITED as u64,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(
+            nr::WAITID,
+            3,
+            1,
+            USER_BASE,
+            waitid_abi::WEXITED as u64,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    // P_PID requires a positive id; P_PGID rejects negative ids.
+    assert_eq!(
+        dispatch(
+            nr::WAITID,
+            1,
+            0,
+            USER_BASE,
+            waitid_abi::WEXITED as u64,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(
+            nr::WAITID,
+            2,
+            (-1i64) as u64,
+            USER_BASE,
+            waitid_abi::WEXITED as u64,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    // A null infop is EFAULT once the selector and options are valid.
+    assert_eq!(
+        dispatch(nr::WAITID, 0, 0, 0, waitid_abi::WEXITED as u64, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn waitid_without_children_is_echild() {
+    let _guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    waitid_setup();
+    assert_eq!(
+        dispatch(
+            nr::WAITID,
+            0,
+            0,
+            USER_BASE,
+            waitid_abi::WEXITED as u64,
+            0,
+            0
+        ),
+        Errno::ECHILD.as_i64()
+    );
+    waitid_cleanup();
+}
+
+#[test]
+fn waitid_wnohang_and_zombie_exit_status() {
+    let _guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    waitid_setup();
+    crate::process::test_support::install_child(1, 2, 1, TaskState::Runnable);
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_ALL,
+            0,
+            0x1000,
+            waitid_abi::WEXITED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Running)
+    );
+
+    crate::process::test_support::install_child(1, 2, 1, TaskState::Zombie);
+    crate::process::test_support::set_exit_status(1, 7 << 8);
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_ALL,
+            0,
+            0x1000,
+            waitid_abi::WEXITED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Event(WaitIdEvent {
+            pid: 2,
+            code: waitid_abi::CLD_EXITED,
+            status: 7
+        }))
+    );
+    assert!(crate::process::process_info(2).is_none());
+    waitid_cleanup();
+}
+
+#[test]
+fn waitid_wnowait_keeps_the_zombie_reaperable() {
+    let _guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    waitid_setup();
+    crate::process::test_support::install_child(1, 2, 1, TaskState::Zombie);
+    crate::process::test_support::set_exit_status(1, 9 << 8);
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PID,
+            2,
+            0x1000,
+            waitid_abi::WEXITED | waitid_abi::WNOWAIT | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Event(WaitIdEvent {
+            pid: 2,
+            code: waitid_abi::CLD_EXITED,
+            status: 9
+        }))
+    );
+    assert!(crate::process::process_info(2).is_some());
+    crate::process::test_support::clear_root(1);
+    assert_eq!(crate::process::wait4(-1, 0, 0), Ok(2));
+    assert!(crate::process::process_info(2).is_none());
+    waitid_cleanup();
+}
+
+#[test]
+fn waitid_matches_p_all_and_process_groups() {
+    let _guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    waitid_setup();
+    crate::process::test_support::set_pgid(0, 5);
+    crate::process::test_support::install_child(1, 2, 1, TaskState::Zombie);
+    crate::process::test_support::set_pgid(1, 5);
+    crate::process::test_support::set_exit_status(1, 3 << 8);
+    crate::process::test_support::install_child(2, 3, 1, TaskState::Zombie);
+    crate::process::test_support::set_pgid(2, 6);
+    crate::process::test_support::set_exit_status(2, 4 << 8);
+
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PGID,
+            5,
+            0x1000,
+            waitid_abi::WEXITED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Event(WaitIdEvent {
+            pid: 2,
+            code: waitid_abi::CLD_EXITED,
+            status: 3
+        }))
+    );
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_ALL,
+            0,
+            0x1000,
+            waitid_abi::WEXITED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Event(WaitIdEvent {
+            pid: 3,
+            code: waitid_abi::CLD_EXITED,
+            status: 4
+        }))
+    );
+    waitid_cleanup();
+}
+
+#[test]
+fn waitid_reports_stop_and_continue_once_per_event() {
+    let _guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    waitid_setup();
+    crate::process::test_support::install_child(1, 2, 1, TaskState::Runnable);
+    crate::process::test_support::set_stop_state(1, SIGTSTP);
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PID,
+            2,
+            0x1000,
+            waitid_abi::WSTOPPED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Event(WaitIdEvent {
+            pid: 2,
+            code: waitid_abi::CLD_STOPPED,
+            status: SIGTSTP as i32
+        }))
+    );
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PID,
+            2,
+            0x1000,
+            waitid_abi::WSTOPPED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Running)
+    );
+
+    // WNOWAIT does not consume the stop report.
+    crate::process::test_support::set_stop_state(1, SIGTSTP);
+    for _ in 0..2 {
+        assert_eq!(
+            waitid_test(
+                waitid_abi::P_PID,
+                2,
+                0x1000,
+                waitid_abi::WSTOPPED | waitid_abi::WNOWAIT | waitid_abi::WNOHANG
+            ),
+            Ok(WaitIdOutcome::Event(WaitIdEvent {
+                pid: 2,
+                code: waitid_abi::CLD_STOPPED,
+                status: SIGTSTP as i32
+            }))
+        );
+    }
+
+    crate::process::test_support::set_continue_pending(1);
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PID,
+            2,
+            0x1000,
+            waitid_abi::WCONTINUED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Event(WaitIdEvent {
+            pid: 2,
+            code: waitid_abi::CLD_CONTINUED,
+            status: SIGCONT as i32
+        }))
+    );
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PID,
+            2,
+            0x1000,
+            waitid_abi::WCONTINUED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Running)
+    );
+    waitid_cleanup();
+}
+
+#[test]
+fn waitid_siginfo_layout_and_empty_record() {
+    let bytes = waitid_siginfo(Some(WaitIdEvent {
+        pid: 42,
+        code: waitid_abi::CLD_EXITED,
+        status: 7,
+    }));
+    assert_eq!(bytes.len(), 128);
+    assert_eq!(i32::from_le_bytes(bytes[0..4].try_into().unwrap()), 17);
+    assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), 0);
+    assert_eq!(
+        i32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        waitid_abi::CLD_EXITED
+    );
+    assert_eq!(i32::from_le_bytes(bytes[16..20].try_into().unwrap()), 42);
+    assert_eq!(i32::from_le_bytes(bytes[20..24].try_into().unwrap()), 0);
+    assert_eq!(i32::from_le_bytes(bytes[24..28].try_into().unwrap()), 7);
+
+    let empty = waitid_siginfo(None);
+    assert_eq!(i32::from_le_bytes(empty[0..4].try_into().unwrap()), 17);
+    assert_eq!(i32::from_le_bytes(empty[8..12].try_into().unwrap()), 0);
+    assert_eq!(i32::from_le_bytes(empty[16..20].try_into().unwrap()), 0);
+}
+
+#[test]
+fn inotify_init_and_watch_dispatch_validate_flags() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    assert_eq!(
+        dispatch(nr::INOTIFY_INIT1, 0xdead, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    let flags = u64::from(OpenFlags::NONBLOCK.bits() | OpenFlags::CLOEXEC.bits());
+    let fd = dispatch(nr::INOTIFY_INIT1, flags, 0, 0, 0, 0, 0);
+    assert!(fd >= 0);
+    let fd = fd as u64;
+    assert_ne!(
+        crate::fd::fd_status_flags(0, fd).unwrap() & OpenFlags::NONBLOCK.bits(),
+        0
+    );
+    assert!(crate::fd::fd_get_cloexec(0, fd).unwrap());
+    assert_eq!(
+        dispatch(nr::INOTIFY_ADD_WATCH, fd, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::INOTIFY_ADD_WATCH, fd, 0, 0x100, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::INOTIFY_RM_WATCH, 63, 1, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    crate::fd::fd_close(0, fd).unwrap();
+
+    let fd = dispatch(nr::INOTIFY_INIT, 0, 0, 0, 0, 0, 0);
+    assert!(fd >= 0);
+    crate::fd::fd_close(0, fd as u64).unwrap();
+    assert_eq!(
+        dispatch(nr::INOTIFY_INIT1, 0x8000_0000, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
 }

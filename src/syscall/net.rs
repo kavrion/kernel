@@ -9,8 +9,10 @@
 //! `setsockopt` y `getsockopt`. `socket(AF_NETLINK, SOCK_RAW|SOCK_DGRAM, 0|15)`
 //! crea un socket netlink; `bind` valida un `sockaddr_nl` y guarda pid/grupos,
 //! `getsockname` los devuelve, `sendto`/`send` descartan el datagrama (los
-//! grupos multicast no permitidos dan `EPERM`) y `recvfrom` devuelve `EAGAIN`
-//! porque todavía no se emiten eventos. `sendto`/`recvfrom` accept
+//! grupos multicast no permitidos dan `EPERM`), `recvfrom` copia un uevent y
+//! `recvmsg` lo reparte entre iovecs con un `sockaddr_nl` del kernel como
+//! origen. La cola se llena al enlazar el grupo kernel con el inventario de
+//! dispositivos; una cola vacía devuelve `EAGAIN`. `sendto`/`recvfrom` accept
 //! `MSG_NOSIGNAL` (ignored, as Rust's `TcpStream::write` sends it) and
 //! `MSG_DONTWAIT` (`recvfrom` returns `EAGAIN` instead of sleeping; sends never
 //! sleep in this phase). `MSG_PEEK` and any other unknown bit stay `EINVAL`
@@ -30,8 +32,9 @@
 //! `listen` creates a passive listener with a backlog clamped to the stack
 //! limit; `accept4` only accepts `SOCK_CLOEXEC`/`SOCK_NONBLOCK` (the latter is
 //! stored on the new UNIX descriptor and on accepted TCP handles).
-//! `sendmsg`/`recvmsg` (and therefore `SCM_RIGHTS`/credential passing) still
-//! return `EOPNOTSUPP`; `socketpair(2)` creates connected `AF_UNIX` stream or
+//! `sendmsg` (and therefore `SCM_RIGHTS`/credential passing) still returns
+//! `EOPNOTSUPP`; `recvmsg` only supports `NETLINK_KOBJECT_UEVENT`.
+//! `socketpair(2)` creates connected `AF_UNIX` stream or
 //! datagram pairs. Addresses may be `AF_INET` or `AF_UNIX` (`sockaddr_un`,
 //! family 1, path up to 107 bytes plus NUL, or the abstract namespace).
 //! `setsockopt` stores the usual `SOL_SOCKET`, `IPPROTO_IP`/`IP_TOS` and
@@ -48,9 +51,9 @@
 //! sobre UNIX no escribe la dirección de origen (el camino inmediato sí);
 //! `accept` bloqueante comparte con TCP el completion que escribe
 //! `sockaddr_in`, así que el llamante debería usar `SOCK_NONBLOCK` si necesita
-//! `sockaddr_un`; `sendmsg`/`recvmsg`, `SCM_RIGHTS`, `SO_PEERCRED` y la entrega
-//! de credenciales no están implementados (`SO_PASSCRED` se acepta y almacena,
-//! pero `recvmsg` sigue devolviendo `EOPNOTSUPP`).
+//! `sockaddr_un`; `sendmsg`, `SCM_RIGHTS`, `SO_PEERCRED` y la entrega de
+//! credenciales no están implementados (`SO_PASSCRED` se acepta y almacena;
+//! `recvmsg` fuera de netlink sigue devolviendo `EOPNOTSUPP`).
 
 use kernel_abi::Errno;
 use kernel_abi::structs::Timeval;
@@ -106,6 +109,17 @@ const RECV_FLAGS: u64 = MSG_DONTWAIT | MSG_NOSIGNAL;
 const SOCKADDR_IN_LEN: usize = 16;
 /// La misma longitud como argumento `socklen`.
 const SOCKADDR_IN_SIZE: u64 = SOCKADDR_IN_LEN as u64;
+/// `sizeof(struct msghdr)` on x86_64.
+const MSGHDR_SIZE: usize = 56;
+/// Byte offsets inside `struct msghdr`.
+const MSGHDR_NAME: u64 = 0;
+const MSGHDR_NAMELEN: u64 = 8;
+const MSGHDR_IOV: u64 = 16;
+const MSGHDR_IOVLEN: u64 = 24;
+const MSGHDR_CONTROLLEN: u64 = 40;
+const MSGHDR_FLAGS: u64 = 48;
+/// Upper bound for one scattered netlink `recvmsg` datagram.
+const RECVMSG_MAX_BYTES: usize = 256 * 1024;
 
 /// Resuelve el slot de descriptores del proceso actual.
 ///
@@ -651,9 +665,9 @@ pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, add
 /// connected stream. Without data (and without `MSG_DONTWAIT`) the call
 /// registers [`crate::process::Pending::NetRead`] and returns 0; the
 /// completion writes the bytes and the optional UDP source, and overwrites
-/// `rax`. Netlink never registers a pending read: no uevent is emitted yet,
-/// so both the blocking and non-blocking paths return `EAGAIN` and a
-/// poll-driven caller can never park forever.
+/// `rax`. Netlink copies one queued uevent payload and writes a kernel
+/// `sockaddr_nl` source; an empty queue returns `EAGAIN` so a poll-driven
+/// udev/systemd retries instead of parking (there is no hotplug wake yet).
 pub(super) fn sys_recvfrom(
     fd: u64,
     buf: u64,
@@ -711,11 +725,28 @@ pub(super) fn sys_recvfrom(
             Err(error) => error.as_errno().as_i64(),
         };
     }
-    if let NetSocket::Netlink(_) = &*socket {
-        // No event source is wired yet. Returning EAGAIN on the blocking path
-        // (instead of registering Pending::NetRead) keeps systemd/udev from
-        // sleeping on a descriptor that will never become readable.
-        return Errno::EAGAIN.as_i64();
+    if let NetSocket::Netlink(netlink) = &*socket {
+        if let Err(errno) = prepare_sockaddr_nl_out(addr, addrlen_ptr, true) {
+            return errno.as_i64();
+        }
+        return match netlink.recv(buffer) {
+            Ok(read) => {
+                if let Err(errno) = store_sockaddr_nl(addr, addrlen_ptr, 0, 0) {
+                    return errno.as_i64();
+                }
+                match i64::try_from(read) {
+                    Ok(read) => read,
+                    Err(_) => Errno::EOVERFLOW.as_i64(),
+                }
+            }
+            // An empty netlink queue has no wake source for later uevents
+            // yet; poll-driven callers retry instead of parking forever.
+            Err(KernelError::WouldBlock) if nonblock || netlink.nonblock() => {
+                Errno::EAGAIN.as_i64()
+            }
+            Err(KernelError::WouldBlock) => Errno::EAGAIN.as_i64(),
+            Err(error) => error.as_errno().as_i64(),
+        };
     }
     if matches!(&*socket, NetSocket::Tcp(_)) {
         // TCP has no datagram source: `addr`/`addrlen_ptr` may be null and
@@ -1078,9 +1109,130 @@ pub(super) fn sys_sendmsg() -> i64 {
     Errno::EOPNOTSUPP.as_i64()
 }
 
-/// `recvmsg(2)`: los vectores de socket aún no están soportados.
-pub(super) fn sys_recvmsg() -> i64 {
-    Errno::EOPNOTSUPP.as_i64()
+/// `recvmsg(2)` para `NETLINK_KOBJECT_UEVENT`.
+///
+/// Copia un datagrama de uevent en los iovecs del llamante y devuelve un
+/// `sockaddr_nl` del kernel (pid 0, grupos 0). El resto de familias sigue
+/// devolviendo `EOPNOTSUPP` porque `SCM_RIGHTS`/credenciales no están
+/// implementados. `msg_controllen` se pone a cero y `msg_flags` también.
+pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
+    let nonblock = match recv_flags(flags) {
+        Ok(nonblock) => nonblock,
+        Err(errno) => return errno.as_i64(),
+    };
+    let socket = match socket_for(fd) {
+        Ok(socket) => socket,
+        Err(errno) => return errno.as_i64(),
+    };
+    let NetSocket::Netlink(netlink) = &*socket else {
+        return Errno::EOPNOTSUPP.as_i64();
+    };
+    if msg == 0 || user_slice(msg, MSGHDR_SIZE).is_none() {
+        return Errno::EFAULT.as_i64();
+    }
+    let name_ptr = match read_msghdr_u64(msg, MSGHDR_NAME) {
+        Ok(value) => value,
+        Err(errno) => return errno.as_i64(),
+    };
+    let name_len = match read_user::<u32>(msg + MSGHDR_NAMELEN) {
+        Ok(value) => value,
+        Err(errno) => return errno.as_i64(),
+    };
+    let iov_ptr = match read_msghdr_u64(msg, MSGHDR_IOV) {
+        Ok(value) => value,
+        Err(errno) => return errno.as_i64(),
+    };
+    let iov_len = match read_msghdr_u64(msg, MSGHDR_IOVLEN) {
+        Ok(value) => value,
+        Err(errno) => return errno.as_i64(),
+    };
+    let count = match super::io::iovec_count(iov_len) {
+        Ok(count) => count,
+        Err(errno) => return errno.as_i64(),
+    };
+    if let Err(errno) = super::io::validate_iovecs(iov_ptr, count, true) {
+        return errno.as_i64();
+    }
+    let mut total = 0usize;
+    for index in 0..count {
+        let (_, len) = match super::io::read_iovec(iov_ptr, index as u64) {
+            Ok(iovec) => iovec,
+            Err(errno) => return errno.as_i64(),
+        };
+        let Ok(len) = usize::try_from(len) else {
+            return Errno::EINVAL.as_i64();
+        };
+        total = match total.checked_add(len) {
+            Some(total) => total,
+            None => return Errno::EINVAL.as_i64(),
+        };
+    }
+    let total = total.min(RECVMSG_MAX_BYTES);
+    if total == 0 {
+        return 0;
+    }
+    let mut buffer = alloc::vec![0u8; total];
+    let read = match netlink.recv(&mut buffer) {
+        Ok(read) => read,
+        Err(KernelError::WouldBlock) if nonblock || netlink.nonblock() => {
+            return Errno::EAGAIN.as_i64();
+        }
+        // No hotplug producer wakes a parked netlink reader yet: follow the
+        // recvfrom contract and let poll-based callers retry.
+        Err(KernelError::WouldBlock) => return Errno::EAGAIN.as_i64(),
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    let mut copied = 0usize;
+    for index in 0..count {
+        if copied >= read {
+            break;
+        }
+        let (base, len) = match super::io::read_iovec(iov_ptr, index as u64) {
+            Ok(iovec) => iovec,
+            Err(errno) => return errno.as_i64(),
+        };
+        let Ok(len) = usize::try_from(len) else {
+            return Errno::EINVAL.as_i64();
+        };
+        let chunk = (read - copied).min(len);
+        if chunk == 0 {
+            continue;
+        }
+        let Some(destination) = user_slice_mut(base, chunk) else {
+            return Errno::EFAULT.as_i64();
+        };
+        destination.copy_from_slice(&buffer[copied..copied + chunk]);
+        copied += chunk;
+    }
+    if name_ptr != 0 {
+        if name_len >= SOCKADDR_NL_SIZE as u32 {
+            let bytes = netlink::encode_sockaddr_nl(0, 0);
+            let Some(destination) = user_slice_mut(name_ptr, SOCKADDR_NL_LEN) else {
+                return Errno::EFAULT.as_i64();
+            };
+            destination.copy_from_slice(&bytes);
+            if write_user(msg + MSGHDR_NAMELEN, SOCKADDR_NL_SIZE as u32) != 0 {
+                return Errno::EFAULT.as_i64();
+            }
+        } else if write_user(msg + MSGHDR_NAMELEN, 0u32) != 0 {
+            return Errno::EFAULT.as_i64();
+        }
+    }
+    if write_user(msg + MSGHDR_CONTROLLEN, 0u64) != 0 {
+        return Errno::EFAULT.as_i64();
+    }
+    if write_user(msg + MSGHDR_FLAGS, 0u32) != 0 {
+        return Errno::EFAULT.as_i64();
+    }
+    match i64::try_from(copied) {
+        Ok(copied) => copied,
+        Err(_) => Errno::EOVERFLOW.as_i64(),
+    }
+}
+
+/// Read one 64-bit field of a user `struct msghdr`.
+fn read_msghdr_u64(msg: u64, offset: u64) -> Result<u64, Errno> {
+    read_user::<u64>(msg.checked_add(offset).ok_or(Errno::EFAULT)?)
 }
 
 /// `socketpair(2)` for `AF_UNIX` stream and datagram pairs.

@@ -1244,6 +1244,23 @@ pub(super) fn sys_sync() -> i64 {
     0
 }
 
+/// `ftruncate(fd, length)`: resize a regular file.
+///
+/// Negative lengths (as signed `off_t`) are `EINVAL`; the descriptor must be a
+/// real file (not `O_PATH`). `memfd_create` files use this path.
+pub(super) fn sys_ftruncate(fd: u64, length: u64) -> i64 {
+    if length > i64::MAX as u64 {
+        return Errno::EINVAL.as_i64();
+    }
+    let slot = crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0);
+    match crate::fd::fd_truncate(slot, fd, length) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
 /// `fsync(fd)` / `fdatasync(fd)`.
 ///
 /// The kernel writes through to the underlying filesystem synchronously, so a

@@ -12,10 +12,10 @@ use crate::pty::PtySide;
 
 use super::user::{read_user, read_user_u64, user_slice, user_slice_mut, write_user};
 use super::{
-    F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, IOVEC_SIZE, MAX_IOV_COUNT,
-    SENDFILE_CHUNK, SENDFILE_MAX, TCGETS, TCGETS2, TCSETS, TCSETS2, TCSETSF, TCSETSF2, TCSETSW,
-    TCSETSW2, TIOCGPGRP, TIOCGPTN, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK,
-    TIOCSWINSZ,
+    F_ADD_SEALS, F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
+    IOVEC_SIZE, MAX_IOV_COUNT, SENDFILE_CHUNK, SENDFILE_MAX, TCGETS, TCGETS2, TCSETS, TCSETS2,
+    TCSETSF, TCSETSF2, TCSETSW, TCSETSW2, TIOCGPGRP, TIOCGPTN, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY,
+    TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ,
 };
 
 /// Linux `termios2`: the 44-byte ABI used by `TCGETS2`/`TCSETS*2`.
@@ -147,6 +147,24 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
                     Err(error) => error.as_errno().as_i64(),
                 };
             }
+            // An inotify read blocks until a watcher queues an event. The
+            // user buffer is retried with CR3 active after the mutation hook
+            // wakes the slot.
+            let resource_slot = crate::process::current_resource_slot()
+                .or_else(crate::process::current_index)
+                .unwrap_or(0);
+            if let Some(inotify) = crate::fd::fd_inotify_object(resource_slot, fd) {
+                if inotify.nonblock() {
+                    return Errno::EAGAIN.as_i64();
+                }
+                let Ok(len) = u64::try_from(len) else {
+                    return Errno::EINVAL.as_i64();
+                };
+                return match crate::process::block_on_inotify_read(inotify, ptr, len) {
+                    Ok(()) => 0,
+                    Err(error) => error.as_errno().as_i64(),
+                };
+            }
             // A timerfd read blocks until the current expiration; the timer
             // hook wakes the slot at the stored tick deadline.
             if let Some(timerfd) = crate::fd::timerfd(fd) {
@@ -164,12 +182,16 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
             let Some(slot) = crate::process::current_index() else {
                 return Errno::EAGAIN.as_i64();
             };
-            // Every socket is blocking in this phase (there is no O_NONBLOCK
-            // or MSG_DONTWAIT). The user buffer is stored in Pending::NetRead
-            // and retried with CR3 active; completion overwrites rax.
+            // TCP/UDP sockets block, and AF_UNIX/netlink sockets honour the
+            // stored O_NONBLOCK/SOCK_NONBLOCK bit. The user buffer is stored in
+            // Pending::NetRead and retried with CR3 active; completion
+            // overwrites rax.
             if let Ok(socket) =
                 crate::fd::fd_socket(crate::process::current_resource_slot().unwrap_or(slot), fd)
             {
+                if socket.nonblock() {
+                    return Errno::EAGAIN.as_i64();
+                }
                 let Ok(len) = u64::try_from(len) else {
                     return Errno::EINVAL.as_i64();
                 };
@@ -458,7 +480,7 @@ pub(super) fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64)
 ///
 /// Each field is read with [`read_user_u64`], so a null or out-of-window array
 /// (or field) fails with `EFAULT`; the offset arithmetic is checked.
-fn read_iovec(array: u64, index: u64) -> Result<(u64, u64), Errno> {
+pub(super) fn read_iovec(array: u64, index: u64) -> Result<(u64, u64), Errno> {
     let offset = index
         .checked_mul(IOVEC_SIZE)
         .and_then(|offset| array.checked_add(offset))
@@ -469,7 +491,7 @@ fn read_iovec(array: u64, index: u64) -> Result<(u64, u64), Errno> {
 }
 
 /// Reject counts above `UIO_MAXIOV` and convert the rest to `usize`.
-fn iovec_count(count: u64) -> Result<usize, Errno> {
+pub(super) fn iovec_count(count: u64) -> Result<usize, Errno> {
     if count > MAX_IOV_COUNT {
         return Err(Errno::EINVAL);
     }
@@ -480,7 +502,7 @@ fn iovec_count(count: u64) -> Result<usize, Errno> {
 ///
 /// Linux imports the whole vector first, so a bad later entry returns `EFAULT`
 /// without a partial transfer.
-fn validate_iovecs(array: u64, count: usize, writable: bool) -> Result<(), Errno> {
+pub(super) fn validate_iovecs(array: u64, count: usize, writable: bool) -> Result<(), Errno> {
     for index in 0..count {
         let (base, len) = read_iovec(array, index as u64)?;
         if len == 0 {
@@ -642,6 +664,27 @@ pub(super) fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             };
             match crate::vfs::set_status_flags(fd, flags) {
                 Ok(()) => 0,
+                Err(error) => error.as_errno().as_i64(),
+            }
+        }
+        F_ADD_SEALS => {
+            let Ok(mask) = u32::try_from(arg) else {
+                return Errno::EINVAL.as_i64();
+            };
+            let slot = crate::process::current_resource_slot()
+                .or_else(crate::process::current_index)
+                .unwrap_or(0);
+            match crate::fd::fd_add_seals(slot, fd, mask) {
+                Ok(()) => 0,
+                Err(error) => error.as_errno().as_i64(),
+            }
+        }
+        F_GET_SEALS => {
+            let slot = crate::process::current_resource_slot()
+                .or_else(crate::process::current_index)
+                .unwrap_or(0);
+            match crate::fd::fd_get_seals(slot, fd) {
+                Ok(seals) => i64::from(seals),
                 Err(error) => error.as_errno().as_i64(),
             }
         }

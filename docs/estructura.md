@@ -447,3 +447,20 @@ se ejecutan en el workspace, no con `cargo test -p kernel`.
   mezclar capas. Los smokes `job`/`ptyjob` cubren el ciclo completo.
 - La documentación de este archivo debe actualizarse en el mismo bloque que
   cree o mueva un módulo; si no, el bloque no está terminado.
+
+
+### F6: archivos añadidos en el cierre 2026-12-13
+
+| Archivo | Responsabilidad |
+|---|---|
+| `src/fd/inotify.rs` | Tabla `wd -> watch`, cola de eventos, `IN_*`, `read`/`poll` y hooks de mutación. |
+| `src/syscall/inotify.rs` | Validación de flags, resolución de ruta y despacho 253/254/255/294. |
+| `src/process/waitid.rs` | `waitid`, selector `P_*`, `siginfo_t` y `Pending::WaitId`. |
+| `src/net/uevent.rs` | Inventario de devfs y formateador de payloads `add@/devices/...`. |
+| `src/net/netlink_socket.rs` | Cola/multicast del socket uevent y snapshot al bind; `recvfrom`/`recvmsg` en `syscall/net.rs`. |
+| `src/fd/ops.rs` | `fd_memfd_alloc`, `fd_truncate`, `fd_add_seals`/`fd_get_seals` y `EPERM` de `epoll_ctl`. |
+| `src/vfs.rs` | `mkdir` EEXIST sobre montajes, `O_CREAT` tolerante a `EROFS` y hooks de inotify. |
+
+`kernel-core/src/dma.rs` documenta la regla de lectura alineada de índices DMA
+en `docs/tecnica/02-paging-frames-dma.md`; `kernel-fs/src/sysfs/` y
+`kernel-net/src/netlink/tests.rs` se describen en sus repos.

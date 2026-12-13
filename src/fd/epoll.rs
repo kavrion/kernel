@@ -102,6 +102,18 @@ pub fn fd_epoll_state(slot: usize, epfd: u64) -> KernelResult<Arc<EpollState>> {
 /// `fd` must be open in `slot`; watching the epoll descriptor itself, an
 /// unknown operation, adding a duplicate and removing/modifying an unregistered
 /// descriptor return `EINVAL`, `EEXIST` and `ENOENT` respectively.
+/// Whether `fd` supports `poll` (and therefore `epoll_ctl`).
+///
+/// Anonymous files created by `memfd_create` are shmem-backed and pollable;
+/// named VFS files, directories and `O_PATH` references are not.
+fn epoll_target_is_pollable(slot: usize, fd: u64) -> bool {
+    match crate::fd::fd_fs_class(slot, fd) {
+        Ok(crate::fd::FdFsClass::File(path)) => path.is_none(),
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
 pub fn fd_epoll_ctl(
     slot: usize,
     epfd: u64,
@@ -116,6 +128,13 @@ pub fn fd_epoll_ctl(
     }
     if !fd_is_open(slot, fd) {
         return Err(KernelError::Abi(Errno::EBADF));
+    }
+    if !epoll_target_is_pollable(slot, fd) {
+        // Regular files, directories and O_PATH descriptors have no poll
+        // implementation; Linux rejects them with EPERM and callers such as
+        // systemd fall back to inotify/timers instead of spinning on an
+        // always-ready descriptor.
+        return Err(KernelError::Abi(Errno::EPERM));
     }
 
     let mut interests = state.interests.lock();
@@ -174,9 +193,11 @@ pub(crate) fn epoll_collect(slot: usize, state: &EpollState, maxevents: usize) -
 mod tests {
     use super::*;
     use crate::fd::{
-        POLLIN, fd_close, fd_close_all, fd_init, fd_lseek, fd_pipe, fd_read, fd_write,
+        POLLIN, fd_close, fd_close_all, fd_init, fd_lseek, fd_memfd_alloc, fd_open, fd_pipe,
+        fd_read, fd_write,
     };
-    use kernel_abi::types::seek;
+    use kernel_abi::flags::OpenFlags;
+    use kernel_abi::types::{Mode, seek};
 
     const SLOT: usize = 0;
 
@@ -241,6 +262,25 @@ mod tests {
         fd_close(SLOT, epfd).unwrap();
         fd_close_all(SLOT);
         fd_init(SLOT).unwrap();
+    }
+
+    #[test]
+    fn epoll_ctl_rejects_regular_files_and_accepts_memfd() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+        let epfd = fd_epoll_create(SLOT, false).unwrap();
+        let file = fd_open(SLOT, "/hello.txt", OpenFlags::RDONLY, Mode::new(0o644)).unwrap();
+        assert_eq!(
+            fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, file, POLLIN as u32, 0).unwrap_err(),
+            KernelError::Abi(Errno::EPERM)
+        );
+        fd_close(SLOT, file).unwrap();
+
+        // Anonymous memfd files are shmem-backed and support poll.
+        let memfd = fd_memfd_alloc(SLOT, false, false).unwrap();
+        fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, memfd, POLLIN as u32, 1).unwrap();
+        assert!(!epoll_collect(SLOT, &fd_epoll_state(SLOT, epfd).unwrap(), 8).is_empty());
+        fd_close(SLOT, memfd).unwrap();
     }
 
     #[test]

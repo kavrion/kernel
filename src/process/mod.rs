@@ -43,6 +43,7 @@ mod tests;
 mod tty;
 mod vma;
 mod wait;
+mod waitid;
 
 pub use exit::{exit, exit_group};
 pub use fork::{clone_thread, fork};
@@ -54,11 +55,11 @@ pub use mm::{brk, mmap, mprotect, munmap};
 pub(crate) use pending::PENDING_TEST_LOCK;
 pub use pending::{Pending, clear_pending, has_pending, pending, set_pending, take_pending};
 pub(crate) use pending::{
-    PipeWaiter, block_on_epoll, block_on_eventfd_read, block_on_flock, block_on_net_accept,
-    block_on_net_read, block_on_pipe_read, block_on_pipe_write, block_on_poll, block_on_pty_read,
-    block_on_pty_write, block_on_signalfd_read, block_on_timerfd_read, completion_active,
-    wake_eventfd_waiters, wake_flock_waiters, wake_net_waiters, wake_pipe_waiters,
-    wake_poll_waiters, wake_pty_waiters,
+    PipeWaiter, block_on_epoll, block_on_eventfd_read, block_on_flock, block_on_inotify_read,
+    block_on_net_accept, block_on_net_read, block_on_pipe_read, block_on_pipe_write, block_on_poll,
+    block_on_pty_read, block_on_pty_write, block_on_signalfd_read, block_on_timerfd_read,
+    completion_active, wake_eventfd_waiters, wake_flock_waiters, wake_inotify_waiters,
+    wake_net_waiters, wake_pipe_waiters, wake_poll_waiters, wake_pty_waiters,
 };
 pub use robust::{ROBUST_LIST_HEAD_SIZE, RobustList, current_robust_list, set_current_robust_list};
 pub use sched::{on_page_fault, on_syscall_exit, on_timer, preemptions, yield_current};
@@ -81,6 +82,9 @@ pub(crate) use tty::{
 };
 pub use vma::{MAX_VMAS, Vma, VmaKind, VmaTable, copy_slot, reset_slot, with_table};
 pub use wait::wait4;
+pub use waitid::{SIGINFO_SIZE, waitid};
+#[cfg(test)]
+pub(crate) use waitid::{WaitIdEvent, WaitIdOutcome, waitid_siginfo, waitid_test};
 
 /// Maximum number of processes, including PID 1.
 pub const MAX_PROCESSES: usize = 8;
@@ -205,6 +209,55 @@ pub(crate) mod test_support {
         table.slots[slot] = Some(process);
         drop(table);
         set_action_leader(slot, leader);
+    }
+
+    /// Install a fake child of `ppid` in `slot`.
+    pub(crate) fn install_child(slot: usize, pid: u64, ppid: u64, state: TaskState) {
+        let mut process = fake_process(pid, state);
+        process.ppid = ppid;
+        process.group_leader = slot;
+        let mut table = PROCESSES.lock();
+        table.slots[slot] = Some(process);
+        drop(table);
+        set_action_leader(slot, slot);
+    }
+
+    /// Drop the synthetic address-space root of a fake zombie so a reaping
+    /// path does not try to destroy fake page tables.
+    pub(crate) fn clear_root(slot: usize) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.root = kernel_core::mem::Frame::from_number(0);
+        }
+    }
+
+    /// Set the raw wait status stored in a fake zombie.
+    pub(crate) fn set_exit_status(slot: usize, status: i32) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.exit_status = status;
+        }
+    }
+
+    /// Park a fake child and record its stop signal.
+    pub(crate) fn set_stop_state(slot: usize, signal: u64) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.state = TaskState::Stopped;
+            process.stop_signal = signal;
+            process.stop_reported = false;
+        }
+    }
+
+    /// Mark a fake child as resumed since the last `WCONTINUED` report.
+    pub(crate) fn set_continue_pending(slot: usize) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.continue_pending = true;
+        }
+    }
+
+    /// Set the process group of a fake process.
+    pub(crate) fn set_pgid(slot: usize, pgid: u64) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.pgid = pgid;
+        }
     }
 
     /// Make `slot` the running slot.

@@ -8,7 +8,7 @@ use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::{Mode, seek};
 use kernel_core::KernelError;
-use kernel_fs::vfs::{DirEntry, FileType, S_IFCHR, S_IFIFO, S_IFSOCK};
+use kernel_fs::vfs::{DirEntry, FileType, S_IFCHR, S_IFIFO, S_IFREG, S_IFSOCK};
 
 use crate::process::MAX_PROCESSES;
 
@@ -967,5 +967,55 @@ fn socket_descriptor_stat_io_and_poll_without_stack() {
         fd_read(PARENT, fd, &mut buffer).unwrap_err(),
         KernelError::Abi(Errno::EBADF)
     );
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn memfd_alloc_reads_writes_and_truncates() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let fd = fd_memfd_alloc(PARENT, true, true).unwrap();
+    assert!(fd_get_cloexec(PARENT, fd).unwrap());
+    let metadata = fd_stat(PARENT, fd).unwrap();
+    assert_eq!(metadata.mode, S_IFREG | 0o600);
+    assert_eq!(metadata.size, 0);
+
+    assert_eq!(fd_write(PARENT, fd, b"serialized").unwrap(), 10);
+    assert_eq!(fd_lseek(PARENT, fd, 0, seek::SET).unwrap(), 0);
+    let mut buffer = [0u8; 16];
+    assert_eq!(fd_read(PARENT, fd, &mut buffer).unwrap(), 10);
+    assert_eq!(&buffer[..10], b"serialized");
+
+    fd_truncate(PARENT, fd, 4).unwrap();
+    assert_eq!(fd_stat(PARENT, fd).unwrap().size, 4);
+    assert_eq!(fd_lseek(PARENT, fd, 0, seek::SET).unwrap(), 0);
+    let mut tail = [0u8; 8];
+    assert_eq!(fd_read(PARENT, fd, &mut tail).unwrap(), 4);
+    assert_eq!(&tail[..4], b"seri");
+
+    // memfd seals: WRITE blocks further writes, SEAL blocks new seals, and
+    // SHRINK blocks truncation below the current size.
+    fd_add_seals(PARENT, fd, 0x0f).unwrap();
+    assert_eq!(fd_get_seals(PARENT, fd).unwrap(), 0x0f);
+    assert_eq!(
+        fd_write(PARENT, fd, b"x").unwrap_err(),
+        KernelError::Abi(Errno::EPERM)
+    );
+    assert_eq!(
+        fd_truncate(PARENT, fd, 2).unwrap_err(),
+        KernelError::Abi(Errno::EPERM)
+    );
+    assert_eq!(
+        fd_add_seals(PARENT, fd, 0).unwrap_err(),
+        KernelError::Abi(Errno::EPERM)
+    );
+
+    let (read_end, _write_end) = fd_pipe(PARENT, false, false).unwrap();
+    assert_eq!(
+        fd_truncate(PARENT, read_end, 0).unwrap_err(),
+        KernelError::Abi(Errno::EINVAL)
+    );
+    fd_close(PARENT, fd).unwrap();
     fd_init(PARENT).unwrap();
 }

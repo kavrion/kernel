@@ -205,3 +205,27 @@ básicos. Quedan `epoll` avanzado, `rseq`/`pselect` completos, robust list sin
 procesar y `clone3`. Límites de hilos: máximo 8 slots, exec solo desde el
 líder. Higher-half y SMP siguen pendientes; el heap tiene `alloc`/`free` reales
 y el reaping/exec liberan address spaces.
+
+
+## F5 y F6 (2026-12-13)
+
+F5 quedó cerrado en VM: NVMe, xHCI/HID, e1000e, MSI-X, VT-d con interrupt
+remapping y dominios por BDF, AML/poweroff, APs online, KMA-M1/M2 y release
+`xtask dist --with-kbi`. F4.4 (Mesa/EGL) sigue diferido.
+
+F6 cierra el arranque de systemd 262 sobre el rootfs Arch: `chroot` y exec
+desde el VFS, `inotify`, `waitid`, `memfd_create` con `ftruncate` y
+`F_ADD_SEALS`, netlink `KOBJECT_UEVENT` con cola y snapshot de dispositivos,
+`recvfrom`/`recvmsg` de netlink, `epoll_ctl` que rechaza ficheros regulares con
+`EPERM`, `mkdir` que devuelve `EEXIST` sobre la raíz de un montaje y cgroup2
+que acepta `chmod`/`chown`/`O_TRUNC`. Con ello systemd alcanza
+**Multi-User System** y completa el arranque (`Startup finished in ...`).
+
+El EIO intermitente de virtio-blk se atribuyó a una lectura no atómica de
+`used.idx` en `DmaBuffer::read_u16`; la corrección (carga alineada de 16 bits
+con fences) dejó 10 rondas de stress por virtio limpias y sin regresión NVMe.
+
+Pendiente para servicios y login: capabilities/ambient caps, namespaces y
+mount API, seccomp, `/sys` real con device units, udev/logind y los atributos
+`memory.*`/`pids.*` de cgroup2. La deuda detallada está en
+[`11-deuda-y-limites.md`](11-deuda-y-limites.md).

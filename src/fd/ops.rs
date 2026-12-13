@@ -300,6 +300,73 @@ pub fn fd_pipe(slot: usize, nonblock: bool, cloexec: bool) -> KernelResult<(u64,
     }
 }
 
+/// Install an anonymous `memfd_create(2)` file in the descriptor table.
+///
+/// The file is a private tmpfs inode that is never linked into a mount; the
+/// descriptor owns the only reference. It supports read/write/seek/truncate
+/// like a regular file, which is the surface systemd uses for its serialization
+/// memfds. `cloexec` mirrors `MFD_CLOEXEC`.
+pub fn fd_memfd_alloc(slot: usize, cloexec: bool, allow_sealing: bool) -> KernelResult<u64> {
+    let filesystem = kernel_fs::Tmpfs::new();
+    let inode = filesystem
+        .root()
+        .create("memfd", Mode::new(S_IFREG | 0o600))?;
+    let file = kernel_fs::vfs::InodeFile::new(inode, OpenFlags::RDWR);
+    fd_insert(
+        slot,
+        FdObject::File(FileObject::new_memfd(
+            alloc::boxed::Box::new(file),
+            OpenFlags::RDWR.bits(),
+            allow_sealing,
+        )),
+        cloexec,
+    )
+}
+
+/// Truncate a regular file descriptor to `size` bytes.
+///
+/// `O_PATH` references are `EBADF`; non-file descriptors are `EINVAL`, which is
+/// what `memfd_create` callers (systemd serialization) expect from a file-only
+/// operation.
+pub fn fd_truncate(slot: usize, fd: u64, size: u64) -> KernelResult<()> {
+    let object = fd_object(slot, fd)?;
+    let entry = object.lock();
+    let FdObject::File(file) = &*entry else {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    };
+    if file.path_only() {
+        return Err(KernelError::Abi(Errno::EBADF));
+    }
+    let current = file.inode().size();
+    if size > current && file.seals() & super::table::F_SEAL_GROW != 0 {
+        return Err(KernelError::Abi(Errno::EPERM));
+    }
+    if size < current && file.seals() & super::table::F_SEAL_SHRINK != 0 {
+        return Err(KernelError::Abi(Errno::EPERM));
+    }
+    file.inode().truncate(size)
+}
+
+/// Add `F_SEAL_*` bits to a memfd descriptor.
+pub fn fd_add_seals(slot: usize, fd: u64, mask: u32) -> KernelResult<()> {
+    let object = fd_object(slot, fd)?;
+    let mut entry = object.lock();
+    match &mut *entry {
+        FdObject::File(file) => file.add_seals(mask).map_err(KernelError::Abi),
+        _ => Err(KernelError::Abi(Errno::EINVAL)),
+    }
+}
+
+/// Read the applied `F_SEAL_*` mask of a memfd descriptor.
+pub fn fd_get_seals(slot: usize, fd: u64) -> KernelResult<u32> {
+    let object = fd_object(slot, fd)?;
+    let entry = object.lock();
+    match &*entry {
+        FdObject::File(file) => Ok(file.seals()),
+        _ => Err(KernelError::Abi(Errno::EINVAL)),
+    }
+}
+
 /// Instala un socket UDP nuevo en el primer descriptor libre de `slot`.
 pub fn fd_socket_alloc(slot: usize, cloexec: bool) -> KernelResult<u64> {
     fd_insert(
@@ -365,16 +432,28 @@ pub fn fd_close(slot: usize, fd: u64) -> KernelResult<()> {
     };
     // Closing one socketpair endpoint must wake a blocked reader or acceptor
     // on the peer. The wake takes `PROCESSES`, so it runs only after the
-    // descriptor table and object locks are gone.
-    let socket = {
+    // descriptor table and object locks are gone. A writable regular file that
+    // loses its last description also emits `IN_CLOSE_WRITE`.
+    let (socket, close_write) = {
         let entry = removed.object.lock();
-        matches!(&*entry, FdObject::Socket(_))
+        let socket = matches!(&*entry, FdObject::Socket(_));
+        let close_write = match &*entry {
+            FdObject::File(file) if !file.path_only() && file.access_flags() != 0 => (
+                Arc::strong_count(&removed.object) == 1,
+                file.path().map(String::from),
+            ),
+            _ => (false, None),
+        };
+        (socket, close_write)
     };
     // The end `Drop` may wake waiters through `PROCESSES`; never run it under
     // the descriptor table lock.
     drop(removed);
     if socket {
         crate::process::wake_net_waiters();
+    }
+    if let (true, Some(path)) = close_write {
+        super::inotify::notify_close_write(&path);
     }
     Ok(())
 }
@@ -408,6 +487,7 @@ pub fn fd_inode(slot: usize, fd: u64) -> KernelResult<InodeRef> {
         | FdObject::PipeWrite(_)
         | FdObject::Epoll(_)
         | FdObject::Eventfd(_)
+        | FdObject::Inotify(_)
         | FdObject::Signalfd(_)
         | FdObject::Timerfd(_)
         | FdObject::PtyMaster(_)
@@ -539,6 +619,11 @@ pub fn fd_read(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
             drop(entry);
             eventfd.read(buffer)
         }
+        FdObject::Inotify(inotify) => {
+            let inotify = Arc::clone(inotify);
+            drop(entry);
+            inotify.read(buffer)
+        }
         FdObject::Signalfd(signalfd) => {
             let signalfd = Arc::clone(signalfd);
             drop(entry);
@@ -579,6 +664,7 @@ pub fn fd_pread(slot: usize, fd: u64, buffer: &mut [u8], offset: u64) -> KernelR
         | FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
         | FdObject::Eventfd(_)
+        | FdObject::Inotify(_)
         | FdObject::Signalfd(_)
         | FdObject::Timerfd(_)
         | FdObject::PtyMaster(_)
@@ -596,6 +682,27 @@ pub fn fd_pread(slot: usize, fd: u64, buffer: &mut [u8], offset: u64) -> KernelR
 pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
     let object = fd_object(slot, fd)?;
     let mut entry = object.lock();
+    // Regular-file writes emit `IN_MODIFY` after the data was accepted. The
+    // path is cloned before the object lock is released so the notification
+    // runs outside the descriptor state.
+    if let FdObject::File(file) = &mut *entry {
+        if file.path_only() {
+            return Err(KernelError::Abi(Errno::EBADF));
+        }
+        if file.seals() & super::table::F_SEAL_WRITE != 0 {
+            return Err(KernelError::Abi(Errno::EPERM));
+        }
+        let path = file.path().map(String::from);
+        let result = file.write(data);
+        drop(entry);
+        if let Ok(written) = &result
+            && *written > 0
+            && let Some(path) = path
+        {
+            super::inotify::notify_modify(&path);
+        }
+        return result;
+    }
     match &mut *entry {
         FdObject::Console { write: true, .. } => {
             crate::console::EARLY_CONSOLE.write(data);
@@ -605,6 +712,9 @@ pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
         FdObject::File(file) => {
             if file.path_only() {
                 return Err(KernelError::Abi(Errno::EBADF));
+            }
+            if file.seals() & super::table::F_SEAL_WRITE != 0 {
+                return Err(KernelError::Abi(Errno::EPERM));
             }
             file.write(data)
         }
@@ -635,7 +745,9 @@ pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
             drop(entry);
             eventfd.write(data)
         }
-        FdObject::Signalfd(_) | FdObject::Timerfd(_) => Err(KernelError::Abi(Errno::EINVAL)),
+        FdObject::Inotify(_) | FdObject::Signalfd(_) | FdObject::Timerfd(_) => {
+            Err(KernelError::Abi(Errno::EINVAL))
+        }
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.write(data),
         FdObject::Socket(socket) => {
             let socket = Arc::clone(socket);
@@ -657,6 +769,7 @@ pub fn fd_lseek(slot: usize, fd: u64, offset: i64, whence: i32) -> KernelResult<
         | FdObject::PipeWrite(_)
         | FdObject::Epoll(_)
         | FdObject::Eventfd(_)
+        | FdObject::Inotify(_)
         | FdObject::Signalfd(_)
         | FdObject::Timerfd(_)
         | FdObject::PtyMaster(_)
@@ -770,7 +883,7 @@ pub fn fd_stat(slot: usize, fd: u64) -> KernelResult<Metadata> {
             size: 0,
             ..Metadata::default()
         }),
-        FdObject::Signalfd(_) | FdObject::Timerfd(_) => Ok(Metadata {
+        FdObject::Inotify(_) | FdObject::Signalfd(_) | FdObject::Timerfd(_) => Ok(Metadata {
             ino: fd + 1,
             mode: S_IFREG | 0o600,
             size: 0,
@@ -832,6 +945,7 @@ pub fn fd_status_flags(slot: usize, fd: u64) -> KernelResult<u32> {
         FdObject::PipeWrite(end) => end.nonblock(),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.nonblock(),
         FdObject::Eventfd(eventfd) => eventfd.nonblock(),
+        FdObject::Inotify(inotify) => inotify.nonblock(),
         FdObject::Signalfd(signalfd) => signalfd.nonblock(),
         FdObject::Timerfd(timerfd) => timerfd.nonblock(),
         FdObject::CharDevice(object) => object.nonblock,
@@ -868,6 +982,7 @@ pub fn fd_set_status_flags(slot: usize, fd: u64, flags: u32) -> KernelResult<()>
         FdObject::PipeWrite(end) => end.set_nonblock(nonblock),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.set_nonblock(nonblock),
         FdObject::Eventfd(eventfd) => eventfd.set_nonblock(nonblock),
+        FdObject::Inotify(inotify) => inotify.set_nonblock(nonblock),
         FdObject::Signalfd(signalfd) => signalfd.set_nonblock(nonblock),
         FdObject::Timerfd(timerfd) => timerfd.set_nonblock(nonblock),
         FdObject::CharDevice(object) => object.nonblock = nonblock,
@@ -907,6 +1022,7 @@ pub fn fd_is_tty(slot: usize, fd: u64) -> Option<bool> {
         | FdObject::PipeWrite(_)
         | FdObject::Epoll(_)
         | FdObject::Eventfd(_)
+        | FdObject::Inotify(_)
         | FdObject::Signalfd(_)
         | FdObject::Timerfd(_)
         | FdObject::Socket(_) => false,
@@ -931,7 +1047,7 @@ pub fn fd_access(slot: usize, fd: u64) -> Option<(bool, bool)> {
         FdObject::PipeWrite(_) => Some((false, true)),
         FdObject::Epoll(_) => Some((false, false)),
         FdObject::Eventfd(_) => Some((true, true)),
-        FdObject::Signalfd(_) | FdObject::Timerfd(_) => Some((true, false)),
+        FdObject::Inotify(_) | FdObject::Signalfd(_) | FdObject::Timerfd(_) => Some((true, false)),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => {
             Some((end.readable(), end.writable()))
         }
@@ -978,7 +1094,9 @@ pub fn fd_fs_class(slot: usize, fd: u64) -> KernelResult<FdFsClass> {
         FdObject::PipeRead(_) | FdObject::PipeWrite(_) => FdFsClass::Pipe,
         FdObject::Epoll(_) => FdFsClass::Epoll,
         FdObject::Eventfd(_) => FdFsClass::Eventfd,
-        FdObject::Signalfd(_) => FdFsClass::Signalfd,
+        // Inotify also lives on anon_inodefs; the class enum has no separate
+        // variant and both report the same synthetic filesystem.
+        FdObject::Inotify(_) | FdObject::Signalfd(_) => FdFsClass::Signalfd,
         FdObject::Timerfd(_) => FdFsClass::Timerfd,
         FdObject::PtyMaster(_) | FdObject::PtySlave(_) => FdFsClass::Pty,
         FdObject::Socket(_) => FdFsClass::Socket,
