@@ -351,7 +351,16 @@ pub fn init() -> KernelResult<(u16, u16, u64)> {
 
     let mut controller =
         NvmeController::start(region, admin, io, data).map_err(KernelError::from)?;
-    let vectors = enable_msix(&mut controller, &mut config, address, &bars, &mut mapper);
+    // QEMU/TCG currently corrupts an in-flight queue when MSI-X forces a
+    // delete/recreate of the I/O CQ; keep the driver in polling mode until the
+    // interrupt queue lifecycle is fixed. The MSI-X code remains tested and is
+    // used by e1000e/xHCI.
+    const NVME_MSIX_ENABLED: bool = false;
+    let vectors = if NVME_MSIX_ENABLED {
+        enable_msix(&mut controller, &mut config, address, &bars, &mut mapper)
+    } else {
+        0
+    };
     let info = *controller.info();
 
     log("kernel: nvme msix=");

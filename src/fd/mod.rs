@@ -79,7 +79,6 @@ pub use ops::{
 };
 pub use pipe::{PIPE_CAPACITY, Pipe, PipeReadEnd, PipeWriteEnd};
 pub use poll::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, fd_poll};
-pub(crate) use signalfd::signalfd_notify_slot;
 pub(crate) use signalfd::store_siginfo as signalfd_store_siginfo;
 pub use signalfd::{
     SFD_CLOEXEC, SFD_NONBLOCK, SIGNALFD_SIGINFO_SIZE, Signalfd, fd_signalfd, fd_signalfd_object,

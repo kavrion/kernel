@@ -55,9 +55,15 @@ pub fn execve(path: &str, argv: &[String], envp: &[String]) -> KernelResult<()> 
     let old_root = crate::process::current_root().ok_or(KernelError::InvalidArgument)?;
     let fs_root = crate::process::current_fs_root();
 
-    // A regular VFS file wins over the initramfs. The empty placeholders and
-    // the cpio-only applets fail this read and fall through to the archive.
-    let vfs_image = read_vfs_executable(path).ok();
+    // Inside a chroot the VFS rootfs is authoritative. At the boot root the
+    // initramfs archive is authoritative: its `/usr`, `/lib` and `/lib64`
+    // mounts contain the same files, and the cpio loader is the established
+    // path for every early fixture.
+    let vfs_image = if fs_root.as_str() != "/" {
+        read_vfs_executable(path).ok()
+    } else {
+        None
+    };
     let cpio_image: Option<&[u8]> = if vfs_image.is_none() {
         let initramfs = crate::init::initramfs().ok_or(KernelError::NotFound)?;
         let archive = CpioArchive::parse(initramfs).map_err(|_| KernelError::Corrupted)?;

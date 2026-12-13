@@ -885,6 +885,36 @@ pub(crate) fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResul
         let vfs = VFS.lock();
         vfs.mount_snapshot(path)?
     };
+    // O_CREAT must work when the final component does not exist yet; resolving
+    // the full path first would turn a missing name into an error before the
+    // create path runs. Try the parent/create fast path first and fall through
+    // to the normal open when the entry already exists.
+    if flags.contains(OpenFlags::CREAT) {
+        if mount.flags().contains(MountFlags::RDONLY) && access != 0 {
+            return Err(KernelError::Abi(Errno::EROFS));
+        }
+        match VFS.lock().create(&absolute, Mode::new(mode.get() & 0o7777)) {
+            Ok(inode) => {
+                let file = InodeFile::open(inode, flags)?;
+                if flags.contains(OpenFlags::TRUNC)
+                    && access != 0
+                    && file.inode_ref().mode().get() & S_IFMT == S_IFREG
+                {
+                    file.inode_ref().truncate(0)?;
+                }
+                return Ok(file);
+            }
+            Err(KernelError::AlreadyExists) => {
+                if flags.contains(OpenFlags::EXCL) {
+                    return Err(KernelError::AlreadyExists);
+                }
+            }
+            // Device and pseudo-filesystem nodes may not implement create;
+            // O_CREAT on an existing node still has to open it normally.
+            Err(KernelError::NotSupported) => {}
+            Err(error) => return Err(error),
+        }
+    }
     match kernel_fs::vfs::walk_mount(&mount, &absolute) {
         Ok(inode) => {
             if mount.flags().contains(MountFlags::RDONLY) && access != 0 {

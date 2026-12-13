@@ -430,8 +430,34 @@ pub(super) fn metadata_at(dirfd: i64, path: &str, flags: u32) -> KernelResult<Me
         }
         return crate::vfs::stat_fd(dirfd as u64);
     }
-    let absolute = resolve_dirfd(dirfd, path).map_err(KernelError::Abi)?;
-    crate::vfs::stat_path(&absolute)
+    let nofollow = flags & at::SYMLINK_NOFOLLOW as u32 != 0;
+    let absolute = if nofollow {
+        resolve_dirfd_nofollow(dirfd, path)
+    } else {
+        resolve_dirfd(dirfd, path)
+    }
+    .map_err(KernelError::Abi)?;
+    if nofollow {
+        crate::vfs::lstat_path(&absolute)
+    } else {
+        crate::vfs::stat_path(&absolute)
+    }
+}
+
+/// `lstat(path, buf)`: like [`sys_stat`] but keeps the final symbolic link.
+pub(super) fn sys_lstat(ptr: u64, buf: u64) -> i64 {
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_user_path_nofollow(&path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::lstat_path(&absolute) {
+        Ok(metadata) => write_user(buf, stat_to_abi(metadata)),
+        Err(error) => error.as_errno().as_i64(),
+    }
 }
 
 /// `newfstatat(dirfd, path, buf, flags)`.
@@ -469,8 +495,11 @@ pub(super) fn sys_statx(dirfd: u64, ptr: u64, flags: u64, _mask: u64, buf: u64) 
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
+    let nofollow = flags & at::SYMLINK_NOFOLLOW as u64 != 0;
     let absolute = if path.is_empty() {
         None
+    } else if nofollow {
+        resolve_dirfd_nofollow(dirfd, &path).ok()
     } else {
         resolve_dirfd(dirfd, &path).ok()
     };

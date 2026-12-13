@@ -43,10 +43,10 @@ use flock::sys_flock;
 use fs::{
     sys_access, sys_chdir, sys_chmod, sys_chown, sys_chroot, sys_close, sys_dup, sys_dup2,
     sys_dup3, sys_faccessat, sys_fchmod, sys_fchmodat, sys_fchown, sys_fchownat, sys_fstat,
-    sys_fstatfs, sys_fsync, sys_getcwd, sys_getdents, sys_getdents64, sys_linkat, sys_mkdir,
-    sys_mkdirat, sys_mknod, sys_mknodat, sys_mount, sys_newfstatat, sys_openat, sys_readlink,
-    sys_readlinkat, sys_rename, sys_renameat, sys_rmdir, sys_stat, sys_statfs, sys_statx,
-    sys_symlinkat, sys_sync, sys_umount2, sys_unlink, sys_unlinkat, sys_utimensat,
+    sys_fstatfs, sys_fsync, sys_getcwd, sys_getdents, sys_getdents64, sys_linkat, sys_lstat,
+    sys_mkdir, sys_mkdirat, sys_mknod, sys_mknodat, sys_mount, sys_newfstatat, sys_openat,
+    sys_readlink, sys_readlinkat, sys_rename, sys_renameat, sys_rmdir, sys_stat, sys_statfs,
+    sys_statx, sys_symlinkat, sys_sync, sys_umount2, sys_unlink, sys_unlinkat, sys_utimensat,
 };
 use futex::{sys_futex, sys_get_robust_list, sys_set_robust_list};
 use io::{
@@ -208,7 +208,8 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::DUP => sys_dup(a1),
         nr::DUP2 => sys_dup2(a1, a2),
         nr::DUP3 => sys_dup3(a1, a2, a3),
-        nr::STAT | nr::LSTAT => sys_stat(a1, a2),
+        nr::STAT => sys_stat(a1, a2),
+        nr::LSTAT => sys_lstat(a1, a2),
         nr::FSTAT => sys_fstat(a1, a2),
         nr::STATFS => sys_statfs(a1, a2),
         nr::FSTATFS => sys_fstatfs(a1, a2),

@@ -169,6 +169,7 @@ pub fn fd_signalfd(slot: usize, mask: u64, flags: u64) -> KernelResult<u64> {
 ///
 /// Called with `PROCESSES` held. Taking `FD_TABLES` below it follows the
 /// established `PROCESSES -> descriptors -> object` order.
+#[allow(dead_code)]
 pub(crate) fn signalfd_notify_slot(slot: usize, pending: u64) {
     let tables = FD_TABLES.lock();
     let Some(table) = tables.get(slot) else {

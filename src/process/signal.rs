@@ -329,7 +329,6 @@ pub(super) fn send_signal_in(table: &mut ProcessTable, pid: i64, signal: u64) ->
             continue;
         }
         process.sig_pending |= bit;
-        crate::fd::signalfd_notify_slot(index, process.sig_pending);
         if process.state == TaskState::Blocked && process.sig_blocked & bit == 0 {
             process.state = TaskState::Runnable;
         }
@@ -340,10 +339,6 @@ pub(super) fn send_signal_in(table: &mut ProcessTable, pid: i64, signal: u64) ->
     if signal == 0 {
         return Ok(());
     }
-    // A newly queued signal makes every signalfd reader runnable; completion
-    // re-evaluates the mask and consumes one record or blocks again.
-    super::pending::wake_signalfd_waiters(table);
-
     let stop_signal = matches!(
         signal,
         SIGSTOP | signals::SIGTSTP | signals::SIGTTIN | signals::SIGTTOU
@@ -548,8 +543,7 @@ pub fn tgkill(tgid: i64, tid: i64, signal: u64) -> KernelResult<()> {
         }
         process.sig_pending
     };
-    crate::fd::signalfd_notify_slot(index, pending);
-    super::pending::wake_signalfd_waiters(&mut table);
+    let _ = pending;
     Ok(())
 }
 
