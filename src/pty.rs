@@ -584,7 +584,11 @@ impl PtyEnd {
 
 impl Drop for PtyEnd {
     fn drop(&mut self) {
-        if self.pair.release_end(self.side) {
+        let both_closed = self.pair.release_end(self.side);
+        // Closing an end changes the peer's readiness (EOF/HUP) and can
+        // satisfy a poll/epoll watching either side.
+        crate::process::wake_pty_waiters(&self.pair);
+        if both_closed {
             release_pair(&self.pair);
         }
     }

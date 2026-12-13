@@ -21,10 +21,23 @@ use crate::pty::PtyEnd;
 
 use super::epoll::EpollState;
 use super::eventfd::Eventfd;
+use super::inotify::Inotify;
 use super::pipe::{PipeReadEnd, PipeWriteEnd};
+use super::signalfd::Signalfd;
+use super::timerfd::Timerfd;
 
 /// Maximum number of descriptors per process.
 pub const FD_MAX: usize = 64;
+
+/// `F_SEAL_*` bits accepted by `F_ADD_SEALS`/`F_GET_SEALS`.
+pub const F_SEAL_SEAL: u32 = 0x1;
+pub const F_SEAL_SHRINK: u32 = 0x2;
+pub const F_SEAL_GROW: u32 = 0x4;
+pub const F_SEAL_WRITE: u32 = 0x8;
+pub const F_SEAL_FUTURE_WRITE: u32 = 0x10;
+/// Every seal bit defined on x86_64 Linux.
+pub const F_SEAL_ALL: u32 =
+    F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
 
 /// An open file plus the path it was opened through.
 ///
@@ -36,23 +49,72 @@ pub const FD_MAX: usize = 64;
 pub struct FileObject {
     pub(super) file: Box<dyn File>,
     pub(super) path: Option<String>,
+    /// `O_PATH` descriptor: a reference without read/write access.
+    pub(super) path_only: bool,
+    /// Access mode bits (`O_RDONLY`/`O_WRONLY`/`O_RDWR`) reported by `F_GETFL`.
+    pub(super) access: u32,
     /// Owner token reserved for the pending advisory-lock (`flock`) support.
     pub(super) flock_owner: Option<u64>,
+    /// `memfd_create(MFD_ALLOW_SEALING)` descriptor: seals may be added.
+    pub(super) allow_sealing: bool,
+    /// Applied `F_SEAL_*` mask.
+    pub(super) seals: u32,
 }
 
 impl FileObject {
     /// Wrap an open file; `path` must be absolute and normalized.
+    #[cfg(test)]
     pub(super) fn new(file: Box<dyn File>, path: Option<String>) -> Self {
+        Self::with_access(file, path, 0, false)
+    }
+
+    /// Wrap an open file opened with the given access mode bits.
+    pub(super) fn new_open(file: Box<dyn File>, path: Option<String>, access: u32) -> Self {
+        Self::with_access(file, path, access, false)
+    }
+
+    /// Wrap an `O_PATH` reference; `path` must be absolute and normalized.
+    pub(super) fn new_path_only(file: Box<dyn File>, path: Option<String>) -> Self {
+        Self::with_access(file, path, 0, true)
+    }
+
+    /// Wrap a memfd file that may receive `F_ADD_SEALS`.
+    pub(super) fn new_memfd(file: Box<dyn File>, access: u32, allow_sealing: bool) -> Self {
+        let mut object = Self::with_access(file, None, access, false);
+        object.allow_sealing = allow_sealing;
+        object
+    }
+
+    fn with_access(
+        file: Box<dyn File>,
+        path: Option<String>,
+        access: u32,
+        path_only: bool,
+    ) -> Self {
         Self {
             file,
             path,
+            path_only,
+            access: access & 0o3,
             flock_owner: None,
+            allow_sealing: false,
+            seals: 0,
         }
     }
 
     /// Absolute path this descriptor was opened through, when known.
     pub fn path(&self) -> Option<&str> {
         self.path.as_deref()
+    }
+
+    /// True when the descriptor only references a path (`O_PATH`).
+    pub fn path_only(&self) -> bool {
+        self.path_only
+    }
+
+    /// Access mode bits reported by `fcntl(F_GETFL)`.
+    pub fn access_flags(&self) -> u32 {
+        self.access
     }
 
     /// Current advisory-lock owner token, or `None` when unlocked.
@@ -63,6 +125,26 @@ impl FileObject {
     /// Record the advisory-lock owner token for the pending `flock` support.
     pub fn set_flock_owner(&mut self, owner: Option<u64>) {
         self.flock_owner = owner;
+    }
+
+    /// Applied `F_SEAL_*` mask.
+    pub fn seals(&self) -> u32 {
+        self.seals
+    }
+
+    /// Add `F_SEAL_*` bits, following the memfd seal rules.
+    ///
+    /// Files opened without `MFD_ALLOW_SEALING` are `EINVAL`; once
+    /// `F_SEAL_SEAL` is set every further request is `EPERM`.
+    pub fn add_seals(&mut self, mask: u32) -> Result<(), Errno> {
+        if !self.allow_sealing || mask & !F_SEAL_ALL != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if self.seals & F_SEAL_SEAL != 0 {
+            return Err(Errno::EPERM);
+        }
+        self.seals |= mask;
+        Ok(())
     }
 }
 
@@ -120,6 +202,12 @@ pub enum FdObject {
     Epoll(Arc<EpollState>),
     /// Eventfd counter shared by every duplicate of this descriptor.
     Eventfd(Arc<Eventfd>),
+    /// Inotify watch table and event queue shared by every duplicate.
+    Inotify(Arc<Inotify>),
+    /// Signalfd mask shared by every duplicate of this descriptor.
+    Signalfd(Arc<Signalfd>),
+    /// Timerfd timer shared by every duplicate of this descriptor.
+    Timerfd(Arc<Timerfd>),
     /// Master end of a pseudo-terminal.
     PtyMaster(PtyEnd),
     /// Slave end of a pseudo-terminal.

@@ -36,6 +36,7 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: i32) -> Proc
         brk: 0x0060_0000,
         mmap_base: USER_STACK_BOTTOM,
         cwd: Cwd::root(),
+        fs_root: Cwd::root(),
         sig_blocked: 0,
         sig_pending: 0,
         in_sigsuspend: false,

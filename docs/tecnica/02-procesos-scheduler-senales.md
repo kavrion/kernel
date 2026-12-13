@@ -596,3 +596,14 @@ Los límites del scheduler están al final de la sección de fórmulas CFS-like.
   hijo.
 - `int 0x80` no planifica ni soporta `fork`/`execve`/`exit` con cambio de
   tarea.
+
+
+## F6: waitid
+
+`waitid` (247) reutiliza la tabla de procesos y el bloqueo de `wait4`.
+Soporta `P_ALL`, `P_PID` y `P_PGID` (`P_PIDFD` es `EINVAL`), exige al menos
+uno de `WEXITED`/`WSTOPPED`/`WCONTINUED` y escribe un `siginfo_t` de 128 bytes
+con `SIGCHLD`, `CLD_*`, `si_pid`, `si_uid` y `si_status`. `WNOHANG` sin evento
+pone `si_pid=0` y devuelve 0; sin hijos que casen devuelve `ECHILD`;
+`WNOWAIT` informa sin cosechar. El bloqueo usa `Pending::WaitId` y lo
+despiertan las transiciones de estado del hijo.

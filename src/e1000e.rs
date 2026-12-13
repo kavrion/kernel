@@ -20,6 +20,7 @@
 //! arranque continúa con `net none`.
 
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel_core::console::Console;
 use kernel_core::dma::DmaBuffer;
@@ -30,7 +31,11 @@ use kernel_core::{KernelError, KernelResult};
 use kernel_drivers::e1000e::{
     DMA_FRAMES, E1000e, E1000eError, InitOptions, MIN_BAR_BYTES, MTU, pci_ids,
 };
-use kernel_drivers::pci::{Bar, LegacyPciConfig, MAX_DEVICE, PciAddress, PciConfig, read_bars};
+use kernel_drivers::pci::{
+    Bar, CAP_ID_MSIX, LegacyPciConfig, MAX_DEVICE, MsixCapability, MsixTable, PciAddress,
+    PciConfig, find_capability, read_bars,
+};
+use kernel_drivers::vtd;
 use kernel_net::{MacAddr, NetDevice, NetdevFlags};
 
 use crate::mmio_mapper::ActivePageTablesMapper;
@@ -71,6 +76,18 @@ impl ProbeError {
 
 /// Registro global del dispositivo inicializado (o del fallo cacheado).
 static E1000E: SpinLock<ProbeState> = SpinLock::new(ProbeState::Unprobed);
+
+/// Contador de interrupciones MSI-X atendidas.
+static E1000E_IRQ: AtomicU64 = AtomicU64::new(0);
+
+fn e1000e_irq() {
+    E1000E_IRQ.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Interrupciones MSI-X atendidas desde el arranque.
+pub(crate) fn irq_count() -> u64 {
+    E1000E_IRQ.load(Ordering::Relaxed)
+}
 
 /// NIC Intel 82574L enlazada como [`NetDevice`].
 pub struct E1000eNet {
@@ -190,6 +207,7 @@ fn bar0(config: &mut LegacyPciConfig, address: PciAddress) -> KernelResult<(Phys
 fn probe() -> Result<E1000eNet, ProbeError> {
     let mut config = LegacyPciConfig;
     let address = find_e1000e(&config).map_err(|error| ProbeError::new("pci", error))?;
+    let ir_route = crate::iommu::interrupt_route(address.bdf());
     let (bar, bar_size) =
         bar0(&mut config, address).map_err(|error| ProbeError::new("bar", error))?;
     enable_pci(&mut config, address).map_err(|error| ProbeError::new("enable", error))?;
@@ -203,10 +221,83 @@ fn probe() -> Result<E1000eNet, ProbeError> {
     let dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DMA_FRAMES))
         .ok_or_else(|| ProbeError::new("dma", KernelError::NoMemory))?;
 
+    let bars = read_bars(&mut config, address).map_err(|error| ProbeError::new("bars", error))?;
+
     // QEMU puede tardar en levantar el link; el fallback DHCP/estático del
     // stack tolera un arranque con `link=down`.
-    let nic = E1000e::init_with_options(region, dma, InitOptions::default().allow_link_down())
+    let mut nic = E1000e::init_with_options(region, dma, InitOptions::default().allow_link_down())
         .map_err(|error| ProbeError::new("init", KernelError::from(error)))?;
+
+    let apic_base = kernel_core::arch::x86_64::timer::apic_base();
+    let apic_id = kernel_core::arch::x86_64::apic::LocalApic::new(apic_base).id() as u8;
+    let vector = kernel_core::arch::x86_64::msi::MSI_VECTOR_BASE;
+    let mut vectors = 0usize;
+    if let Ok(Some(capability)) = find_capability(&config, address, CAP_ID_MSIX)
+        && let Ok(mut msix) = MsixCapability::parse(&config, address, capability)
+        && kernel_core::arch::x86_64::msi::register(vector, e1000e_irq).is_ok()
+    {
+        {
+            let table_bar = usize::from(msix.table_bar());
+            if let Some(Bar::Memory { base, size, .. }) = bars.get(table_bar).copied() {
+                match MmioRegion::map(&mut mapper, base, size) {
+                    Ok(mut table_window) => {
+                        let message_vector = ir_route.map_or(vector, |route| route.vector);
+                        match nic.enable_msix(
+                            &mut config,
+                            address,
+                            &bars,
+                            msix,
+                            &mut table_window,
+                            apic_id,
+                            message_vector,
+                        ) {
+                            Ok(count) => {
+                                vectors = count;
+                                if let Some(route) = ir_route {
+                                    // Replace the direct MSI-X message written
+                                    // by `enable_msix` with the remappable
+                                    // handle format consumed by VT-d.
+                                    match MsixTable::new(&mut table_window, &msix).and_then(
+                                        |mut table| {
+                                            table.program(
+                                                0,
+                                                u64::from(vtd::msi_address_for_handle(
+                                                    route.handle,
+                                                )),
+                                                vtd::msi_data_for_handle(route.handle),
+                                            )
+                                        },
+                                    ) {
+                                        Ok(()) => log_line("kernel: e1000e msix ir=1\n"),
+                                        Err(error) => {
+                                            let _ = msix.set_enabled(&mut config, address, false);
+                                            vectors = 0;
+                                            log_line("kernel: e1000e msix ir error=");
+                                            log_line(crate::acpi::error_tag(error));
+                                            log_line("\n");
+                                        }
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                log_line("kernel: e1000e msix error=");
+                                log_line(crate::acpi::error_tag(KernelError::from(error)));
+                                log_line("\n");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        log_line("kernel: e1000e msix error=");
+                        log_line(crate::acpi::error_tag(error));
+                        log_line("\n");
+                    }
+                }
+            }
+        }
+    }
+    log_line("kernel: e1000e msix=");
+    log_line(if vectors > 0 { "1" } else { "0" });
+    log_line("\n");
 
     Ok(E1000eNet {
         name: "eth0",

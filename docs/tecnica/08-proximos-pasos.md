@@ -82,8 +82,9 @@ archivos 01 a 07.
   `setsockopt` y varias interfaces. `getsockopt` ya cubre las cuatro opciones
   `SOL_SOCKET` que usa un cliente HTTP; la pila actual tiene una sola interfaz
   (virtio-net o e1000e) y configuración de arranque.
-- netlink con `KOBJECT_UEVENT`/`ROUTE` y fuzzing de los parsers
-  ARP/IPv4/TCP/pila.
+- netlink `KOBJECT_UEVENT` con cola, multicast y snapshot de inventario;
+  `ROUTE` sigue discard-only y faltan el productor hotplug y el fuzzing de los
+  parsers ARP/IPv4/TCP/pila.
 
 ## Memoria y page cache
 
@@ -189,3 +190,20 @@ MADT/MCFG/FACP del timer/APs y ejecuta `AcpiTables::parse` para publicar
    `MAP_SHARED` RO. Los nodos de bloque son de solo lectura y necesitan números
    de dispositivo reales en `Metadata`/`Stat` (`st_dev`/`st_rdev` siguen siendo
    0) para un hotplug o `mknod` completos.
+
+
+## F6 (2026-12-13): sistema arrancado, siguiente bloqueo
+
+systemd 262 llega a Multi-User System; los servicios con sandbox no arrancan
+porque faltan capabilities, namespaces/mount API y seccomp, y no hay login
+serie porque los `.device` no están soportados fuera de un `/sys` real. El
+siguiente bloque es:
+
+1. `capget`/`capset`, ambient caps (`prctl`) y `setgroups`/`setresuid` reales
+   o modelados con tests.
+2. Namespaces de montaje y la API moderna de montaje (`open_tree`,
+   `move_mount`, `fsopen`/`fsmount`, `mount_setattr`) para
+   `systemd-executor`.
+3. Seccomp y keyrings/memfd avanzado.
+4. `/sys` real con `.device`, udev/logind y una consola serie que no dependa
+   del modo contenedor.

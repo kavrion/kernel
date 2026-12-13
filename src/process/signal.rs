@@ -84,6 +84,49 @@ pub fn current_sig_pending() -> u64 {
     current_process(&table).map_or(0, |process| process.sig_pending & !process.sig_blocked)
 }
 
+/// Lowest pending signal of `slot` selected by `mask`, without removing it.
+///
+/// Signalfd readiness uses the raw pending set: Linux lets the signalfd mask
+/// select signals even while the process blocks them (which is the normal
+/// `sd-event` setup), so the blocked mask is deliberately not applied here.
+pub fn pending_signal_for_slot(slot: usize, mask: u64) -> Option<u64> {
+    let table = PROCESSES.lock();
+    pending_signal_in(&table, slot, mask)
+}
+
+/// [`pending_signal_for_slot`] that never blocks on `PROCESSES`.
+///
+/// Returns `None` when the lock is already held (readiness checks run inside
+/// pending completion) and `Some(_)` with the selected signal otherwise.
+pub fn try_pending_signal_for_slot(slot: usize, mask: u64) -> Option<Option<u64>> {
+    let table = PROCESSES.try_lock()?;
+    Some(pending_signal_in(&table, slot, mask))
+}
+
+pub(super) fn pending_signal_in(table: &ProcessTable, slot: usize, mask: u64) -> Option<u64> {
+    let process = table.slots.get(slot).and_then(|slot| slot.as_ref())?;
+    signals::lowest_signal(process.sig_pending & mask)
+}
+
+/// Remove and return the lowest pending signal of `slot` selected by `mask`.
+///
+/// Returns `None` when the slot does not exist or no masked signal is pending.
+pub fn take_pending_signal_for_slot(slot: usize, mask: u64) -> Option<u64> {
+    let mut table = PROCESSES.lock();
+    take_pending_signal_in(&mut table, slot, mask)
+}
+
+pub(super) fn take_pending_signal_in(
+    table: &mut ProcessTable,
+    slot: usize,
+    mask: u64,
+) -> Option<u64> {
+    let process = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())?;
+    let signal = signals::lowest_signal(process.sig_pending & mask)?;
+    process.sig_pending &= !signals::signal_bit(signal);
+    Some(signal)
+}
+
 /// Replace the blocked signal mask of the running process.
 ///
 /// `SIGKILL` can never stay blocked, so its bit is cleared before storing.
@@ -296,7 +339,6 @@ pub(super) fn send_signal_in(table: &mut ProcessTable, pid: i64, signal: u64) ->
     if signal == 0 {
         return Ok(());
     }
-
     let stop_signal = matches!(
         signal,
         SIGSTOP | signals::SIGTSTP | signals::SIGTTIN | signals::SIGTTOU
@@ -491,13 +533,17 @@ pub fn tgkill(tgid: i64, tid: i64, signal: u64) -> KernelResult<()> {
         return Ok(());
     }
     let bit = signals::signal_bit(signal);
-    let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) else {
-        return Err(KernelError::Abi(Errno::ESRCH));
+    let pending = {
+        let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) else {
+            return Err(KernelError::Abi(Errno::ESRCH));
+        };
+        process.sig_pending |= bit;
+        if process.state == TaskState::Blocked && process.sig_blocked & bit == 0 {
+            process.state = TaskState::Runnable;
+        }
+        process.sig_pending
     };
-    process.sig_pending |= bit;
-    if process.state == TaskState::Blocked && process.sig_blocked & bit == 0 {
-        process.state = TaskState::Runnable;
-    }
+    let _ = pending;
     Ok(())
 }
 

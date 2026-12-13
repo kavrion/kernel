@@ -15,6 +15,7 @@ use super::MAX_PROCESSES;
 use super::pending::{Pending, PendingOutcome, clear_pending, pending, set_pending};
 use super::signal::{action_for_slot, pending_deliverable};
 use super::table::{PROCESSES, Process, ProcessTable, current_process};
+use super::waitid::waitid_pid;
 
 /// `WNOHANG`: report immediately instead of blocking when children are alive.
 pub const WNOHANG: i32 = 1;
@@ -144,6 +145,8 @@ fn pending_wait_matches(slot: usize, parent_pgid: u64, child_pid: u64, child_pgi
         Some(Pending::Wait { pid, .. }) => {
             wait_pid_matches(pid, parent_pgid, child_pid, child_pgid)
         }
+        Some(Pending::WaitId { idtype, id, .. }) => waitid_pid(idtype, id)
+            .is_ok_and(|pid| wait_pid_matches(pid, parent_pgid, child_pid, child_pgid)),
         _ => false,
     }
 }
@@ -205,7 +208,7 @@ pub fn wait4(pid: i64, status_ptr: u64, options: i32) -> KernelResult<i64> {
 /// The zombie root is never installed in CR3 while its parent is running, so
 /// it can be destroyed as soon as the slot is freed. The process lock must be
 /// released first; this keeps the lock order for the frame allocator honest.
-fn release_reaped(reaped: Option<Frame>) {
+pub(super) fn release_reaped(reaped: Option<Frame>) {
     if let Some(root) = reaped {
         crate::init::destroy_address_space(root);
     }
@@ -213,7 +216,7 @@ fn release_reaped(reaped: Option<Frame>) {
 
 /// Queue a root reaped under the process lock for destruction by the next
 /// scheduling hook.
-fn defer_reaped(reaped: Option<Frame>) {
+pub(super) fn defer_reaped(reaped: Option<Frame>) {
     let Some(root) = reaped else {
         return;
     };
@@ -359,7 +362,11 @@ pub(super) fn complete_wait(
 /// `SIGKILL` always qualifies, and a signal whose action is `SIG_IGN` does not
 /// interrupt the wait. No `SA_RESTART` support yet: the handler returns to user
 /// mode with `rax = -EINTR`.
-fn cancel_wait_for_signal(table: &ProcessTable, slot: usize, frame: *mut InterruptFrame) -> bool {
+pub(super) fn cancel_wait_for_signal(
+    table: &ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+) -> bool {
     if !pending_deliverable(table, slot) {
         return false;
     }
@@ -367,7 +374,7 @@ fn cancel_wait_for_signal(table: &ProcessTable, slot: usize, frame: *mut Interru
     true
 }
 
-fn set_slot_state(table: &mut ProcessTable, slot: usize, state: TaskState) {
+pub(super) fn set_slot_state(table: &mut ProcessTable, slot: usize, state: TaskState) {
     if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut()) {
         process.state = state;
     }

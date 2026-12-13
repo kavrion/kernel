@@ -14,12 +14,22 @@
 //! and draining with activity wakes the waiters with
 //! [`crate::process::wake_net_waiters`].
 //!
-//! [`UdpSocket`] y [`TcpSocket`] añaden el contrato de descriptor Linux que la
-//! pila no modela: puerto local efímero, peer conectado, filtrado de origen,
-//! liberación del puerto en `Drop` y, en TCP, el bucle acotado de `connect`
-//! hasta el handshake. [`NetSocket`] unifica ambos tipos detrás de
-//! [`crate::fd::FdObject::Socket`]. Los errores de una pila ausente se traducen
+//! [`UdpSocket`], [`TcpSocket`] y [`UnixSocket`] añaden el contrato de
+//! descriptor Linux que la pila no modela: puerto local efímero, peer
+//! conectado, filtrado de origen, liberación del puerto en `Drop` y, en TCP,
+//! el bucle acotado de `connect` hasta el handshake. [`NetSocket`] unifica los
+//! tres tipos detrás de [`crate::fd::FdObject::Socket`]; `AF_UNIX` cubre
+//! `socketpair(2)`, pathname/abstract, `listen`/`accept` y datagramas. Los
+//! bloqueos de lectura/aceptación usan `Pending::NetRead`/`NetAccept` y los
+//! `write`/`connect`/`shutdown` locales despiertan a los waiters. Los errores de una pila ausente se traducen
 //! a `ENETDOWN`; un puerto no enlazado en `send` es `EADDRNOTAVAIL`/`ENOTCONN`.
+//! `AF_NETLINK` acepta `NETLINK_ROUTE` y `NETLINK_KOBJECT_UEVENT` para que
+//! systemd/udev abran sus sockets: `bind` guarda pid/grupos y los envíos al
+//! kernel se descartan. Un socket uevent unido al grupo kernel recibe una cola
+//! acotada de eventos: [`uevent::push_snapshot`] reproduce el inventario de
+//! dispositivos al enlazar y `broadcast_uevent` de `kernel-net` entrega a todos
+//! los suscriptores. Con la cola vacía la recepción devuelve `EAGAIN`; el
+//! descriptor es legible en `poll` mientras queden datagramas.
 //!
 //! Current limits: `recv`/`recvfrom` sleep until a datagram or segment
 //! arrives (or a signal cancels them with `EINTR`), except with `MSG_DONTWAIT`,
@@ -57,15 +67,21 @@ use crate::virtio_net::VirtioNet;
 
 mod boot_dhcp;
 mod net_socket;
+mod netlink_socket;
 mod sockopt;
 mod tcp_socket;
-pub use net_socket::NetSocket;
+mod uevent;
+mod unix_socket;
+pub use net_socket::{AcceptedSocket, NetSocket};
+pub use netlink_socket::NetlinkSocket;
 pub use sockopt::{
-    DEFAULT_SOCKET_BUF, IP_TOS, IPPROTO_IP, SO_DOMAIN, SO_ERROR, SO_KEEPALIVE, SO_PROTOCOL,
-    SO_RCVBUF, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDBUF, SO_SNDTIMEO, SO_TYPE, SOCKOPT_INT_LEN,
-    SOCKOPT_TIMEVAL_LEN, SOL_SOCKET, SockOptValue, SockOptions, TCP_NODELAY,
+    DEFAULT_SOCKET_BUF, IP_TOS, IPPROTO_IP, SO_ACCEPTCONN, SO_DOMAIN, SO_ERROR, SO_KEEPALIVE,
+    SO_PASSCRED, SO_PROTOCOL, SO_RCVBUF, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDBUF, SO_SNDTIMEO,
+    SO_TYPE, SOCKOPT_INT_LEN, SOCKOPT_TIMEVAL_LEN, SOL_SOCKET, SockOptValue, SockOptions,
+    TCP_NODELAY,
 };
 pub use tcp_socket::TcpSocket;
+pub use unix_socket::UnixSocket;
 
 /// Dirección IPv4 asignada a la interfaz de red activa.
 pub const NET_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
@@ -207,6 +223,17 @@ pub fn init() -> KernelResult<()> {
 /// Driver de la interfaz activa (`virtio` o `e1000e`), si hay pila.
 pub fn device_kind() -> Option<&'static str> {
     *DEVICE_KIND.lock()
+}
+
+/// Nombre de la interfaz activa (`eth0`), si [`init`] publicó una pila.
+///
+/// Copia el nombre del [`NetDevice`] para no exponer el `Arc` interno; el
+/// snapshot de uevents lo usa como `INTERFACE`.
+pub fn interface_name() -> Option<String> {
+    STACK
+        .lock()
+        .as_ref()
+        .map(|stack| String::from(stack.device().name()))
 }
 
 /// Prime the ARP cache for the gateway and the DNS server.

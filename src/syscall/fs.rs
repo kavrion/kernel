@@ -6,15 +6,20 @@ use core::mem::size_of;
 
 use kernel_abi::Errno;
 use kernel_abi::flags::{OpenFlags, StatxMask};
-use kernel_abi::structs::{Stat, Statx, StatxTimestamp, Timespec};
+use kernel_abi::statfs as magic;
+use kernel_abi::structs::{Fsid, Stat, Statfs, Statx, StatxTimestamp, Timespec};
 use kernel_abi::types::{Mode, at};
 use kernel_core::{KernelError, KernelResult};
+use kernel_fs::mount::{MountFlags, MountPoint};
 use kernel_fs::path::{MAX_PATH_LEN, resolve_at};
 use kernel_fs::vfs::{S_IFDIR, S_IFMT};
 
 use crate::vfs::Metadata;
 
 use super::user::{user_cstr, user_slice_mut, write_user};
+
+/// Linux `CGROUP2_SUPER_MAGIC`, reported for a mounted `cgroup2` hierarchy.
+const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
 
 /// Decode a Linux `dirfd` argument.
 ///
@@ -25,15 +30,52 @@ fn decode_dirfd(value: u64) -> i64 {
     i64::from(value as u32 as i32)
 }
 
-/// Resolve a user path against the current working directory.
-pub(super) fn resolve_path(path: &str) -> KernelResult<String> {
+/// Resolve a user path against the current working directory and root.
+///
+/// With the default root `/` this keeps the historical lexical behavior, so
+/// early-boot callers and host tests never need a mounted VFS. Inside a
+/// `chroot` the path is anchored at the process root with
+/// [`crate::vfs::resolve_root_path`] and the canonical global path is
+/// returned.
+fn resolve_path_with(path: &str, follow_final: bool) -> KernelResult<String> {
     let cwd = crate::process::current_cwd();
-    resolve_at(cwd.as_str(), path)
+    let root = crate::process::current_fs_root();
+    if root.as_str() == "/" {
+        return resolve_at(cwd.as_str(), path);
+    }
+    crate::vfs::resolve_root_path(root.as_str(), cwd.as_str(), path, follow_final)
+}
+
+/// Resolve a user path against the current working directory.
+///
+/// The final symlink is followed; use the `_nofollow` variant for
+/// `lstat`/`readlink`/`unlink`-style operations. Host tests exercise the
+/// lexical `/` behavior through this entry point.
+#[cfg(test)]
+pub(super) fn resolve_path(path: &str) -> KernelResult<String> {
+    resolve_path_with(path, true)
 }
 
 /// [`resolve_path`] with the syscall error mapping.
 pub(super) fn resolve_user_path(path: &str) -> Result<String, Errno> {
-    resolve_path(path).map_err(KernelError::as_errno)
+    resolve_user_path_with(path, true)
+}
+
+/// Root-aware path resolution that keeps a final symlink unresolved.
+pub(super) fn resolve_user_path_nofollow(path: &str) -> Result<String, Errno> {
+    resolve_user_path_with(path, false)
+}
+
+fn resolve_user_path_with(path: &str, follow_final: bool) -> Result<String, Errno> {
+    resolve_path_with(path, follow_final).map_err(KernelError::as_errno)
+}
+
+/// True when `base` is `root` or a path below it.
+fn is_inside_root(root: &str, base: &str) -> bool {
+    if root == "/" {
+        return true;
+    }
+    base == root || (base.starts_with(root) && base.as_bytes().get(root.len()) == Some(&b'/'))
 }
 
 /// Resolve a `*at` path against `dirfd`.
@@ -42,18 +84,35 @@ pub(super) fn resolve_user_path(path: &str) -> Result<String, Errno> {
 /// Linux even when the descriptor is invalid. An empty path is `ENOENT`; the
 /// `AT_EMPTY_PATH` callers handle that flag before reaching here. `AT_FDCWD`
 /// resolves against the current working directory, and a real descriptor
-/// requires an open directory whose recorded absolute path becomes the base of
-/// [`kernel_fs::path::resolve_at`].
+/// requires an open directory whose recorded absolute path becomes the base
+/// of the resolution. Inside a chroot the base is translated back into the
+/// logical root; a descriptor opened before the chroot keeps its global base,
+/// like Linux.
 pub(super) fn resolve_dirfd(dirfd: i64, path: &str) -> Result<String, Errno> {
+    resolve_dirfd_with(dirfd, path, true)
+}
+
+/// [`resolve_dirfd`] that keeps a final symlink unresolved.
+pub(super) fn resolve_dirfd_nofollow(dirfd: i64, path: &str) -> Result<String, Errno> {
+    resolve_dirfd_with(dirfd, path, false)
+}
+
+fn resolve_dirfd_with(dirfd: i64, path: &str, follow_final: bool) -> Result<String, Errno> {
     let dirfd = i64::from(dirfd as u32 as i32);
     if path.is_empty() {
         return Err(Errno::ENOENT);
     }
+    let root = crate::process::current_fs_root();
+    let cwd = crate::process::current_cwd();
     if path.starts_with('/') {
-        return kernel_fs::path::normalize(path).map_err(KernelError::as_errno);
+        if root.as_str() == "/" {
+            return kernel_fs::path::normalize(path).map_err(KernelError::as_errno);
+        }
+        return crate::vfs::resolve_root_path(root.as_str(), cwd.as_str(), path, follow_final)
+            .map_err(KernelError::as_errno);
     }
     if dirfd == i64::from(at::FDCWD) {
-        return resolve_user_path(path);
+        return resolve_user_path_with(path, follow_final);
     }
     let fd = u64::try_from(dirfd).map_err(|_| Errno::EBADF)?;
     // Threads share the descriptor table of their group leader.
@@ -63,7 +122,11 @@ pub(super) fn resolve_dirfd(dirfd: i64, path: &str) -> Result<String, Errno> {
     let base = crate::fd::fd_dir_path(slot, fd)
         .map_err(KernelError::as_errno)?
         .ok_or(Errno::EINVAL)?;
-    kernel_fs::path::resolve_at(&base, path).map_err(KernelError::as_errno)
+    if root.as_str() == "/" || !is_inside_root(root.as_str(), &base) {
+        return kernel_fs::path::resolve_at(&base, path).map_err(KernelError::as_errno);
+    }
+    crate::vfs::resolve_root_path(root.as_str(), &base, path, follow_final)
+        .map_err(KernelError::as_errno)
 }
 
 /// `getcwd(buf, size)`: copy the absolute cwd plus a NUL into `buf`.
@@ -107,6 +170,49 @@ pub(super) fn sys_chdir(ptr: u64) -> i64 {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }
+}
+
+/// `chroot(path)`: set the logical filesystem root and cwd of the process.
+///
+/// The path is resolved inside the current root, so a chroot can never climb
+/// out of the existing one. The final component is followed and must be a
+/// directory. The canonical global path is stored as the new root and the cwd
+/// moves to it, so relative lookups start at the new `/`. Missing paths are
+/// `ENOENT`, non-directories `ENOTDIR` and a process table that cannot store
+/// the value reports `EPERM`.
+pub(super) fn sys_chroot(ptr: u64) -> i64 {
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let root = crate::process::current_fs_root();
+    let cwd = crate::process::current_cwd();
+    let absolute = match crate::vfs::resolve_root_path(root.as_str(), cwd.as_str(), &path, true) {
+        Ok(path) => path,
+        Err(KernelError::PermissionDenied) => return Errno::EPERM.as_i64(),
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    match crate::vfs::stat_path(&absolute) {
+        Ok(metadata) if metadata.mode & S_IFMT == S_IFDIR => {}
+        Ok(_) => return Errno::ENOTDIR.as_i64(),
+        Err(error) => return error.as_errno().as_i64(),
+    }
+    if absolute.len() > crate::process::CWD_MAX {
+        return Errno::ENAMETOOLONG.as_i64();
+    }
+    if let Err(error) = crate::process::set_current_fs_root(&absolute) {
+        return match error {
+            KernelError::Abi(errno) => errno.as_i64(),
+            _ => Errno::EPERM.as_i64(),
+        };
+    }
+    if let Err(error) = crate::process::set_current_cwd(&absolute) {
+        return match error {
+            KernelError::Abi(errno) => errno.as_i64(),
+            _ => Errno::EPERM.as_i64(),
+        };
+    }
+    0
 }
 
 /// `mount(source, target, fstype, flags, data)`: attach a VFS driver.
@@ -164,7 +270,7 @@ pub(super) fn sys_unlink(ptr: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let absolute = match resolve_user_path(&path) {
+    let absolute = match resolve_user_path_nofollow(&path) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
@@ -191,7 +297,7 @@ pub(super) fn sys_unlinkat(dirfd: u64, ptr: u64, flags: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let absolute = match resolve_dirfd(dirfd, &path) {
+    let absolute = match resolve_dirfd_nofollow(dirfd, &path) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
@@ -212,7 +318,7 @@ pub(super) fn sys_unlinkat(dirfd: u64, ptr: u64, flags: u64) -> i64 {
 /// descriptor resolves relative names against its recorded path.
 pub(super) fn readlink_at(dirfd: i64, path: &str) -> KernelResult<Vec<u8>> {
     let dirfd = i64::from(dirfd as u32 as i32);
-    let absolute = resolve_dirfd(dirfd, path).map_err(KernelError::Abi)?;
+    let absolute = resolve_dirfd_nofollow(dirfd, path).map_err(KernelError::Abi)?;
     crate::vfs::readlink(&absolute)
 }
 
@@ -327,8 +433,34 @@ pub(super) fn metadata_at(dirfd: i64, path: &str, flags: u32) -> KernelResult<Me
         }
         return crate::vfs::stat_fd(dirfd as u64);
     }
-    let absolute = resolve_dirfd(dirfd, path).map_err(KernelError::Abi)?;
-    crate::vfs::stat_path(&absolute)
+    let nofollow = flags & at::SYMLINK_NOFOLLOW as u32 != 0;
+    let absolute = if nofollow {
+        resolve_dirfd_nofollow(dirfd, path)
+    } else {
+        resolve_dirfd(dirfd, path)
+    }
+    .map_err(KernelError::Abi)?;
+    if nofollow {
+        crate::vfs::lstat_path(&absolute)
+    } else {
+        crate::vfs::stat_path(&absolute)
+    }
+}
+
+/// `lstat(path, buf)`: like [`sys_stat`] but keeps the final symbolic link.
+pub(super) fn sys_lstat(ptr: u64, buf: u64) -> i64 {
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_user_path_nofollow(&path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::lstat_path(&absolute) {
+        Ok(metadata) => write_user(buf, stat_to_abi(metadata)),
+        Err(error) => error.as_errno().as_i64(),
+    }
 }
 
 /// `newfstatat(dirfd, path, buf, flags)`.
@@ -366,11 +498,30 @@ pub(super) fn sys_statx(dirfd: u64, ptr: u64, flags: u64, _mask: u64, buf: u64) 
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
+    let nofollow = flags & at::SYMLINK_NOFOLLOW as u64 != 0;
+    let absolute = if path.is_empty() {
+        None
+    } else if nofollow {
+        resolve_dirfd_nofollow(dirfd, &path).ok()
+    } else {
+        resolve_dirfd(dirfd, &path).ok()
+    };
+    let mount_root = absolute.as_ref().is_some_and(|path| {
+        crate::vfs::mount_table()
+            .iter()
+            .any(|mount| mount.target() == path)
+    });
     let metadata = match metadata_at(dirfd, &path, flags as u32) {
         Ok(metadata) => metadata,
         Err(error) => return error.as_errno().as_i64(),
     };
-    write_user(buf, statx_to_abi(metadata))
+    let mut abi = statx_to_abi(metadata);
+    if mount_root {
+        const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
+        abi.stx_attributes |= STATX_ATTR_MOUNT_ROOT;
+        abi.stx_attributes_mask |= STATX_ATTR_MOUNT_ROOT;
+    }
+    write_user(buf, abi)
 }
 
 /// `access(path, mode)`: existence only; there are no permission bits yet.
@@ -400,6 +551,52 @@ pub(super) fn sys_faccessat(dirfd: u64, ptr: u64) -> i64 {
         Err(errno) => return errno.as_i64(),
     };
     match metadata_at(dirfd, &path, 0) {
+        Ok(_) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `faccessat2(dirfd, path, mode, flags)`: access with Linux2 flags.
+///
+/// The kernel has no permission model yet, so a non-empty path only checks
+/// existence and the final-symlink policy. Empty paths with `AT_EMPTY_PATH`
+/// validate the descriptor itself; this is what glibc's `access_fd(fd, "",
+/// AT_EMPTY_PATH)` needs.
+pub(super) fn sys_faccessat2(dirfd: u64, ptr: u64, _mode: u64, flags: u64) -> i64 {
+    const AT_EACCESS: u32 = 0x200;
+    const AT_SYMLINK_NOFOLLOW: u32 = at::SYMLINK_NOFOLLOW as u32;
+    const AT_EMPTY_PATH: u32 = at::EMPTY_PATH as u32;
+    let flags = match u32::try_from(flags) {
+        Ok(flags) if flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) == 0 => flags,
+        _ => return Errno::EINVAL.as_i64(),
+    };
+    let dirfd = decode_dirfd(dirfd);
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    if path.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return Errno::ENOENT.as_i64();
+        }
+        let Ok(fd) = u64::try_from(dirfd) else {
+            return Errno::EBADF.as_i64();
+        };
+        let slot = crate::process::current_resource_slot()
+            .or_else(crate::process::current_index)
+            .unwrap_or(0);
+        return if crate::fd::fd_is_open(slot, fd) {
+            0
+        } else {
+            Errno::EBADF.as_i64()
+        };
+    }
+    let metadata_flags = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        AT_SYMLINK_NOFOLLOW
+    } else {
+        0
+    };
+    match metadata_at(dirfd, &path, metadata_flags) {
         Ok(_) => 0,
         Err(error) => error.as_errno().as_i64(),
     }
@@ -473,6 +670,138 @@ pub fn statx_to_abi(meta: Metadata) -> Statx {
         stx_mnt_id: 0,
         __spare: [0; 13],
     }
+}
+
+/// Build the `struct statfs` answer for a filesystem name and mount flags.
+///
+/// Only the identifiers and the portable capacity subset are modelled: every
+/// filesystem reports a coherent `bsize`/`frsize`/`namelen` and non-negative
+/// counters, `procfs`/`sysfs` report zero capacity like Linux and `tmpfs`/
+/// `devtmpfs`/`ext4` report a plausible fixed size. The magic values are the
+/// ones userspace tools use to classify the mount.
+pub(crate) fn statfs_for_name(name: &str, readonly: bool) -> Statfs {
+    let (f_type, blocks, bfree, files, ffree) = match name {
+        "proc" | "sysfs" => (
+            if name == "proc" {
+                magic::PROC_SUPER_MAGIC
+            } else {
+                magic::SYSFS_MAGIC
+            },
+            0,
+            0,
+            0,
+            0,
+        ),
+        "cgroup2" => (CGROUP2_SUPER_MAGIC, 0, 0, 0, 0),
+        "ext4" => (
+            magic::EXT4_SUPER_MAGIC,
+            1_048_576,
+            786_432,
+            262_144,
+            200_000,
+        ),
+        "overlay" => (
+            magic::OVERLAYFS_SUPER_MAGIC,
+            262_144,
+            196_608,
+            65_536,
+            49_152,
+        ),
+        "9p" => (magic::V9FS_MAGIC, 262_144, 196_608, 65_536, 49_152),
+        "pipe" => (magic::PIPEFS_MAGIC, 0, 0, 0, 0),
+        "sockfs" => (magic::SOCKFS_MAGIC, 0, 0, 0, 0),
+        "anon_inodefs" => (magic::ANON_INODE_FS_MAGIC, 0, 0, 0, 0),
+        "devpts" => (magic::DEVPTS_SUPER_MAGIC, 0, 0, 0, 0),
+        "rootfs" | "cpio" | "initramfs" | "ramfs" => (magic::RAMFS_MAGIC, 0, 0, 0, 0),
+        _ => (magic::TMPFS_MAGIC, 262_144, 196_608, 65_536, 49_152),
+    };
+    let flags = if readonly { magic::st::RDONLY } else { 0 };
+    Statfs {
+        f_type,
+        f_bsize: 4096,
+        f_blocks: blocks,
+        f_bfree: bfree,
+        f_bavail: bfree,
+        f_files: files,
+        f_ffree: ffree,
+        f_fsid: Fsid {
+            __val: [f_type as i32, (f_type >> 32) as i32],
+        },
+        f_namelen: 255,
+        f_frsize: 4096,
+        f_flags: flags,
+        f_spare: [0; 4],
+    }
+}
+
+/// Mount that covers `path`, preferring the longest target.
+fn mount_for_path(path: &str) -> Option<MountPoint> {
+    crate::vfs::mount_table()
+        .into_iter()
+        .filter(|mount| mount.covers(path))
+        .max_by_key(|mount| mount.target().len())
+}
+
+fn statfs_for_mount(mount: &MountPoint) -> Statfs {
+    statfs_for_name(mount.fs_name(), mount.flags().contains(MountFlags::RDONLY))
+}
+
+/// `statfs(path, buf)`: report filesystem identifiers and capacity.
+///
+/// Relative paths resolve against the cwd. A missing path keeps `ENOENT` and
+/// an invalid output pointer is `EFAULT`.
+pub(super) fn sys_statfs(ptr: u64, buf: u64) -> i64 {
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_user_path(&path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    if let Err(error) = crate::vfs::stat_path(&absolute) {
+        return error.as_errno().as_i64();
+    }
+    let Some(mount) = mount_for_path(&absolute) else {
+        return Errno::ENOENT.as_i64();
+    };
+    write_user(buf, statfs_for_mount(&mount))
+}
+
+/// `fstatfs(fd, buf)`: report the filesystem behind an open descriptor.
+///
+/// Regular files report their covering mount; pipes, sockets and anonymous
+/// inodes report their synthetic filesystem magic and devtmpfs/devpts report
+/// their own. A closed descriptor is `EBADF` and a bad output pointer is
+/// `EFAULT`.
+pub(super) fn sys_fstatfs(fd: u64, buf: u64) -> i64 {
+    let slot = crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0);
+    let class = match crate::fd::fd_fs_class(slot, fd) {
+        Ok(class) => class,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    let statfs = match class {
+        crate::fd::FdFsClass::File(path) => match path.and_then(|path| mount_for_path(&path)) {
+            Some(mount) => statfs_for_mount(&mount),
+            None => match mount_for_path("/") {
+                Some(mount) => statfs_for_mount(&mount),
+                None => statfs_for_name("tmpfs", false),
+            },
+        },
+        crate::fd::FdFsClass::Console | crate::fd::FdFsClass::CharDevice => {
+            statfs_for_name("devtmpfs", false)
+        }
+        crate::fd::FdFsClass::Pipe => statfs_for_name("pipe", false),
+        crate::fd::FdFsClass::Socket => statfs_for_name("sockfs", false),
+        crate::fd::FdFsClass::Epoll
+        | crate::fd::FdFsClass::Eventfd
+        | crate::fd::FdFsClass::Signalfd
+        | crate::fd::FdFsClass::Timerfd => statfs_for_name("anon_inodefs", false),
+        crate::fd::FdFsClass::Pty => statfs_for_name("devpts", false),
+    };
+    write_user(buf, statfs)
 }
 
 pub(super) fn sys_close(fd: u64) -> i64 {
@@ -569,7 +898,7 @@ pub(super) fn sys_symlinkat(target_ptr: u64, newdirfd: u64, link_ptr: u64) -> i6
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let absolute = match resolve_dirfd(decode_dirfd(newdirfd), &link) {
+    let absolute = match resolve_dirfd_nofollow(decode_dirfd(newdirfd), &link) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
@@ -605,7 +934,7 @@ pub(super) fn sys_linkat(
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let new_absolute = match resolve_dirfd(decode_dirfd(newdirfd), &new) {
+    let new_absolute = match resolve_dirfd_nofollow(decode_dirfd(newdirfd), &new) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
@@ -625,11 +954,11 @@ pub(super) fn sys_renameat(olddirfd: u64, old_ptr: u64, newdirfd: u64, new_ptr: 
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let old_absolute = match resolve_dirfd(decode_dirfd(olddirfd), &old) {
+    let old_absolute = match resolve_dirfd_nofollow(decode_dirfd(olddirfd), &old) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let new_absolute = match resolve_dirfd(decode_dirfd(newdirfd), &new) {
+    let new_absolute = match resolve_dirfd_nofollow(decode_dirfd(newdirfd), &new) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
@@ -838,7 +1167,7 @@ pub(super) fn sys_mkdirat(dirfd: u64, ptr: u64, mode: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let absolute = match resolve_dirfd(decode_dirfd(dirfd), &path) {
+    let absolute = match resolve_dirfd_nofollow(decode_dirfd(dirfd), &path) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
@@ -879,7 +1208,7 @@ pub(super) fn sys_mknodat(dirfd: u64, ptr: u64, mode: u64, dev: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let absolute = match resolve_dirfd(decode_dirfd(dirfd), &path) {
+    let absolute = match resolve_dirfd_nofollow(decode_dirfd(dirfd), &path) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
@@ -895,7 +1224,7 @@ pub(super) fn sys_rmdir(ptr: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let absolute = match resolve_user_path(&path) {
+    let absolute = match resolve_user_path_nofollow(&path) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
@@ -913,6 +1242,23 @@ pub(super) fn sys_rmdir(ptr: u64) -> i64 {
 /// syscall exists so userland tools (`sync`, fixtures) observe the Linux ABI.
 pub(super) fn sys_sync() -> i64 {
     0
+}
+
+/// `ftruncate(fd, length)`: resize a regular file.
+///
+/// Negative lengths (as signed `off_t`) are `EINVAL`; the descriptor must be a
+/// real file (not `O_PATH`). `memfd_create` files use this path.
+pub(super) fn sys_ftruncate(fd: u64, length: u64) -> i64 {
+    if length > i64::MAX as u64 {
+        return Errno::EINVAL.as_i64();
+    }
+    let slot = crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0);
+    match crate::fd::fd_truncate(slot, fd, length) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
 }
 
 /// `fsync(fd)` / `fdatasync(fd)`.

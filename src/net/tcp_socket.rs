@@ -458,6 +458,11 @@ impl TcpSocket {
         self.state.lock().peer
     }
 
+    /// Whether `listen` put the socket in passive mode.
+    pub fn is_listening(&self) -> bool {
+        self.state.lock().listening
+    }
+
     /// Store one `setsockopt` value on this TCP socket.
     ///
     /// The value is only recorded; queue sizes and timeouts are hints in this

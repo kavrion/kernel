@@ -1,4 +1,12 @@
-//! `execve`: replace the current process image from the initramfs.
+//! `execve`: replace the current process image from the VFS or initramfs.
+//!
+//! The syscall layer resolves the executable path against the per-process
+//! logical root and cwd before calling [`execve`]. Regular, non-empty VFS
+//! files are used directly; the empty initramfs placeholders in the tmpfs fall
+//! back to the read-only cpio archive, preserving the early-boot applet links.
+//! The `PT_INTERP` path is resolved a second time inside the current root, so
+//! a dynamic binary executed after `chroot /mnt` maps
+//! `/mnt/lib64/ld-linux-x86-64.so.2`.
 //!
 //! The new address space is cloned from the running one, its user window is
 //! cleared and the ELF image plus the SysV initial stack are loaded into the
@@ -28,25 +36,45 @@ use crate::user::{self, LoadedUser};
 
 /// Maximum number of initramfs symlinks followed by one `execve`.
 const MAX_EXEC_SYMLINKS: usize = 8;
+/// Upper bound for a VFS executable read into the kernel heap.
+const MAX_EXECUTABLE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Execute `path` with `argv` and `envp`, replacing the current image.
 ///
-/// `path` is resolved in the boot initramfs after stripping a leading `/`.
-/// Symlinks stored in the cpio are followed before the ELF is read, so applet
-/// links such as `bin/ls -> busybox` work. Returns `ENOENT` for a missing
-/// entry, `EACCES`/`ENOEXEC` for a non-regular entry, `ELOOP` when more than
-/// [`MAX_EXEC_SYMLINKS`] links are traversed, `E2BIG` when the initial stack
-/// does not fit, and `ENOEXEC` when the ELF cannot be loaded. All error paths
-/// keep the old address space active.
+/// `path` arrives from `sys_execve` already resolved inside the current
+/// logical root: an absolute canonical (or lexical, at `/`) global path.
+/// Regular non-empty VFS files are preferred; a missing, empty or non-regular
+/// entry falls back to the boot initramfs by its root-relative name, so the
+/// empty tmpfs placeholders that mirror the cpio applets keep working.
+/// `ENOENT` is returned for a missing entry, `EACCES`/`ENOEXEC` for a
+/// non-regular entry, `E2BIG` when the initial stack does not fit, and
+/// `ENOEXEC` when the ELF cannot be loaded. All error paths keep the old
+/// address space active.
 pub fn execve(path: &str, argv: &[String], envp: &[String]) -> KernelResult<()> {
     let frame = current_frame().ok_or(KernelError::InvalidArgument)?;
     let old_root = crate::process::current_root().ok_or(KernelError::InvalidArgument)?;
+    let fs_root = crate::process::current_fs_root();
 
-    let bytes = crate::init::initramfs().ok_or(KernelError::NotFound)?;
-    let archive = CpioArchive::parse(bytes).map_err(|_| KernelError::Corrupted)?;
+    // Inside a chroot the VFS rootfs is authoritative. At the boot root the
+    // initramfs archive is authoritative: its `/usr`, `/lib` and `/lib64`
+    // mounts contain the same files, and the cpio loader is the established
+    // path for every early fixture.
+    let vfs_image = if fs_root.as_str() != "/" {
+        read_vfs_executable(path).ok()
+    } else {
+        None
+    };
+    let cpio_image: Option<&[u8]> = if vfs_image.is_none() {
+        let initramfs = crate::init::initramfs().ok_or(KernelError::NotFound)?;
+        let archive = CpioArchive::parse(initramfs).map_err(|_| KernelError::Corrupted)?;
+        let logical = crate::vfs::root_relative_global(fs_root.as_str(), path)?;
+        let name = normalize_path(&logical).ok_or(KernelError::NotFound)?;
+        Some(resolve_executable(&archive, name)?)
+    } else {
+        None
+    };
+    let data = select_executable_image(vfs_image.as_deref(), cpio_image)?;
 
-    let name = normalize_path(path).ok_or(KernelError::NotFound)?;
-    let data = resolve_executable(&archive, name)?;
     let header = Elf64Header::parse(data).map_err(|_| enoexec())?;
     let interpreter = dynamic::interpreter_path(&header, data).ok_or_else(enoexec)?;
 
@@ -261,13 +289,54 @@ fn enoexec() -> KernelError {
 
 /// Read the interpreter through the VFS and validate its dynamic placement.
 ///
-/// The whole file is copied into a kernel buffer before the address space is
-/// cloned or any frame is mapped, as required by the dynamic loader path.
+/// `path` is the absolute path stored in `PT_INTERP` (for example
+/// `/lib64/ld-linux-x86-64.so.2`). It is resolved inside the current logical
+/// root with the process cwd, so after `chroot /mnt` the loader is read from
+/// `/mnt/lib64/ld-linux-x86-64.so.2`. The whole file is copied into a kernel
+/// buffer before the address space is cloned or any frame is mapped, as
+/// required by the dynamic loader path.
 fn load_interpreter(path: &str) -> KernelResult<(Vec<u8>, InterpPlan)> {
-    let image = read_interpreter(path)?;
+    let root = crate::process::current_fs_root();
+    let cwd = crate::process::current_cwd();
+    load_interpreter_in_root(root.as_str(), cwd.as_str(), path)
+}
+
+/// Root-parameterized [`load_interpreter`] used by host tests.
+fn load_interpreter_in_root(
+    root: &str,
+    cwd: &str,
+    path: &str,
+) -> KernelResult<(Vec<u8>, InterpPlan)> {
+    let global = crate::vfs::resolve_root_path(root, cwd, path, true)?;
+    let image = read_interpreter(&global)?;
     let header = Elf64Header::parse(&image).map_err(|_| enoexec())?;
     let plan = dynamic::plan_interp(&header, &image).ok_or_else(enoexec)?;
     Ok((image, plan))
+}
+
+/// Select the image to load: a non-empty VFS file wins, otherwise cpio.
+///
+/// The VFS reader already rejects empty placeholders, so the `Some(&[])` arm
+/// only guards direct callers and documents the precedence used by
+/// [`execve`].
+fn select_executable_image<'a>(
+    vfs: Option<&'a [u8]>,
+    cpio: Option<&'a [u8]>,
+) -> KernelResult<&'a [u8]> {
+    if let Some(data) = vfs.filter(|data| !data.is_empty()) {
+        return Ok(data);
+    }
+    cpio.filter(|data| !data.is_empty())
+        .ok_or(KernelError::NotFound)
+}
+
+/// Read the regular executable selected by `sys_execve` from the VFS.
+///
+/// The path is already resolved inside the current root. Missing, empty and
+/// non-regular entries are errors so [`execve`] can fall back to the cpio
+/// archive; the empty initramfs placeholders rely on that fallback.
+fn read_vfs_executable(path: &str) -> KernelResult<Vec<u8>> {
+    read_regular_file(path, MAX_EXECUTABLE_BYTES)
 }
 
 /// Read a complete regular file into a heap buffer.
@@ -275,14 +344,14 @@ fn load_interpreter(path: &str) -> KernelResult<(Vec<u8>, InterpPlan)> {
 /// The size comes from the inode and the read loop requires a full file, so a
 /// truncated or device-backed entry is rejected instead of loading partial
 /// bytes.
-fn read_interpreter(path: &str) -> KernelResult<Vec<u8>> {
+fn read_regular_file(path: &str, max_bytes: u64) -> KernelResult<Vec<u8>> {
     let mut file = crate::vfs::open_file(path, OpenFlags::RDONLY, Mode::new(0))?;
     if file.inode_ref().file_type() != FileType::File {
         return Err(enoexec());
     }
     let size = usize::try_from(file.inode_ref().size()).map_err(|_| enoexec())?;
     let size_u64 = u64::try_from(size).map_err(|_| enoexec())?;
-    if size == 0 || size_u64 > dynamic::MAX_INTERP_BYTES {
+    if size == 0 || size_u64 > max_bytes {
         return Err(enoexec());
     }
 
@@ -296,6 +365,11 @@ fn read_interpreter(path: &str) -> KernelResult<Vec<u8>> {
         filled += count;
     }
     Ok(image)
+}
+
+/// Read a complete regular interpreter into a heap buffer.
+fn read_interpreter(path: &str) -> KernelResult<Vec<u8>> {
+    read_regular_file(path, dynamic::MAX_INTERP_BYTES)
 }
 
 fn halt() -> ! {
@@ -900,5 +974,184 @@ mod tests {
         let too_big = [String::from("x").repeat(USER_HIGH_STACK_SIZE as usize)];
         assert!(dynamic::stack_size(&too_big, &[], "/bin/big").is_none());
         assert!(dynamic::build_stack(&too_big, &[], "/bin/big", &auxv(), &[0u8; 16]).is_none());
+    }
+
+    // F6a: VFS executable selection and root-aware interpreter loading.
+
+    fn write_vfs_file(path: &str, contents: &[u8]) {
+        let mut file =
+            crate::vfs::open_file(path, OpenFlags::RDWR | OpenFlags::CREAT, Mode::new(0o755))
+                .expect("create vfs fixture");
+        assert_eq!(
+            file.write(contents).expect("write vfs fixture"),
+            contents.len()
+        );
+    }
+
+    #[test]
+    fn executable_selection_prefers_vfs_then_cpio() {
+        assert_eq!(
+            select_executable_image(Some(b"vfs"), Some(b"cpio")).unwrap(),
+            b"vfs"
+        );
+        assert_eq!(
+            select_executable_image(None, Some(b"cpio")).unwrap(),
+            b"cpio"
+        );
+        assert_eq!(
+            select_executable_image(Some(&[]), Some(b"cpio")).unwrap(),
+            b"cpio"
+        );
+        assert_eq!(
+            select_executable_image(None, None).unwrap_err(),
+            KernelError::NotFound
+        );
+    }
+
+    #[test]
+    fn vfs_executable_reads_regular_files_and_rejects_placeholders() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        crate::vfs::init().unwrap();
+        crate::vfs::mkdir("/f6-exec", Mode::new(0o755)).unwrap();
+
+        let image = build_image(
+            ET_EXEC,
+            USER_BASE,
+            &[segment(PT_LOAD, PF_R | PF_X, 0, USER_BASE, 0x100)],
+            0x1000,
+        );
+        write_vfs_file("/f6-exec/tool", &image);
+        assert_eq!(read_vfs_executable("/f6-exec/tool").unwrap(), image);
+
+        // Empty initramfs placeholders and missing files select the cpio path.
+        assert!(read_vfs_executable("/bin/echo").is_err());
+        assert!(read_vfs_executable("/f6-exec/missing").is_err());
+        assert!(read_vfs_executable("/f6-exec").is_err());
+    }
+
+    #[test]
+    fn interpreter_path_is_resolved_inside_the_logical_root() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        crate::vfs::init().unwrap();
+        for directory in ["/f6-root", "/f6-root/lib64"] {
+            crate::vfs::mkdir(directory, Mode::new(0o755)).unwrap();
+        }
+        let image = build_image(
+            ET_DYN,
+            0,
+            &[segment(PT_LOAD, PF_R | PF_X, 0, 0, 0x1000)],
+            0x1000,
+        );
+        write_vfs_file("/f6-root/lib64/ld-test.so", &image);
+
+        let (loaded, plan) =
+            load_interpreter_in_root("/f6-root", "/", "/lib64/ld-test.so").unwrap();
+        assert_eq!(loaded, image);
+        assert_eq!(plan.bias, USER_HIGH_BASE);
+        assert_eq!(plan.entry, USER_HIGH_BASE);
+
+        // Without the logical root the interpreter is not visible.
+        assert_eq!(
+            load_interpreter_in_root("/", "/", "/lib64/ld-test.so").unwrap_err(),
+            KernelError::NotFound
+        );
+    }
+
+    // Logical-root resolver tests live here because `execve` is their first
+    // production user; `kernel/src/vfs/tests.rs` is outside this change set.
+
+    #[test]
+    fn logical_root_walk_anchors_symlinks_and_clamps_escapes() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        crate::vfs::init().unwrap();
+        for directory in [
+            "/f6-chroot",
+            "/f6-chroot/usr",
+            "/f6-chroot/usr/lib",
+            "/f6-chroot/etc",
+            "/f6-chroot/bin",
+        ] {
+            crate::vfs::mkdir(directory, Mode::new(0o755)).unwrap();
+        }
+        write_vfs_file("/f6-chroot/usr/lib/os-release", b"ID=arch\n");
+        write_vfs_file("/f6-chroot/etc/passwd", b"root:x:0:0\n");
+        write_vfs_file("/f6-chroot/target", b"target\n");
+        crate::vfs::symlink("usr/lib", "/f6-chroot/lib64").unwrap();
+        crate::vfs::symlink("target", "/f6-chroot/link").unwrap();
+        crate::vfs::symlink("/etc/passwd", "/f6-chroot/abs").unwrap();
+        crate::vfs::symlink("../../etc/passwd", "/f6-chroot/climb").unwrap();
+        crate::vfs::symlink("missing", "/f6-chroot/dangling").unwrap();
+
+        let root = "/f6-chroot";
+        assert_eq!(
+            crate::vfs::resolve_root_path(root, "/", "/lib64/os-release", true).unwrap(),
+            "/f6-chroot/usr/lib/os-release"
+        );
+        assert_eq!(
+            crate::vfs::resolve_root_path(root, "/f6-chroot/usr", "lib/os-release", true).unwrap(),
+            "/f6-chroot/usr/lib/os-release"
+        );
+        assert_eq!(
+            crate::vfs::resolve_root_path(root, "/", "/abs", true).unwrap(),
+            "/f6-chroot/etc/passwd"
+        );
+        assert_eq!(
+            crate::vfs::resolve_root_path(root, "/", "/climb", true).unwrap(),
+            "/f6-chroot/etc/passwd"
+        );
+        assert_eq!(
+            crate::vfs::resolve_root_path(root, "/", "/../../etc/passwd", true).unwrap(),
+            "/f6-chroot/etc/passwd"
+        );
+        assert_eq!(
+            crate::vfs::resolve_root_path(root, "/", "/bin/newtool", true).unwrap(),
+            "/f6-chroot/bin/newtool"
+        );
+        assert_eq!(
+            crate::vfs::resolve_root_path(root, "/", "/dangling", true).unwrap_err(),
+            KernelError::NotFound
+        );
+        assert_eq!(
+            crate::vfs::resolve_root_path(root, "/", "/dangling", false).unwrap(),
+            "/f6-chroot/dangling"
+        );
+        assert_eq!(
+            crate::vfs::resolve_root_path(root, "/", "/link", false).unwrap(),
+            "/f6-chroot/link"
+        );
+        assert_eq!(
+            crate::vfs::resolve_root_path(root, "/", "/link", true).unwrap(),
+            "/f6-chroot/target"
+        );
+    }
+
+    #[test]
+    fn logical_root_paths_map_back_to_the_root_view() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        crate::vfs::init().unwrap();
+        assert_eq!(
+            crate::vfs::resolve_root_path("/", "/", "/hello.txt", true).unwrap(),
+            "/hello.txt"
+        );
+        assert_eq!(
+            crate::vfs::root_relative_global("/", "/hello.txt").unwrap(),
+            "/hello.txt"
+        );
+        assert_eq!(
+            crate::vfs::root_relative_global("/mnt", "/mnt/usr/lib/os-release").unwrap(),
+            "/usr/lib/os-release"
+        );
+        assert_eq!(
+            crate::vfs::root_relative_global("/mnt", "/mnt").unwrap(),
+            "/"
+        );
+        assert_eq!(
+            crate::vfs::root_relative_global("/mnt", "/etc/passwd").unwrap(),
+            "/etc/passwd"
+        );
+        assert_eq!(
+            crate::vfs::root_relative_global("/", "").unwrap_err(),
+            KernelError::InvalidArgument
+        );
     }
 }

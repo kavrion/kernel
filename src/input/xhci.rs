@@ -7,18 +7,24 @@
 //! [`XhciController::start`]. A boot keyboard is published through the evdev
 //! metadata read by [`super::init`].
 //!
-//! The controller is polled from [`crate::input::poll`]; there is no MSI-X or
-//! IRQ path. The DMA window is never freed because `DmaBuffer` has no release
-//! path yet. A missing controller (or a controller without a boot keyboard)
-//! returns `NotFound`, so the boot path logs `kernel: xhci none` and keeps
-//! running.
+//! The controller is polled from [`crate::input::poll`]; MSI-X is optional:
+//! [`probe`] registers vector [`XHCI_MSI_VECTOR`] and sets `IMAN.IE` when the
+//! PCI function exposes the capability, while polling stays authoritative. The
+//! DMA window is never freed because `DmaBuffer` has no release path yet. A
+//! missing controller (or a controller without a boot keyboard) returns
+//! `NotFound`, so the boot path logs `kernel: xhci none` and keeps running.
+
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kernel_core::console::Console;
 use kernel_core::dma::DmaBuffer;
 use kernel_core::mem::PhysAddr;
 use kernel_core::mmio::MmioRegion;
 use kernel_core::{KernelError, KernelResult};
-use kernel_drivers::pci::{Bar, LegacyPciConfig, MAX_DEVICE, PciAddress, PciConfig, read_bars};
+use kernel_drivers::pci::{
+    Bar, CAP_ID_MSIX, LegacyPciConfig, MAX_DEVICE, MsixCapability, PciAddress, PciConfig,
+    find_capability, read_bars,
+};
 use kernel_drivers::xhci::{
     HostEventSink, KEY_BITS_BYTES, KeyboardInfo, XhciController, XhciError, XhciPollReport,
     fill_key_bitmap, probe_layout,
@@ -47,6 +53,46 @@ const PCI_CLASS_XHCI: u8 = 0x30;
 const MAX_PHYS_EXCLUSIVE: u64 = 1 << 52;
 /// evdev name reported for the fallback keyboard.
 const XHCI_NAME: &[u8] = b"xhci-kbd";
+/// MSI vector assigned to the xHCI controller (0x50 is e1000e, 0x51 NVMe).
+pub(crate) const XHCI_MSI_VECTOR: u8 = 0x52;
+
+static XHCI_IRQ: AtomicU64 = AtomicU64::new(0);
+static XHCI_MSIX: AtomicBool = AtomicBool::new(false);
+static XHCI_IRQ_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn xhci_irq() {
+    XHCI_IRQ.fetch_add(1, Ordering::Relaxed);
+}
+
+/// MSI-X interrupts delivered by the xHCI controller since boot.
+#[allow(dead_code)]
+pub(crate) fn irq_count() -> u64 {
+    XHCI_IRQ.load(Ordering::Relaxed)
+}
+
+/// Whether the xHCI controller is running with MSI-X and `IMAN.IE` set.
+#[allow(dead_code)]
+pub(crate) fn msix_enabled() -> bool {
+    XHCI_MSIX.load(Ordering::Relaxed)
+}
+
+/// Emit one `kernel: xhci irq=N` line after the first delivered interrupt.
+///
+/// The boot line can only report zero before any keyboard event; this late
+/// one-shot gives the smoke a positive counter after `sendkey`.
+fn log_irq_once() {
+    if !XHCI_MSIX.load(Ordering::Relaxed) {
+        return;
+    }
+    let count = XHCI_IRQ.load(Ordering::Relaxed);
+    if count == 0 || XHCI_IRQ_LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let console = &crate::console::EARLY_CONSOLE;
+    console.write_str("kernel: xhci irq=");
+    console.write_u64(count);
+    console.write_str("\n");
+}
 
 /// One initialized controller plus the PCI location used for logging.
 pub(crate) struct XhciProbe {
@@ -104,8 +150,7 @@ fn enable_pci(config: &mut LegacyPciConfig, address: PciAddress) -> KernelResult
 }
 
 /// Decode and validate BAR0 before mapping it.
-fn bar0(config: &mut LegacyPciConfig, address: PciAddress) -> KernelResult<(PhysAddr, u64)> {
-    let bars = read_bars(config, address)?;
+fn bar0(bars: &[Bar; 6]) -> KernelResult<(PhysAddr, u64)> {
     let Bar::Memory { base, size, .. } = bars[0] else {
         return Err(KernelError::NotSupported);
     };
@@ -194,6 +239,62 @@ fn log_error(stage: &str, name: &str) {
     console.write_str("\n");
 }
 
+/// Enable MSI-X on the running controller when the function exposes it.
+///
+/// The table usually lives in BAR0; a capability pointing at another BAR is
+/// mapped here and programmed through the explicit-table entry point. Failure
+/// leaves the polling path untouched.
+fn enable_msix(
+    controller: &mut XhciController<MmioRegion, DmaBuffer>,
+    config: &mut LegacyPciConfig,
+    address: PciAddress,
+    bars: &[Bar; 6],
+    mapper: &mut ActivePageTablesMapper,
+) -> usize {
+    let Ok(Some(capability)) = find_capability(config, address, CAP_ID_MSIX) else {
+        return 0;
+    };
+    let Ok(msix) = MsixCapability::parse(config, address, capability) else {
+        return 0;
+    };
+    if kernel_core::arch::x86_64::msi::register(XHCI_MSI_VECTOR, xhci_irq).is_err() {
+        return 0;
+    }
+    let apic_base = kernel_core::arch::x86_64::timer::apic_base();
+    let apic_id = kernel_core::arch::x86_64::apic::LocalApic::new(apic_base).id() as u8;
+    let result = if msix.table_bar() == 0 {
+        controller.enable_msix(config, address, bars, apic_id, XHCI_MSI_VECTOR)
+    } else {
+        match bars.get(usize::from(msix.table_bar())).copied() {
+            Some(Bar::Memory { base, size, .. }) => match MmioRegion::map(mapper, base, size) {
+                Ok(mut table) => controller.enable_msix_with_table(
+                    config,
+                    address,
+                    bars,
+                    &mut table,
+                    apic_id,
+                    XHCI_MSI_VECTOR,
+                ),
+                Err(error) => Err(XhciError::Kernel(error)),
+            },
+            _ => Err(XhciError::NotSupported),
+        }
+    };
+    match result {
+        Ok(vectors) => {
+            XHCI_MSIX.store(true, Ordering::Relaxed);
+            vectors
+        }
+        Err(error) => {
+            let console = &crate::console::EARLY_CONSOLE;
+            console.write_str("kernel: xhci msix error=");
+            console.write_str(crate::acpi::error_tag(KernelError::from(error)));
+            console.write_str("\n");
+            0
+        }
+    }
+}
+
 /// Probe and initialize the xHCI keyboard.
 pub(crate) fn probe() -> KernelResult<XhciProbe> {
     let mut config = LegacyPciConfig;
@@ -203,7 +304,8 @@ pub(crate) fn probe() -> KernelResult<XhciProbe> {
         Err(KernelError::NotFound) => return Err(KernelError::NotFound),
         Err(error) => return Err(fail("pci", error)),
     };
-    let (bar, bar_size) = bar0(&mut config, address).map_err(|error| fail("bar", error))?;
+    let bars = read_bars(&mut config, address).map_err(|error| fail("bars", error))?;
+    let (bar, bar_size) = bar0(&bars).map_err(|error| fail("bar", error))?;
     enable_pci(&mut config, address).map_err(|error| fail("enable", error))?;
 
     let mut mapper = ActivePageTablesMapper::new().map_err(|error| fail("mapper", error))?;
@@ -212,13 +314,18 @@ pub(crate) fn probe() -> KernelResult<XhciProbe> {
     let layout = probe_layout(&region).map_err(|error| fail_xhci("caps", error))?;
     let dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, layout.frames()))
         .ok_or_else(|| fail("dma", KernelError::NoMemory))?;
-    let controller = match XhciController::start(region, dma) {
+    let mut controller = match XhciController::start(region, dma) {
         Ok(controller) => controller,
         // A controller without a boot keyboard is a normal boot: the node
         // stays absent and the caller logs `kernel: xhci none`.
         Err(XhciError::NoDevice) => return Err(KernelError::NotFound),
         Err(error) => return Err(fail_xhci("start", error)),
     };
+    let vectors = enable_msix(&mut controller, &mut config, address, &bars, &mut mapper);
+    let console = &crate::console::EARLY_CONSOLE;
+    console.write_str("kernel: xhci msix=");
+    console.write_str(if vectors > 0 { "1" } else { "0" });
+    console.write_str("\n");
     let keyboard = *controller.info();
     let ids = XhciIds {
         bustype: keyboard.bustype(),
@@ -292,6 +399,8 @@ impl XhciInput {
         &mut self,
         sink: &mut S,
     ) -> Result<XhciPollReport, XhciError> {
-        self.controller.poll_events(sink)
+        let report = self.controller.poll_events(sink)?;
+        log_irq_once();
+        Ok(report)
     }
 }

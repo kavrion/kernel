@@ -8,6 +8,7 @@ use kernel_abi::flags::{OpenFlags, StatxMask};
 use kernel_abi::signal::sig;
 use kernel_abi::structs::{Rlimit, Statx, StatxTimestamp, Timespec};
 use kernel_abi::syscall::nr;
+use kernel_abi::syscall::waitid as waitid_abi;
 use kernel_abi::time::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW,
     CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
@@ -16,12 +17,18 @@ use kernel_abi::types::{Mode, at, seek};
 use kernel_core::KernelError;
 use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT};
 use kernel_core::arch::x86_64::timer;
+use kernel_core::task::TaskState;
 use kernel_fs::path::MAX_PATH_LEN;
 
 use crate::console::{B38400, ECHO, ECHOE, ECHOK, ICANON, ICRNL, IEXTEN, ISIG, OPOST, VMIN, VTIME};
+use crate::process::{WaitIdEvent, WaitIdOutcome, waitid_siginfo, waitid_test};
+use crate::signals::{SIGCONT, SIGTSTP};
 use crate::vfs::Metadata;
 
-use super::fs::{metadata_at, readlink_at, resolve_dirfd, resolve_path, resolve_user_path};
+use super::fs::{
+    metadata_at, readlink_at, resolve_dirfd, resolve_dirfd_nofollow, resolve_path,
+    resolve_user_path,
+};
 use super::process::{CPU_AFFINITY_MASK, RLIMIT_NOFILE, RLIMIT_STACK, clone_is_fork, rlimit_for};
 use super::time::nominal_timespec;
 use super::user::{user_cstr, user_string_array};
@@ -118,6 +125,44 @@ fn munmap_and_mprotect_validate_ranges_without_a_process_table() {
     assert_eq!(dispatch(nr::MPROTECT, USER_BASE, 0x1000, 0, 0, 0, 0), 0);
     assert_eq!(
         dispatch(nr::MPROTECT, u64::MAX, 0x1000, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+}
+
+#[test]
+fn memfd_create_validates_flags_and_the_name_pointer() {
+    for flags in [0x4, 0x20, 0x1_0000, 0x0400_0000, 0x8000_0000] {
+        assert_eq!(
+            dispatch(nr::MEMFD_CREATE, 0, flags, 0, 0, 0, 0),
+            Errno::EINVAL.as_i64(),
+            "flags {flags:#x}"
+        );
+    }
+    // MFD_EXEC and MFD_NOEXEC_SEAL are mutually exclusive.
+    assert_eq!(
+        dispatch(nr::MEMFD_CREATE, 0, 0x18, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    // Valid flags still need a readable name string.
+    assert_eq!(
+        dispatch(nr::MEMFD_CREATE, 0, 0x9, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn ftruncate_rejects_console_and_bad_lengths() {
+    setup_vfs();
+    assert_eq!(
+        dispatch(nr::FTRUNCATE, 0, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FTRUNCATE, 7, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FTRUNCATE, 0, i64::MAX as u64 + 1, 0, 0, 0, 0),
         Errno::EINVAL.as_i64()
     );
 }
@@ -841,6 +886,89 @@ fn metadata_at_handles_fdcwd_absolute_and_empty_paths() {
     .unwrap();
     assert_eq!(metadata_at(root as i64, "hello.txt", 0).unwrap(), hello);
     crate::vfs::close(root).unwrap();
+}
+
+#[test]
+fn statx_empty_path_accepts_o_path_descriptors() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let empty_path = at::EMPTY_PATH as u32;
+    let dir = crate::vfs::open(
+        "/tmp",
+        OpenFlags::PATH | OpenFlags::DIRECTORY | OpenFlags::CLOEXEC,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    let dir_meta = metadata_at(dir as i64, "", empty_path).unwrap();
+    assert_eq!(dir_meta, crate::vfs::stat_path("/tmp").unwrap());
+    let dir_statx = statx_to_abi(dir_meta);
+    assert_eq!(dir_statx.stx_mode, dir_meta.mode as u16);
+    assert_eq!(dir_statx.stx_mode & 0o170000, 0o040000);
+    assert_eq!(dir_statx.stx_ino, dir_meta.ino);
+    assert_eq!(
+        metadata_at(dir as i64, "", 0).unwrap_err(),
+        KernelError::Abi(Errno::ENOENT)
+    );
+    crate::vfs::close(dir).unwrap();
+
+    let file = crate::vfs::open("/hello.txt", OpenFlags::PATH, Mode::new(0o644)).unwrap();
+    let file_meta = metadata_at(file as i64, "", empty_path).unwrap();
+    assert_eq!(file_meta, crate::vfs::stat_path("/hello.txt").unwrap());
+    let file_statx = statx_to_abi(file_meta);
+    assert_eq!(file_statx.stx_mode, file_meta.mode as u16);
+    assert_eq!(file_statx.stx_ino, file_meta.ino);
+    crate::vfs::close(file).unwrap();
+
+    // Regular descriptors keep working through the same empty-path form.
+    let normal = crate::vfs::open("/hello.txt", OpenFlags::RDONLY, Mode::new(0)).unwrap();
+    assert_eq!(
+        metadata_at(normal as i64, "", empty_path).unwrap(),
+        file_meta
+    );
+    crate::vfs::close(normal).unwrap();
+}
+
+#[test]
+fn mkdirat_resolves_relative_names_through_o_path_directory_fds() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let tmp = crate::vfs::open(
+        "/tmp",
+        OpenFlags::PATH | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    let absolute = resolve_dirfd_nofollow(tmp as i64, "opath-dir").unwrap();
+    assert_eq!(absolute, "/tmp/opath-dir");
+    crate::vfs::mkdir(&absolute, Mode::new(0o755)).unwrap();
+    assert_eq!(
+        crate::vfs::stat_path(&absolute).unwrap().mode & 0o170000,
+        0o040000
+    );
+    crate::vfs::rmdir(&absolute).unwrap();
+    crate::vfs::close(tmp).unwrap();
+
+    // The same descriptor path systemd uses against the unified hierarchy.
+    crate::vfs::mount("/sys/fs/cgroup", "cgroup2", "cgroup2", 0).unwrap();
+    let cgroup = crate::vfs::open(
+        "/sys/fs/cgroup",
+        OpenFlags::PATH | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    let absolute = resolve_dirfd_nofollow(cgroup as i64, "init.scope").unwrap();
+    assert_eq!(absolute, "/sys/fs/cgroup/init.scope");
+    crate::vfs::mkdir(&absolute, Mode::new(0o755)).unwrap();
+    assert_eq!(
+        crate::vfs::stat_path(&absolute).unwrap().mode & 0o170000,
+        0o040000
+    );
+    let statx = statx_to_abi(metadata_at(cgroup as i64, "", at::EMPTY_PATH as u32).unwrap());
+    assert_eq!(statx.stx_mode & 0o170000, 0o040000);
+    crate::vfs::close(cgroup).unwrap();
+    crate::vfs::umount("/sys/fs/cgroup").unwrap();
 }
 
 #[test]
@@ -1809,6 +1937,33 @@ fn readlink_returns_the_symlink_target_and_rejects_non_links() {
 }
 
 #[test]
+fn o_path_nofollow_references_the_symlink_inode() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    crate::vfs::mount_readlink_fixture().unwrap();
+
+    let link = crate::vfs::open(
+        "/tmp/link",
+        OpenFlags::PATH | OpenFlags::NOFOLLOW,
+        Mode::new(0),
+    )
+    .unwrap();
+    let link_meta = crate::vfs::stat_fd(link).unwrap();
+    assert_eq!(link_meta.mode & 0o170000, 0o120000);
+    assert_eq!(
+        metadata_at(link as i64, "", at::EMPTY_PATH as u32).unwrap(),
+        link_meta
+    );
+    // A symlink reference is not a directory for `*at` resolution.
+    assert_eq!(
+        resolve_dirfd_nofollow(link as i64, "x").unwrap_err(),
+        Errno::ENOTDIR
+    );
+    crate::vfs::close(link).unwrap();
+    crate::vfs::umount("/tmp").unwrap();
+}
+
+#[test]
 fn readlink_syscalls_require_a_positive_size_and_valid_paths() {
     assert_eq!(
         dispatch(nr::READLINK, 0, 0, 0, 0, 0, 0),
@@ -1972,10 +2127,14 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
     setup_vfs();
 
     // Dominio, tipo y protocolo se validan antes de tocar descriptores.
+    // AF_UNIX is supported now; AF_INET6 still reaches the family check.
     assert_eq!(
-        dispatch(nr::SOCKET, 1, 2, 0, 0, 0, 0),
+        dispatch(nr::SOCKET, 10, 2, 0, 0, 0, 0),
         Errno::EAFNOSUPPORT.as_i64()
     );
+    let unix = dispatch(nr::SOCKET, 1, 2, 0, 0, 0, 0);
+    assert!(unix >= 0, "AF_UNIX datagram socket: {unix}");
+    dispatch(nr::CLOSE, unix as u64, 0, 0, 0, 0, 0);
     assert_eq!(
         dispatch(nr::SOCKET, 2, 2, 1, 0, 0, 0),
         Errno::EPROTONOSUPPORT.as_i64()
@@ -2066,14 +2225,19 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
             "syscall {number}"
         );
     }
-    // Socket vectors remain unsupported and are not ENOSYS.
-    for number in [nr::SENDMSG, nr::RECVMSG, nr::SOCKETPAIR] {
+    // Socket vectors remain unsupported (except netlink recvmsg) and are not
+    // ENOSYS. A non-socket descriptor is ENOTSOCK in every case.
+    for number in [nr::SENDMSG, nr::SOCKETPAIR] {
         assert_eq!(
             dispatch(number, 0, 0, 0, 0, 0, 0),
             Errno::EOPNOTSUPP.as_i64(),
             "syscall {number}"
         );
     }
+    assert_eq!(
+        dispatch(nr::RECVMSG, 0, 0, 0, 0, 0, 0),
+        Errno::ENOTSOCK.as_i64()
+    );
 
     // Sin pila de red, leer/escribir los sockets es ENETDOWN y no bloquea.
     let mut buffer = [0u8; 4];
@@ -2161,7 +2325,7 @@ fn socket_type_flags_and_protocols_follow_the_linux_abi() {
         Errno::EINVAL.as_i64()
     );
     assert_eq!(
-        dispatch(nr::SOCKET, 1, 1 | SOCK_CLOEXEC, 0, 0, 0, 0),
+        dispatch(nr::SOCKET, 10, 1 | SOCK_CLOEXEC, 0, 0, 0, 0),
         Errno::EAFNOSUPPORT.as_i64()
     );
     setup_vfs();
@@ -2264,4 +2428,562 @@ fn eventfd_syscalls_validate_flags_and_install_descriptors() {
     );
 
     setup_vfs();
+}
+
+#[test]
+fn statfs_magics_and_capacity_are_coherent() {
+    use kernel_abi::statfs as magic;
+
+    assert_eq!(
+        super::fs::statfs_for_name("tmpfs", false).f_type,
+        magic::TMPFS_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("devtmpfs", false).f_type,
+        magic::TMPFS_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("proc", true).f_type,
+        magic::PROC_SUPER_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("cgroup2", false).f_type,
+        0x6367_7270
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("ext4", false).f_type,
+        magic::EXT4_SUPER_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("rootfs", false).f_type,
+        magic::RAMFS_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("pipe", false).f_type,
+        magic::PIPEFS_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("sockfs", false).f_type,
+        magic::SOCKFS_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("anon_inodefs", false).f_type,
+        magic::ANON_INODE_FS_MAGIC
+    );
+    assert_eq!(
+        super::fs::statfs_for_name("proc", true).f_flags & magic::st::RDONLY,
+        magic::st::RDONLY
+    );
+
+    for (name, readonly) in [
+        ("tmpfs", false),
+        ("devtmpfs", false),
+        ("proc", true),
+        ("cgroup2", false),
+        ("ext4", false),
+        ("rootfs", false),
+        ("overlay", false),
+    ] {
+        let statfs = super::fs::statfs_for_name(name, readonly);
+        assert_ne!(statfs.f_type, 0);
+        assert!(statfs.f_bsize > 0 && statfs.f_frsize > 0);
+        assert_eq!(statfs.f_frsize, statfs.f_bsize);
+        assert!(statfs.f_namelen > 0);
+        assert!(statfs.f_bfree <= statfs.f_blocks);
+        assert!(statfs.f_bavail <= statfs.f_bfree);
+        assert!(statfs.f_ffree <= statfs.f_files);
+    }
+}
+
+#[test]
+fn statfs_and_fstatfs_validate_descriptors_and_pointers() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    assert_eq!(
+        dispatch(nr::STATFS, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::STATFS, USER_LIMIT, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FSTATFS, 63, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    // Valid descriptors with a null output buffer fail after classification.
+    for fd in [0u64, 1, 2] {
+        assert_eq!(
+            dispatch(nr::FSTATFS, fd, 0, 0, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::FSTATFS, fd, USER_LIMIT, 0, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+    }
+
+    let (read_fd, write_fd) = crate::fd::fd_pipe(0, false, false).unwrap();
+    let epfd = crate::fd::fd_epoll_create(0, false).unwrap();
+    let event_fd = crate::fd::fd_eventfd(0, 0, crate::fd::EFD_NONBLOCK).unwrap();
+    let signal_fd = crate::fd::fd_signalfd(0, 1 << 9, crate::fd::SFD_NONBLOCK).unwrap();
+    let timer_fd =
+        crate::fd::fd_timerfd_create(0, CLOCK_MONOTONIC, crate::fd::TFD_NONBLOCK).unwrap();
+    let socket_fd = crate::fd::fd_socket_alloc(0, false).unwrap();
+
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, 0),
+        Ok(crate::fd::FdFsClass::Console)
+    ));
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, read_fd),
+        Ok(crate::fd::FdFsClass::Pipe)
+    ));
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, epfd),
+        Ok(crate::fd::FdFsClass::Epoll)
+    ));
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, event_fd),
+        Ok(crate::fd::FdFsClass::Eventfd)
+    ));
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, signal_fd),
+        Ok(crate::fd::FdFsClass::Signalfd)
+    ));
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, timer_fd),
+        Ok(crate::fd::FdFsClass::Timerfd)
+    ));
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, socket_fd),
+        Ok(crate::fd::FdFsClass::Socket)
+    ));
+    assert!(matches!(
+        crate::fd::fd_fs_class(0, 0),
+        Ok(crate::fd::FdFsClass::Console)
+    ));
+    assert_eq!(
+        crate::fd::fd_fs_class(0, 63).err(),
+        Some(KernelError::Abi(Errno::EBADF))
+    );
+
+    for fd in [
+        read_fd, write_fd, epfd, event_fd, signal_fd, timer_fd, socket_fd,
+    ] {
+        assert_eq!(
+            dispatch(nr::FSTATFS, fd, 0, 0, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        crate::fd::fd_close(0, fd).unwrap();
+    }
+    setup_vfs();
+}
+
+#[test]
+fn signalfd4_and_timerfd_syscalls_validate_arguments() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    let signal_bit = crate::signals::signal_bit(crate::signals::SIGUSR1);
+
+    assert_eq!(
+        dispatch(nr::SIGNALFD4, u64::MAX, USER_BASE, 4, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SIGNALFD4, u64::MAX, USER_BASE, 8, 0x10, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SIGNALFD4, u64::MAX, 0, 8, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+
+    assert_eq!(
+        dispatch(nr::TIMERFD_CREATE, 99, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TIMERFD_CREATE, CLOCK_MONOTONIC as u64, 0x40, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TIMERFD_SETTIME, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TIMERFD_SETTIME, 0, 0x8, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TIMERFD_GETTIME, 63, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TIMERFD_GETTIME, 0, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+
+    // A valid timerfd with a missing output buffer reaches the copy helper.
+    let timer_fd =
+        crate::fd::fd_timerfd_create(0, CLOCK_MONOTONIC, crate::fd::TFD_NONBLOCK).unwrap();
+    assert_eq!(
+        dispatch(nr::TIMERFD_GETTIME, timer_fd, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    crate::fd::fd_close(0, timer_fd).unwrap();
+
+    // The synthetic signal bit is only used to check the mask constant is
+    // available to userspace-facing tests.
+    assert_eq!(signal_bit, 1 << 9);
+    setup_vfs();
+}
+
+fn waitid_setup() {
+    crate::process::test_support::clear();
+    crate::process::test_support::install(0, 1, TaskState::Running);
+    crate::process::test_support::set_current(0);
+}
+
+fn waitid_cleanup() {
+    for slot in 0..crate::process::MAX_PROCESSES {
+        crate::process::clear_pending(slot);
+    }
+    crate::process::test_support::clear();
+}
+
+#[test]
+fn waitid_validates_selectors_options_and_infop() {
+    // At least one of WEXITED/WSTOPPED/WCONTINUED is required.
+    assert_eq!(
+        dispatch(nr::WAITID, 0, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    // Unknown option bits are rejected.
+    assert_eq!(
+        dispatch(
+            nr::WAITID,
+            0,
+            0,
+            USER_BASE,
+            (waitid_abi::WEXITED | 0x20) as u64,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    // Unknown idtype and the unsupported pidfd selector.
+    assert_eq!(
+        dispatch(
+            nr::WAITID,
+            7,
+            0,
+            USER_BASE,
+            waitid_abi::WEXITED as u64,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(
+            nr::WAITID,
+            3,
+            1,
+            USER_BASE,
+            waitid_abi::WEXITED as u64,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    // P_PID requires a positive id; P_PGID rejects negative ids.
+    assert_eq!(
+        dispatch(
+            nr::WAITID,
+            1,
+            0,
+            USER_BASE,
+            waitid_abi::WEXITED as u64,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(
+            nr::WAITID,
+            2,
+            (-1i64) as u64,
+            USER_BASE,
+            waitid_abi::WEXITED as u64,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    // A null infop is EFAULT once the selector and options are valid.
+    assert_eq!(
+        dispatch(nr::WAITID, 0, 0, 0, waitid_abi::WEXITED as u64, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn waitid_without_children_is_echild() {
+    let _guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    waitid_setup();
+    assert_eq!(
+        dispatch(
+            nr::WAITID,
+            0,
+            0,
+            USER_BASE,
+            waitid_abi::WEXITED as u64,
+            0,
+            0
+        ),
+        Errno::ECHILD.as_i64()
+    );
+    waitid_cleanup();
+}
+
+#[test]
+fn waitid_wnohang_and_zombie_exit_status() {
+    let _guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    waitid_setup();
+    crate::process::test_support::install_child(1, 2, 1, TaskState::Runnable);
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_ALL,
+            0,
+            0x1000,
+            waitid_abi::WEXITED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Running)
+    );
+
+    crate::process::test_support::install_child(1, 2, 1, TaskState::Zombie);
+    crate::process::test_support::set_exit_status(1, 7 << 8);
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_ALL,
+            0,
+            0x1000,
+            waitid_abi::WEXITED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Event(WaitIdEvent {
+            pid: 2,
+            code: waitid_abi::CLD_EXITED,
+            status: 7
+        }))
+    );
+    assert!(crate::process::process_info(2).is_none());
+    waitid_cleanup();
+}
+
+#[test]
+fn waitid_wnowait_keeps_the_zombie_reaperable() {
+    let _guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    waitid_setup();
+    crate::process::test_support::install_child(1, 2, 1, TaskState::Zombie);
+    crate::process::test_support::set_exit_status(1, 9 << 8);
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PID,
+            2,
+            0x1000,
+            waitid_abi::WEXITED | waitid_abi::WNOWAIT | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Event(WaitIdEvent {
+            pid: 2,
+            code: waitid_abi::CLD_EXITED,
+            status: 9
+        }))
+    );
+    assert!(crate::process::process_info(2).is_some());
+    crate::process::test_support::clear_root(1);
+    assert_eq!(crate::process::wait4(-1, 0, 0), Ok(2));
+    assert!(crate::process::process_info(2).is_none());
+    waitid_cleanup();
+}
+
+#[test]
+fn waitid_matches_p_all_and_process_groups() {
+    let _guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    waitid_setup();
+    crate::process::test_support::set_pgid(0, 5);
+    crate::process::test_support::install_child(1, 2, 1, TaskState::Zombie);
+    crate::process::test_support::set_pgid(1, 5);
+    crate::process::test_support::set_exit_status(1, 3 << 8);
+    crate::process::test_support::install_child(2, 3, 1, TaskState::Zombie);
+    crate::process::test_support::set_pgid(2, 6);
+    crate::process::test_support::set_exit_status(2, 4 << 8);
+
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PGID,
+            5,
+            0x1000,
+            waitid_abi::WEXITED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Event(WaitIdEvent {
+            pid: 2,
+            code: waitid_abi::CLD_EXITED,
+            status: 3
+        }))
+    );
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_ALL,
+            0,
+            0x1000,
+            waitid_abi::WEXITED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Event(WaitIdEvent {
+            pid: 3,
+            code: waitid_abi::CLD_EXITED,
+            status: 4
+        }))
+    );
+    waitid_cleanup();
+}
+
+#[test]
+fn waitid_reports_stop_and_continue_once_per_event() {
+    let _guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    waitid_setup();
+    crate::process::test_support::install_child(1, 2, 1, TaskState::Runnable);
+    crate::process::test_support::set_stop_state(1, SIGTSTP);
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PID,
+            2,
+            0x1000,
+            waitid_abi::WSTOPPED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Event(WaitIdEvent {
+            pid: 2,
+            code: waitid_abi::CLD_STOPPED,
+            status: SIGTSTP as i32
+        }))
+    );
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PID,
+            2,
+            0x1000,
+            waitid_abi::WSTOPPED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Running)
+    );
+
+    // WNOWAIT does not consume the stop report.
+    crate::process::test_support::set_stop_state(1, SIGTSTP);
+    for _ in 0..2 {
+        assert_eq!(
+            waitid_test(
+                waitid_abi::P_PID,
+                2,
+                0x1000,
+                waitid_abi::WSTOPPED | waitid_abi::WNOWAIT | waitid_abi::WNOHANG
+            ),
+            Ok(WaitIdOutcome::Event(WaitIdEvent {
+                pid: 2,
+                code: waitid_abi::CLD_STOPPED,
+                status: SIGTSTP as i32
+            }))
+        );
+    }
+
+    crate::process::test_support::set_continue_pending(1);
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PID,
+            2,
+            0x1000,
+            waitid_abi::WCONTINUED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Event(WaitIdEvent {
+            pid: 2,
+            code: waitid_abi::CLD_CONTINUED,
+            status: SIGCONT as i32
+        }))
+    );
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PID,
+            2,
+            0x1000,
+            waitid_abi::WCONTINUED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Running)
+    );
+    waitid_cleanup();
+}
+
+#[test]
+fn waitid_siginfo_layout_and_empty_record() {
+    let bytes = waitid_siginfo(Some(WaitIdEvent {
+        pid: 42,
+        code: waitid_abi::CLD_EXITED,
+        status: 7,
+    }));
+    assert_eq!(bytes.len(), 128);
+    assert_eq!(i32::from_le_bytes(bytes[0..4].try_into().unwrap()), 17);
+    assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), 0);
+    assert_eq!(
+        i32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        waitid_abi::CLD_EXITED
+    );
+    assert_eq!(i32::from_le_bytes(bytes[16..20].try_into().unwrap()), 42);
+    assert_eq!(i32::from_le_bytes(bytes[20..24].try_into().unwrap()), 0);
+    assert_eq!(i32::from_le_bytes(bytes[24..28].try_into().unwrap()), 7);
+
+    let empty = waitid_siginfo(None);
+    assert_eq!(i32::from_le_bytes(empty[0..4].try_into().unwrap()), 17);
+    assert_eq!(i32::from_le_bytes(empty[8..12].try_into().unwrap()), 0);
+    assert_eq!(i32::from_le_bytes(empty[16..20].try_into().unwrap()), 0);
+}
+
+#[test]
+fn inotify_init_and_watch_dispatch_validate_flags() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    assert_eq!(
+        dispatch(nr::INOTIFY_INIT1, 0xdead, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    let flags = u64::from(OpenFlags::NONBLOCK.bits() | OpenFlags::CLOEXEC.bits());
+    let fd = dispatch(nr::INOTIFY_INIT1, flags, 0, 0, 0, 0, 0);
+    assert!(fd >= 0);
+    let fd = fd as u64;
+    assert_ne!(
+        crate::fd::fd_status_flags(0, fd).unwrap() & OpenFlags::NONBLOCK.bits(),
+        0
+    );
+    assert!(crate::fd::fd_get_cloexec(0, fd).unwrap());
+    assert_eq!(
+        dispatch(nr::INOTIFY_ADD_WATCH, fd, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::INOTIFY_ADD_WATCH, fd, 0, 0x100, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::INOTIFY_RM_WATCH, 63, 1, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    crate::fd::fd_close(0, fd).unwrap();
+
+    let fd = dispatch(nr::INOTIFY_INIT, 0, 0, 0, 0, 0, 0);
+    assert!(fd >= 0);
+    crate::fd::fd_close(0, fd as u64).unwrap();
+    assert_eq!(
+        dispatch(nr::INOTIFY_INIT1, 0x8000_0000, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
 }

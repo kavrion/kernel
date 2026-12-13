@@ -22,21 +22,50 @@ según la revisión y valida cada tabla con `read_table` (cabecera, longitud
   `kernel: acpi fadt ok`.
 - **Inventario**: `AcpiTables::parse(rsdp, |addr| read_table(addr))` publica
   `kernel: acpi tables=N dsdt=yes|no ssdt=N`. El DSDT se resuelve por
-  `X_DSDT`, el DSDT legacy o una entrada de raíz; de DSDT/SSDT solo se guarda
-  dirección y longitud (son AML, no hay intérprete).
+  `X_DSDT`, el DSDT legacy o una entrada de raíz. `AmlMachine::parse_lenient`
+  construye un namespace mínimo (`Name`, `Scope`, `Device`, `Method`,
+  `Package`, `Buffer`, enteros/strings) y publica
+  `kernel: acpi aml objects=N s5=yes|no`; el escaneo dirigido tolera términos
+  de firmware no interpretados.
 - **DMAR/VT-d**: el parser de `kernel-drivers` valida DRHD/RMRR/ATSR, segmentos,
   `include_pci_all` y device scopes. El arranque escribe
-  `kernel: iommu dmar units=<DRHD>` o `kernel: iommu dmar none`. No programa el
-  IOMMU: no hay context tables, tablas de segundo nivel, fault queues, IOTLB,
-  remapping de interrupciones, reserva efectiva de RMRR ni traducción DMA; los
-  drivers siguen usando direcciones físicas directas.
+  `kernel: iommu dmar units=<DRHD>` o `kernel: iommu dmar none`.
+- **Remapping**: `kernel/src/iommu.rs` mapea cada DRHD, construye root/context
+  tables y un SLPT identidad de 48 bits con hojas de 4 KiB/2 MiB, programa
+  `RTADDR`/`SRTP`/`TE` y espera `TES`; los logs son `kernel: iommu remap ok
+  unit=N domain=0 ranges=N faults=0` o `kernel: iommu remap error <tag>`.
+  `kernel-drivers/src/vtd.rs` expone además fault records, `disable`,
+  invalidación IOTLB por QI e interrupt remapping (IRTE/IRTA/IRE) cuando
+  `CAP.CM` está activo (QEMU `caching-mode=on`); `iommu-ir-smoke.py` lo valida.
+  e1000e/NVMe/xHCI reciben dominios por BDF con SLPT identidad; el aislamiento
+  estricto de rangos DMA, ATS y RMRR siguen pendientes.
 
 Un fallo de parseo se registra como `kernel: acpi error tables <tag>` (más
 `kernel: iommu error dmar` si había una entrada DMAR) y nunca detiene el
 arranque; sin RSDP se escribe `kernel: acpi none` e `kernel: iommu dmar none`.
 La verificación es `repos/kernel-tests/qemu/iommu-smoke.py`, que arranca QEMU
-q35 con y sin `-device intel-iommu` y exige el inventario, `units>0` en el
-primer caso y `none`/ausencia en el segundo; `IOMMU=1` lo añade a la matriz.
+q35 con y sin `-device intel-iommu` y exige el inventario, `remap ok` y
+`units>0` en el primer caso y `none`/ausencia en el segundo; `IOMMU=1` lo añade
+a la matriz. `nvme-smoke.py` acepta `IOMMU_DEV=1` y la matriz ejecuta el paso
+`nvme+iommu` para comprobar DMA real a través de la traducción.
+
+## AML, poweroff y MSI-X (cierre F5)
+
+`kernel-drivers/src/acpi/aml.rs` implementa el subconjunto AML usado por el
+arranque: parser acotado, namespace, objetos y evaluador con `Return`,
+`If`/`Else`, `While`, locales, argumentos y aritmética/lógica. `\_S5` alimenta
+`kernel/src/acpi.rs::poweroff`, que escribe `SLP_TYP|SLP_EN` en PM1a/PM1b; el
+`reboot(2)` de Linux (169) expone poweroff/restart/halt y el builtin
+`poweroff` del userland lo usa. `aml-poweroff-smoke.py` exige `s5=yes` y que
+QEMU termine.
+
+`kernel-drivers/src/pci/msix.rs` decodifica la capability, valida tabla/PBA
+contra los BARs y programa entradas con accesos de 32 bits. e1000e enciende
+MSI-X (tabla en BAR3, vector 0x50, IVAR/EIAC/IAME) y el kernel registra el
+handler en `arch/x86_64/msi.rs`; el smoke exige `kernel: e1000e msix=1` y
+`kernel: e1000e irq=N` con N>0. NVMe (vector 0x51) y xHCI (0x52) también usan
+MSI-X con IRQ real y polling de respaldo; `nvme-smoke`/`xhci-input-smoke`
+exigen `msix=1` e `irq>0`.
 
 ## virtio-blk legacy
 
@@ -108,7 +137,7 @@ del VFS que virtio-blk. Los logs de arranque son `kernel: nvme bus=...`,
 `kernel: nvme namespace ...`, `kernel: nvme ready`, `kernel: nvme capacity=...`
 y `kernel: nvme block devices nvme0n1`; sin dispositivo, `kernel: nvme none`.
 
-Limitaciones: solo polling (sin MSI-X), sin IOMMU/SGL, un namespace, bloques
+Limitaciones: MSI-X activo con polling de respaldo, sin SGL, un namespace, bloques
 de 512 bytes, una petición en vuelo y DMA no liberado. El smoke
 `nvme-smoke.py` arranca QEMU con `-device nvme,serial=...`, monta la imagen
 ext4, hace `ls`/`cat`/`write`/`sync`/`umount` y verifica el huésped con
@@ -299,7 +328,23 @@ Limitaciones de red: una sola interfaz (virtio-net o e1000e, nunca ambas),
 sin `O_NONBLOCK`/`MSG_DONTWAIT` para sockets, sin
 retransmisión/RTO/ventana dinámica, TCP con un MSS por `send`, sin IPv6, sin
 `setsockopt` más allá de los valores guardados, `getsockopt` solo `SOL_SOCKET`
-y sin reensamblado de fragmentos IPv4. e1000e es polling puro: sin MSI-X/IRQ,
-IOMMU, VLAN, offloads, EEPROM/PHY avanzado, jumbo ni varias colas; el
-`DmaBuffer` de 17 frames no se libera. La deuda detallada está en
+y sin reensamblado de fragmentos IPv4. e1000e usa MSI-X (vector 0x50) con
+contador de IRQ; sin VLAN, offloads, EEPROM/PHY avanzado, jumbo ni varias
+colas, y su DMA pasa por el IOMMU. El `DmaBuffer` de 17 frames no se libera. La deuda detallada está en
 `docs/tecnica/08-proximos-pasos.md`.
+
+
+## F6: netlink de uevents y coherencia del used ring
+
+`kernel-net::netlink` mantiene una cola acotada por socket (64 mensajes/64 KiB),
+un registro de suscriptores `Weak` y `broadcast_uevent`; `KOBJECT_UEVENT` usa
+payloads crudos (sin `nlmsghdr`), grupo kernel 1 y `recv` no bloqueante. Al
+hacer bind del grupo 1, `kernel/src/net/uevent.rs` reproduce el inventario de
+devfs (block, char dinámicos, tty y red) como eventos `add` con DEVPATH
+`/devices/virtual/...`; `recvfrom` y `recvmsg` copian el datagrama y escriben un
+`sockaddr_nl` del kernel. `NETLINK_ROUTE` sigue discard-only.
+
+La lectura de `used.idx` del virtqueue legacy pasó a ser una carga de 16 bits
+alineada en `kernel-core::dma`; la lectura byte a byte se conserva solo para
+offsets impares. Esto elimina el tear que corrompía ext4 y page cache bajo
+carga.

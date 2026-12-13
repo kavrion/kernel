@@ -783,6 +783,24 @@ fn protect_range_with_pinned_updates_only_the_covered_pieces() {
 }
 
 #[test]
+fn copy_from_replaces_the_destination_table() {
+    let mut source = VmaTable::new();
+    assert_eq!(source.insert(anon(0x1000, 0x3000, READ)), Ok(()));
+    assert_eq!(source.insert(anon(0x3000, 0x5000, READ | WRITE)), Ok(()));
+
+    let mut destination = VmaTable::new();
+    assert_eq!(
+        destination.insert(file(0x8000, 0x9000, READ, 0x8000)),
+        Ok(())
+    );
+    destination.copy_from(&source);
+
+    assert_eq!(destination.len(), 2);
+    assert_eq!(destination.get(0), Some(anon(0x1000, 0x3000, READ)));
+    assert_eq!(destination.get(1), Some(anon(0x3000, 0x5000, READ | WRITE)));
+}
+
+#[test]
 fn copy_slot_preserves_the_pin_ledger() {
     let _guard = VMA_TEST_LOCK.lock();
     reset_slot(0);

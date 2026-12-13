@@ -145,20 +145,22 @@ mismo cambio.
 - **F5 gate (ADR-0021)**: las APs se aparcan tras `ExitBootServices` con un
 trampoline real-mode/protected/long, `INIT`-`SIPI`-`SIPI` y `cli; hlt`; con
 `-smp 4` el arranque registra `kernel: ap parked=3` y sigue en userland. El
-planificador sigue siendo uniprocessor: no hay per-CPU, scheduling en APs ni
-IPIs de reschedule/TLB. El smoke `qemu/smp-park-smoke.py` lo cubre en TCG/KVM.
-- **F5 inventario ACPI/DMAR**: `src/acpi.rs` lee el RSDP, conserva el
-recorrido MADT/MCFG/FACP del timer/APs y ejecuta `AcpiTables::parse` para
-FACP/DSDT/SSDT y DMAR (DRHD/RMRR/ATSR). Loguea
-`kernel: acpi tables=N dsdt=yes|no ssdt=N` y
-`kernel: iommu dmar units=N|none`; `qemu/iommu-smoke.py` arranca con y sin
-`-device intel-iommu` (`IOMMU=1` en la matriz). Límite: sin intérprete AML
-(DSDT/SSDT solo dirección/longitud) y sin programar el IOMMU (context tables,
-tablas de segundo nivel, fault queues, IOTLB, IRQ remapping ni RMRR efectivo).
+las APs están online (`percpu`, IPIs 0xF0/0xF1 y TLB shootdown con ack), pero
+el planificador sigue en el BSP: no hay runqueues/timer/TSS/GS por CPU. El
+smoke `qemu/smp-park-smoke.py` exige `ap online`, `ap ipi ok` y
+`tlb shootdown ok` en TCG/KVM.
+- **F5 ACPI/DMAR/VT-d/AML**: `src/acpi.rs` lee el RSDP, conserva el recorrido
+MADT/MCFG/FACP y ejecuta `AcpiTables::parse` para FACP/DSDT/SSDT y DMAR. El
+AML mínimo resuelve `\_S5`/`_CRS`/`_PRT`/`_DSM` y `poweroff`; `src/iommu.rs`
+programa el dominio identidad VT-d (root/context/SLPT, fault records e IOTLB).
+Logs `kernel: acpi aml ...`, `kernel: iommu dmar ...` e `iommu remap ok`;
+`iommu-smoke.py` exige remapping, `iommu-ir-smoke.py` valida interrupt
+remapping y dominios por BDF con e1000e, y `nvme-smoke.py` con `IOMMU_DEV=1`
+valida DMA traducido. Faltan ATS y aislamiento DMA estricto por dispositivo.
 - **Aparcado**: scheduling SMP/per-CPU, higher-half, crecimiento/contabilidad
 del heap y calibración real del timer.
 
-Referencia de la última revisión: 1516 tests de host en el workspace, 503 en
+Referencia de la última revisión: 1790 tests de host en el workspace, 503 en
 este crate; el total incluye `kernel-fs` (168), `kernel-drivers` (134),
 `kernel-net` (106), `kernel-libs` (61), `kma` (38), `ext4-ro` (108), `kernel-core` (163) y
 `kernel-gfx` (103), y el resto de crates no cambia.

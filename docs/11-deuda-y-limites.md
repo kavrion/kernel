@@ -79,14 +79,21 @@ estado verificado, en [docs/README.md](README.md).
   ocupado (8 procesos como máximo). El reaping y `execve` liberan el root y los
   frames privados; las hojas `SHARED` las posee el page cache y solo se
   desenlazan.
-- El inventario ACPI/DMAR es de solo lectura. De FACP, DSDT y SSDT solo se
-  guarda dirección y longitud validada: no hay intérprete AML, evaluación de
-  `_CRS`/`_PRT` ni namespace. Del DMAR se parsean DRHD/RMRR/ATSR, segmentos y
-  device scopes, pero el IOMMU no se programa: faltan context tables, tablas de
-  segundo nivel, fault queues, IOTLB, remapping de interrupciones, reserva
-  efectiva de RMRR y traducción DMA. Los drivers (virtio, NVMe, e1000e, xHCI)
-  siguen usando direcciones físicas directas. `IOMMU=1` solo activa el smoke
-  de inventario `iommu-smoke.py`, no un modo de aislamiento.
+- ACPI/AML cubre namespace mínimo y `\_S5`/`_CRS`/`_PRT`/`_DSM` simples; faltan
+  Embedded Controller, power resources, `_PRT` completo y métodos AML
+  arbitrarios. `_S5` y `_CRS` de QEMU/OVMF funcionan.
+- VT-d programa un dominio identidad global: root/context tables, SLPT de 48
+  bits, fault records e IOTLB por QI. Faltan interrupt remapping, ATS, dominios
+  por dispositivo, reserva efectiva de RMRR y liberación dinámica de dominios.
+  Los drivers (virtio, NVMe, e1000e, xHCI) usan direcciones físicas, pero el
+  IOMMU las traduce en modo passthrough; `IOMMU=1` valida remapping real y
+  `nvme+iommu` valida DMA traducido.
+- MSI-X está implementado y e1000e lo usa; NVMe y xHCI siguen en polling y
+  virtio no negocia MSI-X. El reparto de vectores es fijo (0x50-0x5F) y el
+  destino es el BSP.
+- Las APs están online con IPIs y TLB shootdown, pero el scheduler y las
+  runqueues siguen en el BSP, sin timer ni TSS/GS por CPU y con el root clonado
+  de arranque (los mapeos nuevos no se propagan a las APs).
 - `munmap`/`mprotect` son reales en la región alta y `brk` al decrecer sigue sin
   liberar frames. La ventana baja es de 4 MiB, la región alta de 256 MiB, el
   intérprete de 8 MiB, el main alto de 16 MiB y `mmap` cubre el tramo hasta
@@ -136,3 +143,40 @@ estado verificado, en [docs/README.md](README.md).
   una vez en `process::init` y no se libera). El loader usa un mapeador
   out-of-line (`user::map_page`) para no materializar varios `PageTable::new()`
   de 4 KiB en la pila.
+
+
+## F6: arranque de systemd y deuda viva (2026-12-13)
+
+Cerrado:
+
+- El EIO intermitente de virtio-blk era una lectura no atómica de `used.idx`:
+  `DmaBuffer::read_u16` hacía dos cargas de byte y el tear desincronizaba la
+  cola, corrompiendo metadatos y datos. Ahora la lectura es una única carga
+  `volatile` de 16 bits alineada con fences; el camino byte a byte solo queda
+  para offsets impares. Stress de 10 rondas por virtio (KVM) y NVMe limpios.
+- systemd 262 llega a Multi-User System sobre el rootfs Arch: `inotify`,
+  `waitid`, `memfd_create` + `ftruncate` + `F_ADD_SEALS`, netlink
+  `KOBJECT_UEVENT` con cola y snapshot, `recvfrom`/`recvmsg` de netlink,
+  `epoll_ctl` con `EPERM` para ficheros regulares, `mkdir` con `EEXIST` sobre
+  raíces de montaje y cgroup2 con `chmod`/`chown`/`O_TRUNC`.
+
+Pendiente:
+
+- Capabilities (`capget`/`capset`, ambient caps), namespaces y mount API,
+  seccomp y keyrings. Sin ellos `systemd-executor` falla con `EINVAL` al lanzar
+  servicios con sandbox; journald, dbus y logind no arrancan.
+- `/sys` real y device units: en modo contenedor systemd deshabilita
+  `.device`, así que `serial-getty@ttyS0` no llega a login serie. Hace falta
+  resolver la consulta XTGETTCAP de `/dev/console` para poder salir del modo
+  `container=docker` del laboratorio.
+- Atributos `memory.*`/`pids.*` de cgroup2: systemd los escribe y hoy recibe
+  `ENOENT`.
+- Netlink: no hay productor hotplug (el inventario se reproduce al bind),
+  `NETLINK_ROUTE` sigue discard-only y faltan fuzzers.
+- inotify identifica los watches por ruta canónica, no por `(fs_id, ino)`, y
+  `cgroup.events` interno no sintetiza eventos; un rename invalida la ruta.
+- memfd: sin hugetlb, sin efecto real de `MFD_EXEC` (solo se acepta el flag) y
+  sin aplicar `F_SEAL_FUTURE_WRITE` a mapeos.
+- El shim de laboratorio `f6-sysconf.so` sigue sustituyendo `inotify` por un
+  eventfd y falseando `statx`/`sysconf`; hay que retirarlo cuando el kernel
+  cubra esas rutas.

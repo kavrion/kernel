@@ -9,13 +9,18 @@ Este README es un índice. La documentación completa vive en [`docs/`](docs/REA
 las páginas 01-12 conservan el contenido técnico que antes ocupaba este archivo,
 y [`docs/tecnica/`](docs/tecnica/) mantiene el detalle canónico por dominio.
 
-**Estado:** F0 completo; F1 funcionalmente cerrado; F2 y F2.1 cerrados; F3.1-a/b/c,
-F3.2 (red virtual), F3.2-a/b, F3.3-a/b/c y F3.4 cerrados; F4.1 en curso; gates
-F5 de NVMe real (`/dev/nvme0n1`, ext4 RW, `nvme-smoke`), de teclado xHCI
-(`/dev/input/event0` como fallback de virtio-input, `xhci-input-smoke`), de
-red e1000e (`NetStack<Nic>`, fallback sin virtio-net, `e1000e-smoke`) y de
-inventario ACPI/DMAR (`AcpiTables` + `Dmar`, `iommu-smoke` con y sin
-`-device intel-iommu`, sin programar el IOMMU) integrados sobre QEMU.
+**F6a (rootfs Arch):** `chroot` + `execve` desde VFS ya ejecutan binarios
+dinámicos del rootfs Arch; `systemctl --version` y `systemd` arrancan como PID1.
+El smoke es `kernel-tests/qemu/f6-rootfs-smoke.py` (virtio/NVMe, `cache/f6/`).
+systemd todavía no llega a `multi-user.target`: quedan cgroup2, netlink/udev,
+logind y la estabilización PTY/pthread tras el cambio de symlinks.
+
+**Estado:** F0-F4.3 cerrados; F5 software cerrado en VM: NVMe real, xHCI,
+e1000e con MSI-X e IRQ, remapping VT-d real (`iommu remap ok`, DMA traducido
+con `nvme-smoke.py` e `IOMMU_DEV=1`), AML mínimo con `\_S5` y poweroff ACPI,
+APs online con IPIs y TLB shootdown, y KMA-M1 con firma Ed25519, keyring,
+revocación y digest canónico. Hardware físico, interrupt remapping, scheduler
+SMP por CPU y KMA-M2/M3 siguen pendientes.
 
 ## Documentación
 

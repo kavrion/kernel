@@ -108,6 +108,65 @@ pub(crate) fn poll_scan_for(
     poll_scan_buffer(slot, buffer)
 }
 
+/// Earliest timerfd deadline among the descriptors of a blocked `poll`.
+///
+/// Completion and the idle path run with `PROCESSES` held, so the pollfd array
+/// is read through the explicit address-space root. Descriptors that are not
+/// timerfds contribute no deadline.
+pub(crate) fn poll_timerfd_deadline_for(
+    root: Frame,
+    slot: usize,
+    fds_ptr: u64,
+    nfds: u64,
+) -> Option<u64> {
+    // Host tests carry fake roots and do not map the user window, so reading
+    // the pollfd array would fault. Timerfd deadlines are exercised directly.
+    #[cfg(test)]
+    {
+        let _ = (root, slot, fds_ptr, nfds);
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let nfds = usize::try_from(nfds).ok()?.min(MAX_POLL_FDS as usize);
+        let len = nfds.checked_mul(POLLFD_SIZE)?;
+        // The caller holds `PROCESSES` and may run on behalf of another task
+        // (the idle path and the timer hook), so the active CR3 is not
+        // necessarily `root`. Validate and read the pollfd array under the
+        // owner's address space and restore the previous root afterwards; all
+        // roots keep the kernel mappings and the current stack reachable.
+        let active = kernel_core::cpu::read_cr3();
+        let switching = active != root.start().get();
+        if switching && kernel_core::cpu::switch_address_space(root).is_err() {
+            return None;
+        }
+        let earliest = (|| {
+            let buffer = super::user::user_slice_for(root, fds_ptr, len)?;
+            let mut earliest = None;
+            for chunk in buffer.as_chunks::<POLLFD_SIZE>().0 {
+                let fd = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if fd < 0 {
+                    continue;
+                }
+                let Some(timerfd) = crate::fd::fd_timerfd_object(slot, fd as u64) else {
+                    continue;
+                };
+                let Some(deadline) = timerfd.next_tick_deadline() else {
+                    continue;
+                };
+                earliest = Some(earliest.map_or(deadline, |current: u64| current.min(deadline)));
+            }
+            earliest
+        })();
+        if switching {
+            let page = kernel_core::mem::PAGE_SIZE as u64;
+            let previous = Frame::from_number((active & !(page - 1)) >> 12);
+            let _ = kernel_core::cpu::switch_address_space(previous);
+        }
+        earliest
+    }
+}
+
 fn poll_scan_buffer(slot: usize, buffer: &mut [u8]) -> Result<i64, Errno> {
     let nfds = buffer.len() / POLLFD_SIZE;
     let mut ready = 0i64;

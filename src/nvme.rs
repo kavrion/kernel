@@ -7,16 +7,21 @@
 //! `/dev/nvme0n1` through the devfs block registry.
 //!
 //! Transfers are synchronous: one command in flight, polling completions with
-//! the controller budget. The block adapter splits 512-byte requests into
-//! chunks of at most [`MAX_IO_BYTES`]. There is no MSI-X, no IOMMU, no SGL and
-//! no partition scan; the whole namespace is one block device. A missing or
-//! failed device never blocks the boot path.
+//! the controller budget. When the PCI function exposes MSI-X the adapter
+//! registers vector [`NVME_MSI_VECTOR`] and arms entry 0 *before* the I/O CQ
+//! is created, so the single `CREATE_IO_CQ` carries `IEN=1`. A programming
+//! failure falls back to a polling CQ (`IEN=0`), and completions are polled in
+//! both modes so a lost interrupt cannot stall the block layer. The block
+//! adapter splits 512-byte requests into chunks of at most [`MAX_IO_BYTES`].
+//! There is no IOMMU, no SGL and no partition scan; the whole namespace is one
+//! block device. A missing or failed device never blocks the boot path.
 //!
 //! The DMA windows are never freed: `kernel-core` has no frame free path yet.
 
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kernel_core::console::Console;
 use kernel_core::dma::DmaBuffer;
@@ -24,8 +29,11 @@ use kernel_core::mem::PhysAddr;
 use kernel_core::mmio::MmioRegion;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
-use kernel_drivers::nvme::{DATA_PAGES, MAX_IO_BYTES, NvmeController, NvmeInfo};
-use kernel_drivers::pci::{Bar, LegacyPciConfig, MAX_DEVICE, PciAddress, PciConfig, read_bars};
+use kernel_drivers::nvme::{DATA_PAGES, MAX_IO_BYTES, NvmeController, NvmeError, NvmeInfo};
+use kernel_drivers::pci::{
+    Bar, CAP_ID_MSIX, LegacyPciConfig, MAX_DEVICE, MsixCapability, PciAddress, PciConfig,
+    find_capability, read_bars,
+};
 use kernel_fs::block::{BlockDevice, SECTOR_SIZE as BLOCK_SECTOR_SIZE};
 use kernel_fs::devfs;
 
@@ -55,8 +63,46 @@ const ADMIN_FRAMES: usize = 2;
 const IO_FRAMES: usize = 2;
 /// Number of frames for the payload window plus the PRP-list page.
 const DATA_FRAMES: usize = DATA_PAGES + 1;
+/// MSI vector assigned to the NVMe controller (0x50 is e1000e).
+pub(crate) const NVME_MSI_VECTOR: u8 = 0x51;
 
 static NVME: SpinLock<Option<NvmeState>> = SpinLock::new(None);
+static NVME_IRQ: AtomicU64 = AtomicU64::new(0);
+static NVME_MSIX: AtomicBool = AtomicBool::new(false);
+static NVME_IRQ_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn nvme_irq() {
+    NVME_IRQ.fetch_add(1, Ordering::Relaxed);
+}
+
+/// MSI-X interrupts delivered by the NVMe controller since boot.
+#[allow(dead_code)]
+pub(crate) fn irq_count() -> u64 {
+    NVME_IRQ.load(Ordering::Relaxed)
+}
+
+/// Whether the NVMe controller is running with MSI-X enabled.
+#[allow(dead_code)]
+pub(crate) fn msix_enabled() -> bool {
+    NVME_MSIX.load(Ordering::Relaxed)
+}
+
+/// Emit one `kernel: nvme irq=N` line after the first delivered interrupt.
+///
+/// The boot-time status line can only report zero because no I/O has run yet;
+/// this late one-shot gives the smoke a positive counter after mount/write.
+fn log_irq_once() {
+    if !NVME_MSIX.load(Ordering::Relaxed) {
+        return;
+    }
+    let count = NVME_IRQ.load(Ordering::Relaxed);
+    if count == 0 || NVME_IRQ_LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    log("kernel: nvme irq=");
+    log_u64(count);
+    log("\n");
+}
 
 /// A bound controller plus the geometry needed by the block adapter.
 struct NvmeState {
@@ -81,12 +127,13 @@ impl BlockDevice for NvmeBlockDevice {
         check_capacity(state.info.capacity_sectors(), offset, buf.len())?;
         let mut position = offset;
         for chunk in buf.chunks_mut(MAX_IO_BYTES) {
-            state
-                .controller
-                .read(position, chunk)
-                .map_err(KernelError::from)?;
+            state.controller.read(position, chunk).map_err(|error| {
+                log_nvme_error("read", error);
+                KernelError::from(error)
+            })?;
             position += chunk.len() as u64;
         }
+        log_irq_once();
         Ok(())
     }
 
@@ -101,19 +148,25 @@ impl BlockDevice for NvmeBlockDevice {
         check_capacity(state.info.capacity_sectors(), offset, buf.len())?;
         let mut position = offset;
         for chunk in buf.chunks(MAX_IO_BYTES) {
-            state
-                .controller
-                .write(position, chunk)
-                .map_err(KernelError::from)?;
+            state.controller.write(position, chunk).map_err(|error| {
+                log_nvme_error("write", error);
+                KernelError::from(error)
+            })?;
             position += chunk.len() as u64;
         }
+        log_irq_once();
         Ok(())
     }
 
     fn flush(&self) -> KernelResult<()> {
         let mut slot = NVME.lock();
         let state = slot.as_mut().ok_or(KernelError::NotFound)?;
-        state.controller.flush().map_err(KernelError::from)
+        state.controller.flush().map_err(|error| {
+            log_nvme_error("flush", error);
+            KernelError::from(error)
+        })?;
+        log_irq_once();
+        Ok(())
     }
 }
 
@@ -185,8 +238,7 @@ fn enable_pci(config: &mut LegacyPciConfig, address: PciAddress) -> KernelResult
 }
 
 /// Decode and validate BAR0 before mapping it.
-fn bar0(config: &mut LegacyPciConfig, address: PciAddress) -> KernelResult<(PhysAddr, u64)> {
-    let bars = read_bars(config, address)?;
+fn bar0(bars: &[Bar; 6]) -> KernelResult<(PhysAddr, u64)> {
     let Bar::Memory { base, size, .. } = bars[0] else {
         return Err(KernelError::NotSupported);
     };
@@ -215,6 +267,115 @@ fn log_hex(value: u64) {
     crate::console::write_hex(value);
 }
 
+/// Log one failed controller operation with the NVMe status that caused it.
+fn log_nvme_error(operation: &str, error: NvmeError) {
+    log("kernel: nvme ");
+    log(operation);
+    match error {
+        NvmeError::Completion {
+            command_id,
+            opcode,
+            status,
+        } => {
+            log(" completion cmd=");
+            log_u64(u64::from(command_id));
+            log(" opcode=");
+            log_hex(u64::from(opcode));
+            log(" status=");
+            log_hex(u64::from(status));
+        }
+        NvmeError::UnexpectedCompletion { expected, actual } => {
+            log(" unexpected expected=");
+            log_u64(u64::from(expected));
+            log(" actual=");
+            log_u64(u64::from(actual));
+        }
+        other => {
+            log(" error=");
+            log(crate::acpi::error_tag(KernelError::from(other)));
+        }
+    }
+    log("\n");
+}
+
+/// Resolve MSI-X and register the interrupt handler before the controller
+/// creates its I/O CQ.
+///
+/// `None` means polling mode: the function has no usable capability or the
+/// vector is already claimed. Registration happens before `start_with_irq`,
+/// which programs the table and enables the capability with the CQ still
+/// absent, so the only `CREATE_IO_CQ` call carries `IEN=1`.
+fn prepare_msix(config: &LegacyPciConfig, address: PciAddress) -> Option<MsixCapability> {
+    let capability = find_capability(config, address, CAP_ID_MSIX)
+        .ok()
+        .flatten()?;
+    let msix = MsixCapability::parse(config, address, capability).ok()?;
+    kernel_core::arch::x86_64::msi::register(NVME_MSI_VECTOR, nvme_irq).ok()?;
+    Some(msix)
+}
+
+/// Start the controller with MSI-X armed before the I/O queue exists.
+///
+/// The table normally lives in BAR0; when the capability selects another BAR
+/// the adapter maps that window and uses the explicit-table constructor.
+/// Failures inside the driver fall back to a polling CQ; failures before the
+/// controller exists (no capability, missing table BAR) use [`NvmeController::start`].
+#[allow(clippy::too_many_arguments)]
+fn start_controller(
+    region: MmioRegion,
+    admin: DmaBuffer,
+    io: DmaBuffer,
+    data: DmaBuffer,
+    config: &mut LegacyPciConfig,
+    address: PciAddress,
+    bars: &[Bar; 6],
+    mapper: &mut ActivePageTablesMapper,
+) -> KernelResult<NvmeController<MmioRegion, DmaBuffer>> {
+    const NVME_MSIX_ENABLED: bool = true;
+    if !NVME_MSIX_ENABLED {
+        return NvmeController::start(region, admin, io, data).map_err(KernelError::from);
+    }
+    let Some(msix) = prepare_msix(config, address) else {
+        return NvmeController::start(region, admin, io, data).map_err(KernelError::from);
+    };
+    let apic_base = kernel_core::arch::x86_64::timer::apic_base();
+    let apic_id = kernel_core::arch::x86_64::apic::LocalApic::new(apic_base).id() as u8;
+    if msix.table_bar() == 0 {
+        return NvmeController::start_with_irq(
+            region,
+            admin,
+            io,
+            data,
+            config,
+            address,
+            bars,
+            apic_id,
+            NVME_MSI_VECTOR,
+        )
+        .map_err(KernelError::from);
+    }
+    let Some(Bar::Memory { base, size, .. }) = bars.get(usize::from(msix.table_bar())).copied()
+    else {
+        return NvmeController::start(region, admin, io, data).map_err(KernelError::from);
+    };
+    match MmioRegion::map(mapper, base, size) {
+        Ok(mut table) => NvmeController::start_with_irq_table(
+            region,
+            admin,
+            io,
+            data,
+            config,
+            address,
+            bars,
+            &mut table,
+            apic_id,
+            NVME_MSI_VECTOR,
+        )
+        .map_err(KernelError::from),
+        Err(_) => NvmeController::start(region, admin, io, data).map_err(KernelError::from),
+    }
+}
+
 /// Probe and initialize the NVMe controller once.
 ///
 /// Returns `(bus, device, capacity_sectors)`. Repeated calls return the
@@ -233,7 +394,8 @@ pub fn init() -> KernelResult<(u16, u16, u64)> {
 
     let mut config = LegacyPciConfig;
     let address = find_nvme(&config)?;
-    let (bar, bar_size) = bar0(&mut config, address)?;
+    let bars = read_bars(&mut config, address)?;
+    let (bar, bar_size) = bar0(&bars)?;
     enable_pci(&mut config, address)?;
 
     let mut mapper = ActivePageTablesMapper::new()?;
@@ -246,9 +408,28 @@ pub fn init() -> KernelResult<(u16, u16, u64)> {
     let data = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DATA_FRAMES))
         .ok_or(KernelError::NoMemory)?;
 
-    let controller = NvmeController::start(region, admin, io, data).map_err(KernelError::from)?;
+    let controller = start_controller(
+        region,
+        admin,
+        io,
+        data,
+        &mut config,
+        address,
+        &bars,
+        &mut mapper,
+    )?;
+    if let Some(error) = controller.msix_error() {
+        log("kernel: nvme msix error=");
+        log(crate::acpi::error_tag(KernelError::from(error)));
+        log("\n");
+    }
+    let msix_active = controller.msix_active();
+    NVME_MSIX.store(msix_active, Ordering::Relaxed);
     let info = *controller.info();
 
+    log("kernel: nvme msix=");
+    log(if msix_active { "1" } else { "0" });
+    log("\n");
     log("kernel: nvme bus=");
     log_u64(u64::from(address.bus()));
     log(" device=");

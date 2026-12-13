@@ -18,6 +18,7 @@
 use kernel_boot::MemoryRegion;
 use kernel_core::arch::x86_64::apic::LocalApic;
 use kernel_core::arch::x86_64::smp::{self, LowTrampolinePages, MAX_APS};
+use kernel_core::arch::x86_64::{ipi, percpu};
 use kernel_core::console::Console;
 use kernel_core::mem::{Frame, PAGE_SIZE};
 use kernel_core::sync::SpinLock;
@@ -76,9 +77,11 @@ pub fn park(info: &AcpiInfo, regions: &[MemoryRegion], boot_root: Frame, console
         console.write_str("kernel: ap parked=0\n");
         return;
     }
+    percpu::register_bsp(bsp_id);
     let (targets, count) = smp::filter_ap_ids(&info.ids[..info.count], bsp_id);
     if count == 0 {
         console.write_str("kernel: ap parked=0\n");
+        console.write_str("kernel: ap online=0\n");
         return;
     }
 
@@ -180,6 +183,18 @@ pub fn park(info: &AcpiInfo, regions: &[MemoryRegion], boot_root: Frame, console
         console.write_str("kernel: ap expected=");
         console.write_u64(count as u64);
         console.write_str("\n");
+    }
+    let online = percpu::online_aps();
+    console.write_str("kernel: ap online=");
+    console.write_u64(online as u64);
+    console.write_str("\n");
+    if online > 0 {
+        let ipi_ok = ipi::ipi_self_test();
+        console.write_str("kernel: ap ipi ");
+        console.write_str(if ipi_ok { "ok\n" } else { "fail\n" });
+        let tlb_ok = ipi::tlb_self_test();
+        console.write_str("kernel: tlb shootdown ");
+        console.write_str(if tlb_ok { "ok\n" } else { "fail\n" });
     }
 }
 

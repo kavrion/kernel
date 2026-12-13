@@ -17,9 +17,9 @@ virtio-rng, prueba virtio-net, publica la pila de red si hay NIC, monta el share
 9p en `/host` y el overlay persistente en `/persist` si existe, crea PID 1 en la
 tabla de procesos con una pila de kernel de 64 KiB en el heap y entra en ring 3
 a una shell interactiva. Antes de la primera sonda de driver, `kma` carga el
-módulo de demostración KMA-M0 y lo descarga.
+módulo de demostración KMA-M1 (firma Ed25519 verificada) y lo descarga.
 
-## KMA-M0: módulo de demostración
+## KMA-M1: módulo de demostración
 
 El crate embebe `repos/kernel-libs/kma/fixtures/demo.kmod` y lo ejecuta una vez, después de
 activar CR3 y aparcar las APs, antes de virtio-blk. `kernel-core::kma` parsea
@@ -218,3 +218,12 @@ cambia el valor de retorno.
 | `sched_yield` | 24 | avanza el `vruntime` del actual un quantum (`advance(vruntime, 1, weight)`) y devuelve 0; el hook de salida elige al mínimo |
 | `exit`/`exit_group` | 60/231 | `exit` de un hilo libera su slot; `exit` de proceso/`exit_group` deja el líder zombie, cierra fds una vez y libera el root; PID 1 reporta el estado una vez |
 | resto | | `-ENOSYS`; log único `kernel: enosys <nr>` para 0..=511 |
+
+
+## Syscalls de F6
+
+Añadidos a la tabla: 77 `ftruncate`, 247 `waitid`, 253 `inotify_init`,
+254 `inotify_add_watch`, 255 `inotify_rm_watch`, 294 `inotify_init1`,
+319 `memfd_create`, y 1033/1034 `F_ADD_SEALS`/`F_GET_SEALS` en `fcntl`.
+`recvmsg` (47) deja de devolver `EOPNOTSUPP` para `NETLINK_KOBJECT_UEVENT`;
+sigue sin soporte en el resto de familias.

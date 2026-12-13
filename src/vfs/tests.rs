@@ -373,10 +373,14 @@ fn setup_creates_the_proc_and_ext4_mount_targets() {
     let _guard = TEST_LOCK.lock();
     setup();
     let _ = umount("/proc");
+    let _ = umount("/sys/fs/cgroup");
+    let _ = umount("/sys");
     let proc_meta = stat_path("/proc").unwrap();
     assert_eq!(proc_meta.mode, S_IFDIR | 0o555);
     let mnt = stat_path("/mnt").unwrap();
     assert_eq!(mnt.mode, S_IFDIR | 0o555);
+    let cgroup = stat_path("/sys/fs/cgroup").unwrap();
+    assert_eq!(cgroup.mode, S_IFDIR | 0o755);
 }
 
 #[test]
@@ -408,6 +412,137 @@ fn mount_and_umount_proc() {
         stat_path("/proc/version").unwrap_err(),
         KernelError::NotFound
     );
+}
+
+#[test]
+fn mount_sysfs_exposes_class_tty_and_devpts_aliases_the_pty_layer() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    let _ = umount("/sys");
+    let _ = umount("/dev/pts");
+    let _ = mkdir("/sys", Mode::new(0o555));
+
+    mount("/sys", "sysfs", "sysfs", 0).unwrap();
+    let dev = stat_path("/sys/class/tty/ttyS0/dev").unwrap();
+    assert_eq!(dev.mode, kernel_fs::vfs::S_IFREG | 0o444);
+    assert!(dev.size > 0);
+    let fd = open(
+        "/sys/class/tty/ttyS0/dev",
+        OpenFlags::RDONLY,
+        Mode::new(0o444),
+    )
+    .unwrap();
+    let mut buffer = [0u8; 16];
+    let read = read(fd, &mut buffer).unwrap();
+    assert_eq!(&buffer[..read], b"4:64\n");
+    close(fd).unwrap();
+    assert_eq!(
+        VFS.lock()
+            .mounts()
+            .iter()
+            .find(|point| point.target() == "/sys")
+            .map(|point| point.flags()),
+        Some(MountFlags::RDONLY)
+    );
+    umount("/sys").unwrap();
+
+    mount("/dev/pts", "devpts", "devpts", 0).unwrap();
+    let ptmx = stat_path("/dev/pts/ptmx").unwrap();
+    assert_eq!(ptmx.mode, kernel_fs::vfs::S_IFCHR | 0o666);
+    let slave = stat_path("/dev/pts/3").unwrap();
+    assert_eq!(slave.mode, kernel_fs::vfs::S_IFCHR | 0o620);
+    umount("/dev/pts").unwrap();
+}
+
+#[test]
+fn mount_cgroup2_exposes_controllers_and_creates_slices() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    let _ = umount("/sys/fs/cgroup");
+    let _ = umount("/sys");
+    let _ = mkdir("/sys/fs", Mode::new(0o755));
+    let _ = mkdir("/sys/fs/cgroup", Mode::new(0o755));
+    mount("/sys", "sysfs", "sysfs", 0).unwrap();
+
+    mount(
+        "/sys/fs/cgroup",
+        "cgroup2",
+        "cgroup2",
+        MS_NOSUID | MS_NODEV | MS_NOEXEC,
+    )
+    .unwrap();
+    // mkdir on a mount root is EEXIST even when the parent filesystem (sysfs)
+    // is read-only; systemd relies on this while creating the root slice.
+    assert_eq!(
+        mkdir("/sys/fs/cgroup", Mode::new(0o755)).unwrap_err(),
+        KernelError::AlreadyExists
+    );
+    assert_eq!(
+        mkdir("/sys", Mode::new(0o755)).unwrap_err(),
+        KernelError::AlreadyExists
+    );
+    let flags = VFS
+        .lock()
+        .mounts()
+        .iter()
+        .find(|point| point.target() == "/sys/fs/cgroup")
+        .map(|point| point.flags())
+        .unwrap();
+    assert!(flags.contains(MountFlags::NOSUID));
+    assert!(flags.contains(MountFlags::NODEV));
+    assert!(flags.contains(MountFlags::NOEXEC));
+    assert!(!flags.contains(MountFlags::RDONLY));
+
+    let controllers = stat_path("/sys/fs/cgroup/cgroup.controllers").unwrap();
+    assert_eq!(controllers.mode, kernel_fs::vfs::S_IFREG | 0o644);
+    let fd = open(
+        "/sys/fs/cgroup/cgroup.controllers",
+        OpenFlags::RDONLY,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    let mut buffer = [0u8; 64];
+    let count = read(fd, &mut buffer).unwrap();
+    assert_eq!(&buffer[..count], b"cpuset cpu io memory pids\n");
+    close(fd).unwrap();
+
+    mkdir("/sys/fs/cgroup/system.slice", Mode::new(0o755)).unwrap();
+    let slice = stat_path("/sys/fs/cgroup/system.slice").unwrap();
+    assert_eq!(slice.mode, S_IFDIR | 0o755);
+    assert_eq!(
+        stat_path("/sys/fs/cgroup/system.slice/cgroup.procs")
+            .unwrap()
+            .mode,
+        kernel_fs::vfs::S_IFREG | 0o644
+    );
+
+    let fd = open(
+        "/sys/fs/cgroup/cgroup.subtree_control",
+        OpenFlags::RDWR,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    let written = b"+cpu +memory +pids";
+    assert_eq!(write(fd, written).unwrap(), written.len());
+    assert_eq!(lseek(fd, 0, seek::SET).unwrap(), 0);
+    let count = read(fd, &mut buffer).unwrap();
+    assert_eq!(&buffer[..count], b"cpu memory pids\n");
+    close(fd).unwrap();
+    umount("/sys/fs/cgroup").unwrap();
+
+    mount(
+        "/sys/fs/cgroup",
+        "cgroup2",
+        "cgroup2",
+        MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+    )
+    .unwrap();
+    assert_eq!(
+        mkdir("/sys/fs/cgroup/ro.slice", Mode::new(0o755)).unwrap_err(),
+        KernelError::Abi(Errno::EROFS)
+    );
+    umount("/sys/fs/cgroup").unwrap();
+    umount("/sys").unwrap();
 }
 
 #[test]
@@ -519,7 +654,7 @@ fn symlink_link_rename_and_metadata_operations() {
 
     symlink("/t-file", "/t-link").unwrap();
     assert_eq!(readlink("/t-link").unwrap(), b"/t-file");
-    let link_meta = stat_path("/t-link").unwrap();
+    let link_meta = lstat_path("/t-link").unwrap();
     assert_eq!(link_meta.mode & S_IFMT, S_IFLNK);
     assert_eq!(link_meta.size, 7);
 
@@ -636,4 +771,43 @@ fn mount_ext4_resolves_sources_and_reports_errors() {
         KernelError::Corrupted
     );
     assert_eq!(stat_path("/mnt").unwrap().mode, S_IFDIR | 0o555);
+}
+
+#[test]
+fn resolve_root_path_walks_a_cgroup_mount_behind_a_chroot_prefix() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    let _ = umount("/mnt/sys/fs/cgroup");
+    let _ = umount("/mnt");
+    mount("/mnt", "tmpfs", "tmpfs", 0).unwrap();
+    mkdir("/mnt/sys", Mode::new(0o755)).unwrap();
+    mkdir("/mnt/sys/fs", Mode::new(0o755)).unwrap();
+    mkdir("/mnt/sys/fs/cgroup", Mode::new(0o755)).unwrap();
+    mount("/mnt/sys/fs/cgroup", "cgroup2", "cgroup2", 0).unwrap();
+
+    // systemd runs inside a chroot and resolves its cgroup names against the
+    // global mount; the result must stay anchored at the logical root.
+    let absolute = resolve_root_path("/mnt", "/mnt/sys/fs/cgroup", "init.scope", false).unwrap();
+    assert_eq!(absolute, "/mnt/sys/fs/cgroup/init.scope");
+    mkdir(&absolute, Mode::new(0o755)).unwrap();
+    assert_eq!(stat_path(&absolute).unwrap().mode & 0o170000, 0o040000);
+
+    let dir = open(
+        "/mnt/sys/fs/cgroup",
+        OpenFlags::PATH | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::fd::fd_dir_path(0, dir).unwrap(),
+        Some(String::from("/mnt/sys/fs/cgroup"))
+    );
+    assert_eq!(
+        resolve_root_path("/mnt", "/mnt/sys/fs/cgroup", "system.slice", false).unwrap(),
+        "/mnt/sys/fs/cgroup/system.slice"
+    );
+    close(dir).unwrap();
+
+    umount("/mnt/sys/fs/cgroup").unwrap();
+    umount("/mnt").unwrap();
 }

@@ -38,7 +38,7 @@ use kernel_fs::vfs::S_IFCHR;
 use kernel_fs::vfs::{
     DirEntry, FileType, Inode, InodeFile, InodeRef, S_IFDIR, S_IFMT, S_IFREG, Vfs,
 };
-use kernel_fs::{CpioEntrySpec, CpioFs, DevFs, OverlayFs, ProcFs, SysFs};
+use kernel_fs::{Cgroup2Fs, CpioEntrySpec, CpioFs, DevFs, DevPtsFs, OverlayFs, ProcFs, SysFs};
 use kernel_libs::cpio::CpioArchive;
 
 #[cfg(test)]
@@ -138,10 +138,13 @@ fn setup() -> KernelResult<()> {
     let mut vfs = VFS.lock();
     vfs.mount_fs("/", &tmpfs, "tmpfs", MountFlags::empty())?;
     for directory in [
-        "/etc", "/tmp", "/bin", "/overlay", "/persist", "/usr", "/lib", "/lib64", "/host",
+        "/etc", "/tmp", "/bin", "/overlay", "/persist", "/usr", "/lib", "/lib64", "/host", "/sys",
     ] {
         vfs.mkdir(directory, Mode::new(0o755))?;
     }
+    // Mount target used by systemd for the unified cgroup hierarchy.
+    vfs.mkdir("/sys/fs", Mode::new(0o755))?;
+    vfs.mkdir("/sys/fs/cgroup", Mode::new(0o755))?;
     // `/dev` is a tmpfs directory only as a mount target: the devtmpfs root
     // hides it once mounted right after the root tmpfs.
     vfs.mkdir("/dev", Mode::new(0o755))?;
@@ -272,11 +275,12 @@ fn mount_flags_from_ms(flags: u32) -> MountFlags {
 /// El destino debe ser una ruta absoluta a un directorio existente. Los
 /// drivers soportados son `proc` (siempre de solo lectura), `tmpfs`,
 /// `devtmpfs` (nodos de caracteres fijos más dispositivos de bloque
-/// registrados), `sysfs` (todavía un marcador de posición) y `ext4`
-/// (dispositivo de bloque resuelto por el registro de devfs); cualquier otro
-/// devuelve `ENODEV`. `flags` usa los bits Linux `MS_*`; los bits no
-/// soportados se ignoran. Un destino que ya tiene un montaje devuelve
-/// `AlreadyExists` (`EEXIST`).
+/// registrados), `devpts` (vista mínima del registro PTY nativo), `sysfs`
+/// (solo lectura; `class/tty`), `cgroup2` (jerarquía unificada en memoria para
+/// systemd), `overlay` y `ext4` (dispositivo de bloque resuelto por el
+/// registro de devfs); cualquier otro devuelve `ENODEV`.
+/// `flags` usa los bits Linux `MS_*`; los bits no soportados se ignoran. Un
+/// destino que ya tiene un montaje devuelve `AlreadyExists` (`EEXIST`).
 ///
 /// Para `ext4`, `source` acepta `/dev/vda1` o el nombre desnudo del registro
 /// `vda1`. Una fuente vacía o no registrada devuelve `ENODEV`. Sin
@@ -312,9 +316,31 @@ pub fn mount(target: &str, source: &str, fstype: &str, flags: u32) -> KernelResu
         "devtmpfs" => VFS
             .lock()
             .mount_fs(&target, &DevFs::new(), source, mount_flags),
-        "sysfs" => VFS
-            .lock()
-            .mount_fs(&target, &SysFs::new(), source, mount_flags),
+        "devpts" => VFS.lock().mount_fs(
+            &target,
+            &DevPtsFs::new(),
+            source,
+            mount_flags | MountFlags::NOSUID | MountFlags::NOEXEC,
+        ),
+        "sysfs" => VFS.lock().mount_fs(
+            &target,
+            &SysFs::new(),
+            source,
+            mount_flags | MountFlags::RDONLY,
+        ),
+        "cgroup2" => {
+            // The hierarchy validates PIDs against the live process table
+            // and reports the caller as populated once systemd reads procs.
+            kernel_fs::cgroup2::set_process_hooks(crate::process::current_pid, |pid| {
+                crate::process::process_info(pid).is_some() || pid == 1
+            });
+            VFS.lock().mount_fs(
+                &target,
+                &Cgroup2Fs::new(),
+                source,
+                mount_flags | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            )
+        }
         "ext4" => {
             let device = block_device_from_source(source)?;
             // Construye la instancia ext4 antes de tomar el candado del VFS:
@@ -539,13 +565,19 @@ pub fn unlink(path: &str) -> KernelResult<()> {
         return Err(KernelError::InvalidArgument);
     }
     let (parent, name) = mutable_parent(path)?;
-    parent.unlink(&name)
+    parent.unlink(&name)?;
+    crate::fd::notify_delete(path, false);
+    Ok(())
 }
 
 /// Create the directory at `path`.
 pub fn mkdir(path: &str, mode: Mode) -> KernelResult<()> {
     let absolute = path::resolve_at("/", path)?;
-    if absolute == "/" {
+    if absolute == "/" || stat_path(&absolute).is_ok() {
+        // The target already exists, including the case where it is the root
+        // of a mounted filesystem (systemd calls mkdir on the cgroup root and
+        // expects EEXIST). Do not consult the parent mount: it may be
+        // read-only (sysfs) even when the mounted child is writable.
         return Err(KernelError::AlreadyExists);
     }
     let (mount, _) = {
@@ -556,6 +588,7 @@ pub fn mkdir(path: &str, mode: Mode) -> KernelResult<()> {
         return Err(KernelError::Abi(Errno::EROFS));
     }
     VFS.lock().mkdir(&absolute, mode)?;
+    crate::fd::notify_create(&absolute, true);
     Ok(())
 }
 
@@ -571,6 +604,7 @@ pub fn mknod(path: &str, mode: Mode, dev: u64) -> KernelResult<()> {
     }
     let (parent, name) = mutable_parent(path)?;
     parent.mknod(&name, mode, dev)?;
+    crate::fd::notify_create(path, mode.get() & S_IFMT == S_IFDIR);
     Ok(())
 }
 
@@ -582,7 +616,9 @@ pub fn rmdir(path: &str) -> KernelResult<()> {
         return Err(KernelError::InvalidArgument);
     }
     let (parent, name) = mutable_parent(path)?;
-    parent.rmdir(&name)
+    parent.rmdir(&name)?;
+    crate::fd::notify_delete(path, true);
+    Ok(())
 }
 
 pub(crate) fn metadata_for(inode: &dyn Inode) -> Metadata {
@@ -596,6 +632,106 @@ pub(crate) fn metadata_for(inode: &dyn Inode) -> Metadata {
         atime: inode.atime(),
         mtime: inode.mtime(),
         ctime: inode.ctime(),
+    }
+}
+
+/// Translate a global cwd into the path the logical-root walker expects.
+///
+/// The walker interprets its `cwd` argument relative to the logical root, so a
+/// process chrooted to `/mnt` with cwd `/mnt/usr` must present `/usr` to it.
+/// A cwd that is not below the root falls back to `/`, which keeps resolution
+/// inside the root instead of escaping it.
+fn logical_cwd(root: &str, cwd: &str) -> String {
+    if root == "/" {
+        return String::from(cwd);
+    }
+    if cwd == root {
+        return String::from("/");
+    }
+    match cwd.strip_prefix(root) {
+        Some(rest) if rest.starts_with('/') => String::from(rest),
+        _ => String::from("/"),
+    }
+}
+
+/// Build the absolute logical path for `cwd` + `path`.
+///
+/// Lexical only: `.` and `..` are collapsed and an absolute result clamps at
+/// `/`. This is the path an absolute symlink target is anchored to.
+fn logical_absolute(cwd: &str, path: &str) -> KernelResult<String> {
+    if path.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if path.starts_with('/') {
+        return path::normalize(path);
+    }
+    let base = path::normalize(cwd)?;
+    let joined = if base == "/" {
+        format!("/{path}")
+    } else {
+        format!("{base}/{path}")
+    };
+    path::normalize(&joined)
+}
+
+/// Resolve `path` as seen from inside the logical root `root`.
+///
+/// The result is the canonical *global* VFS path (for example
+/// `/mnt/usr/lib/...` for `/lib/...` inside a root mounted at `/mnt`).
+/// `cwd` is the global working directory; it is translated to the root view
+/// before walking. When `follow_final` is false the final symlink is kept.
+///
+/// A missing final component is accepted so callers such as `open(O_CREAT)`
+/// and `mkdir` can create it: the canonical parent is resolved inside the
+/// root and the validated final name is appended. A dangling final symlink is
+/// reported as `ENOENT` instead of being bypassed, because the global walker
+/// would otherwise follow its target outside the root.
+pub(crate) fn resolve_root_path(
+    root: &str,
+    cwd: &str,
+    path: &str,
+    follow_final: bool,
+) -> KernelResult<String> {
+    let cwd = logical_cwd(root, cwd);
+    let vfs = VFS.lock();
+    match vfs.resolve_from_root_with(root, &cwd, path, follow_final) {
+        Ok((_, canonical)) => Ok(canonical),
+        Err(KernelError::NotFound) => {
+            if follow_final && vfs.resolve_from_root_with(root, &cwd, path, false).is_ok() {
+                return Err(KernelError::NotFound);
+            }
+            let logical = logical_absolute(&cwd, path)?;
+            let (parent, name) = match path::split_parent(&logical) {
+                Ok(split) => split,
+                Err(_) => return Err(KernelError::NotFound),
+            };
+            let canonical_parent = vfs.resolve_from_root(root, "/", parent)?;
+            if canonical_parent == "/" {
+                Ok(format!("/{name}"))
+            } else {
+                Ok(format!("{canonical_parent}/{name}"))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Express a canonical global path as a path inside the logical root.
+///
+/// `execve` uses this to look up initramfs fallbacks by their in-root name:
+/// the root prefix is stripped and the result starts with `/`. A path outside
+/// the root is returned unchanged, clamped at `/`.
+pub(crate) fn root_relative_global(root: &str, path: &str) -> KernelResult<String> {
+    let normalized = path::normalize(path)?;
+    if root == "/" {
+        return Ok(normalized);
+    }
+    if normalized == root {
+        return Ok(String::from("/"));
+    }
+    match normalized.strip_prefix(root) {
+        Some(rest) if rest.starts_with('/') => Ok(String::from(rest)),
+        _ => Ok(normalized),
     }
 }
 
@@ -617,6 +753,20 @@ pub fn stat_path(path: &str) -> KernelResult<Metadata> {
     Ok(metadata_for(&*inode))
 }
 
+/// Report metadata for `path` without following a final symbolic link.
+pub fn lstat_path(path: &str) -> KernelResult<Metadata> {
+    if path.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let absolute = path::resolve_at("/", path)?;
+    let (mount, normalized) = {
+        let vfs = VFS.lock();
+        vfs.mount_snapshot(&absolute)?
+    };
+    let inode = kernel_fs::vfs::walk_mount_nofollow(&mount, &normalized)?;
+    Ok(metadata_for(&*inode))
+}
+
 /// Read the payload of the symbolic link at `path`.
 ///
 /// The final component is not followed. Relative paths resolve against `/`,
@@ -633,7 +783,7 @@ pub fn readlink(path: &str) -> KernelResult<Vec<u8>> {
         let vfs = VFS.lock();
         vfs.mount_snapshot(&absolute)?
     };
-    let inode = kernel_fs::vfs::walk_mount(&mount, &normalized)?;
+    let inode = kernel_fs::vfs::walk_mount_nofollow(&mount, &normalized)?;
     if inode.file_type() != FileType::Symlink {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
@@ -695,6 +845,7 @@ pub fn symlink(target: &str, link_path: &str) -> KernelResult<()> {
     }
     let (parent, name) = mutable_parent(link_path)?;
     parent.symlink(&name, target)?;
+    crate::fd::notify_create(link_path, false);
     Ok(())
 }
 
@@ -708,6 +859,7 @@ pub fn link(old_path: &str, new_path: &str) -> KernelResult<()> {
         return Err(KernelError::Abi(Errno::EXDEV));
     }
     parent.hard_link(&name, &target)?;
+    crate::fd::notify_create(new_path, false);
     Ok(())
 }
 
@@ -722,24 +874,35 @@ pub fn rename(old_path: &str, new_path: &str) -> KernelResult<()> {
     if old_absolute == new_absolute {
         return Ok(());
     }
+    let is_dir = inode_at(&old_absolute)
+        .map(|inode| inode.file_type().is_dir())
+        .unwrap_or(false);
     let (old_parent, old_name) = mutable_parent(&old_absolute)?;
     let (new_parent, new_name) = mutable_parent(&new_absolute)?;
-    old_parent.rename(&old_name, &new_parent, &new_name)
+    old_parent.rename(&old_name, &new_parent, &new_name)?;
+    crate::fd::notify_move(&old_absolute, &new_absolute, is_dir);
+    Ok(())
 }
 
 /// Change the permission bits of `path`; the file type bits are preserved.
 pub fn chmod(path: &str, mode: Mode) -> KernelResult<()> {
-    target_for_mutation(path)?.set_mode(mode)
+    target_for_mutation(path)?.set_mode(mode)?;
+    crate::fd::notify_attrib(path);
+    Ok(())
 }
 
 /// Change the owner of `path`.
 pub fn chown(path: &str, uid: u32, gid: u32) -> KernelResult<()> {
-    target_for_mutation(path)?.set_owner(uid, gid)
+    target_for_mutation(path)?.set_owner(uid, gid)?;
+    crate::fd::notify_attrib(path);
+    Ok(())
 }
 
 /// Update the access and modification times of `path`.
 pub fn set_times(path: &str, atime: Option<Timespec>, mtime: Option<Timespec>) -> KernelResult<()> {
-    target_for_mutation(path)?.set_times(atime, mtime)
+    target_for_mutation(path)?.set_times(atime, mtime)?;
+    crate::fd::notify_attrib(path);
+    Ok(())
 }
 
 /// Existence check used by `access`; there are no real permission bits yet.
@@ -762,7 +925,47 @@ pub(crate) fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResul
         let vfs = VFS.lock();
         vfs.mount_snapshot(path)?
     };
-    match kernel_fs::vfs::walk_mount(&mount, &absolute) {
+    // O_CREAT must work when the final component does not exist yet; resolving
+    // the full path first would turn a missing name into an error before the
+    // create path runs. Try the parent/create fast path first and fall through
+    // to the normal open when the entry already exists.
+    if flags.contains(OpenFlags::CREAT) {
+        if mount.flags().contains(MountFlags::RDONLY) && access != 0 {
+            return Err(KernelError::Abi(Errno::EROFS));
+        }
+        match VFS.lock().create(&absolute, Mode::new(mode.get() & 0o7777)) {
+            Ok(inode) => {
+                let file = InodeFile::open(inode, flags)?;
+                if flags.contains(OpenFlags::TRUNC)
+                    && access != 0
+                    && file.inode_ref().mode().get() & S_IFMT == S_IFREG
+                {
+                    file.inode_ref().truncate(0)?;
+                }
+                crate::fd::notify_create(&absolute, false);
+                return Ok(file);
+            }
+            Err(KernelError::AlreadyExists) => {
+                if flags.contains(OpenFlags::EXCL) {
+                    return Err(KernelError::AlreadyExists);
+                }
+            }
+            // Device and pseudo-filesystem nodes may not implement create
+            // (or reject it with EROFS); O_CREAT on an existing node still has
+            // to open it normally. A missing node falls through to the ENOENT
+            // branch below, which reports EROFS on read-only mounts.
+            Err(KernelError::NotSupported) | Err(KernelError::Abi(Errno::EROFS)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // `O_PATH|O_NOFOLLOW` references the final symlink itself instead of its
+    // target, like Linux; every other open keeps the historical follow rule.
+    let inode = if flags.contains(OpenFlags::PATH) && flags.contains(OpenFlags::NOFOLLOW) {
+        kernel_fs::vfs::walk_mount_nofollow(&mount, &absolute)
+    } else {
+        kernel_fs::vfs::walk_mount(&mount, &absolute)
+    };
+    match inode {
         Ok(inode) => {
             if mount.flags().contains(MountFlags::RDONLY) && access != 0 {
                 return Err(KernelError::Abi(Errno::EROFS));
@@ -778,6 +981,7 @@ pub(crate) fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResul
                 && file.inode_ref().mode().get() & S_IFMT == S_IFREG
             {
                 file.inode_ref().truncate(0)?;
+                crate::fd::notify_modify(&absolute);
             }
             Ok(file)
         }
@@ -789,7 +993,9 @@ pub(crate) fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResul
                 let vfs = VFS.lock();
                 vfs.create(&absolute, Mode::new(mode.get() & 0o7777))?
             };
-            InodeFile::open(inode, flags)
+            let file = InodeFile::open(inode, flags)?;
+            crate::fd::notify_create(&absolute, false);
+            Ok(file)
         }
         Err(error) => Err(error),
     }

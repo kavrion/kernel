@@ -2,6 +2,7 @@
 
 use kernel_abi::Errno;
 use kernel_abi::structs::Rlimit;
+use kernel_abi::syscall::waitid as waitid_abi;
 use kernel_core::KernelError;
 use kernel_fs::path::MAX_PATH_LEN;
 
@@ -183,6 +184,49 @@ pub(super) fn sys_wait4(pid: u64, status_ptr: u64, options: u64) -> i64 {
     };
     match crate::process::wait4(decode_pid(pid), status_ptr, options) {
         Ok(pid) => pid,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `waitid(idtype, id, infop, options, rusage)`: `rusage` is ignored.
+///
+/// At least one of `WEXITED`, `WSTOPPED` and `WCONTINUED` must be selected.
+/// `P_ALL`, `P_PID` and `P_PGID` are supported; `P_PIDFD` is `EINVAL` because
+/// pidfd descriptors do not exist yet. A match writes the 128-byte
+/// `siginfo_t` and returns 0; `WNOHANG` without an event writes an empty
+/// record with `si_pid = 0`. `WNOWAIT` reports without reaping.
+pub(super) fn sys_waitid(idtype: u64, id: u64, infop: u64, options: u64, _rusage: u64) -> i64 {
+    let Ok(idtype) = i32::try_from(idtype) else {
+        return Errno::EINVAL.as_i64();
+    };
+    let Ok(options) = i32::try_from(options) else {
+        return Errno::EINVAL.as_i64();
+    };
+    let known = waitid_abi::WNOHANG
+        | waitid_abi::WSTOPPED
+        | waitid_abi::WEXITED
+        | waitid_abi::WCONTINUED
+        | waitid_abi::WNOWAIT;
+    if options & !known != 0
+        || options & (waitid_abi::WEXITED | waitid_abi::WSTOPPED | waitid_abi::WCONTINUED) == 0
+    {
+        return Errno::EINVAL.as_i64();
+    }
+    if !matches!(
+        idtype,
+        waitid_abi::P_ALL | waitid_abi::P_PID | waitid_abi::P_PGID
+    ) {
+        return Errno::EINVAL.as_i64();
+    }
+    let id = decode_pid(id);
+    if (idtype == waitid_abi::P_PID && id <= 0) || (idtype == waitid_abi::P_PGID && id < 0) {
+        return Errno::EINVAL.as_i64();
+    }
+    if infop == 0 {
+        return Errno::EFAULT.as_i64();
+    }
+    match crate::process::waitid(idtype, id, infop, options) {
+        Ok(result) => result,
         Err(error) => error.as_errno().as_i64(),
     }
 }

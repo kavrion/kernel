@@ -43,6 +43,7 @@ mod tests;
 mod tty;
 mod vma;
 mod wait;
+mod waitid;
 
 pub use exit::{exit, exit_group};
 pub use fork::{clone_thread, fork};
@@ -54,41 +55,53 @@ pub use mm::{brk, mmap, mprotect, munmap};
 pub(crate) use pending::PENDING_TEST_LOCK;
 pub use pending::{Pending, clear_pending, has_pending, pending, set_pending, take_pending};
 pub(crate) use pending::{
-    PipeWaiter, block_on_epoll, block_on_eventfd_read, block_on_flock, block_on_net_accept,
-    block_on_net_read, block_on_pipe_read, block_on_pipe_write, block_on_poll, block_on_pty_read,
-    block_on_pty_write, completion_active, wake_eventfd_waiters, wake_flock_waiters,
+    PipeWaiter, block_on_epoll, block_on_eventfd_read, block_on_flock, block_on_inotify_read,
+    block_on_net_accept, block_on_net_read, block_on_pipe_read, block_on_pipe_write, block_on_poll,
+    block_on_pty_read, block_on_pty_write, block_on_signalfd_read, block_on_timerfd_read,
+    completion_active, wake_eventfd_waiters, wake_flock_waiters, wake_inotify_waiters,
     wake_net_waiters, wake_pipe_waiters, wake_poll_waiters, wake_pty_waiters,
 };
 pub use robust::{ROBUST_LIST_HEAD_SIZE, RobustList, current_robust_list, set_current_robust_list};
 pub use sched::{on_page_fault, on_syscall_exit, on_timer, preemptions, yield_current};
 pub use session::{current_pgid, current_sid, pgid_of, setpgid, setsid, sid_of};
 pub use signal::{
-    begin_sigsuspend, current_sig_blocked, current_sig_pending, pid_exists, reset_signals_for_exec,
-    send_console_signal, send_signal, set_current_sig_blocked, set_signal_action, signal_action,
-    signal_blocked_or_ignored, signal_mask_after, tgkill,
+    begin_sigsuspend, current_sig_blocked, current_sig_pending, pending_signal_for_slot,
+    pid_exists, reset_signals_for_exec, send_console_signal, send_signal, set_current_sig_blocked,
+    set_signal_action, signal_action, signal_blocked_or_ignored, signal_mask_after,
+    take_pending_signal_for_slot, tgkill, try_pending_signal_for_slot,
 };
 pub use table::{
-    Cwd, ProcessInfo, current_brk, current_cwd, current_fs_base, current_index, current_mmap_base,
-    current_pid, current_ppid, current_resource_slot, current_root, current_tgid, current_umask,
-    init, process_info, process_snapshot, set_current_brk, set_current_clear_child_tid,
-    set_current_cwd, set_current_fs_base, set_current_mmap_base, set_current_root,
-    set_current_umask,
+    Cwd, ProcessInfo, current_brk, current_cwd, current_fs_base, current_fs_root, current_index,
+    current_mmap_base, current_pid, current_ppid, current_resource_slot, current_root,
+    current_tgid, current_umask, init, process_info, process_snapshot, set_current_brk,
+    set_current_clear_child_tid, set_current_cwd, set_current_fs_base, set_current_fs_root,
+    set_current_mmap_base, set_current_root, set_current_umask,
 };
 pub(crate) use tty::{
     clear_current_tty, current_is_session_leader, current_tty, pgrp_in_session, set_current_tty,
 };
 pub use vma::{MAX_VMAS, Vma, VmaKind, VmaTable, copy_slot, reset_slot, with_table};
 pub use wait::wait4;
+pub use waitid::{SIGINFO_SIZE, waitid};
+#[cfg(test)]
+pub(crate) use waitid::{WaitIdEvent, WaitIdOutcome, waitid_siginfo, waitid_test};
 
 /// Maximum number of processes, including PID 1.
 pub const MAX_PROCESSES: usize = 8;
 /// Size of each process kernel stack.
 ///
 /// The stack lives on the kernel heap and is leaked for the process lifetime.
-/// 64 KiB keeps the address-space clone and exec paths of a busybox image well
-/// inside the guard; the older 16 KiB static pool overflowed during fork and
-/// clobbered the UEFI bootstrap heap and the adjacent GS area.
-pub const KERNEL_STACK_SIZE: usize = 64 * 1024;
+/// A dynamically linked `execve` followed by the loader's `mprotect` calls
+/// keeps VMA table copies and page-cache frames live at the same time; 64 KiB
+/// overflowed into the free heap block below PID 1's stack, poisoning the
+/// free list. 128 KiB leaves headroom for those paths; the older 16 KiB static
+/// pool overflowed during fork and clobbered the UEFI bootstrap heap and the
+/// adjacent GS area.
+pub const KERNEL_STACK_SIZE: usize = 128 * 1024;
+
+const _: () = assert!(KERNEL_STACK_SIZE >= 128 * 1024);
+const _: () = assert!(KERNEL_STACK_SIZE.is_multiple_of(16));
+
 /// Capacity of the inline per-process working directory.
 pub const CWD_MAX: usize = 256;
 /// Default file-creation mask, matching a conventional root umask.
@@ -146,6 +159,7 @@ pub(crate) mod test_support {
             brk: 0x0060_0000,
             mmap_base: USER_STACK_BOTTOM,
             cwd: Cwd::root(),
+            fs_root: Cwd::root(),
             sig_blocked: 0,
             sig_pending: 0,
             in_sigsuspend: false,
@@ -195,6 +209,55 @@ pub(crate) mod test_support {
         table.slots[slot] = Some(process);
         drop(table);
         set_action_leader(slot, leader);
+    }
+
+    /// Install a fake child of `ppid` in `slot`.
+    pub(crate) fn install_child(slot: usize, pid: u64, ppid: u64, state: TaskState) {
+        let mut process = fake_process(pid, state);
+        process.ppid = ppid;
+        process.group_leader = slot;
+        let mut table = PROCESSES.lock();
+        table.slots[slot] = Some(process);
+        drop(table);
+        set_action_leader(slot, slot);
+    }
+
+    /// Drop the synthetic address-space root of a fake zombie so a reaping
+    /// path does not try to destroy fake page tables.
+    pub(crate) fn clear_root(slot: usize) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.root = kernel_core::mem::Frame::from_number(0);
+        }
+    }
+
+    /// Set the raw wait status stored in a fake zombie.
+    pub(crate) fn set_exit_status(slot: usize, status: i32) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.exit_status = status;
+        }
+    }
+
+    /// Park a fake child and record its stop signal.
+    pub(crate) fn set_stop_state(slot: usize, signal: u64) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.state = TaskState::Stopped;
+            process.stop_signal = signal;
+            process.stop_reported = false;
+        }
+    }
+
+    /// Mark a fake child as resumed since the last `WCONTINUED` report.
+    pub(crate) fn set_continue_pending(slot: usize) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.continue_pending = true;
+        }
+    }
+
+    /// Set the process group of a fake process.
+    pub(crate) fn set_pgid(slot: usize, pgid: u64) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.pgid = pgid;
+        }
     }
 
     /// Make `slot` the running slot.

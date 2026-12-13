@@ -525,7 +525,8 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> KernelResult<()> 
     }
 
     // Preflight the VMA splits so a full table fails before any PTE changes.
-    let mut preview = with_table(index, |vmas| *vmas).ok_or(KernelError::WouldBlock)?;
+    let mut preview = VmaTable::new();
+    with_table(index, |vmas| preview.copy_from(vmas)).ok_or(KernelError::WouldBlock)?;
     for (_, segment_start, segment_end) in &segments {
         preview.protect_range_with_pinned(*segment_start, *segment_end, protection as u8, false)?;
     }

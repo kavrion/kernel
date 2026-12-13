@@ -31,6 +31,8 @@ use crate::process::{self, ProcessInfo};
 const CMDLINE_MAX: usize = 256;
 /// Maximum stored executable path, without a trailing NUL.
 const EXE_MAX: usize = 256;
+/// Maximum stored boot command line, without a trailing NUL.
+const BOOT_CMDLINE_MAX: usize = 512;
 /// Command entries kept for recently executed PIDs.
 const COMMAND_SLOTS: usize = 32;
 
@@ -59,6 +61,63 @@ static COMMANDS: SpinLock<[Command; COMMAND_SLOTS]> =
     SpinLock::new([Command::EMPTY; COMMAND_SLOTS]);
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
 static INSTALL: Once = Once::new();
+
+/// Bounded copy of the command line handed over by the boot loader.
+struct BootCmdline {
+    bytes: [u8; BOOT_CMDLINE_MAX],
+    len: usize,
+}
+
+impl BootCmdline {
+    const EMPTY: Self = Self {
+        bytes: [0; BOOT_CMDLINE_MAX],
+        len: 0,
+    };
+
+    fn set(&mut self, data: &[u8]) {
+        let len = data.len().min(BOOT_CMDLINE_MAX);
+        self.bytes[..len].copy_from_slice(&data[..len]);
+        self.len = len;
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+static BOOT_CMDLINE: SpinLock<BootCmdline> = SpinLock::new(BootCmdline::EMPTY);
+
+/// Replace the command line served by `/proc/cmdline`.
+///
+/// The boot path calls this with the loader-supplied command line; host tests
+/// use it directly. The value is bounded to [`BOOT_CMDLINE_MAX`] bytes and is
+/// copied, so the caller keeps ownership of its buffer.
+pub fn set_boot_cmdline(data: &[u8]) {
+    BOOT_CMDLINE.lock().set(data);
+}
+
+/// Current `/proc/cmdline` payload.
+pub fn boot_cmdline() -> Vec<u8> {
+    BOOT_CMDLINE.lock().as_slice().to_vec()
+}
+
+/// Built-in filesystem drivers listed by `/proc/filesystems`.
+///
+/// The second field marks pseudo filesystems, which are reported with the
+/// `nodev` prefix.
+const BUILTIN_FILESYSTEMS: &[(&str, bool)] = &[
+    ("proc", true),
+    ("sysfs", true),
+    ("cgroup2", true),
+    ("tmpfs", true),
+    ("devtmpfs", true),
+    ("devpts", true),
+    ("overlay", true),
+    ("cpio", true),
+    ("initramfs", true),
+    ("9p", true),
+    ("ext4", false),
+];
 
 struct KernelProcBackend;
 
@@ -171,8 +230,32 @@ impl ProcBackend for KernelProcBackend {
     }
 
     fn filesystems(&self) -> Vec<u8> {
-        b"nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\toverlay\nnodev\tcpio\next4\n"
-            .to_vec()
+        filesystems_text()
+    }
+
+    fn cmdline(&self) -> Vec<u8> {
+        boot_cmdline()
+    }
+
+    fn mountinfo(&self) -> Vec<u8> {
+        format_mountinfo(
+            &crate::vfs::mount_table(),
+            crate::process::current_fs_root().as_str(),
+        )
+    }
+
+    fn cgroup(&self) -> Vec<u8> {
+        // Processes are not migrated between cgroups yet, so every process
+        // belongs to the unified hierarchy root.
+        b"0::/\n".to_vec()
+    }
+
+    fn devices(&self) -> Vec<u8> {
+        devices_text()
+    }
+
+    fn partitions(&self) -> Vec<u8> {
+        partitions_text()
     }
 
     fn process_ids(&self) -> Vec<u64> {
@@ -375,6 +458,103 @@ fn format_mounts(mounts: &[MountPoint]) -> Vec<u8> {
     text.into_bytes()
 }
 
+/// Build `/proc/self/mountinfo` from the live mount table.
+///
+/// Mount IDs are assigned in table order and every entry reports the root
+/// mount as parent. The optional-fields section is empty and the separator is
+/// the usual `-`; this is enough for libmount/systemd to parse the list.
+fn format_mountinfo(mounts: &[MountPoint], root: &str) -> Vec<u8> {
+    let mut text = String::new();
+    for (index, mount) in mounts.iter().enumerate() {
+        let Some(target) = mount_target_in_root(mount.target(), root) else {
+            continue;
+        };
+        let id = index + 1;
+        let filesystem = mount.fs_name();
+        let options = mount_flags(mount.flags());
+        let _ = writeln!(
+            text,
+            "{id} 1 0:{index} / {target} {options} - {filesystem} {filesystem} {options}",
+        );
+    }
+    text.into_bytes()
+}
+
+/// Translate a global mount target into the caller's logical root.
+///
+/// Mounts outside the current root are hidden, the root mount itself is `/`
+/// and nested targets lose the root prefix. systemd/libmount compare these
+/// paths with `/proc`, `/sys` and `/dev` after `chroot`.
+fn mount_target_in_root<'a>(target: &'a str, root: &str) -> Option<&'a str> {
+    if root == "/" {
+        return Some(target);
+    }
+    if target == root {
+        return Some("/");
+    }
+    target
+        .strip_prefix(root)
+        .filter(|rest| rest.starts_with('/'))
+}
+
+/// Build `/proc/filesystems` from the built-in drivers plus the live mounts.
+fn filesystems_text() -> Vec<u8> {
+    let mut names: Vec<&'static str> = Vec::new();
+    for (name, _) in BUILTIN_FILESYSTEMS {
+        if !names.contains(name) {
+            names.push(name);
+        }
+    }
+    for mount in crate::vfs::mount_table() {
+        let name = mount.fs_name();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    let mut text = String::new();
+    for name in names {
+        let nodev = BUILTIN_FILESYSTEMS
+            .iter()
+            .find(|(builtin, _)| *builtin == name)
+            .map_or(name != "ext4", |(_, nodev)| *nodev);
+        if nodev {
+            text.push_str("nodev\t");
+        }
+        text.push_str(name);
+        text.push('\n');
+    }
+    text.into_bytes()
+}
+
+/// Build `/proc/devices` from the devfs character and block registries.
+fn devices_text() -> Vec<u8> {
+    let mut text = String::from("Character devices:\n");
+    for (name, major, _minor) in kernel_fs::devfs::char_device_numbers() {
+        let _ = writeln!(text, "{major:3} {name}");
+    }
+    text.push_str("\nBlock devices:\n");
+    for name in kernel_fs::devfs::block_device_names() {
+        if let Some((major, _minor)) = kernel_fs::devfs::block_device_numbers(&name) {
+            let _ = writeln!(text, "{major:3} {name}");
+        }
+    }
+    text.into_bytes()
+}
+
+/// Build `/proc/partitions` from the devfs block registry.
+fn partitions_text() -> Vec<u8> {
+    let mut text = String::from("major minor  #blocks  name\n");
+    for name in kernel_fs::devfs::block_device_names() {
+        let Some((major, minor)) = kernel_fs::devfs::block_device_numbers(&name) else {
+            continue;
+        };
+        let bytes = kernel_fs::devfs::block_device_size(&name).unwrap_or(0);
+        let _ = writeln!(text, "{major:5} {minor:5} {:9} {name}", bytes / 1024);
+    }
+    text.into_bytes()
+}
+
 fn mount_flags(flags: MountFlags) -> String {
     let mut text = String::from(if flags.contains(MountFlags::RDONLY) {
         "ro"
@@ -402,6 +582,85 @@ fn mount_flags(flags: MountFlags) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static CMDLINE_TEST_LOCK: SpinLock<()> = SpinLock::new(());
+
+    #[test]
+    fn boot_cmdline_is_stored_and_bounded() {
+        let _guard = CMDLINE_TEST_LOCK.lock();
+        let previous = boot_cmdline();
+        set_boot_cmdline(b"root=/dev/vda1 rw init=/sbin/init");
+        assert_eq!(boot_cmdline(), b"root=/dev/vda1 rw init=/sbin/init");
+
+        let long = [b'x'; BOOT_CMDLINE_MAX + 16];
+        set_boot_cmdline(&long);
+        assert_eq!(boot_cmdline().len(), BOOT_CMDLINE_MAX);
+        set_boot_cmdline(&previous);
+    }
+
+    #[test]
+    fn filesystems_lists_builtins_and_mounted_drivers() {
+        let text = String::from_utf8(filesystems_text()).expect("utf8");
+        assert!(text.contains("nodev\tdevpts\n"));
+        assert!(text.contains("nodev\tproc\n"));
+        assert!(text.contains("nodev\tcgroup2\n"));
+        assert!(text.contains("ext4\n"));
+        assert!(!text.contains("nodev\text4"));
+    }
+
+    #[test]
+    fn cgroup_reports_the_unified_root() {
+        assert_eq!(BACKEND.cgroup(), b"0::/\n");
+    }
+
+    #[test]
+    fn mountinfo_reports_a_cgroup2_mount() {
+        let tmpfs = kernel_fs::Tmpfs::new();
+        let root = tmpfs.root();
+        let mounts = [
+            MountPoint::new("/", root, MountFlags::empty(), "tmpfs").expect("root mount"),
+            MountPoint::new(
+                "/sys/fs/cgroup",
+                tmpfs.root(),
+                MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+                "cgroup2",
+            )
+            .expect("cgroup2 mount"),
+        ];
+        let text = String::from_utf8(format_mountinfo(&mounts, "/")).expect("utf8");
+        assert!(text.contains(
+            "2 1 0:1 / /sys/fs/cgroup rw,nosuid,nodev,noexec - cgroup2 cgroup2 rw,nosuid,nodev,noexec\n"
+        ));
+    }
+
+    #[test]
+    fn mountinfo_uses_the_linux_field_layout() {
+        let tmpfs = kernel_fs::Tmpfs::new();
+        let root = tmpfs.root();
+        let mounts = [
+            MountPoint::new("/", root, MountFlags::empty(), "tmpfs").expect("root mount"),
+            MountPoint::new("/proc", tmpfs.root(), MountFlags::RDONLY, "proc").expect("proc mount"),
+        ];
+        let text = String::from_utf8(format_mountinfo(&mounts, "/")).expect("utf8");
+        assert!(text.contains("1 1 0:0 / / rw - tmpfs tmpfs rw\n"));
+        assert!(text.contains("2 1 0:1 / /proc ro - proc proc ro\n"));
+    }
+
+    #[test]
+    fn devices_reports_the_tty_aliases() {
+        let text = String::from_utf8(devices_text()).expect("utf8");
+        assert!(text.starts_with("Character devices:\n"));
+        assert!(text.contains("  4 ttyS0\n"));
+        assert!(text.contains("  5 console\n"));
+        assert!(text.contains("Block devices:\n"));
+    }
+
+    #[test]
+    fn partitions_reports_the_header() {
+        let text = String::from_utf8(partitions_text()).expect("utf8");
+        assert!(text.starts_with("major minor  #blocks  name\n"));
+    }
+
     #[test]
     fn cmdline_is_nul_separated_and_bounded() {
         let argv = [

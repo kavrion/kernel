@@ -14,8 +14,9 @@ use super::signal::{
 };
 use super::table::{
     INIT, PROCESSES, Process, ProcessTable, free_slot, kernel_stack_top, process_brk, process_cwd,
-    process_fs_base, process_ids, process_mmap_base, process_root, process_tgid, process_umask,
-    resource_index, set_brk, set_cwd, set_fs_base, set_mmap_base, set_root, update_umask,
+    process_fs_base, process_fs_root, process_ids, process_mmap_base, process_root, process_tgid,
+    process_umask, resource_index, set_brk, set_cwd, set_fs_base, set_fs_root, set_mmap_base,
+    set_root, update_umask,
 };
 use super::wait::{note_child_exit, wait_child, wake_for_sigchld};
 use super::*;
@@ -71,6 +72,7 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: i32) -> Proc
         brk: 0x0060_0000,
         mmap_base: USER_STACK_BOTTOM,
         cwd: Cwd::root(),
+        fs_root: Cwd::root(),
         sig_blocked: 0,
         sig_pending: 0,
         in_sigsuspend: false,
@@ -521,6 +523,59 @@ fn cwd_helpers_track_the_current_slot() {
     assert_eq!(set_cwd(&mut table, "/etc"), Ok(()));
     assert_eq!(process_cwd(&table).as_str(), "/etc");
     assert_eq!(table.slots[0].map(|process| process.cwd), Some(Cwd::root()));
+}
+
+#[test]
+fn fs_root_defaults_to_root_and_rejects_invalid_paths() {
+    let mut root = Cwd::root();
+    assert_eq!(root.as_str(), "/");
+    assert_eq!(root.set("/mnt"), Ok(()));
+    assert_eq!(root.as_str(), "/mnt");
+    assert_eq!(root.set("relative"), Err(KernelError::InvalidArgument));
+    assert_eq!(root.set("/bad\0path"), Err(KernelError::InvalidArgument));
+
+    let too_long = format!("/{}", "a".repeat(CWD_MAX));
+    assert_eq!(
+        root.set(&too_long),
+        Err(KernelError::Abi(Errno::ENAMETOOLONG))
+    );
+    assert_eq!(root.as_str(), "/mnt");
+}
+
+#[test]
+fn fs_root_accessors_fall_back_before_init() {
+    assert!(!INIT.is_completed());
+    assert_eq!(current_fs_root().as_str(), "/");
+    assert_eq!(set_current_fs_root("/mnt"), Err(KernelError::WouldBlock));
+}
+
+#[test]
+fn fs_root_is_per_process_and_shared_by_threads_across_exec_reset() {
+    let mut table = ProcessTable::new();
+    assert_eq!(process_fs_root(&table).as_str(), "/");
+    assert_eq!(
+        set_fs_root(&mut table, "/mnt"),
+        Err(KernelError::WouldBlock)
+    );
+
+    table.slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
+    table.slots[1] = Some(fake_process(2, 1, TaskState::Running, 0));
+    table.slots[2] = Some(thread_process(3, 1, 0, TaskState::Runnable));
+    table.current = 0;
+    assert_eq!(set_fs_root(&mut table, "/mnt"), Ok(()));
+    assert_eq!(process_fs_root(&table).as_str(), "/mnt");
+    // The sibling process keeps its own root.
+    table.current = 1;
+    assert_eq!(process_fs_root(&table).as_str(), "/");
+    // A thread uses the leader's root.
+    table.current = 2;
+    assert_eq!(process_fs_root(&table).as_str(), "/mnt");
+
+    // `execve` only resets the VMA table; the logical root survives.
+    reset_slot(0);
+    reset_slot(2);
+    table.current = 0;
+    assert_eq!(process_fs_root(&table).as_str(), "/mnt");
 }
 
 #[test]

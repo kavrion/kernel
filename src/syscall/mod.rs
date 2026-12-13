@@ -11,6 +11,7 @@
 mod flock;
 mod fs;
 mod futex;
+mod inotify;
 mod io;
 mod misc;
 mod mm;
@@ -28,7 +29,7 @@ mod tests;
 
 pub use fs::{stat_to_abi, statx_to_abi};
 pub(crate) use io::console_read;
-pub(crate) use poll::{poll_scan_for, write_epoll_events_for};
+pub(crate) use poll::{poll_scan_for, poll_timerfd_deadline_for, write_epoll_events_for};
 pub(crate) use user::{user_slice, user_slice_for, user_slice_mut, user_slice_mut_for};
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -41,19 +42,24 @@ use kernel_core::console::Console;
 
 use flock::sys_flock;
 use fs::{
-    sys_access, sys_chdir, sys_chmod, sys_chown, sys_close, sys_dup, sys_dup2, sys_dup3,
-    sys_faccessat, sys_fchmod, sys_fchmodat, sys_fchown, sys_fchownat, sys_fstat, sys_fsync,
-    sys_getcwd, sys_getdents, sys_getdents64, sys_linkat, sys_mkdir, sys_mkdirat, sys_mknod,
-    sys_mknodat, sys_mount, sys_newfstatat, sys_openat, sys_readlink, sys_readlinkat, sys_rename,
-    sys_renameat, sys_rmdir, sys_stat, sys_statx, sys_symlinkat, sys_sync, sys_umount2, sys_unlink,
+    sys_access, sys_chdir, sys_chmod, sys_chown, sys_chroot, sys_close, sys_dup, sys_dup2,
+    sys_dup3, sys_faccessat, sys_faccessat2, sys_fchmod, sys_fchmodat, sys_fchown, sys_fchownat,
+    sys_fstat, sys_fstatfs, sys_fsync, sys_ftruncate, sys_getcwd, sys_getdents, sys_getdents64,
+    sys_linkat, sys_lstat, sys_mkdir, sys_mkdirat, sys_mknod, sys_mknodat, sys_mount,
+    sys_newfstatat, sys_openat, sys_readlink, sys_readlinkat, sys_rename, sys_renameat, sys_rmdir,
+    sys_stat, sys_statfs, sys_statx, sys_symlinkat, sys_sync, sys_umount2, sys_unlink,
     sys_unlinkat, sys_utimensat,
 };
 use futex::{sys_futex, sys_get_robust_list, sys_set_robust_list};
+use inotify::{sys_inotify_add_watch, sys_inotify_init, sys_inotify_init1, sys_inotify_rm_watch};
 use io::{
     sys_fcntl, sys_ioctl, sys_lseek, sys_pipe, sys_pipe2, sys_pread64, sys_read, sys_readv,
     sys_sendfile, sys_write, sys_writev,
 };
-use misc::{sys_arch_prctl, sys_eventfd, sys_eventfd2, sys_getrandom, sys_prctl, sys_uname};
+use misc::{
+    sys_arch_prctl, sys_eventfd, sys_eventfd2, sys_getrandom, sys_memfd_create, sys_prctl,
+    sys_reboot, sys_uname,
+};
 use mm::{sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_munmap};
 use net::{
     sys_accept, sys_bind, sys_connect, sys_getpeername, sys_getsockname, sys_getsockopt,
@@ -65,16 +71,16 @@ use poll::{
 };
 use process::{
     sys_clone, sys_execve, sys_fork, sys_getrlimit, sys_prlimit64, sys_sched_getaffinity,
-    sys_set_tid_address, sys_umask, sys_wait4,
+    sys_set_tid_address, sys_umask, sys_wait4, sys_waitid,
 };
 use select::{sys_pselect6, sys_select};
 use signal::{
     sys_kill, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigreturn,
-    sys_rt_sigsuspend, sys_tgkill,
+    sys_rt_sigsuspend, sys_signalfd4, sys_tgkill,
 };
 use time::{
     sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_gettimeofday, sys_nanosleep,
-    sys_time,
+    sys_time, sys_timerfd_create, sys_timerfd_gettime, sys_timerfd_settime,
 };
 use xattr::{
     sys_fgetxattr, sys_flistxattr, sys_fremovexattr, sys_fsetxattr, sys_getxattr, sys_lgetxattr,
@@ -129,6 +135,12 @@ const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
 const F_DUPFD_CLOEXEC: u64 = 1030;
+const F_ADD_SEALS: u64 = 1033;
+const F_GET_SEALS: u64 = 1034;
+
+/// `prctl` options accepted as success no-ops.
+const PR_SET_PDEATHSIG: u64 = 1;
+const PR_SET_CHILD_SUBREAPER: u64 = 36;
 
 /// Console `ioctl` requests.
 const TCGETS: u64 = 0x5401;
@@ -206,8 +218,11 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::DUP => sys_dup(a1),
         nr::DUP2 => sys_dup2(a1, a2),
         nr::DUP3 => sys_dup3(a1, a2, a3),
-        nr::STAT | nr::LSTAT => sys_stat(a1, a2),
+        nr::STAT => sys_stat(a1, a2),
+        nr::LSTAT => sys_lstat(a1, a2),
         nr::FSTAT => sys_fstat(a1, a2),
+        nr::STATFS => sys_statfs(a1, a2),
+        nr::FSTATFS => sys_fstatfs(a1, a2),
         nr::ACCESS => sys_access(a1),
         nr::LSEEK => sys_lseek(a1, a2, a3),
         nr::NANOSLEEP => sys_nanosleep(a1),
@@ -219,6 +234,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::NEWFSTATAT => sys_newfstatat(a1, a2, a3, a4),
         nr::STATX => sys_statx(a1, a2, a3, a4, a5),
         nr::FACCESSAT => sys_faccessat(a1, a2),
+        nr::FACCESSAT2 => sys_faccessat2(a1, a2, a3, a4),
         nr::READLINK => sys_readlink(a1, a2, a3),
         nr::READLINKAT => sys_readlinkat(a1, a2, a3, a4),
         nr::MMAP => sys_mmap(a1, a2, a3, a4, a5, a6),
@@ -242,7 +258,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::SENDTO => sys_sendto(a1, a2, a3, a4, a5, a6),
         nr::RECVFROM => sys_recvfrom(a1, a2, a3, a4, a5, a6),
         nr::SENDMSG => sys_sendmsg(),
-        nr::RECVMSG => sys_recvmsg(),
+        nr::RECVMSG => sys_recvmsg(a1, a2, a3),
         nr::SHUTDOWN => sys_shutdown(a1, a2),
         nr::BIND => sys_bind(a1, a2, a3),
         nr::SETSOCKOPT => sys_setsockopt(a1, a2, a3, a4, a5),
@@ -250,13 +266,14 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::LISTEN => sys_listen(a1, a2),
         nr::GETSOCKNAME => sys_getsockname(a1, a2, a3),
         nr::GETPEERNAME => sys_getpeername(a1, a2, a3),
-        nr::SOCKETPAIR => sys_socketpair(),
+        nr::SOCKETPAIR => sys_socketpair(a1, a2, a3, a4),
         nr::MOUNT => sys_mount(a1, a2, a3, a4),
         nr::UMOUNT2 => sys_umount2(a1, a2),
         nr::UNLINK => sys_unlink(a1),
         nr::UNLINKAT => sys_unlinkat(a1, a2, a3),
         nr::MKDIR => sys_mkdir(a1, a2),
         nr::MKDIRAT => sys_mkdirat(a1, a2, a3),
+        nr::REBOOT => sys_reboot(a1, a2, a3, a4),
         nr::MKNOD => sys_mknod(a1, a2, a3),
         nr::MKNODAT => sys_mknodat(a1, a2, a3, a4),
         nr::RMDIR => sys_rmdir(a1),
@@ -273,6 +290,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::FCHOWN => sys_fchown(a1, a2, a3),
         nr::FCHOWNAT => sys_fchownat(a1, a2, a3, a4, a5),
         nr::FSYNC | nr::FDATASYNC => sys_fsync(a1),
+        nr::FTRUNCATE => sys_ftruncate(a1, a2),
         nr::SYNC => sys_sync(),
         nr::UTIMENSAT => sys_utimensat(a1, a2, a3, a4),
         nr::SETXATTR => sys_setxattr(a1, a2, a3, a4, a5),
@@ -296,8 +314,10 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::FLOCK => sys_flock(a1, a2),
         nr::FUTEX => sys_futex(a1, a2, a3, a4, a5, a6),
         nr::GETRANDOM => sys_getrandom(a1, a2, a3),
+        nr::MEMFD_CREATE => sys_memfd_create(a1, a2),
         nr::GETCWD => sys_getcwd(a1, a2),
         nr::CHDIR => sys_chdir(a1),
+        nr::CHROOT => sys_chroot(a1),
         nr::UMASK => sys_umask(a1),
         nr::GETRLIMIT => sys_getrlimit(a1, a2),
         nr::PRLIMIT64 => sys_prlimit64(a1, a2, a3, a4),
@@ -306,6 +326,15 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::RT_SIGPENDING => sys_rt_sigpending(a1),
         nr::RT_SIGSUSPEND => sys_rt_sigsuspend(a1, a2),
         nr::RT_SIGRETURN => sys_rt_sigreturn(),
+        nr::INOTIFY_INIT => sys_inotify_init(),
+        nr::INOTIFY_INIT1 => sys_inotify_init1(a1),
+        nr::INOTIFY_ADD_WATCH => sys_inotify_add_watch(a1, a2, a3),
+        nr::INOTIFY_RM_WATCH => sys_inotify_rm_watch(a1, a2),
+        nr::SIGNALFD => sys_signalfd4(a1, a2, a3, 0),
+        nr::SIGNALFD4 => sys_signalfd4(a1, a2, a3, a4),
+        nr::TIMERFD_CREATE => sys_timerfd_create(a1, a2),
+        nr::TIMERFD_SETTIME => sys_timerfd_settime(a1, a2, a3, a4),
+        nr::TIMERFD_GETTIME => sys_timerfd_gettime(a1, a2),
         nr::KILL => sys_kill(a1, a2),
         nr::TGKILL => sys_tgkill(a1, a2, a3),
         nr::GETPGRP => crate::process::current_pgid() as i64,
@@ -333,6 +362,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::EVENTFD2 => sys_eventfd2(a1, a2),
         nr::EXECVE => sys_execve(a1, a2, a3),
         nr::WAIT4 => sys_wait4(a1, a2, a3),
+        nr::WAITID => sys_waitid(a1, a2, a3, a4, a5),
         nr::SCHED_YIELD => crate::process::yield_current(),
         nr::SCHED_GETAFFINITY => sys_sched_getaffinity(a1, a2, a3),
         nr::EXIT => {
