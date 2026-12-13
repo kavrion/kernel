@@ -373,10 +373,14 @@ fn setup_creates_the_proc_and_ext4_mount_targets() {
     let _guard = TEST_LOCK.lock();
     setup();
     let _ = umount("/proc");
+    let _ = umount("/sys/fs/cgroup");
+    let _ = umount("/sys");
     let proc_meta = stat_path("/proc").unwrap();
     assert_eq!(proc_meta.mode, S_IFDIR | 0o555);
     let mnt = stat_path("/mnt").unwrap();
     assert_eq!(mnt.mode, S_IFDIR | 0o555);
+    let cgroup = stat_path("/sys/fs/cgroup").unwrap();
+    assert_eq!(cgroup.mode, S_IFDIR | 0o755);
 }
 
 #[test]
@@ -448,6 +452,87 @@ fn mount_sysfs_exposes_class_tty_and_devpts_aliases_the_pty_layer() {
     let slave = stat_path("/dev/pts/3").unwrap();
     assert_eq!(slave.mode, kernel_fs::vfs::S_IFCHR | 0o620);
     umount("/dev/pts").unwrap();
+}
+
+#[test]
+fn mount_cgroup2_exposes_controllers_and_creates_slices() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    let _ = umount("/sys/fs/cgroup");
+    let _ = umount("/sys");
+    let _ = mkdir("/sys/fs", Mode::new(0o755));
+    let _ = mkdir("/sys/fs/cgroup", Mode::new(0o755));
+    mount("/sys", "sysfs", "sysfs", 0).unwrap();
+
+    mount(
+        "/sys/fs/cgroup",
+        "cgroup2",
+        "cgroup2",
+        MS_NOSUID | MS_NODEV | MS_NOEXEC,
+    )
+    .unwrap();
+    let flags = VFS
+        .lock()
+        .mounts()
+        .iter()
+        .find(|point| point.target() == "/sys/fs/cgroup")
+        .map(|point| point.flags())
+        .unwrap();
+    assert!(flags.contains(MountFlags::NOSUID));
+    assert!(flags.contains(MountFlags::NODEV));
+    assert!(flags.contains(MountFlags::NOEXEC));
+    assert!(!flags.contains(MountFlags::RDONLY));
+
+    let controllers = stat_path("/sys/fs/cgroup/cgroup.controllers").unwrap();
+    assert_eq!(controllers.mode, kernel_fs::vfs::S_IFREG | 0o644);
+    let fd = open(
+        "/sys/fs/cgroup/cgroup.controllers",
+        OpenFlags::RDONLY,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    let mut buffer = [0u8; 64];
+    let count = read(fd, &mut buffer).unwrap();
+    assert_eq!(&buffer[..count], b"cpuset cpu io memory pids\n");
+    close(fd).unwrap();
+
+    mkdir("/sys/fs/cgroup/system.slice", Mode::new(0o755)).unwrap();
+    let slice = stat_path("/sys/fs/cgroup/system.slice").unwrap();
+    assert_eq!(slice.mode, S_IFDIR | 0o755);
+    assert_eq!(
+        stat_path("/sys/fs/cgroup/system.slice/cgroup.procs")
+            .unwrap()
+            .mode,
+        kernel_fs::vfs::S_IFREG | 0o644
+    );
+
+    let fd = open(
+        "/sys/fs/cgroup/cgroup.subtree_control",
+        OpenFlags::RDWR,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    let written = b"+cpu +memory +pids";
+    assert_eq!(write(fd, written).unwrap(), written.len());
+    assert_eq!(lseek(fd, 0, seek::SET).unwrap(), 0);
+    let count = read(fd, &mut buffer).unwrap();
+    assert_eq!(&buffer[..count], b"cpu memory pids\n");
+    close(fd).unwrap();
+    umount("/sys/fs/cgroup").unwrap();
+
+    mount(
+        "/sys/fs/cgroup",
+        "cgroup2",
+        "cgroup2",
+        MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+    )
+    .unwrap();
+    assert_eq!(
+        mkdir("/sys/fs/cgroup/ro.slice", Mode::new(0o755)).unwrap_err(),
+        KernelError::Abi(Errno::EROFS)
+    );
+    umount("/sys/fs/cgroup").unwrap();
+    umount("/sys").unwrap();
 }
 
 #[test]

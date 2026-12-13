@@ -38,7 +38,7 @@ use kernel_fs::vfs::S_IFCHR;
 use kernel_fs::vfs::{
     DirEntry, FileType, Inode, InodeFile, InodeRef, S_IFDIR, S_IFMT, S_IFREG, Vfs,
 };
-use kernel_fs::{CpioEntrySpec, CpioFs, DevFs, DevPtsFs, OverlayFs, ProcFs, SysFs};
+use kernel_fs::{Cgroup2Fs, CpioEntrySpec, CpioFs, DevFs, DevPtsFs, OverlayFs, ProcFs, SysFs};
 use kernel_libs::cpio::CpioArchive;
 
 #[cfg(test)]
@@ -142,6 +142,9 @@ fn setup() -> KernelResult<()> {
     ] {
         vfs.mkdir(directory, Mode::new(0o755))?;
     }
+    // Mount target used by systemd for the unified cgroup hierarchy.
+    vfs.mkdir("/sys/fs", Mode::new(0o755))?;
+    vfs.mkdir("/sys/fs/cgroup", Mode::new(0o755))?;
     // `/dev` is a tmpfs directory only as a mount target: the devtmpfs root
     // hides it once mounted right after the root tmpfs.
     vfs.mkdir("/dev", Mode::new(0o755))?;
@@ -273,8 +276,9 @@ fn mount_flags_from_ms(flags: u32) -> MountFlags {
 /// drivers soportados son `proc` (siempre de solo lectura), `tmpfs`,
 /// `devtmpfs` (nodos de caracteres fijos más dispositivos de bloque
 /// registrados), `devpts` (vista mínima del registro PTY nativo), `sysfs`
-/// (solo lectura; `class/tty`), `overlay` y `ext4` (dispositivo de bloque
-/// resuelto por el registro de devfs); cualquier otro devuelve `ENODEV`.
+/// (solo lectura; `class/tty`), `cgroup2` (jerarquía unificada en memoria para
+/// systemd), `overlay` y `ext4` (dispositivo de bloque resuelto por el
+/// registro de devfs); cualquier otro devuelve `ENODEV`.
 /// `flags` usa los bits Linux `MS_*`; los bits no soportados se ignoran. Un
 /// destino que ya tiene un montaje devuelve `AlreadyExists` (`EEXIST`).
 ///
@@ -324,6 +328,19 @@ pub fn mount(target: &str, source: &str, fstype: &str, flags: u32) -> KernelResu
             source,
             mount_flags | MountFlags::RDONLY,
         ),
+        "cgroup2" => {
+            // The hierarchy validates PIDs against the live process table
+            // and reports the caller as populated once systemd reads procs.
+            kernel_fs::cgroup2::set_process_hooks(crate::process::current_pid, |pid| {
+                crate::process::process_info(pid).is_some() || pid == 1
+            });
+            VFS.lock().mount_fs(
+                &target,
+                &Cgroup2Fs::new(),
+                source,
+                mount_flags | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            )
+        }
         "ext4" => {
             let device = block_device_from_source(source)?;
             // Construye la instancia ext4 antes de tomar el candado del VFS:

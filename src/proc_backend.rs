@@ -108,6 +108,7 @@ pub fn boot_cmdline() -> Vec<u8> {
 const BUILTIN_FILESYSTEMS: &[(&str, bool)] = &[
     ("proc", true),
     ("sysfs", true),
+    ("cgroup2", true),
     ("tmpfs", true),
     ("devtmpfs", true),
     ("devpts", true),
@@ -244,6 +245,8 @@ impl ProcBackend for KernelProcBackend {
     }
 
     fn cgroup(&self) -> Vec<u8> {
+        // Processes are not migrated between cgroups yet, so every process
+        // belongs to the unified hierarchy root.
         b"0::/\n".to_vec()
     }
 
@@ -600,8 +603,34 @@ mod tests {
         let text = String::from_utf8(filesystems_text()).expect("utf8");
         assert!(text.contains("nodev\tdevpts\n"));
         assert!(text.contains("nodev\tproc\n"));
+        assert!(text.contains("nodev\tcgroup2\n"));
         assert!(text.contains("ext4\n"));
         assert!(!text.contains("nodev\text4"));
+    }
+
+    #[test]
+    fn cgroup_reports_the_unified_root() {
+        assert_eq!(BACKEND.cgroup(), b"0::/\n");
+    }
+
+    #[test]
+    fn mountinfo_reports_a_cgroup2_mount() {
+        let tmpfs = kernel_fs::Tmpfs::new();
+        let root = tmpfs.root();
+        let mounts = [
+            MountPoint::new("/", root, MountFlags::empty(), "tmpfs").expect("root mount"),
+            MountPoint::new(
+                "/sys/fs/cgroup",
+                tmpfs.root(),
+                MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+                "cgroup2",
+            )
+            .expect("cgroup2 mount"),
+        ];
+        let text = String::from_utf8(format_mountinfo(&mounts, "/")).expect("utf8");
+        assert!(text.contains(
+            "2 1 0:1 / /sys/fs/cgroup rw,nosuid,nodev,noexec - cgroup2 cgroup2 rw,nosuid,nodev,noexec\n"
+        ));
     }
 
     #[test]

@@ -8,11 +8,13 @@
 //!
 //! Transfers are synchronous: one command in flight, polling completions with
 //! the controller budget. When the PCI function exposes MSI-X the adapter
-//! registers vector [`NVME_MSI_VECTOR`] and arms entry 0; completions are still
-//! polled so a lost interrupt cannot stall the block layer. The block adapter
-//! splits 512-byte requests into chunks of at most [`MAX_IO_BYTES`]. There is
-//! no IOMMU, no SGL and no partition scan; the whole namespace is one block
-//! device. A missing or failed device never blocks the boot path.
+//! registers vector [`NVME_MSI_VECTOR`] and arms entry 0 *before* the I/O CQ
+//! is created, so the single `CREATE_IO_CQ` carries `IEN=1`. A programming
+//! failure falls back to a polling CQ (`IEN=0`), and completions are polled in
+//! both modes so a lost interrupt cannot stall the block layer. The block
+//! adapter splits 512-byte requests into chunks of at most [`MAX_IO_BYTES`].
+//! There is no IOMMU, no SGL and no partition scan; the whole namespace is one
+//! block device. A missing or failed device never blocks the boot path.
 //!
 //! The DMA windows are never freed: `kernel-core` has no frame free path yet.
 
@@ -125,10 +127,10 @@ impl BlockDevice for NvmeBlockDevice {
         check_capacity(state.info.capacity_sectors(), offset, buf.len())?;
         let mut position = offset;
         for chunk in buf.chunks_mut(MAX_IO_BYTES) {
-            state
-                .controller
-                .read(position, chunk)
-                .map_err(KernelError::from)?;
+            state.controller.read(position, chunk).map_err(|error| {
+                log_nvme_error("read", error);
+                KernelError::from(error)
+            })?;
             position += chunk.len() as u64;
         }
         log_irq_once();
@@ -146,10 +148,10 @@ impl BlockDevice for NvmeBlockDevice {
         check_capacity(state.info.capacity_sectors(), offset, buf.len())?;
         let mut position = offset;
         for chunk in buf.chunks(MAX_IO_BYTES) {
-            state
-                .controller
-                .write(position, chunk)
-                .map_err(KernelError::from)?;
+            state.controller.write(position, chunk).map_err(|error| {
+                log_nvme_error("write", error);
+                KernelError::from(error)
+            })?;
             position += chunk.len() as u64;
         }
         log_irq_once();
@@ -159,7 +161,10 @@ impl BlockDevice for NvmeBlockDevice {
     fn flush(&self) -> KernelResult<()> {
         let mut slot = NVME.lock();
         let state = slot.as_mut().ok_or(KernelError::NotFound)?;
-        state.controller.flush().map_err(KernelError::from)?;
+        state.controller.flush().map_err(|error| {
+            log_nvme_error("flush", error);
+            KernelError::from(error)
+        })?;
         log_irq_once();
         Ok(())
     }
@@ -262,58 +267,112 @@ fn log_hex(value: u64) {
     crate::console::write_hex(value);
 }
 
-/// Enable MSI-X on the running controller when the function exposes it.
+/// Log one failed controller operation with the NVMe status that caused it.
+fn log_nvme_error(operation: &str, error: NvmeError) {
+    log("kernel: nvme ");
+    log(operation);
+    match error {
+        NvmeError::Completion {
+            command_id,
+            opcode,
+            status,
+        } => {
+            log(" completion cmd=");
+            log_u64(u64::from(command_id));
+            log(" opcode=");
+            log_hex(u64::from(opcode));
+            log(" status=");
+            log_hex(u64::from(status));
+        }
+        NvmeError::UnexpectedCompletion { expected, actual } => {
+            log(" unexpected expected=");
+            log_u64(u64::from(expected));
+            log(" actual=");
+            log_u64(u64::from(actual));
+        }
+        other => {
+            log(" error=");
+            log(crate::acpi::error_tag(KernelError::from(other)));
+        }
+    }
+    log("\n");
+}
+
+/// Resolve MSI-X and register the interrupt handler before the controller
+/// creates its I/O CQ.
 ///
-/// The table usually lives in BAR0; when the capability selects another BAR
-/// the adapter maps that window and programs it through the controller's
-/// explicit-table entry point. Failure never disables the polling path.
-fn enable_msix(
-    controller: &mut NvmeController<MmioRegion, DmaBuffer>,
+/// `None` means polling mode: the function has no usable capability or the
+/// vector is already claimed. Registration happens before `start_with_irq`,
+/// which programs the table and enables the capability with the CQ still
+/// absent, so the only `CREATE_IO_CQ` call carries `IEN=1`.
+fn prepare_msix(config: &LegacyPciConfig, address: PciAddress) -> Option<MsixCapability> {
+    let capability = find_capability(config, address, CAP_ID_MSIX)
+        .ok()
+        .flatten()?;
+    let msix = MsixCapability::parse(config, address, capability).ok()?;
+    kernel_core::arch::x86_64::msi::register(NVME_MSI_VECTOR, nvme_irq).ok()?;
+    Some(msix)
+}
+
+/// Start the controller with MSI-X armed before the I/O queue exists.
+///
+/// The table normally lives in BAR0; when the capability selects another BAR
+/// the adapter maps that window and uses the explicit-table constructor.
+/// Failures inside the driver fall back to a polling CQ; failures before the
+/// controller exists (no capability, missing table BAR) use [`NvmeController::start`].
+#[allow(clippy::too_many_arguments)]
+fn start_controller(
+    region: MmioRegion,
+    admin: DmaBuffer,
+    io: DmaBuffer,
+    data: DmaBuffer,
     config: &mut LegacyPciConfig,
     address: PciAddress,
     bars: &[Bar; 6],
     mapper: &mut ActivePageTablesMapper,
-) -> usize {
-    let Ok(Some(capability)) = find_capability(config, address, CAP_ID_MSIX) else {
-        return 0;
-    };
-    let Ok(msix) = MsixCapability::parse(config, address, capability) else {
-        return 0;
-    };
-    if kernel_core::arch::x86_64::msi::register(NVME_MSI_VECTOR, nvme_irq).is_err() {
-        return 0;
+) -> KernelResult<NvmeController<MmioRegion, DmaBuffer>> {
+    const NVME_MSIX_ENABLED: bool = true;
+    if !NVME_MSIX_ENABLED {
+        return NvmeController::start(region, admin, io, data).map_err(KernelError::from);
     }
+    let Some(msix) = prepare_msix(config, address) else {
+        return NvmeController::start(region, admin, io, data).map_err(KernelError::from);
+    };
     let apic_base = kernel_core::arch::x86_64::timer::apic_base();
     let apic_id = kernel_core::arch::x86_64::apic::LocalApic::new(apic_base).id() as u8;
-    let result = if msix.table_bar() == 0 {
-        controller.enable_msix(config, address, bars, apic_id, NVME_MSI_VECTOR)
-    } else {
-        match bars.get(usize::from(msix.table_bar())).copied() {
-            Some(Bar::Memory { base, size, .. }) => match MmioRegion::map(mapper, base, size) {
-                Ok(mut table) => controller.enable_msix_with_table(
-                    config,
-                    address,
-                    bars,
-                    &mut table,
-                    apic_id,
-                    NVME_MSI_VECTOR,
-                ),
-                Err(error) => Err(NvmeError::Kernel(error)),
-            },
-            _ => Err(NvmeError::NotSupported),
-        }
+    if msix.table_bar() == 0 {
+        return NvmeController::start_with_irq(
+            region,
+            admin,
+            io,
+            data,
+            config,
+            address,
+            bars,
+            apic_id,
+            NVME_MSI_VECTOR,
+        )
+        .map_err(KernelError::from);
+    }
+    let Some(Bar::Memory { base, size, .. }) = bars.get(usize::from(msix.table_bar())).copied()
+    else {
+        return NvmeController::start(region, admin, io, data).map_err(KernelError::from);
     };
-    match result {
-        Ok(vectors) => {
-            NVME_MSIX.store(true, Ordering::Relaxed);
-            vectors
-        }
-        Err(error) => {
-            log("kernel: nvme msix error=");
-            log(crate::acpi::error_tag(KernelError::from(error)));
-            log("\n");
-            0
-        }
+    match MmioRegion::map(mapper, base, size) {
+        Ok(mut table) => NvmeController::start_with_irq_table(
+            region,
+            admin,
+            io,
+            data,
+            config,
+            address,
+            bars,
+            &mut table,
+            apic_id,
+            NVME_MSI_VECTOR,
+        )
+        .map_err(KernelError::from),
+        Err(_) => NvmeController::start(region, admin, io, data).map_err(KernelError::from),
     }
 }
 
@@ -349,22 +408,27 @@ pub fn init() -> KernelResult<(u16, u16, u64)> {
     let data = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DATA_FRAMES))
         .ok_or(KernelError::NoMemory)?;
 
-    let mut controller =
-        NvmeController::start(region, admin, io, data).map_err(KernelError::from)?;
-    // QEMU/TCG currently corrupts an in-flight queue when MSI-X forces a
-    // delete/recreate of the I/O CQ; keep the driver in polling mode until the
-    // interrupt queue lifecycle is fixed. The MSI-X code remains tested and is
-    // used by e1000e/xHCI.
-    const NVME_MSIX_ENABLED: bool = false;
-    let vectors = if NVME_MSIX_ENABLED {
-        enable_msix(&mut controller, &mut config, address, &bars, &mut mapper)
-    } else {
-        0
-    };
+    let controller = start_controller(
+        region,
+        admin,
+        io,
+        data,
+        &mut config,
+        address,
+        &bars,
+        &mut mapper,
+    )?;
+    if let Some(error) = controller.msix_error() {
+        log("kernel: nvme msix error=");
+        log(crate::acpi::error_tag(KernelError::from(error)));
+        log("\n");
+    }
+    let msix_active = controller.msix_active();
+    NVME_MSIX.store(msix_active, Ordering::Relaxed);
     let info = *controller.info();
 
     log("kernel: nvme msix=");
-    log(if vectors > 0 { "1" } else { "0" });
+    log(if msix_active { "1" } else { "0" });
     log("\n");
     log("kernel: nvme bus=");
     log_u64(u64::from(address.bus()));

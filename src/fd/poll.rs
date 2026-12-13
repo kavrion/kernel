@@ -231,7 +231,7 @@ mod pty_tests {
     use kernel_fs::vfs::S_IFCHR;
 
     use crate::console::{DEFAULT_WINSIZE, ECHO, ICANON, ISIG};
-    use crate::fd::{POLLERR, POLLHUP, POLLOUT, fd_close, fd_close_all, fd_dup, fd_init};
+    use crate::fd::{POLLERR, POLLHUP, POLLIN, POLLOUT, fd_close, fd_close_all, fd_dup, fd_init};
     use crate::pty::{
         PTY_CAPACITY, PtyEnd, PtyPair, PtyPath, PtySide, classify_path, open_master, open_slave,
         reset_for_test,
@@ -517,6 +517,47 @@ mod pty_tests {
 
         fd_close(0, duplicate).unwrap();
         fd_close(0, slave).unwrap();
+        fd_close_all(0);
+        fd_init(0).unwrap();
+        reset_for_test();
+    }
+
+    #[test]
+    fn fd_poll_tracks_pty_queue_readiness_and_drain() {
+        let _guard = TEST_LOCK.lock();
+        crate::vfs::init().unwrap();
+        fd_init(0).unwrap();
+        reset_for_test();
+
+        let master = crate::fd::fd_open(0, "/dev/ptmx", OpenFlags::RDWR, Mode::new(0)).unwrap();
+        let (pair, _) = crate::fd::fd_pty(0, master).unwrap();
+        pair.set_locked(false);
+        let slave = crate::fd::fd_open(0, "/dev/pts/0", OpenFlags::RDWR, Mode::new(0)).unwrap();
+
+        assert_eq!(crate::fd::fd_poll(0, master, POLLIN), 0);
+        crate::vfs::write(slave, b"hi\n").unwrap();
+        assert_eq!(crate::fd::fd_poll(0, master, POLLIN), POLLIN);
+        let mut buffer = [0u8; 16];
+        assert_eq!(crate::vfs::read(master, &mut buffer).unwrap(), 4);
+        assert_eq!(&buffer[..4], b"hi\r\n");
+        assert_eq!(crate::fd::fd_poll(0, master, POLLIN), 0);
+
+        crate::vfs::write(master, b"x\n").unwrap();
+        assert_eq!(crate::fd::fd_poll(0, slave, POLLIN), POLLIN);
+        assert_eq!(crate::fd::fd_poll(0, master, POLLIN), POLLIN);
+        assert_eq!(crate::vfs::read(slave, &mut buffer).unwrap(), 2);
+        assert_eq!(&buffer[..2], b"x\n");
+        assert_eq!(crate::vfs::read(master, &mut buffer).unwrap(), 3);
+        assert_eq!(&buffer[..3], b"x\r\n");
+        assert_eq!(crate::fd::fd_poll(0, slave, POLLIN), 0);
+        assert_eq!(crate::fd::fd_poll(0, master, POLLIN), 0);
+
+        fd_close(0, slave).unwrap();
+        assert_eq!(
+            crate::fd::fd_poll(0, master, POLLIN),
+            POLLIN | POLLHUP | POLLERR
+        );
+        fd_close(0, master).unwrap();
         fd_close_all(0);
         fd_init(0).unwrap();
         reset_for_test();

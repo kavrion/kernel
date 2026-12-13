@@ -62,6 +62,18 @@ fn termios_to_2(source: Termios) -> Termios2 {
     target
 }
 
+/// Wake PTY readers, writers and pollers after a readiness transition.
+///
+/// Readiness changes while the descriptor object locks are held, so wake-ups
+/// run only from the syscall layer once the transfer completed.
+fn wake_pty_fd(fd: u64) {
+    if let Some(slot) = crate::process::current_index()
+        && let Some((pair, _)) = crate::fd::fd_pty(slot, fd)
+    {
+        crate::process::wake_pty_waiters(&pair);
+    }
+}
+
 /// `read(fd, buf, len)` through the per-process descriptor table.
 ///
 /// Console, files and redirections all take the same path; the descriptor
@@ -432,6 +444,10 @@ pub(super) fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64)
             None => {}
         }
     }
+    if total > 0 {
+        wake_pty_fd(in_fd);
+        wake_pty_fd(out_fd);
+    }
     match error {
         Some(errno) if total == 0 => errno.as_i64(),
         _ => total as i64,
@@ -531,6 +547,9 @@ pub(super) fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
             break;
         }
     }
+    if total > 0 {
+        wake_pty_fd(fd);
+    }
     i64::try_from(total).unwrap_or(Errno::EOVERFLOW.as_i64())
 }
 
@@ -581,6 +600,9 @@ pub(super) fn sys_readv(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
         if read < len {
             break;
         }
+    }
+    if total > 0 {
+        wake_pty_fd(fd);
     }
     i64::try_from(total).unwrap_or(Errno::EOVERFLOW.as_i64())
 }
@@ -636,7 +658,12 @@ pub(super) fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
 pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     let slot = crate::process::current_index().unwrap_or(0);
     if let Some((pair, side)) = crate::fd::fd_pty(slot, fd) {
-        return pty_ioctl(&pair, side, request, arg);
+        let result = pty_ioctl(&pair, side, request, arg);
+        if result >= 0 {
+            // Termios, flush and winsize changes can alter queue readiness.
+            crate::process::wake_pty_waiters(&pair);
+        }
+        return result;
     }
     // Dynamic character devices (for example /dev/dri/card0) receive the raw
     // request and argument and validate user pointers with the copy helpers

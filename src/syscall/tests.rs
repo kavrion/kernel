@@ -2287,6 +2287,10 @@ fn statfs_magics_and_capacity_are_coherent() {
         magic::PROC_SUPER_MAGIC
     );
     assert_eq!(
+        super::fs::statfs_for_name("cgroup2", false).f_type,
+        0x6367_7270
+    );
+    assert_eq!(
         super::fs::statfs_for_name("ext4", false).f_type,
         magic::EXT4_SUPER_MAGIC
     );
@@ -2315,6 +2319,7 @@ fn statfs_magics_and_capacity_are_coherent() {
         ("tmpfs", false),
         ("devtmpfs", false),
         ("proc", true),
+        ("cgroup2", false),
         ("ext4", false),
         ("rootfs", false),
         ("overlay", false),

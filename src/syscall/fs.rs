@@ -18,6 +18,9 @@ use crate::vfs::Metadata;
 
 use super::user::{user_cstr, user_slice_mut, write_user};
 
+/// Linux `CGROUP2_SUPER_MAGIC`, reported for a mounted `cgroup2` hierarchy.
+const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+
 /// Decode a Linux `dirfd` argument.
 ///
 /// glibc passes `AT_FDCWD` (-100) as a 32-bit value in a 64-bit register, so
@@ -643,6 +646,7 @@ pub(crate) fn statfs_for_name(name: &str, readonly: bool) -> Statfs {
             0,
             0,
         ),
+        "cgroup2" => (CGROUP2_SUPER_MAGIC, 0, 0, 0, 0),
         "ext4" => (
             magic::EXT4_SUPER_MAGIC,
             1_048_576,

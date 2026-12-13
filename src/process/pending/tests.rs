@@ -237,6 +237,102 @@ fn unexpired_poll_completion_reblocks_and_restores_the_pending_entry() {
 }
 
 #[test]
+fn pty_activity_wakes_readers_writers_and_pollers() {
+    let _table_guard = TABLE_TEST_LOCK.lock();
+    let _pending_guard = PENDING_TEST_LOCK.lock();
+    clear_all();
+    test_support::clear();
+
+    let pair = Arc::new(crate::pty::PtyPair::new(0));
+    let other = Arc::new(crate::pty::PtyPair::new(1));
+    for slot in 1..=4 {
+        test_support::install(slot, 10 + slot as u64, TaskState::Blocked);
+    }
+    assert!(set_pending(
+        1,
+        Pending::PtyRead {
+            pair: Arc::clone(&pair),
+            side: crate::pty::PtySide::Master,
+            ptr: 0x0040_1000,
+            len: 8,
+        }
+    ));
+    assert!(set_pending(
+        2,
+        Pending::PtyWrite {
+            pair: Arc::clone(&pair),
+            side: crate::pty::PtySide::Slave,
+            ptr: 0x0040_2000,
+            len: 8,
+        }
+    ));
+    assert!(set_pending(
+        3,
+        Pending::Poll {
+            fds_ptr: 0x0040_3000,
+            nfds: 1,
+            deadline: None,
+        }
+    ));
+    assert!(set_pending(
+        4,
+        Pending::Epoll {
+            state: Arc::new(EpollState::new()),
+            events_ptr: 0x0040_4000,
+            maxevents: 1,
+            deadline: None,
+        }
+    ));
+    test_support::install(5, 20, TaskState::Blocked);
+    assert!(set_pending(
+        5,
+        Pending::PtyRead {
+            pair: Arc::clone(&other),
+            side: crate::pty::PtySide::Master,
+            ptr: 0x0040_5000,
+            len: 8,
+        }
+    ));
+
+    wake_pty_waiters(&pair);
+
+    let state = |slot: usize| test_support::state(slot);
+    assert_eq!(state(1), Some(TaskState::Runnable));
+    assert_eq!(state(2), Some(TaskState::Runnable));
+    assert_eq!(state(3), Some(TaskState::Runnable));
+    assert_eq!(state(4), Some(TaskState::Runnable));
+    assert_eq!(state(5), Some(TaskState::Blocked));
+
+    clear_all();
+    test_support::clear();
+}
+
+#[test]
+fn closing_a_pty_end_wakes_poll_waiters() {
+    let _table_guard = TABLE_TEST_LOCK.lock();
+    let _pending_guard = PENDING_TEST_LOCK.lock();
+    clear_all();
+    test_support::clear();
+
+    test_support::install(1, 10, TaskState::Blocked);
+    assert!(set_pending(
+        1,
+        Pending::Poll {
+            fds_ptr: 0x0040_2000,
+            nfds: 1,
+            deadline: None,
+        }
+    ));
+    let pair = Arc::new(crate::pty::PtyPair::new(0));
+    let end = crate::pty::PtyEnd::master(Arc::clone(&pair), kernel_abi::flags::OpenFlags::RDWR);
+    drop(end);
+    assert_eq!(test_support::state(1), Some(TaskState::Runnable));
+
+    clear_all();
+    test_support::clear();
+}
+
+#[test]
 fn a_pipe_write_wakes_poll_waiters_without_a_matching_end() {
     let _table_guard = TABLE_TEST_LOCK.lock();
     let _pending_guard = PENDING_TEST_LOCK.lock();
