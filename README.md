@@ -9,6 +9,12 @@ Este README es un índice. La documentación completa vive en [`docs/`](docs/REA
 las páginas 01-12 conservan el contenido técnico que antes ocupaba este archivo,
 y [`docs/tecnica/`](docs/tecnica/) mantiene el detalle canónico por dominio.
 
+**F6a (rootfs Arch):** `chroot` + `execve` desde VFS ya ejecutan binarios
+dinámicos del rootfs Arch; `systemctl --version` y `systemd` arrancan como PID1.
+El smoke es `kernel-tests/qemu/f6-rootfs-smoke.py` (virtio/NVMe, `cache/f6/`).
+systemd todavía no llega a `multi-user.target`: quedan cgroup2, netlink/udev,
+logind y la estabilización PTY/pthread tras el cambio de symlinks.
+
 **Estado:** F0-F4.3 cerrados; F5 software cerrado en VM: NVMe real, xHCI,
 e1000e con MSI-X e IRQ, remapping VT-d real (`iommu remap ok`, DMA traducido
 con `nvme-smoke.py` e `IOMMU_DEV=1`), AML mínimo con `\_S5` y poweroff ACPI,
