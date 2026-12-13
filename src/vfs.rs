@@ -932,7 +932,14 @@ pub(crate) fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResul
             Err(error) => return Err(error),
         }
     }
-    match kernel_fs::vfs::walk_mount(&mount, &absolute) {
+    // `O_PATH|O_NOFOLLOW` references the final symlink itself instead of its
+    // target, like Linux; every other open keeps the historical follow rule.
+    let inode = if flags.contains(OpenFlags::PATH) && flags.contains(OpenFlags::NOFOLLOW) {
+        kernel_fs::vfs::walk_mount_nofollow(&mount, &absolute)
+    } else {
+        kernel_fs::vfs::walk_mount(&mount, &absolute)
+    };
+    match inode {
         Ok(inode) => {
             if mount.flags().contains(MountFlags::RDONLY) && access != 0 {
                 return Err(KernelError::Abi(Errno::EROFS));

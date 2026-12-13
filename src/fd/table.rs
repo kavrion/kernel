@@ -38,16 +38,42 @@ pub const FD_MAX: usize = 64;
 pub struct FileObject {
     pub(super) file: Box<dyn File>,
     pub(super) path: Option<String>,
+    /// `O_PATH` descriptor: a reference without read/write access.
+    pub(super) path_only: bool,
+    /// Access mode bits (`O_RDONLY`/`O_WRONLY`/`O_RDWR`) reported by `F_GETFL`.
+    pub(super) access: u32,
     /// Owner token reserved for the pending advisory-lock (`flock`) support.
     pub(super) flock_owner: Option<u64>,
 }
 
 impl FileObject {
     /// Wrap an open file; `path` must be absolute and normalized.
+    #[cfg(test)]
     pub(super) fn new(file: Box<dyn File>, path: Option<String>) -> Self {
+        Self::with_access(file, path, 0, false)
+    }
+
+    /// Wrap an open file opened with the given access mode bits.
+    pub(super) fn new_open(file: Box<dyn File>, path: Option<String>, access: u32) -> Self {
+        Self::with_access(file, path, access, false)
+    }
+
+    /// Wrap an `O_PATH` reference; `path` must be absolute and normalized.
+    pub(super) fn new_path_only(file: Box<dyn File>, path: Option<String>) -> Self {
+        Self::with_access(file, path, 0, true)
+    }
+
+    fn with_access(
+        file: Box<dyn File>,
+        path: Option<String>,
+        access: u32,
+        path_only: bool,
+    ) -> Self {
         Self {
             file,
             path,
+            path_only,
+            access: access & 0o3,
             flock_owner: None,
         }
     }
@@ -55,6 +81,16 @@ impl FileObject {
     /// Absolute path this descriptor was opened through, when known.
     pub fn path(&self) -> Option<&str> {
         self.path.as_deref()
+    }
+
+    /// True when the descriptor only references a path (`O_PATH`).
+    pub fn path_only(&self) -> bool {
+        self.path_only
+    }
+
+    /// Access mode bits reported by `fcntl(F_GETFL)`.
+    pub fn access_flags(&self) -> u32 {
+        self.access
     }
 
     /// Current advisory-lock owner token, or `None` when unlocked.

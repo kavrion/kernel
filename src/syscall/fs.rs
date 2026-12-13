@@ -556,6 +556,52 @@ pub(super) fn sys_faccessat(dirfd: u64, ptr: u64) -> i64 {
     }
 }
 
+/// `faccessat2(dirfd, path, mode, flags)`: access with Linux2 flags.
+///
+/// The kernel has no permission model yet, so a non-empty path only checks
+/// existence and the final-symlink policy. Empty paths with `AT_EMPTY_PATH`
+/// validate the descriptor itself; this is what glibc's `access_fd(fd, "",
+/// AT_EMPTY_PATH)` needs.
+pub(super) fn sys_faccessat2(dirfd: u64, ptr: u64, _mode: u64, flags: u64) -> i64 {
+    const AT_EACCESS: u32 = 0x200;
+    const AT_SYMLINK_NOFOLLOW: u32 = at::SYMLINK_NOFOLLOW as u32;
+    const AT_EMPTY_PATH: u32 = at::EMPTY_PATH as u32;
+    let flags = match u32::try_from(flags) {
+        Ok(flags) if flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) == 0 => flags,
+        _ => return Errno::EINVAL.as_i64(),
+    };
+    let dirfd = decode_dirfd(dirfd);
+    let path = match user_cstr(ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    if path.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return Errno::ENOENT.as_i64();
+        }
+        let Ok(fd) = u64::try_from(dirfd) else {
+            return Errno::EBADF.as_i64();
+        };
+        let slot = crate::process::current_resource_slot()
+            .or_else(crate::process::current_index)
+            .unwrap_or(0);
+        return if crate::fd::fd_is_open(slot, fd) {
+            0
+        } else {
+            Errno::EBADF.as_i64()
+        };
+    }
+    let metadata_flags = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        AT_SYMLINK_NOFOLLOW
+    } else {
+        0
+    };
+    match metadata_at(dirfd, &path, metadata_flags) {
+        Ok(_) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
 /// Build the Linux x86_64 `struct stat` from the portable VFS metadata.
 ///
 /// Devices are not tracked yet, so `st_dev`/`st_rdev` stay zero. Owner, link

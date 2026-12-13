@@ -127,10 +127,38 @@ pub fn fd_close_cloexec(slot: usize) {
 /// Linux numbers open files from the lowest free slot, including 0..=2 when
 /// they were closed. `O_CLOEXEC` is recorded in the slot. A full table is
 /// `EMFILE`; an invalid access mode is `EINVAL`.
+///
+/// `O_PATH` opens a pure reference: no read/write access is granted, the
+/// character-device driver is not invoked and FIFO endpoints are not opened.
+/// The descriptor keeps the absolute path so `*at` lookups and [`fd_dir_path`]
+/// can resolve relative names against it. Only `O_DIRECTORY`, `O_NOFOLLOW` and
+/// `O_CLOEXEC` may accompany it, like Linux.
 pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelResult<u64> {
     let access = flags.bits() & 0o3;
     if access == 0o3 {
         return Err(KernelError::InvalidArgument);
+    }
+    if flags.contains(OpenFlags::PATH) {
+        const PATH_ALLOWED: u32 = OpenFlags::PATH.bits()
+            | OpenFlags::DIRECTORY.bits()
+            | OpenFlags::NOFOLLOW.bits()
+            | OpenFlags::CLOEXEC.bits();
+        if flags.bits() & !PATH_ALLOWED != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let cwd = crate::process::current_cwd();
+        let absolute = kernel_fs::path::resolve_at(cwd.as_str(), path)?;
+        let file = crate::vfs::open_file(&absolute, flags, mode)?;
+        // A path-only descriptor never owns driver state: character devices
+        // are referenced through their inode and named FIFOs stay unopened.
+        return fd_insert(
+            slot,
+            FdObject::File(FileObject::new_path_only(
+                alloc::boxed::Box::new(file),
+                Some(absolute),
+            )),
+            flags.contains(OpenFlags::CLOEXEC),
+        );
     }
     // /dev/tty resolves to the controlling terminal of the current session
     // when one is installed; without a controlling PTY it keeps falling back
@@ -187,9 +215,10 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
     } else if file.inode_ref().file_type() == FileType::Fifo {
         fifo::open(&**file.inode_ref(), flags)?
     } else {
-        FdObject::File(FileObject::new(
+        FdObject::File(FileObject::new_open(
             alloc::boxed::Box::new(file),
             Some(absolute),
+            access,
         ))
     };
     fd_insert(slot, object, flags.contains(OpenFlags::CLOEXEC))
@@ -237,8 +266,9 @@ pub fn fd_flock_unlock(slot: usize, fd: u64) -> KernelResult<()> {
 /// Absolute path of the directory behind `fd`.
 ///
 /// Returns `EBADF` for a missing or closed descriptor and `ENOTDIR` when the
-/// object is not a file or its inode is not a directory. A directory opened
-/// through [`fd_open`] always carries its normalized absolute path; `None` is
+/// object is not a file or its inode is not a directory. `O_PATH` directory
+/// descriptors carry the same recorded path as regular read-only ones, so
+/// `mkdirat`/`openat` can resolve relative names against them. `None` is
 /// reserved for internal test files created without a path, which the `*at`
 /// resolver reports as `EINVAL`.
 pub fn fd_dir_path(slot: usize, fd: u64) -> KernelResult<Option<String>> {
@@ -478,7 +508,12 @@ pub fn fd_read(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
     match &mut *entry {
         FdObject::Console { read: true, .. } => crate::syscall::console_read(buffer),
         FdObject::Console { .. } => Err(KernelError::Abi(Errno::EBADF)),
-        FdObject::File(file) => file.read(buffer),
+        FdObject::File(file) => {
+            if file.path_only() {
+                return Err(KernelError::Abi(Errno::EBADF));
+            }
+            file.read(buffer)
+        }
         FdObject::CharDevice(object) => {
             if !object.read {
                 return Err(KernelError::Abi(Errno::EBADF));
@@ -533,7 +568,12 @@ pub fn fd_pread(slot: usize, fd: u64, buffer: &mut [u8], offset: u64) -> KernelR
     let object = fd_object(slot, fd)?;
     let entry = object.lock();
     match &*entry {
-        FdObject::File(file) => file.inode().read(offset, buffer),
+        FdObject::File(file) => {
+            if file.path_only() {
+                return Err(KernelError::Abi(Errno::EBADF));
+            }
+            file.inode().read(offset, buffer)
+        }
         FdObject::CharDevice(_) => Err(KernelError::Abi(Errno::ESPIPE)),
         FdObject::Console { .. }
         | FdObject::PipeRead(_)
@@ -562,7 +602,12 @@ pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
             Ok(data.len())
         }
         FdObject::Console { .. } => Err(KernelError::Abi(Errno::EBADF)),
-        FdObject::File(file) => file.write(data),
+        FdObject::File(file) => {
+            if file.path_only() {
+                return Err(KernelError::Abi(Errno::EBADF));
+            }
+            file.write(data)
+        }
         FdObject::CharDevice(object) => {
             if !object.write {
                 return Err(KernelError::Abi(Errno::EBADF));
@@ -617,7 +662,12 @@ pub fn fd_lseek(slot: usize, fd: u64, offset: i64, whence: i32) -> KernelResult<
         | FdObject::PtyMaster(_)
         | FdObject::PtySlave(_)
         | FdObject::Socket(_) => Err(KernelError::Abi(Errno::ESPIPE)),
-        FdObject::File(file) => file.seek(Off::new(offset), whence),
+        FdObject::File(file) => {
+            if file.path_only() {
+                return Err(KernelError::Abi(Errno::EBADF));
+            }
+            file.seek(Off::new(offset), whence)
+        }
     }
 }
 
@@ -651,6 +701,9 @@ fn fd_getdents_impl(
     let FdObject::File(file) = &mut *entry else {
         return Err(KernelError::Abi(Errno::ENOTDIR));
     };
+    if file.path_only() {
+        return Err(KernelError::Abi(Errno::EBADF));
+    }
     if !file.inode().file_type().is_dir() {
         return Err(KernelError::Abi(Errno::ENOTDIR));
     }
@@ -769,7 +822,8 @@ pub fn fd_set_cloexec(slot: usize, fd: u64, cloexec: bool) -> KernelResult<()> {
 /// Status flags used by `fcntl(F_GETFL)`.
 ///
 /// `O_NONBLOCK` is reported for pipe ends, PTY ends, eventfds and dynamic
-/// character devices (evdev); console and regular files report zero.
+/// character devices (evdev); regular files report the access mode they were
+/// opened with and `O_PATH` descriptors add the `O_PATH` bit.
 pub fn fd_status_flags(slot: usize, fd: u64) -> KernelResult<u32> {
     let object = fd_object(slot, fd)?;
     let entry = object.lock();
@@ -784,11 +838,20 @@ pub fn fd_status_flags(slot: usize, fd: u64) -> KernelResult<u32> {
         FdObject::Socket(socket) => socket.nonblock(),
         _ => false,
     };
-    Ok(if nonblock {
-        OpenFlags::NONBLOCK.bits()
-    } else {
-        0
-    })
+    // Regular files report the mode they were opened with. glibc's
+    // `fdopen("w")` refuses an `O_WRONLY` descriptor whose `F_GETFL` claims
+    // `O_RDONLY` with `EINVAL`.
+    let mut flags = match &*entry {
+        FdObject::File(file) => file.access_flags(),
+        _ => 0,
+    };
+    if nonblock {
+        flags |= OpenFlags::NONBLOCK.bits();
+    }
+    if matches!(&*entry, FdObject::File(file) if file.path_only()) {
+        flags |= OpenFlags::PATH.bits();
+    }
+    Ok(flags)
 }
 
 /// Apply the subset of `fcntl(F_SETFL)` modelled by this kernel.
@@ -857,7 +920,13 @@ pub fn fd_access(slot: usize, fd: u64) -> Option<(bool, bool)> {
     match &*entry {
         FdObject::Console { read, write } => Some((*read, *write)),
         FdObject::CharDevice(object) => Some((object.read, object.write)),
-        FdObject::File(_) => Some((true, true)),
+        FdObject::File(file) => {
+            if file.path_only() {
+                Some((false, false))
+            } else {
+                Some((true, true))
+            }
+        }
         FdObject::PipeRead(_) => Some((true, false)),
         FdObject::PipeWrite(_) => Some((false, true)),
         FdObject::Epoll(_) => Some((false, false)),

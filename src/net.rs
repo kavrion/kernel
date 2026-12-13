@@ -23,6 +23,10 @@
 //! bloqueos de lectura/aceptación usan `Pending::NetRead`/`NetAccept` y los
 //! `write`/`connect`/`shutdown` locales despiertan a los waiters. Los errores de una pila ausente se traducen
 //! a `ENETDOWN`; un puerto no enlazado en `send` es `EADDRNOTAVAIL`/`ENOTCONN`.
+//! `AF_NETLINK` acepta `NETLINK_ROUTE` y `NETLINK_KOBJECT_UEVENT` para que
+//! systemd/udev abran sus sockets: `bind` guarda pid/grupos, los envíos al
+//! kernel se descartan y las recepciones devuelven `EAGAIN` (aún no se emiten
+//! uevents).
 //!
 //! Current limits: `recv`/`recvfrom` sleep until a datagram or segment
 //! arrives (or a signal cancels them with `EINTR`), except with `MSG_DONTWAIT`,
@@ -60,10 +64,12 @@ use crate::virtio_net::VirtioNet;
 
 mod boot_dhcp;
 mod net_socket;
+mod netlink_socket;
 mod sockopt;
 mod tcp_socket;
 mod unix_socket;
 pub use net_socket::{AcceptedSocket, NetSocket};
+pub use netlink_socket::NetlinkSocket;
 pub use sockopt::{
     DEFAULT_SOCKET_BUF, IP_TOS, IPPROTO_IP, SO_ACCEPTCONN, SO_DOMAIN, SO_ERROR, SO_KEEPALIVE,
     SO_PASSCRED, SO_PROTOCOL, SO_RCVBUF, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDBUF, SO_SNDTIMEO,

@@ -1,17 +1,23 @@
-//! Syscalls de sockets IPv4 (UDP/TCP) y locales `AF_UNIX`.
+//! Syscalls de sockets IPv4 (UDP/TCP), locales `AF_UNIX` y `AF_NETLINK`.
 //!
 //! Implementa el subconjunto de la ABI Linux x86_64 necesario para
-//! `AF_INET`/`SOCK_DGRAM`, `AF_INET`/`SOCK_STREAM` cliente y servidor, y los
-//! sockets locales `AF_UNIX` (`SOCK_STREAM`/`SOCK_DGRAM`, pathname y abstract):
-//! `socket`, `bind`, `connect`, `listen`, `accept`/`accept4`, `sendto`,
-//! `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `setsockopt` y
-//! `getsockopt`. `sendto`/`recvfrom` accept `MSG_NOSIGNAL` (ignored, as Rust's
-//! `TcpStream::write` sends it) and `MSG_DONTWAIT` (`recvfrom` returns
-//! `EAGAIN` instead of sleeping; sends never sleep in this phase). `MSG_PEEK`
-//! and any other unknown bit stay `EINVAL` because the receive queues only
-//! expose destructive pops. The buffers are validated with the
-//! [`super::user`] helpers. On a TCP socket `sendto`/`recvfrom` operate on
-//! the connected stream, mirroring `write(2)`/`read(2)`.
+//! `AF_INET`/`SOCK_DGRAM`, `AF_INET`/`SOCK_STREAM` cliente y servidor, los
+//! sockets locales `AF_UNIX` (`SOCK_STREAM`/`SOCK_DGRAM`, pathname y abstract)
+//! y los netlink `NETLINK_ROUTE`/`NETLINK_KOBJECT_UEVENT` que systemd y udev
+//! abren al arrancar: `socket`, `bind`, `connect`, `listen`, `accept`/`accept4`,
+//! `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`,
+//! `setsockopt` y `getsockopt`. `socket(AF_NETLINK, SOCK_RAW|SOCK_DGRAM, 0|15)`
+//! crea un socket netlink; `bind` valida un `sockaddr_nl` y guarda pid/grupos,
+//! `getsockname` los devuelve, `sendto`/`send` descartan el datagrama (los
+//! grupos multicast no permitidos dan `EPERM`) y `recvfrom` devuelve `EAGAIN`
+//! porque todavía no se emiten eventos. `sendto`/`recvfrom` accept
+//! `MSG_NOSIGNAL` (ignored, as Rust's `TcpStream::write` sends it) and
+//! `MSG_DONTWAIT` (`recvfrom` returns `EAGAIN` instead of sleeping; sends never
+//! sleep in this phase). `MSG_PEEK` and any other unknown bit stay `EINVAL`
+//! because the receive queues only expose destructive pops. The buffers are
+//! validated with the [`super::user`] helpers. On a TCP socket
+//! `sendto`/`recvfrom` operate on the connected stream, mirroring
+//! `write(2)`/`read(2)`.
 //!
 //! `recvfrom`, `read(2)` and `accept(2)` on a socket sleep
 //! (`Pending::NetRead`/`Pending::NetAccept`) until data/a handshake arrives or
@@ -50,11 +56,12 @@ use kernel_abi::Errno;
 use kernel_abi::structs::Timeval;
 use kernel_core::KernelError;
 use kernel_net::Ipv4Addr;
+use kernel_net::netlink::{self, NetlinkProtocol, NetlinkSocketType};
 use kernel_net::unix::{self, UnixAddr, UnixSocketType};
 
 use crate::net::{
-    NetSocket, SO_ACCEPTCONN, SO_DOMAIN, SO_ERROR, SO_PROTOCOL, SO_TYPE, SOCKOPT_TIMEVAL_LEN,
-    SOL_SOCKET, SockOptValue, SockOptions, TCP_MAX_BACKLOG,
+    NetSocket, NetlinkSocket, SO_ACCEPTCONN, SO_DOMAIN, SO_ERROR, SO_PROTOCOL, SO_TYPE,
+    SOCKOPT_TIMEVAL_LEN, SOL_SOCKET, SockOptValue, SockOptions, TCP_MAX_BACKLOG,
 };
 
 use super::user::{read_user, user_slice, user_slice_mut, write_user};
@@ -63,10 +70,18 @@ use super::user::{read_user, user_slice, user_slice_mut, write_user};
 const AF_INET: u16 = 2;
 /// `AF_UNIX`.
 const AF_UNIX: u16 = unix::AF_UNIX;
+/// `AF_NETLINK`.
+const AF_NETLINK: u16 = netlink::AF_NETLINK;
 /// `SOCK_STREAM`.
 const SOCK_STREAM: u64 = 1;
 /// `SOCK_DGRAM`.
 const SOCK_DGRAM: u64 = 2;
+/// `SOCK_RAW`.
+const SOCK_RAW: u64 = 3;
+/// `sizeof(struct sockaddr_nl)`.
+const SOCKADDR_NL_LEN: usize = netlink::SOCKADDR_NL_LEN;
+/// La misma longitud como argumento `socklen`.
+const SOCKADDR_NL_SIZE: u64 = SOCKADDR_NL_LEN as u64;
 /// `SOCK_CLOEXEC` in the `type` argument.
 const SOCK_CLOEXEC: u64 = 0x0008_0000;
 /// `SOCK_NONBLOCK` in the `type` argument.
@@ -143,6 +158,8 @@ enum SocketAddress {
     Inet(Ipv4Addr, u16),
     /// `AF_UNIX` pathname or abstract name.
     Unix(UnixAddr),
+    /// `AF_NETLINK` port id and group mask.
+    Netlink { pid: u32, groups: u32 },
 }
 
 /// Fetch `sa_family` without touching more user memory than necessary.
@@ -182,11 +199,30 @@ fn parse_unix_sockaddr(ptr: u64, len: u64) -> Result<UnixAddr, Errno> {
     unix::decode_addr(bytes).map_err(KernelError::as_errno)
 }
 
-/// Decode either an `AF_INET` or an `AF_UNIX` address.
+/// Decode a `sockaddr_nl` from user memory.
+///
+/// Linux requires at least `sizeof(struct sockaddr_nl)` bytes and rejects a
+/// foreign family with `EINVAL`; `nl_pad` is ignored and the caller may pass a
+/// longer `addrlen`.
+fn parse_sockaddr_nl(ptr: u64, len: u64) -> Result<(u32, u32), Errno> {
+    if len < SOCKADDR_NL_SIZE {
+        return Err(Errno::EINVAL);
+    }
+    if ptr == 0 {
+        return Err(Errno::EFAULT);
+    }
+    let bytes = user_slice(ptr, SOCKADDR_NL_LEN).ok_or(Errno::EFAULT)?;
+    netlink::decode_sockaddr_nl(bytes).map_err(KernelError::as_errno)
+}
+
+/// Decode an `AF_INET`, `AF_UNIX` or `AF_NETLINK` address.
 fn parse_address(ptr: u64, len: u64) -> Result<SocketAddress, Errno> {
     match sockaddr_family(ptr, len)? {
         AF_INET => parse_sockaddr(ptr, len).map(|(ip, port)| SocketAddress::Inet(ip, port)),
         AF_UNIX => parse_unix_sockaddr(ptr, len).map(SocketAddress::Unix),
+        AF_NETLINK => {
+            parse_sockaddr_nl(ptr, len).map(|(pid, groups)| SocketAddress::Netlink { pid, groups })
+        }
         _ => Err(Errno::EAFNOSUPPORT),
     }
 }
@@ -277,6 +313,46 @@ fn store_sockaddr(addr: u64, addrlen_ptr: u64, ip: Ipv4Addr, port: u16) -> Resul
     Ok(())
 }
 
+/// Validate the output buffer of a netlink `getsockname`.
+///
+/// A null `addr` is accepted as "do not return the address" when `allow_null`
+/// is set. Otherwise `addrlen` must name a whole `sockaddr_nl` and the twelve
+/// bytes must be writable.
+fn prepare_sockaddr_nl_out(addr: u64, addrlen_ptr: u64, allow_null: bool) -> Result<(), Errno> {
+    if addr == 0 {
+        return if allow_null {
+            Ok(())
+        } else {
+            Err(Errno::EFAULT)
+        };
+    }
+    if addrlen_ptr == 0 {
+        return Err(Errno::EFAULT);
+    }
+    let capacity: u32 = read_user(addrlen_ptr)?;
+    if u64::from(capacity) < SOCKADDR_NL_SIZE {
+        return Err(Errno::EINVAL);
+    }
+    if user_slice_mut(addr, SOCKADDR_NL_LEN).is_none() {
+        return Err(Errno::EFAULT);
+    }
+    Ok(())
+}
+
+/// Write a `sockaddr_nl` and its length (12) to user memory.
+fn store_sockaddr_nl(addr: u64, addrlen_ptr: u64, pid: u32, groups: u32) -> Result<(), Errno> {
+    if addr == 0 {
+        return Ok(());
+    }
+    let bytes = netlink::encode_sockaddr_nl(pid, groups);
+    let buffer = user_slice_mut(addr, SOCKADDR_NL_LEN).ok_or(Errno::EFAULT)?;
+    buffer.copy_from_slice(&bytes);
+    if write_user(addrlen_ptr, SOCKADDR_NL_SIZE as u32) != 0 {
+        return Err(Errno::EFAULT);
+    }
+    Ok(())
+}
+
 /// Clona el socket (UDP o TCP) de `fd` o devuelve el errno correspondiente.
 fn socket_for(fd: u64) -> Result<alloc::sync::Arc<NetSocket>, Errno> {
     crate::fd::fd_socket(slot(), fd).map_err(KernelError::as_errno)
@@ -336,15 +412,19 @@ fn listen_backlog(backlog: u64) -> usize {
     }
 }
 
-/// `socket(domain, type, protocol)` for `AF_INET` and `AF_UNIX`.
+/// `socket(domain, type, protocol)` for `AF_INET`, `AF_UNIX` and `AF_NETLINK`.
 ///
 /// `SOCK_CLOEXEC` and `SOCK_NONBLOCK` are accepted in `type`; the flag bits
 /// are stripped before matching the socket semantics. The close-on-exec bit
-/// is recorded on the descriptor and, for `AF_UNIX`, the non-blocking bit is
-/// stored on the socket so reads return `EAGAIN` instead of sleeping.
+/// is recorded on the descriptor and, for `AF_UNIX`/`AF_NETLINK`, the
+/// non-blocking bit is stored on the socket so reads return `EAGAIN` instead
+/// of sleeping.
 /// Protocol 0 is valid for every type; explicit `IPPROTO_TCP`/`IPPROTO_UDP`
 /// are accepted only for their matching `AF_INET` socket type. `AF_UNIX`
-/// supports `SOCK_STREAM` and `SOCK_DGRAM`.
+/// supports `SOCK_STREAM` and `SOCK_DGRAM`. `AF_NETLINK` supports
+/// `SOCK_RAW`/`SOCK_DGRAM` with `NETLINK_ROUTE` (0) or
+/// `NETLINK_KOBJECT_UEVENT` (15); other protocols are `EPROTONOSUPPORT` and
+/// other types `ESOCKTNOSUPPORT`.
 pub(super) fn sys_socket(domain: u64, kind: u64, protocol: u64) -> i64 {
     let sock_type = kind & SOCK_TYPE_MASK;
     let cloexec = kind & SOCK_CLOEXEC != 0;
@@ -380,6 +460,22 @@ pub(super) fn sys_socket(domain: u64, kind: u64, protocol: u64) -> i64 {
             SOCK_DGRAM | SOCK_STREAM => return Errno::EPROTONOSUPPORT.as_i64(),
             _ => return Errno::EINVAL.as_i64(),
         },
+        domain if domain == u64::from(AF_NETLINK) => {
+            let Ok(raw_protocol) = u32::try_from(protocol) else {
+                return Errno::EPROTONOSUPPORT.as_i64();
+            };
+            let Some(protocol) = NetlinkProtocol::from_raw(raw_protocol) else {
+                return Errno::EPROTONOSUPPORT.as_i64();
+            };
+            let socket_type = match sock_type {
+                SOCK_RAW => NetlinkSocketType::Raw,
+                SOCK_DGRAM => NetlinkSocketType::Datagram,
+                _ => return Errno::ESOCKTNOSUPPORT.as_i64(),
+            };
+            let socket = NetlinkSocket::new(protocol, socket_type);
+            socket.set_nonblock(nonblock);
+            crate::fd::fd_socket_install(slot(), NetSocket::Netlink(socket), cloexec)
+        }
         _ => return Errno::EAFNOSUPPORT.as_i64(),
     };
     match allocated {
@@ -388,11 +484,13 @@ pub(super) fn sys_socket(domain: u64, kind: u64, protocol: u64) -> i64 {
     }
 }
 
-/// `bind(fd, sockaddr, len)` for IPv4 and UNIX sockets.
+/// `bind(fd, sockaddr, len)` for IPv4, UNIX and netlink sockets.
 ///
 /// The address family must match the socket: an `AF_INET` address on a UNIX
 /// socket (or the reverse) is `EINVAL`, like Linux. Duplicate UNIX pathname or
-/// abstract names are `EADDRINUSE` and live in the kernel registry.
+/// abstract names are `EADDRINUSE` and live in the kernel registry. A netlink
+/// bind accepts a `sockaddr_nl` and stores its pid/group mask; pid 0 asks the
+/// kernel for a unique port id.
 pub(super) fn sys_bind(fd: u64, addr: u64, len: u64) -> i64 {
     let address = match parse_address(addr, len) {
         Ok(value) => value,
@@ -406,6 +504,9 @@ pub(super) fn sys_bind(fd: u64, addr: u64, len: u64) -> i64 {
         (NetSocket::Udp(socket), SocketAddress::Inet(ip, port)) => socket.bind(ip, port),
         (NetSocket::Tcp(socket), SocketAddress::Inet(ip, port)) => socket.bind(ip, port),
         (NetSocket::Unix(socket), SocketAddress::Unix(address)) => socket.bind(address),
+        (NetSocket::Netlink(socket), SocketAddress::Netlink { pid, groups }) => {
+            socket.bind(pid, groups)
+        }
         _ => return Errno::EINVAL.as_i64(),
     };
     match result {
@@ -440,15 +541,18 @@ pub(super) fn sys_connect(fd: u64, addr: u64, len: u64) -> i64 {
     }
 }
 
-/// `sendto(fd, buf, len, flags, sockaddr, addrlen)` for UDP, TCP and UNIX.
+/// `sendto(fd, buf, len, flags, sockaddr, addrlen)` for UDP, TCP, UNIX and
+/// netlink sockets.
 ///
 /// `MSG_DONTWAIT` and `MSG_NOSIGNAL` are accepted and ignored (sends never
 /// block in this phase); `MSG_PEEK` and unknown bits are `EINVAL`. UDP
 /// requires a destination address; TCP writes to the connected stream when
 /// `addr` is null and rejects a destination with `EISCONN`, matching Linux.
 /// UNIX streams behave like TCP; UNIX datagrams accept an explicit
-/// `sockaddr_un` or use the peer fixed by `connect`. The user buffer is
-/// validated once for every socket type.
+/// `sockaddr_un` or use the peer fixed by `connect`. Netlink messages accept
+/// an explicit `sockaddr_nl` (pid 0 is the kernel) or a null address, are
+/// validated and discarded; a non-zero group mask is `EPERM`. The user buffer
+/// is validated once for every socket type.
 pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addrlen: u64) -> i64 {
     if let Err(errno) = send_flags(flags) {
         return errno.as_i64();
@@ -506,11 +610,32 @@ pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, add
             }
             let destination = match parse_address(addr, addrlen) {
                 Ok(SocketAddress::Unix(address)) => address,
-                Ok(SocketAddress::Inet(_, _)) => return Errno::EINVAL.as_i64(),
+                Ok(SocketAddress::Inet(_, _) | SocketAddress::Netlink { .. }) => {
+                    return Errno::EINVAL.as_i64();
+                }
                 Err(errno) => return errno.as_i64(),
             };
             match socket.send_to(&destination, data) {
                 Ok(written) => written as i64,
+                Err(error) => error.as_errno().as_i64(),
+            }
+        }
+        NetSocket::Netlink(socket) => {
+            // A null destination behaves like `send(2)` on a socket with the
+            // kernel as default peer; an explicit sockaddr_nl must be netlink.
+            let (pid, groups) = if addr == 0 {
+                (0, 0)
+            } else {
+                match parse_address(addr, addrlen) {
+                    Ok(SocketAddress::Netlink { pid, groups }) => (pid, groups),
+                    Ok(SocketAddress::Inet(_, _) | SocketAddress::Unix(_)) => {
+                        return Errno::EINVAL.as_i64();
+                    }
+                    Err(errno) => return errno.as_i64(),
+                }
+            };
+            match socket.send_to(pid, groups) {
+                Ok(()) => len as i64,
                 Err(error) => error.as_errno().as_i64(),
             }
         }
@@ -526,7 +651,9 @@ pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, add
 /// connected stream. Without data (and without `MSG_DONTWAIT`) the call
 /// registers [`crate::process::Pending::NetRead`] and returns 0; the
 /// completion writes the bytes and the optional UDP source, and overwrites
-/// `rax`.
+/// `rax`. Netlink never registers a pending read: no uevent is emitted yet,
+/// so both the blocking and non-blocking paths return `EAGAIN` and a
+/// poll-driven caller can never park forever.
 pub(super) fn sys_recvfrom(
     fd: u64,
     buf: u64,
@@ -583,6 +710,12 @@ pub(super) fn sys_recvfrom(
             }
             Err(error) => error.as_errno().as_i64(),
         };
+    }
+    if let NetSocket::Netlink(_) = &*socket {
+        // No event source is wired yet. Returning EAGAIN on the blocking path
+        // (instead of registering Pending::NetRead) keeps systemd/udev from
+        // sleeping on a descriptor that will never become readable.
+        return Errno::EAGAIN.as_i64();
     }
     if matches!(&*socket, NetSocket::Tcp(_)) {
         // TCP has no datagram source: `addr`/`addrlen_ptr` may be null and
@@ -654,11 +787,13 @@ fn socket_option_value(
                         UnixSocketType::Datagram => SOCK_DGRAM as i32,
                         UnixSocketType::Stream => SOCK_STREAM as i32,
                     },
+                    NetSocket::Netlink(socket) => socket.socket_type().raw() as i32,
                 }));
             }
             SO_DOMAIN => {
                 return Ok(SockOptValue::Int(match socket {
                     NetSocket::Unix(_) => i32::from(AF_UNIX),
+                    NetSocket::Netlink(_) => i32::from(AF_NETLINK),
                     NetSocket::Udp(_) | NetSocket::Tcp(_) => i32::from(AF_INET),
                 }));
             }
@@ -667,6 +802,7 @@ fn socket_option_value(
                     NetSocket::Udp(_) => IPPROTO_UDP as i32,
                     NetSocket::Tcp(_) => IPPROTO_TCP as i32,
                     NetSocket::Unix(_) => 0,
+                    NetSocket::Netlink(socket) => socket.protocol().raw() as i32,
                 }));
             }
             SO_ACCEPTCONN => {
@@ -758,8 +894,8 @@ pub(super) fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
     0
 }
 
-/// `shutdown(fd, how)`: TCP and UNIX streams close a direction; UDP is a
-/// no-op, as in the current IP stack.
+/// `shutdown(fd, how)`: TCP and UNIX streams close a direction; UDP and
+/// netlink are no-ops, as in the current IP stack.
 pub(super) fn sys_shutdown(fd: u64, how: u64) -> i64 {
     if how > 2 {
         return Errno::EINVAL.as_i64();
@@ -774,9 +910,12 @@ pub(super) fn sys_shutdown(fd: u64, how: u64) -> i64 {
     }
 }
 
-/// `getsockname(fd, sockaddr, addrlen_ptr)` for IPv4 and UNIX sockets.
+/// `getsockname(fd, sockaddr, addrlen_ptr)` for IPv4, UNIX and netlink
+/// sockets.
 ///
 /// An unbound UNIX socket reports the unnamed address (family only, length 2).
+/// An unbound netlink socket reports pid 0 and no groups, like Linux before
+/// `bind`.
 pub(super) fn sys_getsockname(fd: u64, addr: u64, addrlen_ptr: u64) -> i64 {
     let socket = match socket_for(fd) {
         Ok(socket) => socket,
@@ -787,6 +926,16 @@ pub(super) fn sys_getsockname(fd: u64, addr: u64, addrlen_ptr: u64) -> i64 {
             return errno.as_i64();
         }
         return match store_unix_sockaddr(addr, addrlen_ptr, socket.local_addr().as_ref()) {
+            Ok(()) => 0,
+            Err(errno) => errno.as_i64(),
+        };
+    }
+    if let NetSocket::Netlink(socket) = &*socket {
+        if let Err(errno) = prepare_sockaddr_nl_out(addr, addrlen_ptr, false) {
+            return errno.as_i64();
+        }
+        let (pid, groups) = socket.local_addr().unwrap_or((0, 0));
+        return match store_sockaddr_nl(addr, addrlen_ptr, pid, groups) {
             Ok(()) => 0,
             Err(errno) => errno.as_i64(),
         };
@@ -805,11 +954,15 @@ pub(super) fn sys_getsockname(fd: u64, addr: u64, addrlen_ptr: u64) -> i64 {
 ///
 /// A connected UNIX socket with an unnamed peer (socketpair, unbound client)
 /// reports the family-only address; an unconnected socket is `ENOTCONN`.
+/// Netlink sockets have no connect semantics here, so they are `ENOTCONN` too.
 pub(super) fn sys_getpeername(fd: u64, addr: u64, addrlen_ptr: u64) -> i64 {
     let socket = match socket_for(fd) {
         Ok(socket) => socket,
         Err(errno) => return errno.as_i64(),
     };
+    if matches!(&*socket, NetSocket::Netlink(_)) {
+        return Errno::ENOTCONN.as_i64();
+    }
     if let NetSocket::Unix(socket) = &*socket {
         if !socket.is_connected() {
             return Errno::ENOTCONN.as_i64();

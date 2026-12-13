@@ -652,6 +652,128 @@ fn fd_dir_path_reports_only_directories_and_their_absolute_path() {
 }
 
 #[test]
+fn o_path_descriptors_reference_paths_without_io() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let file = fd_open(PARENT, "/hello.txt", OpenFlags::PATH, Mode::new(0)).unwrap();
+    assert_eq!(
+        fd_stat(PARENT, file).unwrap(),
+        crate::vfs::stat_path("/hello.txt").unwrap()
+    );
+    assert_eq!(
+        fd_status_flags(PARENT, file).unwrap(),
+        OpenFlags::PATH.bits()
+    );
+    let mut buffer = [0u8; 8];
+    assert_eq!(
+        fd_read(PARENT, file, &mut buffer).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    assert_eq!(
+        fd_pread(PARENT, file, &mut buffer, 0).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    assert_eq!(
+        fd_write(PARENT, file, b"x").unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    assert_eq!(
+        fd_lseek(PARENT, file, 0, seek::SET).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    assert_eq!(
+        fd_getdents(PARENT, file, &mut buffer).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    assert_eq!(
+        fd_dir_path(PARENT, file).unwrap_err(),
+        KernelError::Abi(Errno::ENOTDIR)
+    );
+    fd_close(PARENT, file).unwrap();
+
+    // F_GETFL must report the access mode: glibc's fdopen("w") rejects a
+    // write-only descriptor that claims to be O_RDONLY.
+    let write_only = fd_open(PARENT, "/hello.txt", OpenFlags::WRONLY, Mode::new(0)).unwrap();
+    assert_eq!(
+        fd_status_flags(PARENT, write_only).unwrap(),
+        OpenFlags::WRONLY.bits()
+    );
+    let read_write = fd_open(PARENT, "/hello.txt", OpenFlags::RDWR, Mode::new(0)).unwrap();
+    assert_eq!(
+        fd_status_flags(PARENT, read_write).unwrap(),
+        OpenFlags::RDWR.bits()
+    );
+    fd_close(PARENT, write_only).unwrap();
+    fd_close(PARENT, read_write).unwrap();
+
+    let dir = fd_open(
+        PARENT,
+        "/tmp",
+        OpenFlags::PATH | OpenFlags::DIRECTORY | OpenFlags::CLOEXEC,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    assert_eq!(
+        fd_dir_path(PARENT, dir).unwrap(),
+        Some(String::from("/tmp"))
+    );
+    assert_eq!(fd_stat(PARENT, dir).unwrap().mode & 0o170000, 0o040000);
+    assert_eq!(
+        fd_getdents(PARENT, dir, &mut buffer).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    assert!(fd_get_cloexec(PARENT, dir).unwrap());
+    let dup = fd_dup(PARENT, dir, 0).unwrap();
+    assert_eq!(
+        fd_status_flags(PARENT, dup).unwrap(),
+        OpenFlags::PATH.bits()
+    );
+    assert_eq!(
+        fd_dir_path(PARENT, dup).unwrap(),
+        Some(String::from("/tmp"))
+    );
+    fd_close(PARENT, dup).unwrap();
+    fd_close(PARENT, dir).unwrap();
+
+    // Linux rejects flags other than O_DIRECTORY/O_NOFOLLOW/O_CLOEXEC.
+    assert_eq!(
+        fd_open(
+            PARENT,
+            "/hello.txt",
+            OpenFlags::PATH | OpenFlags::WRONLY,
+            Mode::new(0)
+        )
+        .unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    assert_eq!(
+        fd_open(
+            PARENT,
+            "/hello.txt",
+            OpenFlags::PATH | OpenFlags::CREAT,
+            Mode::new(0o644)
+        )
+        .unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    // O_DIRECTORY still requires a directory.
+    assert_eq!(
+        fd_open(
+            PARENT,
+            "/hello.txt",
+            OpenFlags::PATH | OpenFlags::DIRECTORY,
+            Mode::new(0)
+        )
+        .unwrap_err(),
+        KernelError::Abi(Errno::ENOTDIR)
+    );
+
+    fd_close_all(PARENT);
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
 fn pipe_buffer_is_bounded_and_partial_writes_make_progress() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     setup(PARENT);

@@ -762,3 +762,42 @@ fn mount_ext4_resolves_sources_and_reports_errors() {
     );
     assert_eq!(stat_path("/mnt").unwrap().mode, S_IFDIR | 0o555);
 }
+
+#[test]
+fn resolve_root_path_walks_a_cgroup_mount_behind_a_chroot_prefix() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    let _ = umount("/mnt/sys/fs/cgroup");
+    let _ = umount("/mnt");
+    mount("/mnt", "tmpfs", "tmpfs", 0).unwrap();
+    mkdir("/mnt/sys", Mode::new(0o755)).unwrap();
+    mkdir("/mnt/sys/fs", Mode::new(0o755)).unwrap();
+    mkdir("/mnt/sys/fs/cgroup", Mode::new(0o755)).unwrap();
+    mount("/mnt/sys/fs/cgroup", "cgroup2", "cgroup2", 0).unwrap();
+
+    // systemd runs inside a chroot and resolves its cgroup names against the
+    // global mount; the result must stay anchored at the logical root.
+    let absolute = resolve_root_path("/mnt", "/mnt/sys/fs/cgroup", "init.scope", false).unwrap();
+    assert_eq!(absolute, "/mnt/sys/fs/cgroup/init.scope");
+    mkdir(&absolute, Mode::new(0o755)).unwrap();
+    assert_eq!(stat_path(&absolute).unwrap().mode & 0o170000, 0o040000);
+
+    let dir = open(
+        "/mnt/sys/fs/cgroup",
+        OpenFlags::PATH | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::fd::fd_dir_path(0, dir).unwrap(),
+        Some(String::from("/mnt/sys/fs/cgroup"))
+    );
+    assert_eq!(
+        resolve_root_path("/mnt", "/mnt/sys/fs/cgroup", "system.slice", false).unwrap(),
+        "/mnt/sys/fs/cgroup/system.slice"
+    );
+    close(dir).unwrap();
+
+    umount("/mnt/sys/fs/cgroup").unwrap();
+    umount("/mnt").unwrap();
+}

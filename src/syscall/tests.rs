@@ -21,7 +21,10 @@ use kernel_fs::path::MAX_PATH_LEN;
 use crate::console::{B38400, ECHO, ECHOE, ECHOK, ICANON, ICRNL, IEXTEN, ISIG, OPOST, VMIN, VTIME};
 use crate::vfs::Metadata;
 
-use super::fs::{metadata_at, readlink_at, resolve_dirfd, resolve_path, resolve_user_path};
+use super::fs::{
+    metadata_at, readlink_at, resolve_dirfd, resolve_dirfd_nofollow, resolve_path,
+    resolve_user_path,
+};
 use super::process::{CPU_AFFINITY_MASK, RLIMIT_NOFILE, RLIMIT_STACK, clone_is_fork, rlimit_for};
 use super::time::nominal_timespec;
 use super::user::{user_cstr, user_string_array};
@@ -841,6 +844,89 @@ fn metadata_at_handles_fdcwd_absolute_and_empty_paths() {
     .unwrap();
     assert_eq!(metadata_at(root as i64, "hello.txt", 0).unwrap(), hello);
     crate::vfs::close(root).unwrap();
+}
+
+#[test]
+fn statx_empty_path_accepts_o_path_descriptors() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let empty_path = at::EMPTY_PATH as u32;
+    let dir = crate::vfs::open(
+        "/tmp",
+        OpenFlags::PATH | OpenFlags::DIRECTORY | OpenFlags::CLOEXEC,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    let dir_meta = metadata_at(dir as i64, "", empty_path).unwrap();
+    assert_eq!(dir_meta, crate::vfs::stat_path("/tmp").unwrap());
+    let dir_statx = statx_to_abi(dir_meta);
+    assert_eq!(dir_statx.stx_mode, dir_meta.mode as u16);
+    assert_eq!(dir_statx.stx_mode & 0o170000, 0o040000);
+    assert_eq!(dir_statx.stx_ino, dir_meta.ino);
+    assert_eq!(
+        metadata_at(dir as i64, "", 0).unwrap_err(),
+        KernelError::Abi(Errno::ENOENT)
+    );
+    crate::vfs::close(dir).unwrap();
+
+    let file = crate::vfs::open("/hello.txt", OpenFlags::PATH, Mode::new(0o644)).unwrap();
+    let file_meta = metadata_at(file as i64, "", empty_path).unwrap();
+    assert_eq!(file_meta, crate::vfs::stat_path("/hello.txt").unwrap());
+    let file_statx = statx_to_abi(file_meta);
+    assert_eq!(file_statx.stx_mode, file_meta.mode as u16);
+    assert_eq!(file_statx.stx_ino, file_meta.ino);
+    crate::vfs::close(file).unwrap();
+
+    // Regular descriptors keep working through the same empty-path form.
+    let normal = crate::vfs::open("/hello.txt", OpenFlags::RDONLY, Mode::new(0)).unwrap();
+    assert_eq!(
+        metadata_at(normal as i64, "", empty_path).unwrap(),
+        file_meta
+    );
+    crate::vfs::close(normal).unwrap();
+}
+
+#[test]
+fn mkdirat_resolves_relative_names_through_o_path_directory_fds() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let tmp = crate::vfs::open(
+        "/tmp",
+        OpenFlags::PATH | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    let absolute = resolve_dirfd_nofollow(tmp as i64, "opath-dir").unwrap();
+    assert_eq!(absolute, "/tmp/opath-dir");
+    crate::vfs::mkdir(&absolute, Mode::new(0o755)).unwrap();
+    assert_eq!(
+        crate::vfs::stat_path(&absolute).unwrap().mode & 0o170000,
+        0o040000
+    );
+    crate::vfs::rmdir(&absolute).unwrap();
+    crate::vfs::close(tmp).unwrap();
+
+    // The same descriptor path systemd uses against the unified hierarchy.
+    crate::vfs::mount("/sys/fs/cgroup", "cgroup2", "cgroup2", 0).unwrap();
+    let cgroup = crate::vfs::open(
+        "/sys/fs/cgroup",
+        OpenFlags::PATH | OpenFlags::DIRECTORY,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    let absolute = resolve_dirfd_nofollow(cgroup as i64, "init.scope").unwrap();
+    assert_eq!(absolute, "/sys/fs/cgroup/init.scope");
+    crate::vfs::mkdir(&absolute, Mode::new(0o755)).unwrap();
+    assert_eq!(
+        crate::vfs::stat_path(&absolute).unwrap().mode & 0o170000,
+        0o040000
+    );
+    let statx = statx_to_abi(metadata_at(cgroup as i64, "", at::EMPTY_PATH as u32).unwrap());
+    assert_eq!(statx.stx_mode & 0o170000, 0o040000);
+    crate::vfs::close(cgroup).unwrap();
+    crate::vfs::umount("/sys/fs/cgroup").unwrap();
 }
 
 #[test]
@@ -1805,6 +1891,33 @@ fn readlink_returns_the_symlink_target_and_rejects_non_links() {
         Errno::ENOENT
     );
 
+    crate::vfs::umount("/tmp").unwrap();
+}
+
+#[test]
+fn o_path_nofollow_references_the_symlink_inode() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    crate::vfs::mount_readlink_fixture().unwrap();
+
+    let link = crate::vfs::open(
+        "/tmp/link",
+        OpenFlags::PATH | OpenFlags::NOFOLLOW,
+        Mode::new(0),
+    )
+    .unwrap();
+    let link_meta = crate::vfs::stat_fd(link).unwrap();
+    assert_eq!(link_meta.mode & 0o170000, 0o120000);
+    assert_eq!(
+        metadata_at(link as i64, "", at::EMPTY_PATH as u32).unwrap(),
+        link_meta
+    );
+    // A symlink reference is not a directory for `*at` resolution.
+    assert_eq!(
+        resolve_dirfd_nofollow(link as i64, "x").unwrap_err(),
+        Errno::ENOTDIR
+    );
+    crate::vfs::close(link).unwrap();
     crate::vfs::umount("/tmp").unwrap();
 }
 
