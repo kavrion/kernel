@@ -153,7 +153,10 @@ aún tienen VMAs se marcan para liberar frames cuando llegue el último
 `vfs::mount(target, source, fstype, flags)` valida que el target sea absoluto
 y un directorio existente (`stat_path`), elige el driver (`proc` fuerza
 `MountFlags::RDONLY`, `tmpfs`, `devtmpfs`, `sysfs` y `ext4`; otro `-ENODEV`) y
-llama a `Vfs::mount_fs`. `devtmpfs` construye el árbol descrito; `ext4` resuelve
+llama a `Vfs::mount_fs`. Cada `MountPoint` recibe un `id` monotónico al
+construirse (nunca 0 y nunca reutilizado); `kernel_fs::mount::covering_mount`
+elige el target más largo y `mount_id_for_path` expone el ID al kernel para
+`statx` y `fdinfo`. `devtmpfs` construye el árbol descrito; `ext4` resuelve
 `source` en el registro de devfs (`/dev/vda1` o el nombre desnudo `vda1`), monta
 siempre `RDONLY` y devuelve `-ENODEV` si la fuente está vacía, tiene componentes
 extra o no está registrada. `vfs::mount_9p(channel, tag)` construye `NinePFs` y
@@ -370,8 +373,14 @@ Orden estricto, sin anidarlos:
 | Rango | Uso |
 |---|---|
 | 0..=2 | consola inicial (0 lectura, 1/2 escritura); cerrables y duplicables |
-| 3..=63 | ficheros, pipes, sockets y duplicados; se asigna el menor fd libre, incluidos 0..=2 |
-| >= 64 | inválido (`-EBADF`) |
+| 3..=511 | ficheros, pipes, sockets, pidfds y duplicados; se asigna el menor fd libre, incluidos 0..=2 |
+| >= 512 | inválido (`-EBADF`) |
+
+La tabla creció de 64 a 512 entradas porque servicios de systemd agotan 64
+descriptores al mantener abiertos unit files, sockets de journal, timers y
+pidfds. El coste estático es `MAX_PROCESSES * FD_MAX * size_of<Option<FdSlot>>`
+= `8 * 512 * 16` = 64 KiB de BSS; no hay asignación por entrada hasta que se
+instala un descriptor. `RLIMIT_NOFILE` informa el mismo valor.
 
 Los hilos no tienen tabla propia: `active_slot`/`current_resource_slot`
 resuelven el slot del líder, así que `poll`, `epoll_create1`, `eventfd` y los
@@ -388,6 +397,21 @@ o reemplazar un descriptor, el `FdSlot` removido se dropea **después** de
 soltar `FD_TABLES`, porque el `Drop` del último `Arc` de un pipe puede
 despertar waiters y tomar `PROCESSES`, y el `Drop` del último `FileObject`
 libera su owner de `flock`.
+
+`pidfd_open` (434) instala un descriptor de proceso en el menor fd libre. El
+objeto no es legible ni escribible, comparte identidad con `dup`/`fork` y su
+`ino` codifica el PID con un marcador privado; el resto de operaciones usan las
+rutas genéricas de `FdObject::CharDevice`. `O_CLOEXEC` es el único flag
+aceptado; un PID no positivo o un flag desconocido da `EINVAL`, un PID sin
+proceso (incluidos zombies) da `ESRCH` y una tabla llena `EMFILE`. `poll`
+informa `POLLIN` cuando el proceso es zombie o ya no existe y cero mientras
+vive; la sonda usa `PROCESSES::try_lock` porque puede ejecutarse desde la
+finalización de un `Pending`. `pidfd_send_signal` (424) exige `info`/`flags`
+nulos, rechaza con `EBADF` los descriptores que no son pidfd y delega en
+`send_signal`, conservando `EINVAL`/`ESRCH`. `waitid(P_PIDFD)` resuelve el fd a
+su PID antes de tomar `PROCESSES` y reutiliza el escaneo de `P_PID`. La muerte
+del proceso no emite un wake propio hacia `poll`/`epoll`: una espera bloqueada
+solo reevalúa la readiness cuando otro evento o su deadline la despierta.
 
 La semántica de bloqueo, wake y completado de los pipes está en
 `04-ipc-terminal-proc.md`; aquí solo se describe su representación como
@@ -498,8 +522,8 @@ socket 12, desconocido 0. El registro clásico omite `d_type`: `d_ino @0`,
 
 ## Límites y heap
 
-Límites actuales: 64 descriptores por proceso, sin fds > 63; los hilos usan la
-tabla del líder. `fcntl` modela `FD_CLOEXEC`, `F_DUPFD*` y `O_NONBLOCK` de
+Límites actuales: 512 descriptores por proceso, sin fds >= 512; los hilos usan
+la tabla del líder. `fcntl` modela `FD_CLOEXEC`, `F_DUPFD*` y `O_NONBLOCK` de
 pipes, PTY y eventfd; `flock` cubre `SH`/`EX`/`UN`/`NB` con bloqueo real, pero
 no hay locks POSIX (`F_SETLK`/`F_SETLKW`/`F_GETLK`), leases ni flags avanzados.
 Los sockets son descriptores sin cursor: una sola interfaz virtio-net, `recv`

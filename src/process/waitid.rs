@@ -41,7 +41,8 @@ pub(crate) enum WaitIdOutcome {
 
 /// Normalize a `waitid` selector into the `wait4` PID filter.
 ///
-/// `P_PIDFD` is rejected because this kernel has no pidfd descriptors.
+/// `P_PIDFD` is resolved by [`resolve_waitid_selector`] before this point, so
+/// it is rejected here like any other unknown selector.
 pub(crate) fn waitid_pid(idtype: i32, id: i64) -> KernelResult<i64> {
     match idtype {
         waitid_abi::P_ALL => Ok(-1),
@@ -60,6 +61,43 @@ pub(crate) fn waitid_pid(idtype: i32, id: i64) -> KernelResult<i64> {
         }
         _ => Err(KernelError::Abi(Errno::EINVAL)),
     }
+}
+
+/// Resolve `P_PIDFD` to the numeric PID used by the shared scan.
+///
+/// The descriptor lookup happens before `PROCESSES` is taken, so the
+/// `FD_TABLES -> PROCESSES` order of the generic descriptor paths is never
+/// inverted. The normalized selector is what a blocked `waitid` stores in
+/// [`Pending::WaitId`], so completion never resolves the descriptor again.
+fn resolve_waitid_selector(idtype: i32, id: i64) -> KernelResult<(i32, i64)> {
+    if idtype != waitid_abi::P_PIDFD {
+        return Ok((idtype, id));
+    }
+    let fd = u64::try_from(id).map_err(|_| KernelError::Abi(Errno::EBADF))?;
+    let pid = crate::fd::fd_pidfd_pid(fd)?;
+    let pid = i64::try_from(pid).map_err(|_| KernelError::Abi(Errno::ESRCH))?;
+    Ok((waitid_abi::P_PID, pid))
+}
+
+/// Non-blocking pidfd readiness probe.
+///
+/// `Some(true)` means the PID is a zombie or no longer exists, `Some(false)`
+/// means it is alive and `None` means the process table is already held by the
+/// current CPU (pending completion); the caller then keeps the previous
+/// readiness instead of spinning on `PROCESSES`.
+pub(crate) fn pidfd_exited(pid: u64) -> Option<bool> {
+    let table = PROCESSES.try_lock()?;
+    Some(
+        match table
+            .slots
+            .iter()
+            .flatten()
+            .find(|process| process.pid == pid)
+        {
+            Some(process) => process.state == TaskState::Zombie,
+            None => true,
+        },
+    )
 }
 
 /// Decode a raw `wait4` status into `(si_code, si_status)`.
@@ -248,14 +286,17 @@ fn waitid_scan_in(
 
 /// `waitid(idtype, id, infop, options)`: reports siginfo instead of a status.
 ///
-/// The user record is validated and written only after a matching child was
-/// found (or `WNOHANG` returned no event). A blocking call stores
-/// [`Pending::WaitId`] and returns 0; the scheduler completion writes the
-/// record with the parent address space active.
+/// `P_ALL`, `P_PID`, `P_PGID` and `P_PIDFD` are accepted. A pidfd selector is
+/// resolved to its target PID before the process table is locked and then
+/// reuses the `P_PID` child scan. The user record is validated and written only
+/// after a matching child was found (or `WNOHANG` returned no event). A
+/// blocking call stores [`Pending::WaitId`] and returns 0; the scheduler
+/// completion writes the record with the parent address space active.
 pub fn waitid(idtype: i32, id: i64, infop: u64, options: i32) -> KernelResult<i64> {
     if infop == 0 {
         return Err(KernelError::Abi(Errno::EFAULT));
     }
+    let (idtype, id) = resolve_waitid_selector(idtype, id)?;
     let mut table = PROCESSES.lock();
     let slot = table.current;
     let mut reaped = None;
@@ -357,6 +398,7 @@ pub(crate) fn waitid_test(
     infop: u64,
     options: i32,
 ) -> KernelResult<WaitIdOutcome> {
+    let (idtype, id) = resolve_waitid_selector(idtype, id)?;
     let mut table = PROCESSES.lock();
     let slot = table.current;
     let mut reaped = None;

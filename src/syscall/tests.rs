@@ -152,6 +152,7 @@ fn memfd_create_validates_flags_and_the_name_pointer() {
 
 #[test]
 fn ftruncate_rejects_console_and_bad_lengths() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
     setup_vfs();
     assert_eq!(
         dispatch(nr::FTRUNCATE, 0, 0, 0, 0, 0, 0),
@@ -167,15 +168,302 @@ fn ftruncate_rejects_console_and_bad_lengths() {
     );
 }
 
+use super::misc::{
+    PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, PR_CAP_AMBIENT_IS_SET, PR_CAP_AMBIENT_LOWER,
+    PR_CAP_AMBIENT_RAISE, PR_CAPBSET_DROP, PR_CAPBSET_READ, PR_GET_KEEPCAPS, PR_GET_SECUREBITS,
+    PR_SET_KEEPCAPS, PR_SET_SECUREBITS, prctl_apply,
+};
+use crate::process::{
+    CapabilitySets, Credentials, SECBIT_KEEP_CAPS, SECBIT_NO_CAP_AMBIENT_RAISE, SECBIT_NOROOT,
+    SECBIT_NOROOT_LOCKED,
+};
+use kernel_abi::caps::{CAP_CHOWN, CAP_LAST_CAP};
+
+/// Evaluate one `prctl` option against explicit credentials.
+fn prctl_value(option: u64, arg2: u64, arg3: u64, creds: &mut Credentials) -> Result<i64, Errno> {
+    prctl_apply(option, arg2, arg3, creds).map(|(value, _)| value)
+}
+
 #[test]
 fn prctl_accepts_only_the_noop_subset() {
     assert_eq!(dispatch(nr::PRCTL, PR_SET_NAME, 0, 0, 0, 0, 0), 0);
     assert_eq!(dispatch(nr::PRCTL, PR_SET_DUMPABLE, 0, 0, 0, 0, 0), 0);
     assert_eq!(dispatch(nr::PRCTL, PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::PRCTL, PR_SET_PDEATHSIG, 0, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(nr::PRCTL, PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0, 0),
+        0
+    );
     assert_eq!(
         dispatch(nr::PRCTL, u64::MAX, 0, 0, 0, 0, 0),
         Errno::EINVAL.as_i64()
     );
+    // Credential options need the process table, which host tests never
+    // initialize.
+    for option in [
+        PR_GET_KEEPCAPS,
+        PR_GET_SECUREBITS,
+        PR_CAPBSET_READ,
+        PR_SET_KEEPCAPS,
+        PR_SET_SECUREBITS,
+        PR_CAPBSET_DROP,
+    ] {
+        assert_eq!(
+            dispatch(nr::PRCTL, option, 0, 0, 0, 0, 0),
+            Errno::EAGAIN.as_i64(),
+            "option {option}"
+        );
+    }
+    assert_eq!(
+        dispatch(nr::PRCTL, PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, 0, 0, 0, 0),
+        Errno::EAGAIN.as_i64()
+    );
+}
+
+#[test]
+fn prctl_keepcaps_roundtrip() {
+    let mut creds = Credentials::root();
+    assert_eq!(prctl_value(PR_GET_KEEPCAPS, 0, 0, &mut creds), Ok(0));
+    assert_eq!(prctl_value(PR_SET_KEEPCAPS, 1, 0, &mut creds), Ok(0));
+    assert!(creds.keepcaps);
+    assert_eq!(prctl_value(PR_GET_KEEPCAPS, 0, 0, &mut creds), Ok(1));
+    assert_eq!(
+        prctl_value(PR_SET_KEEPCAPS, 2, 0, &mut creds),
+        Err(Errno::EINVAL)
+    );
+    assert!(creds.keepcaps);
+    assert_eq!(prctl_value(PR_SET_KEEPCAPS, 0, 0, &mut creds), Ok(0));
+    assert!(!creds.keepcaps);
+}
+
+#[test]
+fn prctl_securebits_respect_locked_bits() {
+    let mut creds = Credentials::root();
+    let locked = SECBIT_NOROOT | SECBIT_NOROOT_LOCKED;
+
+    assert_eq!(prctl_value(PR_GET_SECUREBITS, 0, 0, &mut creds), Ok(0));
+    assert_eq!(
+        prctl_value(PR_SET_SECUREBITS, u64::from(locked), 0, &mut creds),
+        Ok(0)
+    );
+    assert_eq!(creds.securebits, locked);
+    assert_eq!(
+        prctl_value(PR_GET_SECUREBITS, 0, 0, &mut creds),
+        Ok(i64::from(locked))
+    );
+    // A locked bit cannot be cleared.
+    assert_eq!(
+        prctl_value(PR_SET_SECUREBITS, u64::from(SECBIT_NOROOT), 0, &mut creds),
+        Err(Errno::EPERM)
+    );
+    // Unknown bits are rejected.
+    assert_eq!(
+        prctl_value(PR_SET_SECUREBITS, 1 << 31, 0, &mut creds),
+        Err(Errno::EINVAL)
+    );
+    // Non-locked bits can be added and removed.
+    let with_keepcaps = locked | SECBIT_KEEP_CAPS;
+    assert_eq!(
+        prctl_value(PR_SET_SECUREBITS, u64::from(with_keepcaps), 0, &mut creds),
+        Ok(0)
+    );
+    assert_eq!(creds.securebits, with_keepcaps);
+    assert_eq!(
+        prctl_value(PR_SET_SECUREBITS, u64::from(locked), 0, &mut creds),
+        Ok(0)
+    );
+    assert_eq!(creds.securebits, locked);
+
+    // Without CAP_SETPCAP (and as a non-root user) the mask is immutable.
+    let mut plain = Credentials::root();
+    plain.uid = 1000;
+    plain.euid = 1000;
+    plain.caps = CapabilitySets::empty();
+    assert_eq!(
+        prctl_value(PR_SET_SECUREBITS, 0, 0, &mut plain),
+        Err(Errno::EPERM)
+    );
+}
+
+#[test]
+fn prctl_capbset_read_and_drop() {
+    let mut creds = Credentials::root();
+    assert_eq!(
+        prctl_value(PR_CAPBSET_READ, u64::from(CAP_CHOWN), 0, &mut creds),
+        Ok(1)
+    );
+    assert_eq!(
+        prctl_value(PR_CAPBSET_READ, u64::from(CAP_LAST_CAP), 0, &mut creds),
+        Ok(1)
+    );
+    assert_eq!(
+        prctl_value(PR_CAPBSET_READ, u64::from(CAP_LAST_CAP + 1), 0, &mut creds),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        prctl_value(PR_CAPBSET_READ, 63, 0, &mut creds),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        prctl_value(PR_CAPBSET_READ, 64, 0, &mut creds),
+        Err(Errno::EINVAL)
+    );
+
+    assert_eq!(
+        prctl_value(PR_CAPBSET_DROP, u64::from(CAP_CHOWN), 0, &mut creds),
+        Ok(0)
+    );
+    assert_eq!(
+        prctl_value(PR_CAPBSET_READ, u64::from(CAP_CHOWN), 0, &mut creds),
+        Ok(0)
+    );
+    assert_eq!(
+        prctl_value(PR_CAPBSET_DROP, u64::from(CAP_LAST_CAP + 1), 0, &mut creds),
+        Err(Errno::EINVAL)
+    );
+
+    let mut plain = Credentials::root();
+    plain.uid = 1000;
+    plain.euid = 1000;
+    plain.caps = CapabilitySets::empty();
+    assert_eq!(
+        prctl_value(PR_CAPBSET_DROP, u64::from(CAP_CHOWN), 0, &mut plain),
+        Err(Errno::EPERM)
+    );
+}
+
+#[test]
+fn prctl_ambient_raise_lower_clear() {
+    let mut creds = Credentials::root();
+    assert_eq!(
+        prctl_value(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_RAISE,
+            u64::from(CAP_CHOWN),
+            &mut creds
+        ),
+        Err(Errno::EPERM)
+    );
+    creds.caps.inheritable = 1u64 << CAP_CHOWN;
+
+    assert_eq!(
+        prctl_value(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_IS_SET,
+            u64::from(CAP_CHOWN),
+            &mut creds
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        prctl_value(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_RAISE,
+            u64::from(CAP_CHOWN),
+            &mut creds
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        prctl_value(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_IS_SET,
+            u64::from(CAP_CHOWN),
+            &mut creds
+        ),
+        Ok(1)
+    );
+    assert_eq!(
+        prctl_value(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_LOWER,
+            u64::from(CAP_CHOWN),
+            &mut creds
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        prctl_value(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_LOWER,
+            u64::from(CAP_CHOWN),
+            &mut creds
+        ),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        prctl_value(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_RAISE,
+            u64::from(CAP_LAST_CAP + 1),
+            &mut creds
+        ),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        prctl_value(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_IS_SET,
+            u64::from(CAP_LAST_CAP + 1),
+            &mut creds
+        ),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        prctl_value(PR_CAP_AMBIENT, 99, 0, &mut creds),
+        Err(Errno::EINVAL)
+    );
+
+    // The securebit blocks raising but not lowering.
+    assert_eq!(
+        prctl_value(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_RAISE,
+            u64::from(CAP_CHOWN),
+            &mut creds
+        ),
+        Ok(0)
+    );
+    creds.securebits |= SECBIT_NO_CAP_AMBIENT_RAISE;
+    assert_eq!(
+        prctl_value(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_RAISE,
+            u64::from(CAP_CHOWN),
+            &mut creds
+        ),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        prctl_value(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_LOWER,
+            u64::from(CAP_CHOWN),
+            &mut creds
+        ),
+        Ok(0)
+    );
+    creds.securebits = 0;
+
+    // CLEAR_ALL requires the capability argument to be zero.
+    assert_eq!(
+        prctl_value(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_RAISE,
+            u64::from(CAP_CHOWN),
+            &mut creds
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        prctl_value(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 1, &mut creds),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        prctl_value(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, &mut creds),
+        Ok(0)
+    );
+    assert_eq!(creds.caps.ambient, 0);
 }
 
 #[test]
@@ -375,8 +663,10 @@ fn xattr_syscalls_are_dispatched() {
 
 #[test]
 fn wait4_without_children_is_echild() {
+    // Use a PID that cannot exist so parallel tests that leave children
+    // behind do not change the result.
     assert_eq!(
-        dispatch(nr::WAIT4, (-1i64) as u64, USER_BASE, 1, 0, 0, 0),
+        dispatch(nr::WAIT4, 0x7fff_fff0, USER_BASE, 1, 0, 0, 0),
         Errno::ECHILD.as_i64()
     );
 }
@@ -613,7 +903,7 @@ fn dup_redirection_shares_the_open_file() {
     assert!(!crate::vfs::get_cloexec(10).unwrap());
     assert_eq!(dispatch(nr::DUP, 63, 0, 0, 0, 0, 0), Errno::EBADF.as_i64());
     assert_eq!(
-        dispatch(nr::DUP2, fd, 64, 0, 0, 0, 0),
+        dispatch(nr::DUP2, fd, crate::fd::FD_MAX as u64, 0, 0, 0, 0),
         Errno::EBADF.as_i64()
     );
     crate::vfs::close(fd).unwrap();
@@ -1675,6 +1965,24 @@ fn epoll_syscalls_validate_flags_operations_and_buffers() {
         dispatch(nr::EPOLL_PWAIT, 0, USER_BASE, 1, 0, 0, 0),
         Errno::EINVAL.as_i64()
     );
+    // epoll_pwait2 reuses the epoll validation; maxevents is checked before
+    // the timespec pointer and an invalid pointer is EFAULT.
+    assert_eq!(
+        dispatch(nr::EPOLL_PWAIT2, 0, USER_BASE, 1, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::EPOLL_PWAIT2, 0, USER_BASE, 0, USER_LIMIT, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::EPOLL_PWAIT2, 0, USER_BASE, 1, USER_LIMIT, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::EPOLL_PWAIT2, 0, 0, 1, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
 }
 
 #[test]
@@ -1995,8 +2303,8 @@ fn rlimit_defaults_cover_the_dynamic_fixture() {
     assert_eq!(
         rlimit_for(RLIMIT_NOFILE).unwrap(),
         Rlimit {
-            rlim_cur: 64,
-            rlim_max: 64,
+            rlim_cur: crate::fd::FD_MAX as u64,
+            rlim_max: crate::fd::FD_MAX as u64,
         }
     );
     // Data, process count and address space are unlimited.
@@ -2379,6 +2687,48 @@ fn getsockopt_validates_socket_fds_and_option_arguments() {
 }
 
 #[test]
+fn descriptor_table_grows_past_64_and_reports_emfile() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    let mut opened = Vec::new();
+    loop {
+        let fd = dispatch(nr::EVENTFD, 0, 0, 0, 0, 0, 0);
+        if fd < 0 {
+            assert_eq!(fd, Errno::EMFILE.as_i64());
+            break;
+        }
+        opened.push(fd as u64);
+        assert!(opened.len() <= crate::fd::FD_MAX);
+    }
+    assert!(opened.len() > 64);
+    assert_eq!(opened.len(), crate::fd::FD_MAX - 3);
+    assert_eq!(
+        dispatch(nr::EVENTFD, 0, 0, 0, 0, 0, 0),
+        Errno::EMFILE.as_i64()
+    );
+    // Descriptors above the old 64-entry limit remain usable.
+    assert_eq!(
+        dispatch(
+            nr::FCNTL,
+            opened.last().copied().unwrap_or(0),
+            F_GETFD,
+            0,
+            0,
+            0,
+            0
+        ),
+        0
+    );
+
+    // Freeing one slot makes room for exactly one descriptor again.
+    assert_eq!(dispatch(nr::CLOSE, opened[0], 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::EVENTFD, 0, 0, 0, 0, 0, 0), opened[0] as i64);
+
+    setup_vfs();
+}
+
+#[test]
 fn eventfd_syscalls_validate_flags_and_install_descriptors() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     setup_vfs();
@@ -2673,7 +3023,7 @@ fn waitid_validates_selectors_options_and_infop() {
         ),
         Errno::EINVAL.as_i64()
     );
-    // Unknown idtype and the unsupported pidfd selector.
+    // Unknown idtype is EINVAL; P_PIDFD with a non-pidfd descriptor is EBADF.
     assert_eq!(
         dispatch(
             nr::WAITID,
@@ -2696,7 +3046,7 @@ fn waitid_validates_selectors_options_and_infop() {
             0,
             0
         ),
-        Errno::EINVAL.as_i64()
+        Errno::EBADF.as_i64()
     );
     // P_PID requires a positive id; P_PGID rejects negative ids.
     assert_eq!(
@@ -2945,6 +3295,140 @@ fn waitid_siginfo_layout_and_empty_record() {
     assert_eq!(i32::from_le_bytes(empty[0..4].try_into().unwrap()), 17);
     assert_eq!(i32::from_le_bytes(empty[8..12].try_into().unwrap()), 0);
     assert_eq!(i32::from_le_bytes(empty[16..20].try_into().unwrap()), 0);
+}
+
+#[test]
+fn pidfd_open_and_send_signal_validate_arguments() {
+    let _vfs = crate::vfs::TEST_LOCK.lock();
+    let _guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    waitid_setup();
+    crate::vfs::fd_init(0).unwrap();
+
+    assert_eq!(
+        dispatch(nr::PIDFD_OPEN, 0, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PIDFD_OPEN, (-1i64) as u64, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PIDFD_OPEN, 999, 0, 0, 0, 0, 0),
+        Errno::ESRCH.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PIDFD_OPEN, 1, 1, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+
+    let fd = dispatch(nr::PIDFD_OPEN, 1, 0, 0, 0, 0, 0);
+    assert_eq!(fd, 3);
+    assert_eq!(dispatch(nr::FCNTL, fd as u64, F_GETFD, 0, 0, 0, 0), 0);
+    // Signal 0 only checks the target; SIGTERM reaches the pre-init table
+    // fallback and reports EAGAIN like `kill`.
+    assert_eq!(dispatch(nr::PIDFD_SEND_SIGNAL, fd as u64, 0, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(
+            nr::PIDFD_SEND_SIGNAL,
+            fd as u64,
+            kernel_abi::signal::SIGTERM as u64,
+            0,
+            0,
+            0,
+            0
+        ),
+        Errno::EAGAIN.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PIDFD_SEND_SIGNAL, fd as u64, 65, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PIDFD_SEND_SIGNAL, fd as u64, 0, USER_BASE, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PIDFD_SEND_SIGNAL, fd as u64, 0, 0, 1, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PIDFD_SEND_SIGNAL, 0, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PIDFD_SEND_SIGNAL, 999, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+
+    crate::fd::fd_close(0, fd as u64).unwrap();
+    assert_eq!(
+        dispatch(nr::PIDFD_SEND_SIGNAL, fd as u64, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+
+    crate::fd::fd_close_all(0);
+    crate::vfs::fd_init(0).unwrap();
+    waitid_cleanup();
+}
+
+#[test]
+fn waitid_pidfd_resolves_to_the_target_child() {
+    let _vfs = crate::vfs::TEST_LOCK.lock();
+    let _guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    waitid_setup();
+    crate::vfs::fd_init(0).unwrap();
+    crate::process::test_support::install_child(2, 2, 1, TaskState::Runnable);
+
+    let fd = crate::fd::fd_pidfd_open(2, 0).unwrap();
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PIDFD,
+            fd as i64,
+            0,
+            waitid_abi::WEXITED | waitid_abi::WNOHANG
+        ),
+        Ok(WaitIdOutcome::Running)
+    );
+
+    crate::process::test_support::install_child(2, 2, 1, TaskState::Zombie);
+    let outcome = waitid_test(
+        waitid_abi::P_PIDFD,
+        fd as i64,
+        0,
+        waitid_abi::WEXITED | waitid_abi::WNOHANG,
+    );
+    assert!(matches!(
+        outcome,
+        Ok(WaitIdOutcome::Event(WaitIdEvent {
+            pid: 2,
+            code: waitid_abi::CLD_EXITED,
+            status: 0,
+        }))
+    ));
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PIDFD,
+            fd as i64,
+            0,
+            waitid_abi::WEXITED | waitid_abi::WNOHANG
+        )
+        .unwrap_err(),
+        KernelError::Abi(Errno::ECHILD)
+    );
+    assert_eq!(
+        waitid_test(
+            waitid_abi::P_PIDFD,
+            63,
+            0,
+            waitid_abi::WEXITED | waitid_abi::WNOHANG
+        )
+        .unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+
+    crate::fd::fd_close_all(0);
+    crate::vfs::fd_init(0).unwrap();
+    waitid_cleanup();
 }
 
 #[test]

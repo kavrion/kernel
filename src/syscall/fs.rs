@@ -477,17 +477,89 @@ pub(super) fn sys_newfstatat(dirfd: u64, ptr: u64, buf: u64, flags: u64) -> i64 
     write_user(buf, stat_to_abi(metadata))
 }
 
+/// `STATX_ATTR_MOUNT_ROOT`: the queried path is the root of a mount.
+const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
+
+/// Path recorded by the file descriptor behind an `AT_EMPTY_PATH` lookup.
+///
+/// Only regular VFS files keep the path they were opened through; synthetic
+/// descriptors (pipes, consoles, pidfds, sockets) return `None`. `statx` then
+/// falls back to the root mount as a stand-in for the anonymous-inode mount
+/// that this kernel does not model, so a requested mount ID is still nonzero.
+fn fd_recorded_path(dirfd: i64) -> Option<String> {
+    let fd = u64::try_from(dirfd).ok()?;
+    let slot = crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0);
+    match crate::fd::fd_fs_class(slot, fd) {
+        Ok(crate::fd::FdFsClass::File(Some(path))) => Some(path),
+        _ => None,
+    }
+}
+
+/// Apply the mount identity and mount-root attribute to a `statx` answer.
+///
+/// `STATX_MNT_ID` and `STATX_MNT_ID_UNIQUE` are reported only when the caller
+/// asks for them. This kernel assigns one monotonic ID per mount and never
+/// recycles it, so both bits carry the same value; that is documented in the
+/// technical docs. The mount-root attribute is independent of the mask, like
+/// the other attribute bits.
+fn apply_statx_mount(abi: &mut Statx, mask: u64, mount: Option<&MountPoint>, path: Option<&str>) {
+    let Some(mount) = mount else {
+        return;
+    };
+    let requested = u64::from(StatxMask::MNT_ID.bits() | StatxMask::MNT_ID_UNIQUE.bits());
+    let requested = u32::try_from(mask & requested).unwrap_or(0);
+    if requested != 0 {
+        abi.stx_mnt_id = mount.id();
+        abi.stx_mask |= requested;
+    }
+    if path == Some(mount.target()) {
+        abi.stx_attributes |= STATX_ATTR_MOUNT_ROOT;
+        abi.stx_attributes_mask |= STATX_ATTR_MOUNT_ROOT;
+    }
+}
+
+/// Resolve the `statx` answer without touching user memory.
+///
+/// Split from [`sys_statx`] so host tests can inspect the mask, mount ID and
+/// attributes without mapping a user buffer.
+fn statx_answer(dirfd: i64, path: &str, flags: u64, mask: u64) -> KernelResult<Statx> {
+    let nofollow = flags & at::SYMLINK_NOFOLLOW as u64 != 0;
+    let absolute = if path.is_empty() {
+        None
+    } else if nofollow {
+        resolve_dirfd_nofollow(dirfd, path).ok()
+    } else {
+        resolve_dirfd(dirfd, path).ok()
+    };
+    let mount_path = match absolute {
+        Some(path) => Some(path),
+        None if path.is_empty() => fd_recorded_path(dirfd),
+        None => None,
+    };
+    let metadata = metadata_at(dirfd, path, flags as u32)?;
+    let mounts = crate::vfs::mount_table();
+    let mount = mount_path
+        .as_deref()
+        .and_then(|path| kernel_fs::mount::covering_mount(&mounts, path))
+        .or_else(|| kernel_fs::mount::covering_mount(&mounts, "/"));
+    let mut abi = statx_to_abi(metadata);
+    apply_statx_mount(&mut abi, mask, mount, mount_path.as_deref());
+    Ok(abi)
+}
+
 /// `statx(dirfd, path, flags, mask, buf)`.
 ///
 /// Resolution is the same as [`metadata_at`]: absolute paths ignore the
 /// descriptor, `AT_FDCWD` resolves against the cwd, a real directory descriptor
 /// resolves relative names against its recorded path and an empty path with
 /// `AT_EMPTY_PATH` stats the descriptor itself.
-/// `AT_SYMLINK_NOFOLLOW` and the requested `mask` are ignored because the VFS
-/// reports the portable VFS metadata; unsupported owners/timestamps fall back
-/// to the driver defaults. The call always reports
-/// `STATX_BASIC_STATS` into the 256-byte `struct statx`.
-pub(super) fn sys_statx(dirfd: u64, ptr: u64, flags: u64, _mask: u64, buf: u64) -> i64 {
+/// The call always reports `STATX_BASIC_STATS`; `STATX_MNT_ID` and
+/// `STATX_MNT_ID_UNIQUE` are added to `stx_mask` and `stx_mnt_id` when the
+/// caller requests them and a mount covers the path. `STATX_ATTR_MOUNT_ROOT`
+/// is reported for a mount target. The output is exactly 256 bytes.
+pub(super) fn sys_statx(dirfd: u64, ptr: u64, flags: u64, mask: u64, buf: u64) -> i64 {
     let dirfd = decode_dirfd(dirfd);
     // Validate the output buffer before walking the path so a bad pointer is
     // EFAULT even when the path is missing.
@@ -498,30 +570,10 @@ pub(super) fn sys_statx(dirfd: u64, ptr: u64, flags: u64, _mask: u64, buf: u64) 
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let nofollow = flags & at::SYMLINK_NOFOLLOW as u64 != 0;
-    let absolute = if path.is_empty() {
-        None
-    } else if nofollow {
-        resolve_dirfd_nofollow(dirfd, &path).ok()
-    } else {
-        resolve_dirfd(dirfd, &path).ok()
-    };
-    let mount_root = absolute.as_ref().is_some_and(|path| {
-        crate::vfs::mount_table()
-            .iter()
-            .any(|mount| mount.target() == path)
-    });
-    let metadata = match metadata_at(dirfd, &path, flags as u32) {
-        Ok(metadata) => metadata,
-        Err(error) => return error.as_errno().as_i64(),
-    };
-    let mut abi = statx_to_abi(metadata);
-    if mount_root {
-        const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
-        abi.stx_attributes |= STATX_ATTR_MOUNT_ROOT;
-        abi.stx_attributes_mask |= STATX_ATTR_MOUNT_ROOT;
+    match statx_answer(dirfd, &path, flags, mask) {
+        Ok(abi) => write_user(buf, abi),
+        Err(error) => error.as_errno().as_i64(),
     }
-    write_user(buf, abi)
 }
 
 /// `access(path, mode)`: existence only; there are no permission bits yet.
@@ -1270,5 +1322,141 @@ pub(super) fn sys_fsync(fd: u64) -> i64 {
     match crate::vfs::fd_inode(slot, fd) {
         Ok(_) => 0,
         Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+#[cfg(test)]
+mod mount_id_tests {
+    use super::*;
+    use kernel_fs::Tmpfs;
+
+    fn mount_at(target: &str) -> MountPoint {
+        let fs = Tmpfs::new();
+        MountPoint::new(target, fs.root(), MountFlags::empty(), "tmpfs").expect("mount")
+    }
+
+    #[test]
+    fn statx_mount_mask_reports_only_what_was_requested() {
+        let mount = mount_at("/mnt");
+        let base = statx_to_abi(Metadata::default());
+
+        let mut none = base;
+        apply_statx_mount(&mut none, 0, Some(&mount), Some("/mnt/file"));
+        assert_eq!(none.stx_mask, StatxMask::BASIC_STATS.bits());
+        assert_eq!(none.stx_mnt_id, 0);
+
+        let mnt_id = u64::from(StatxMask::MNT_ID.bits());
+        let mut plain = base;
+        apply_statx_mount(&mut plain, mnt_id, Some(&mount), Some("/mnt/file"));
+        assert_eq!(
+            plain.stx_mask,
+            StatxMask::BASIC_STATS.bits() | StatxMask::MNT_ID.bits()
+        );
+        assert_eq!(plain.stx_mnt_id, mount.id());
+
+        let unique_id = u64::from(StatxMask::MNT_ID_UNIQUE.bits());
+        let mut unique = base;
+        apply_statx_mount(&mut unique, unique_id, Some(&mount), Some("/mnt/file"));
+        assert_eq!(
+            unique.stx_mask,
+            StatxMask::BASIC_STATS.bits() | StatxMask::MNT_ID_UNIQUE.bits()
+        );
+        assert_eq!(unique.stx_mnt_id, mount.id());
+
+        let mut both = base;
+        apply_statx_mount(
+            &mut both,
+            mnt_id | unique_id,
+            Some(&mount),
+            Some("/mnt/file"),
+        );
+        assert_eq!(
+            both.stx_mask,
+            StatxMask::BASIC_STATS.bits()
+                | StatxMask::MNT_ID.bits()
+                | StatxMask::MNT_ID_UNIQUE.bits()
+        );
+        assert_eq!(both.stx_mnt_id, mount.id());
+    }
+
+    #[test]
+    fn statx_mount_root_attribute_matches_the_target() {
+        let mount = mount_at("/mnt");
+        let mut at_root = statx_to_abi(Metadata::default());
+        apply_statx_mount(&mut at_root, 0, Some(&mount), Some("/mnt"));
+        assert_eq!(
+            at_root.stx_attributes & STATX_ATTR_MOUNT_ROOT,
+            STATX_ATTR_MOUNT_ROOT
+        );
+        assert_eq!(
+            at_root.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT,
+            STATX_ATTR_MOUNT_ROOT
+        );
+
+        let mut below = statx_to_abi(Metadata::default());
+        apply_statx_mount(&mut below, 0, Some(&mount), Some("/mnt/file"));
+        assert_eq!(below.stx_attributes & STATX_ATTR_MOUNT_ROOT, 0);
+        assert_eq!(below.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT, 0);
+
+        let mut no_mount = statx_to_abi(Metadata::default());
+        apply_statx_mount(
+            &mut no_mount,
+            u64::from(StatxMask::MNT_ID.bits()),
+            None,
+            None,
+        );
+        assert_eq!(no_mount.stx_mask, StatxMask::BASIC_STATS.bits());
+        assert_eq!(no_mount.stx_mnt_id, 0);
+    }
+
+    #[test]
+    fn statx_reports_unique_ids_for_nested_mounts() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        crate::vfs::init().expect("vfs init");
+        crate::vfs::fd_init(0).expect("fd init");
+
+        let _ = crate::vfs::umount("/mnt");
+        crate::vfs::mount("/mnt", "tmpfs", "tmpfs", 0).expect("tmpfs mount");
+        let file = crate::vfs::open(
+            "/mnt/file",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            Mode::new(0o644),
+        )
+        .expect("create file");
+        crate::vfs::close(file).expect("close file");
+
+        let mask = u64::from(StatxMask::MNT_ID.bits());
+        let root = statx_answer(i64::from(at::FDCWD), "/", 0, mask).expect("statx /");
+        let mnt = statx_answer(i64::from(at::FDCWD), "/mnt", 0, mask).expect("statx /mnt");
+        let child =
+            statx_answer(i64::from(at::FDCWD), "/mnt/file", 0, mask).expect("statx /mnt/file");
+
+        assert_eq!(
+            root.stx_mask,
+            StatxMask::BASIC_STATS.bits() | StatxMask::MNT_ID.bits()
+        );
+        assert_ne!(root.stx_mnt_id, 0);
+        assert_ne!(root.stx_mnt_id, mnt.stx_mnt_id);
+        assert_eq!(mnt.stx_mnt_id, child.stx_mnt_id);
+
+        let console =
+            statx_answer(0, "", u64::from(at::EMPTY_PATH as u32), mask).expect("statx fd 0");
+        assert_eq!(console.stx_mnt_id, root.stx_mnt_id);
+        assert_eq!(
+            console.stx_mask,
+            StatxMask::BASIC_STATS.bits() | StatxMask::MNT_ID.bits()
+        );
+        assert_eq!(
+            mnt.stx_attributes & STATX_ATTR_MOUNT_ROOT,
+            STATX_ATTR_MOUNT_ROOT
+        );
+        assert_eq!(child.stx_attributes & STATX_ATTR_MOUNT_ROOT, 0);
+        assert_eq!(
+            root.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT,
+            STATX_ATTR_MOUNT_ROOT
+        );
+        assert_eq!(child.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT, 0);
+
+        crate::vfs::umount("/mnt").expect("umount");
     }
 }

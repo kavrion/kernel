@@ -903,16 +903,16 @@ fn pipe_rolls_back_when_only_one_descriptor_fits() {
     setup(PARENT);
 
     let hello = open_hello(PARENT);
-    for _ in 0..59 {
+    for _ in 0..(FD_MAX - 5) {
         let _ = fd_dup(PARENT, hello, 0).unwrap();
     }
-    assert!(!fd_is_open(PARENT, 63));
+    assert!(!fd_is_open(PARENT, FD_MAX as u64 - 1));
     assert_eq!(
         fd_pipe(PARENT, false, false).unwrap_err(),
         KernelError::Abi(Errno::EMFILE)
     );
     // The read end installed in the last free slot was rolled back.
-    assert!(!fd_is_open(PARENT, 63));
+    assert!(!fd_is_open(PARENT, FD_MAX as u64 - 1));
 
     fd_close_all(PARENT);
     fd_init(PARENT).unwrap();

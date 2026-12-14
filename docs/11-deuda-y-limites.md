@@ -27,11 +27,12 @@ estado verificado, en [docs/README.md](README.md).
   mapeadas. Si la entrega de un handler falla, el pending se conserva.
 - `poll`/`ppoll`/`epoll` soportan bloqueo y deadline, pero el timeout se mide
   en ticks del LAPIC sin calibrar (precisión de un tick, redondeo hacia arriba);
-  `ppoll`/`epoll_pwait` ignoran la máscara de señales. La familia `epoll` es
+  `ppoll`/`epoll_pwait`/`epoll_pwait2` ignoran la máscara de señales. La
+  familia `epoll` es
   básica: sin `epoll_create` (213), `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE`
-  ni anidamiento de epoll; `eventfd` ya se puede observar con `epoll_ctl` y
-  `epoll_wait`, y solo existen `epoll_create1`, `epoll_ctl` y
-  `epoll_wait`/`epoll_pwait`.
+  ni anidamiento de epoll; `eventfd` y `pidfd` ya se pueden observar con
+  `epoll_ctl` y `epoll_wait`, y solo existen `epoll_create1`, `epoll_ctl` y
+  `epoll_wait`/`epoll_pwait`/`epoll_pwait2`.
 - La red usa una sola interfaz (virtio-net legacy o el fallback e1000e) con
   configuración de QEMU user-mode (`10.0.2.15/24`, gw `10.0.2.2`, DNS
   `10.0.2.3`). El DHCP solo se ejecuta en el arranque y no hay renovación, DNS
@@ -53,7 +54,10 @@ estado verificado, en [docs/README.md](README.md).
   intérprete dispone de 8 MiB y no hay COW/demand paging.
 - `envp` se copia a la pila; la shell pasa `NULL`, pero bash/ld.so reciben un
   entorno mínimo cuando el fixture lo construye.
-- Cada proceso tiene 64 descriptores como máximo (`FD_MAX`); no hay fds > 63.
+- Cada proceso tiene 512 descriptores como máximo (`FD_MAX`); no hay fds
+  >= 512. Las tablas ocupan 64 KiB de BSS y `RLIMIT_NOFILE` informa el mismo
+  límite. Los pidfd identifican al proceso por PID numérico: no hay generación
+  de identidad, aunque el reciclado de PIDs es poco probable en esta fase.
   Los pipes usan un buffer circular (`VecDeque`) de 4 KiB, extremos con
   contadores de readers/writers y `Pending::PipeRead`/`PipeWrite` para el
   bloqueo. `readv`/`writev` sobre un pipe no duermen (devuelven `-EAGAIN` si no
@@ -134,7 +138,8 @@ estado verificado, en [docs/README.md](README.md).
   char/block/socket, locks POSIX de `fcntl` ni resolución de symlinks en el path
   walk.
 - `wait4` bloquea sin `WNOHANG` con `Pending::Wait`, acepta `WUNTRACED` y
-  `WCONTINUED`, pero no hay `waitid` ni restart con `SA_RESTART` (una señal
+  `WCONTINUED`; `waitid` añade `Pending::WaitId` y `P_ALL`/`P_PID`/`P_PGID`/
+  `P_PIDFD`, pero no hay restart con `SA_RESTART` (una señal
   entregable devuelve `-EINTR`). Los filtros de pgrp (`pid <= 0`) comparan el
   `pgid` actual del hijo.
 - `int 0x80` no participa en el cambio de tarea; `fork`/`execve`/`exit` usan la
@@ -154,17 +159,25 @@ Cerrado:
   cola, corrompiendo metadatos y datos. Ahora la lectura es una única carga
   `volatile` de 16 bits alineada con fences; el camino byte a byte solo queda
   para offsets impares. Stress de 10 rondas por virtio (KVM) y NVMe limpios.
-- systemd 262 llega a Multi-User System sobre el rootfs Arch: `inotify`,
-  `waitid`, `memfd_create` + `ftruncate` + `F_ADD_SEALS`, netlink
-  `KOBJECT_UEVENT` con cola y snapshot, `recvfrom`/`recvmsg` de netlink,
-  `epoll_ctl` con `EPERM` para ficheros regulares, `mkdir` con `EEXIST` sobre
-  raíces de montaje y cgroup2 con `chmod`/`chown`/`O_TRUNC`.
+- systemd 262 monta `/proc`, `/sys`, `/dev`, `/dev/pts`, `/dev/shm`, `/run` y
+  cgroup2; `inotify`, `waitid`, `memfd_create` + `ftruncate` + `F_ADD_SEALS`,
+  netlink `KOBJECT_UEVENT`, `epoll_ctl` con `EPERM` para ficheros regulares y
+  `mkdir` con `EEXIST` sobre montajes están cubiertos.
+- La cadena de ejecución ya funciona: capabilities/ambient caps, credenciales,
+  `close_range`, `clone3` con pidfd y `vfork` con pila. Los generadores salen
+  con 0 y `systemd-executor` executa `/proc/self/fd/9`. Antes de estos cambios
+  los servicios morían en `EINVAL` antes de arrancar.
 
 Pendiente:
 
-- Capabilities (`capget`/`capset`, ambient caps), namespaces y mount API,
-  seccomp y keyrings. Sin ellos `systemd-executor` falla con `EINVAL` al lanzar
-  servicios con sandbox; journald, dbus y logind no arrancan.
+- Cuelgue del executor/loader: tras la carga dinámica del executor
+  (`openat2`, `keyctl`, `mmap` de libs) el guest gira al 100 % y el timer deja
+  de entregar IRQs (ticks parados, sin `halt` ni page fault). El smoke
+  multi-user está en rojo mientras no se aísle (LAPIC, spin con IF=0 o bucle
+  del loader).
+- Sandbox real de systemd: faltan namespaces, mount API clásica/nueva y
+  seccomp. Las capabilities por proceso y `no_new_privs` ya están modeladas;
+  faltan file capabilities y comprobación de permisos VFS.
 - `/sys` real y device units: en modo contenedor systemd deshabilita
   `.device`, así que `serial-getty@ttyS0` no llega a login serie. Hace falta
   resolver la consulta XTGETTCAP de `/dev/console` para poder salir del modo
@@ -178,5 +191,11 @@ Pendiente:
 - memfd: sin hugetlb, sin efecto real de `MFD_EXEC` (solo se acepta el flag) y
   sin aplicar `F_SEAL_FUTURE_WRITE` a mapeos.
 - El shim de laboratorio `f6-sysconf.so` sigue sustituyendo `inotify` por un
-  eventfd y falseando `statx`/`sysconf`; hay que retirarlo cuando el kernel
-  cubra esas rutas.
+  eventfd y falseando `sysconf`/`sysinfo`. La parte de `statx` ya es nativa:
+  `STATX_MNT_ID`/`STATX_MNT_ID_UNIQUE` salen de `MountPoint::id` y
+  `STATX_ATTR_MOUNT_ROOT` se mantiene coherente, así que el interceptor de
+  `statx` puede retirarse. Queda pendiente `sysconf`/`sysinfo` real (páginas,
+  CPUs, `_SC_*`) e `inotify` nativo para eliminar el shim por completo.
+  `/proc/<pid>/fdinfo/<fd>` ya existe (incluida la línea `Pid:` de los pidfds),
+  de modo que el fallback de systemd cuando no hay
+  `ioctl(PIDFD_GET_INFO)` tiene contenido que leer.

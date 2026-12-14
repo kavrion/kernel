@@ -288,12 +288,13 @@ entrada discrepa, manda el `match` de
   `FdObject::Socket` además de `recvfrom`/`sendto`.
 - **Tiempo, azar y miscelánea**: `clock_gettime`, `clock_getres`,
   `gettimeofday`, `time`, `nanosleep`, `clock_nanosleep`, `uname`, `prctl`,
-  `arch_prctl`, `getrandom`, `umask`.
+  `arch_prctl`, `sysinfo`, `getrandom`, `umask`, `capget`/`capset`.
 - **Futex**: `futex` con `WAIT`/`WAKE` y bitsets privados; `set_robust_list`
   y `get_robust_list`.
 
 Límites que conviene tener presentes: `getpid` devuelve el `tgid` y `gettid`
-el tid; `clone3` sigue en `-ENOSYS`; `fchdir`, `statfs`, `faccessat2`,
+el tid; `clone3` cubre el subconjunto de systemd (`clone_args` de 64/80/88
+bytes, fork/hilo y `CLONE_PIDFD`); `fchdir`, `statfs`, `faccessat2`,
 `openat2`, `fchmodat2`, `rseq` y `epoll_create` clásico no están
 implementados; `nanosleep` valida pero no duerme; `getrandom` prefiere
 virtio-rng y cae a xorshift64* (no es CSPRNG); `epoll` es básico (sin
@@ -419,8 +420,10 @@ variables (`NET`, `TCP`, `EXT4`, `PARTITION`, `DYN`, `BASH`, `PTY`, `PTYJOB`,
 ## Deuda, límites y próximos pasos
 
 - **Pendiente de F2/F2.1**: `rseq`/`pselect` completos, `epoll` avanzado
-  (`EPOLLET`, `EPOLLONESHOT`, anidamiento), procesar la robust list en `exit` y
-  `clone3`.
+  (`EPOLLET`, `EPOLLONESHOT`, anidamiento) y procesar la robust list en `exit`.
+  `clone3` ya cubre el subconjunto de systemd (fork/hilo, `CLONE_PIDFD` y
+  `clone_args` VER0/VER1/VER2); `CLONE_INTO_CGROUP` y los namespaces siguen
+  fuera.
 - **F3 cerrado; F3.1-a/b/c, F3.2 (red virtual), F3.2-a/b (sincronización, búsqueda e instalación HTTP de
   búsqueda HTTP de `xpm`), F3.3-a/b/c y F3.4 (xpm local y `/persist`) cerrados**:
   F3.1 dejó disponible la superficie local de metadatos, enlaces, `dirfd`, xattrs, `flock`,

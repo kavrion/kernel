@@ -12,8 +12,11 @@ y [`docs/tecnica/`](docs/tecnica/) mantiene el detalle canónico por dominio.
 **F6a (rootfs Arch):** `chroot` + `execve` desde VFS ya ejecutan binarios
 dinámicos del rootfs Arch; `systemctl --version` y `systemd` arrancan como PID1.
 El smoke es `kernel-tests/qemu/f6-rootfs-smoke.py` (virtio/NVMe, `cache/f6/`).
-systemd todavía no llega a `multi-user.target`: quedan cgroup2, netlink/udev,
-logind y la estabilización PTY/pthread tras el cambio de symlinks.
+systemd monta los sistemas de archivos, lanza generadores y `systemd-executor`
+(que executa `/proc/self/fd/9`). Queda un cuelgue tras la carga dinámica del
+executor: el guest gira al 100 % y el timer deja de entregar IRQs, así que el
+smoke `multi-user.target` está en rojo. Después quedan namespaces/mount API,
+udev/logind y login serie.
 
 **Estado:** F0-F4.3 cerrados; F5 software cerrado en VM: NVMe real, xHCI,
 e1000e con MSI-X e IRQ, remapping VT-d real (`iommu remap ok`, DMA traducido

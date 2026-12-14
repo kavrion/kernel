@@ -78,6 +78,7 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: i32) -> Proc
         in_sigsuspend: false,
         sigsuspend_old_mask: 0,
         umask: DEFAULT_UMASK,
+        cred: Credentials::root(),
         robust_list: RobustList::EMPTY,
         exit_status,
     }
@@ -95,7 +96,7 @@ fn child_context_copies_the_parent_and_returns_zero() {
     parent.cs = kernel_core::arch::x86_64::USER_CODE_SELECTOR as u64;
     parent.ss = kernel_core::arch::x86_64::USER_DATA_SELECTOR as u64;
 
-    let child = child_context(&parent);
+    let child = child_context(&parent, None);
     assert_eq!(child.rax, 0);
     assert_eq!(child.rip, parent.rip);
     assert_eq!(child.rflags, parent.rflags);

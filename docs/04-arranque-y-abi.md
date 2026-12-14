@@ -74,9 +74,10 @@ una ruta relativa contra el `dirfd` abierto (una ruta absoluta lo ignora), con
 `getdents`/`getdents64` (78/217), `statx` (332), `fork` (57), `vfork` (58) y el subconjunto de `clone` (56) que se
 comporta como fork, `wait4` (61), `execve` (59), `exit`/`exit_group` (zombie y
 cambio de tarea), `getpid`/`gettid` (PID actual), `getppid` (PPID actual),
-`getuid`/`geteuid`/`getgid`/`getegid` (0), `uname` (63), `prctl` (157, solo
-`PR_SET_NAME`/`PR_SET_DUMPABLE`/`PR_SET_NO_NEW_PRIVS`), `arch_prctl` (158, FS
-base), `set_tid_address` (218), `set_robust_list`/`get_robust_list` (273/274),
+`getuid`/`geteuid`/`getgid`/`getegid` (0), `capget`/`capset` (125/126,
+capability sets v3), `uname` (63), `prctl` (157, capabilities, securebits y
+no-ops), `arch_prctl` (158, FS base), `sysinfo` (99), `set_tid_address` (218),
+`set_robust_list`/`get_robust_list` (273/274),
 `futex` (202, `WAIT`/`WAKE` y bitsets privados), `getrandom` (318, acepta
 `GRND_NONBLOCK`/`GRND_RANDOM`/`GRND_INSECURE`),
 `brk` (12), `mmap` (9, anónimo y file-backed con `MAP_PRIVATE` o `MAP_SHARED`
@@ -142,7 +143,7 @@ cambia el valor de retorno.
 | `fstat` | 5 | consola/PTY: caracter ficticio `S_IFCHR\|0o620` (ino `fd+1` o número de par, tamaño 0, metadata por defecto); pipe/epoll y FIFO abierta: FIFO `S_IFIFO\|0o600` (tamaño 0); fichero: inodo del descriptor con uid/gid/nlink/timestamps reales en tmpfs y overlay; fd cerrado `-EBADF` |
 | `access` | 21 | `stat` de existencia contra el cwd; sin permisos reales (`mode` se ignora) |
 | `newfstatat` | 262 | `AT_FDCWD` resuelve contra el cwd; un `dirfd` de directorio real resuelve la ruta relativa contra su ruta absoluta y una ruta absoluta ignora el descriptor; path vacío + `AT_EMPTY_PATH` -> `fstat(dirfd)`; fd cerrado `-EBADF`, no directorio `-ENOTDIR`; `AT_SYMLINK_NOFOLLOW` se ignora |
-| `statx` | 332 | misma resolución que `newfstatat`; escribe 256 bytes con `stx_mask = STATX_BASIC_STATS` (0x7ff), `stx_blksize = 4096`, `stx_nlink`/`stx_uid`/`stx_gid`/timestamps desde el inodo (tmpfs y overlay reales; cpio/ext4/devfs/procfs conservan los defaults 0/0/1/cero), modo/ino/tamaño/bloques reales, device 0 y `stx_mnt_id = 0`; `AT_SYMLINK_NOFOLLOW` y `mask` se ignoran; buffer inválido `-EFAULT` |
+| `statx` | 332 | misma resolución que `newfstatat`; escribe 256 bytes con `stx_mask = STATX_BASIC_STATS` (0x7ff), `stx_blksize = 4096`, `stx_nlink`/`stx_uid`/`stx_gid`/timestamps desde el inodo (tmpfs y overlay reales; cpio/ext4/devfs/procfs conservan los defaults 0/0/1/cero), modo/ino/tamaño/bloques reales y device 0. `stx_mnt_id` y los bits `STATX_MNT_ID`/`STATX_MNT_ID_UNIQUE` se rellenan cuando el `mask` los pide; ambos comparten el ID monotónico del `MountPoint` que cubre la ruta. `STATX_ATTR_MOUNT_ROOT` se reporta para el target del montaje. `AT_SYMLINK_NOFOLLOW` se respeta; buffer inválido `-EFAULT` |
 | `faccessat` | 269 | como `newfstatat` sin buffer de salida, con `dirfd` real; sin flags, path vacío `-ENOENT` |
 | `getcwd` | 79 | copia el cwd absoluto + NUL; `size < len+1` `-ERANGE`, buffer inválido `-EFAULT`; devuelve el puntero |
 | `chdir` | 80 | resuelve contra el cwd, exige un directorio en el VFS y lo guarda; `-ENOTDIR`, `-ENOENT`, `-EFAULT`, `-ENAMETOOLONG` |
@@ -188,9 +189,16 @@ cambia el valor de retorno.
 | `openat` | 257 | `AT_FDCWD` o un `dirfd` de directorio real; una ruta absoluta ignora el descriptor; fd cerrado `-EBADF`, no directorio `-ENOTDIR`; valida flags y modo antes de copiar la ruta |
 | `getpid`/`gettid` | 39/186 | PID del proceso actual |
 | `getppid` | 110 | PPID del proceso actual (0 para PID 1) |
-| `getuid`/`geteuid`/`getgid`/`getegid` | 102/107/104/108 | 0 |
+| `getuid`/`geteuid`/`getgid`/`getegid` | 102/107/104/108 | leen las credenciales del slot actual (`0` antes de `process::init`); `fork`/`CLONE_THREAD` copian la credencial del padre |
+| `getresuid`/`getresgid` | 118/120 | escriben tres `u32` con los IDs real/efectivo/salvado; cualquier puntero inválido `-EFAULT` |
+| `setuid`/`setgid` | 105/106 | con `euid == 0`/`CAP_SETUID` o `CAP_SETGID` fijan real/efectivo/salvado (y `fsuid`/`fsgid`); sin privilegio solo si el ID coincide con real/efectivo/salvado; `-EPERM` si no; `0xFFFF_FFFF` `-EINVAL` |
+| `setreuid`/`setregid`/`setresuid`/`setresgid` | 113/114/117/119 | `-1` deja el ID intacto; con privilegio aceptan cualquier ID; sin privilegio exigen que cada ID nuevo esté entre los actuales; `setre*` actualizan el salvado según Linux; `-EPERM` si no |
+| `setgroups`/`getgroups` | 116/115 | `setgroups` exige `CAP_SETGID` o `euid == 0`, limita la lista a `MAX_GROUPS = 32` (`-EINVAL` si no cabe) y copia `u32` LE (`-EFAULT`); `getgroups` con `size == 0` devuelve la cuenta, `size < ngroups` `-EINVAL` y un buffer inválido `-EFAULT` |
+| `capget`/`capset` | 125/126 | versión 3 (`0x2008_0522`) y dos `CapUserData` de 12 bytes; `capget` resuelve PID 0/actual al slot llamante y otro PID con `credentials_of` (sin mediación de permisos, documentado) y reescribe header+datos; `capset` exige effective ⊆ permitted y permitted ⊆ bounding (`-EPERM`), y sin `CAP_SETPCAP` ni `euid == 0` solo permite reducir; escribe solo el llamante (`-EPERM`/`-ESRCH` para otro PID) y limpia el ambient fuera de permitted ∩ inheritable; versión desconocida `-EINVAL`, puntero inválido `-EFAULT`, bits > `CAP_LAST_CAP` truncados |
+| `setfsuid`/`setfsgid` | 122/123 | devuelven siempre el `fsuid`/`fsgid` anterior; cambian solo con `euid == 0`/`CAP_SET*` o si el ID coincide con real/efectivo/salvado/fs actual; nunca fallan por permisos |
 | `uname` | 63 | rellena `struct utsname` (`Linux`, `kavrion`, release del crate, `x86_64`); puntero inválido `-EFAULT` |
-| `prctl` | 157 | `PR_SET_NAME` (15), `PR_SET_DUMPABLE` (4) y `PR_SET_NO_NEW_PRIVS` (38) devuelven 0 sin leer punteros; resto `-EINVAL` |
+| `sysinfo` | 99 | `struct sysinfo` x86_64 de 112 bytes con offsets verificados: uptime del tick nominal, `totalram`/`freeram` del frame allocator, `sharedram` de los bytes del page cache, `procs` del snapshot de procesos y `mem_unit = 1`; `loads`, swap, high y buffer quedan a 0; puntero nulo o corto `-EFAULT` |
+| `prctl` | 157 | `PR_SET_NAME` (15), `PR_SET_DUMPABLE` (4), `PR_SET_NO_NEW_PRIVS` (38), `PR_SET_PDEATHSIG` (1) y `PR_SET_CHILD_SUBREAPER` (36) devuelven 0 sin leer punteros; `PR_SET`/`GET_KEEPCAPS` (8/9), `PR_SET`/`GET_SECUREBITS` (28/27, no se pueden limpiar los `*_LOCKED`), `PR_CAPBSET_READ`/`DROP` (23/24) y `PR_CAP_AMBIENT` (47: `IS_SET`, `RAISE`, `LOWER`, `CLEAR_ALL`); el resto `-EINVAL`; las opciones de credenciales sin tabla de procesos `-EAGAIN` |
 | `arch_prctl` | 158 | `ARCH_SET_FS`/`ARCH_GET_FS`; GS no soportado (`-EINVAL`); puntero de `GET_FS` inválido `-EFAULT` |
 | `set_tid_address` | 218 | PID actual (no lee el puntero) |
 | `set_robust_list` | 273 | guarda `head`/`len` en el proceso; `len` debe ser 24 (si no `-EINVAL`), `head == 0` permitido y un `head` no nulo debe caber en la ventana de usuario (`-EFAULT`); no recorre la lista al salir |
@@ -210,7 +218,8 @@ cambia el valor de retorno.
 | `setsid` | 112 | crea sesión con `pgid = sid = pid`, limpia su terminal de control y falla con `-EPERM` si ya es líder (`pgid == pid`) |
 | `getsid` | 124 | `sid` de `pid` (0 = actual); PID desconocido `-ESRCH` |
 | `vfork` | 58 | igual que `fork`; el hijo ejecuta enseguida |
-| `clone` | 56 | sin `CLONE_THREAD` se sirve con `fork`; `CLONE_THREAD|CLONE_VM` crea un hilo con slot líder, pila/TLS propios y `ptid`/`ctid`; flags de namespace `-EINVAL`; `clone3` sigue `-ENOSYS` |
+| `clone` | 56 | sin `CLONE_THREAD` se sirve con `fork`; `CLONE_THREAD|CLONE_VM` crea un hilo con slot líder, pila/TLS propios y `ptid`/`ctid`; flags de namespace `-EINVAL` |
+| `clone3` | 435 | `struct clone_args` VER0/VER1/VER2 (64/80/88); despacha al `clone`/`fork` existente; namespaces, `set_tid_size`, `cgroup`/`CLONE_INTO_CGROUP`, `stack_size` sin `stack` y `exit_signal > 64` `-EINVAL` (el fork sigue notificando con `SIGCHLD`); `CLONE_PIDFD` publica un pidfd `O_CLOEXEC` como `int` en `args.pidfd`; los flags de TLS/TID solo aplican con `CLONE_THREAD` |
 | `fork` | 57 | clona el address space; 0 en el hijo, PID en el padre |
 | `execve` | 59 | busca el programa en el initramfs, clona/carga el address space y reinicia el frame; errores: `-ENOENT`, `-EACCES`, `-ENOEXEC`, `-E2BIG`, `-EFAULT` |
 | `futex` | 202 | `FUTEX_WAIT`/`WAIT_BITSET`/`WAKE`/`WAKE_BITSET` con o sin `FUTEX_PRIVATE_FLAG`; el dominio es `(tgid, uaddr)`, compartido por los hilos del proceso. `WAIT` compara el `u32`, devuelve `-EAGAIN` si cambió y bloquea con `Pending::Futex`; `WAIT_BITSET` exige `val3 != 0` y acepta el deadline sin usarlo; `WAKE` despierta hasta `val`. El timeout de `WAIT`, `REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/`FD`/PI siguen `-ENOSYS`; sin futex compartido entre procesos distintos |

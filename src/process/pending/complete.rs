@@ -44,6 +44,7 @@ pub(crate) fn complete_pending(
             pid,
             options,
         } => crate::process::wait::complete_wait(table, slot, frame, status_ptr, pid, options),
+        Pending::Vfork { child, released } => complete_vfork(table, slot, frame, child, released),
         Pending::Futex { .. } => complete_futex(table, slot, frame),
         Pending::PipeRead { end, ptr, len } => {
             complete_pipe_read(table, slot, frame, &end, ptr, len)
@@ -168,6 +169,29 @@ fn complete_flock(
 /// A deliverable signal (`SIGKILL` included) cancels the call with `-EINTR`
 /// exactly like `wait4` and pipes; otherwise the syscall returns 0. The word is
 /// not re-read: a successful wake is authoritative, so userspace must loop.
+fn complete_vfork(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    child: u64,
+    released: bool,
+) -> PendingOutcome {
+    if !released {
+        let _ = set_pending(
+            slot,
+            Pending::Vfork {
+                child,
+                released: false,
+            },
+        );
+        set_slot_state(table, slot, TaskState::Blocked);
+        return PendingOutcome::Blocked;
+    }
+    set_frame_result(frame, child as i64);
+    set_slot_state(table, slot, TaskState::Running);
+    PendingOutcome::Ready
+}
+
 fn complete_futex(
     table: &mut ProcessTable,
     slot: usize,

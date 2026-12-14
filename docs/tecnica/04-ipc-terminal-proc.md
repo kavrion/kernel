@@ -19,6 +19,7 @@ Readiness por objeto:
 | pipe de lectura | `POLLIN` si hay datos o EOF (sin writers) y `POLLHUP` si no quedan writers |
 | pipe de escritura | `POLLOUT` si hay espacio y readers, `POLLERR`/`POLLHUP` si no quedan readers |
 | eventfd | `POLLIN` si el contador no es cero; `POLLOUT` si no ha llegado a `u64::MAX - 1` |
+| pidfd | `POLLIN` si el proceso es zombie o ya no existe; cero mientras vive |
 | socket UDP | `POLLIN` si hay datagramas en la cola; `POLLOUT` si la pila existe |
 | socket TCP | `POLLIN` con datos o EOF (FIN/RST); `POLLOUT` solo en `Established` |
 | fd cerrado | `POLLNVAL` |
@@ -37,7 +38,10 @@ con los errores `EBADF`/`EEXIST`/`ENOENT`/`EINVAL`. `epoll_event` está packed d
 12 bytes; un eventfd se registra como cualquier pipe/PTY y sus writes despiertan
 a los waiters. `epoll_wait`/`epoll_pwait` recogen hasta `maxevents`
 (1..=1024), descartan los fds cerrados y escriben los eventos; si no hay eventos
-duermen con `Pending::Epoll`.
+duermen con `Pending::Epoll`. `epoll_pwait2` (441) usa la misma recogida y
+bloqueo, pero el timeout es un `timespec` de usuario: NULL espera para siempre,
+`tv_nsec` fuera de `0..1e9` o `tv_sec` negativo da `EINVAL` y un intervalo cero
+solo sondea. La máscara de señales sigue ignorándose.
 
 Los deadlines se expresan en ticks absolutos del LAPIC: `timeout` positivo se
 redondea hacia arriba a ticks (`TIMER_TICKS_PER_SEC = 100`), `0` solo sondea y
@@ -232,11 +236,16 @@ prompt con su handler.
 ## /proc dinámico
 
 `ProcFs` consulta un `ProcBackend` registrado por el kernel para uptime,
-meminfo, mounts, procesos, VMA, fds, cmdline, `exe` y `fd/N`; `/proc/self` es
-un alias de directorio al pid actual. Sin backend mantiene el árbol estático de
-fallback. `meminfo` usa frames libres y page cache (`PageCachePages`,
-`PageCachePinned`, `PageCacheRefs`); algunos contadores (`PageTables`, `Buffers`,
-`starttime`, RSS) son aproximados o cero.
+meminfo, mounts, procesos, VMA, fds, `fdinfo`, cmdline, `exe` y `fd/N`;
+`/proc/self` es un alias de directorio al pid actual. Sin backend mantiene el
+árbol estático de fallback. `fdinfo` tiene un directorio dinámico y un fichero
+por descriptor con `pos:`, `flags:` (octal con prefijo 0), `mnt_id:`, `ino:` y
+`Pid:\t<pid>` para pidfds; el backend rellena `ProcFdInfo` y procfs solo
+formatea. Un fd cerrado no aparece y su `lookup` devuelve `-ENOENT`; el acceso
+directo con un descriptor inválido sigue siendo `-EBADF` en la capa `fd`.
+`meminfo` usa frames libres y page cache (`PageCachePages`, `PageCachePinned`,
+`PageCacheRefs`); algunos contadores (`PageTables`, `Buffers`, `starttime`, RSS)
+son aproximados o cero.
 
 ## Consola de framebuffer (F4.0 preview)
 
@@ -273,9 +282,9 @@ externo modifica el framebuffer.
   ticks del LAPIC sin calibrar (redondeo hacia arriba y hasta un tick de
   retraso); no hay `poll` con `POLLPRI`; `ppoll`/`epoll_pwait` ignoran la
   máscara de señales. La familia `epoll` es básica: sin `epoll_create` (213),
-  `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE` ni anidamiento; `eventfd` ya se
-  puede observar, y solo existen `epoll_create1`, `epoll_ctl` y
-  `epoll_wait`/`epoll_pwait`.
+  `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE` ni anidamiento; `eventfd` y
+  `pidfd` ya se pueden observar, y solo existen `epoll_create1`, `epoll_ctl` y
+  `epoll_wait`/`epoll_pwait`/`epoll_pwait2`.
 - La red está limitada a una interfaz virtio-net legacy con configuración
   estática de QEMU. `recv`/`read` bloquean con `Pending::NetRead` sin
   `O_NONBLOCK` ni `MSG_DONTWAIT`; `send`/`write` no duermen y TCP acepta como
@@ -289,8 +298,8 @@ externo modifica el framebuffer.
   escrituras parciales; `readv`/`writev` no duermen sobre pipes, mientras que
   `poll`/`epoll` sí informan de datos y espacio libre. No hay `splice`/`tee`
   ni `F_SETPIPE_SZ`; los FIFOs con nombre reutilizan el mismo `Pipe` por inodo
-  y no admiten `O_RDWR`. La tabla de 64 descriptores
-  (`FD_MAX`, sin fds > 63) y los objetos de descriptor se detallan en
+  y no admiten `O_RDWR`. La tabla de 512 descriptores
+  (`FD_MAX`, sin fds >= 512) y los objetos de descriptor se detallan en
   `05-vfs-y-descriptores.md`.
 - La consola y cada PTY tienen `winsize`, `termios`/`termios2`, `ISIG` y pgrp
   de primer plano reales, y la sesión tiene terminal de control

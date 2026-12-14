@@ -22,10 +22,14 @@ Process { pid, ppid, pgid, sid, tgid, group_leader, is_thread,
           vruntime: u64, weight: u32, brk: u64, mmap_base: u64, cwd: Cwd,
           sig_blocked: u64, sig_pending: u64,
           in_sigsuspend: bool, sigsuspend_old_mask: u64,
-          umask: u32, exit_status: i32 }
+          umask: u32, cred: Credentials, robust_list: RobustList,
+          exit_status: i32 }
 SIG_ACTIONS: SpinLock<[[SigAction; 64]; 8]>   // por slot y señal-1
 CTTY: SpinLock<[Option<Arc<PtyPair>>; 8]>     // por slot del líder de sesión
 Cwd { bytes: [u8; CWD_MAX], len: usize }   // absoluto, sin NUL, Copy
+Credentials { uid/euid/suid, gid/egid/sgid, fsuid/fsgid, groups, ngroups,
+              caps: CapabilitySets, keepcaps, securebits }
+CapabilitySets { effective, permitted, inheritable, ambient, bounding }
 ```
 
 - PID 1 se crea en `process::init(root, bootstrap_stack, brk)` con el root de
@@ -104,8 +108,10 @@ contexto, que vive **por valor** en `Process::user` (un `InterruptFrame` de
    pura de `sched` y testeable.
 3. Si el elegido es el actual, lo vuelve a marcar `Running`. Si tiene una
    operación en `Pending`, llama a `complete_pending` antes de entregar
-   señales: `wait4` cosecha/escribe/cancela. Un despertar espurio deja el
-   proceso `Blocked` y obliga a repetir el paso 2 sin devolver su frame.
+   señales: `wait4` cosecha/escribe/cancela y `Pending::Vfork` deja al padre
+   bloqueado hasta que el hijo hace `execve` o sale (`released`); entonces
+   completa con el pid del hijo. Un despertar espurio deja el proceso
+   `Blocked` y obliga a repetir el paso 2 sin devolver su frame.
 4. Si es otro, `activate_target` lo marca `Running`, actualiza `current`, copia
    `target.user` sobre el frame vivo con `write_frame`, escribe CR3 con
    `kernel_core::cpu::switch_address_space(root)`, programa `IA32_FS_BASE` con
@@ -402,6 +408,80 @@ siguen parando el CPU. `wait4` bloqueado se cancela con `-EINTR` ante una
 señal entregable (no bloqueada y con acción distinta de `SIG_IGN`) antes de
 ejecutar el handler o terminar; no hay `SA_RESTART`.
 
+## Credenciales y capabilities
+
+`src/process/cred.rs` modela la identidad POSIX y los capability sets Linux
+por slot. `Credentials` es `Copy` y sin asignación: IDs real/efectivo/salvado
+(`uid`/`euid`/`suid` y `gid`/`egid`/`sgid`), IDs de filesystem
+(`fsuid`/`fsgid`), hasta `MAX_GROUPS = 32` grupos suplementarios con
+`ngroups`, el flag `keepcaps` y `securebits`. `CapabilitySets` guarda los
+cinco conjuntos de 64 bits (effective, permitted, inheritable, ambient y
+bounding); `ALL_KNOWN = (1 << 41) - 1` cubre `CAP_LAST_CAP = 40` y
+`root()` los llena en bounding/permitted/effective, dejando inheritable y
+ambient vacíos.
+
+- PID 1 se crea con `Credentials::root()`: todos los IDs a 0 y
+  `CapabilitySets::root()`. `fork` y `clone_thread` copian la credencial del
+  padre llamante (`child_credentials`).
+- Las constantes `SECBIT_NOROOT`, `NOROOT_LOCKED`, `NO_SETUID_FIXUP`,
+  `NO_SETUID_FIXUP_LOCKED`, `KEEP_CAPS`, `KEEP_CAPS_LOCKED`,
+  `NO_CAP_AMBIENT_RAISE` y `NO_CAP_AMBIENT_RAISE_LOCKED` conservan los valores
+  Linux.
+- `has_cap_effective`/`has_cap_permitted` aplican el atajo de Linux
+  (`euid == 0` concede todo) salvo que `SECBIT_NOROOT` esté puesto. Los
+  números por encima de `CAP_LAST_CAP` nunca conceden nada y los helpers de
+  bits los ignoran.
+- La API pública es `current_credentials`, `set_current_credentials`,
+  `credentials_of(pid)`, `set_credentials_of(pid, creds)` y los getters
+  `current_uid`/`euid`/`gid`/`egid`/`fsuid`/`fsgid`. Los getters y setters
+  actuales devuelven `WouldBlock` antes de `init`; los que reciben un PID
+  devuelven `ESRCH` si no existe. Un `ngroups` fuera de rango en un setter se
+  rechaza con `EINVAL` y no modifica el slot.
+- `syscall/caps.rs` implementa `capget`/`capset` versión 3: header de 8 bytes
+  y dos `CapUserData` de 12 bytes para los bits 0..31 y 32..63. `capget`
+  resuelve PID 0/actual al slot llamante y cualquier otro PID con
+  `credentials_of`; no hay mediación de permisos, así que leer otro proceso
+  está permitido (simplificación documentada). `capset` solo escribe el
+  llamante (otro PID existente `-EPERM`, desconocido `-ESRCH`), exige
+  effective ⊆ permitted y permitted ⊆ bounding, y sin `CAP_SETPCAP` ni
+  `euid == 0` solo admite reducir los tres conjuntos. Los bits por encima de
+  `CAP_LAST_CAP` se truncan, el ambient se recorta a permitted ∩ inheritable
+  y el resultado se guarda con `set_current_credentials`.
+- `syscall/misc.rs` implementa `prctl`: `PR_CAP_AMBIENT` (`IS_SET`, `RAISE`,
+  `LOWER`, `CLEAR_ALL`), `PR_CAPBSET_READ`/`DROP` (DROP exige `CAP_SETPCAP`),
+  `PR_SET`/`GET_KEEPCAPS` y `PR_SET`/`GET_SECUREBITS` (los `*_LOCKED` no se
+  pueden limpiar y un cambio exige `CAP_SETPCAP`). En este modelo `keepcaps`
+  y `SECBIT_KEEP_CAPS` son campos separados, a diferencia del único bit
+  Linux. Los no-ops históricos se conservan.
+- Las transiciones viven en `Credentials`: `apply_setuid`/`apply_setgid`
+  (real/efectivo/salvado con privilegio; solo el efectivo si el ID coincide
+  con real/efectivo/salvado), `apply_setreuid`/`apply_setregid` y
+  `apply_setresuid`/`apply_setresgid` (sentinel `None` para `-1`, reglas
+  Linux y actualización del salvado), `apply_setfsuid`/`apply_setfsgid`
+  (siempre devuelven el ID anterior y nunca fallan por permisos) y
+  `after_exec`. `syscall/cred.rs` solo decodifica los argumentos, copia la
+  lista de grupos con los helpers de usuario y guarda el resultado.
+- Fixup de capabilities en cambios de UID: se omite con
+  `SECBIT_NO_SETUID_FIXUP`; si `uid` o `euid` dejan 0 se limpian permitted y
+  effective salvo `keepcaps`/`SECBIT_KEEP_CAPS`; si `euid` deja 0 se limpia
+  effective y si `euid` vuelve a 0 se copia permitted en effective. La
+  transición de `euid` o `fsuid` a distinto de 0 limpia ambient. Los cambios
+  de GID no alteran capabilities. Simplificación consciente: Linux exige que
+  los tres IDs dejen 0 y en `setfsuid` solo retira los bits de filesystem de
+  effective; aquí se aplica por campo y se limpia ambient.
+- Divergencia consciente: Linux comparte la estructura de credenciales entre
+  los hilos de un grupo y permite `NGROUPS_MAX` (65536) grupos. Aquí cada slot
+  conserva su propia copia, de modo que una actualización solo afecta al slot
+  seleccionado, y la lista de grupos se limita a 32 para mantener el tipo
+  `Copy`. Las syscalls de identidad actualizan solo al llamante.
+- Tras un `execve` correcto, `Credentials::after_exec` conserva ambient e
+  inheritable, colapsa permitted/effective a ambient y, si `euid == 0` y no
+  está `SECBIT_NOROOT`, deja permitted/effective = bounding | ambient para
+  mantener root funcional. También limpia `SECBIT_KEEP_CAPS` y `keepcaps`.
+  Divergencia: todavía no se leen file capabilities ni bits setuid/setgid, así
+  que no hay elevación por fichero ni limpieza de ambient por set-id; el
+  atajo de root es la única vía de privilegio nueva en exec.
+
 ## execve
 
 `execve(path, argv, envp)` vive en el módulo `exec` y usa el initramfs que
@@ -449,7 +529,9 @@ Flujo:
    imagen nueva herede el TLS de la anterior; el reset de FPU evita que herede
    x87/XMM (el scratch queda en la plantilla y `process.fpu` en el default).
    El break y la región anónima tampoco se heredan. El cwd y el `umask` sí se
-   conservan; la máscara de señales bloqueadas vuelve a 0.
+   conservan; la máscara de señales bloqueadas vuelve a 0. La ruta de éxito de
+   `sys_execve` llama después a `Credentials::after_exec` para recalcular
+   permitted/effective sobre ambient (o bounding | ambient si `euid == 0`).
    `reset_frame_for_exec` deja `rip = entry`, `rsp = rsp`, `cs = 0x23`,
    `ss = 0x1b`, `rflags = 0x202`, `rax = 0` y limpia GPR, `vector` y
    `error_code`. Si algún paso posterior al cambio de root fallara, el kernel
@@ -566,8 +648,9 @@ slot en `fork`, para que un slot reutilizado no herede una espera.
 
 Los sleeps de pipes, PTY, eventfd, `poll`/`epoll`, red y futex usan la misma
 tabla; su finalización específica se describe en `04-ipc-terminal-proc.md` y
-`05-vfs-y-descriptores.md`. Sin `waitid`; solo se implementan los filtros de
-PID/pgrp y los eventos `WUNTRACED`/`WCONTINUED` descritos.
+`05-vfs-y-descriptores.md`. `waitid` reutiliza la misma tabla con
+`Pending::WaitId` y añade los selectores `P_ALL`/`P_PID`/`P_PGID`/`P_PIDFD`
+(ver F6); los eventos `WUNTRACED`/`WCONTINUED` siguen viviendo en `wait.rs`.
 
 ## Límites de procesos y señales
 
@@ -590,10 +673,20 @@ Los límites del scheduler están al final de la sección de fórmulas CFS-like.
   ocupado. El reaping y `execve` liberan el root y los frames privados; las
   hojas `SHARED` solo se desenlazan porque las posee el page cache. Un
   `execve` fallido destruye el root clonado.
-- `wait4` bloquea sobre `Pending::Wait`; no hay `waitid` ni restart con
-  `SA_RESTART` (una señal entregable devuelve `-EINTR`). Acepta `WUNTRACED` y
-  `WCONTINUED`; los filtros de pgrp (`pid <= 0`) comparan el `pgid` actual del
-  hijo.
+- `wait4` bloquea sobre `Pending::Wait`; `waitid` sobre `Pending::WaitId`; no
+  hay restart con `SA_RESTART` (una señal entregable devuelve `-EINTR`).
+  `wait4` acepta `WUNTRACED` y `WCONTINUED`; los filtros de pgrp (`pid <= 0`)
+  comparan el `pgid` actual del hijo.
+- `waitid` (247) reutiliza la tabla de procesos y el bloqueo de `wait4`.
+  Soporta `P_ALL`, `P_PID`, `P_PGID` y `P_PIDFD`; el selector pidfd se
+  resuelve con `fd_pidfd_pid` antes de tomar `PROCESSES` y luego se comporta
+  como `P_PID`. Un fd cerrado o que no es pidfd da `EBADF`; un idtype
+  desconocido `EINVAL`. Exige al menos uno de
+  `WEXITED`/`WSTOPPED`/`WCONTINUED` y escribe un `siginfo_t` de 128 bytes con
+  `SIGCHLD`, `CLD_*`, `si_pid`, `si_uid` y `si_status`. `WNOHANG` sin evento
+  pone `si_pid=0` y devuelve 0; sin hijos que casen devuelve `ECHILD`;
+  `WNOWAIT` informa sin cosechar. El bloqueo usa `Pending::WaitId` y lo
+  despiertan las transiciones de estado del hijo.
 - `int 0x80` no planifica ni soporta `fork`/`execve`/`exit` con cambio de
   tarea.
 
@@ -601,9 +694,12 @@ Los límites del scheduler están al final de la sección de fórmulas CFS-like.
 ## F6: waitid
 
 `waitid` (247) reutiliza la tabla de procesos y el bloqueo de `wait4`.
-Soporta `P_ALL`, `P_PID` y `P_PGID` (`P_PIDFD` es `EINVAL`), exige al menos
-uno de `WEXITED`/`WSTOPPED`/`WCONTINUED` y escribe un `siginfo_t` de 128 bytes
-con `SIGCHLD`, `CLD_*`, `si_pid`, `si_uid` y `si_status`. `WNOHANG` sin evento
+Soporta `P_ALL`, `P_PID`, `P_PGID` y `P_PIDFD`: el selector pidfd se resuelve
+a su PID con `fd_pidfd_pid` antes de tomar `PROCESSES` y a partir de ahí usa el
+mismo escaneo que `P_PID`. Un fd cerrado o que no es pidfd da `EBADF`; un
+idtype desconocido, `EINVAL`. Exige al menos uno de
+`WEXITED`/`WSTOPPED`/`WCONTINUED` y escribe un `siginfo_t` de 128 bytes con
+`SIGCHLD`, `CLD_*`, `si_pid`, `si_uid` y `si_status`. `WNOHANG` sin evento
 pone `si_pid=0` y devuelve 0; sin hijos que casen devuelve `ECHILD`;
 `WNOWAIT` informa sin cosechar. El bloqueo usa `Pending::WaitId` y lo
 despiertan las transiciones de estado del hijo.

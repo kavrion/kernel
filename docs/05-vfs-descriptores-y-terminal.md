@@ -39,6 +39,18 @@ todavía. `statx_to_abi` aplica el mismo criterio a `stx_nlink`, `stx_uid`,
 `stx_gid`, `stx_atime`, `stx_mtime` y `stx_ctime`; `fstat` sobre consola, PTY,
 pipe y epoll mantiene la metadata sintética con esos defaults.
 
+`statx` añade la identidad del montaje: cada `MountPoint` recibe un `id`
+monotónico al montarse (nunca 0 y nunca reutilizado) y
+`kernel_fs::mount::covering_mount` elige el target más largo que cubre la ruta.
+Si el `mask` pide `STATX_MNT_ID` (0x1000) o `STATX_MNT_ID_UNIQUE` (0x4000),
+`stx_mnt_id` lleva ese ID y el bit correspondiente se añade a `stx_mask`; ambos
+bits comparten valor porque no hay reciclado. `STATX_ATTR_MOUNT_ROOT` se marca
+cuando la ruta es el target del montaje, también para `AT_EMPTY_PATH` si el
+file descriptor conserva la ruta. Un `dirfd` sintético (pipe, socket, pidfd) no
+tiene ruta montada propia: como este kernel no modela `anon_inodefs`, `statx`
+usa el montaje raíz como sustituto para que un `STATX_MNT_ID` solicitado siga
+siendo distinto de cero.
+
 Cada proceso guarda su cwd en un `Cwd` inline de 256 bytes (`CWD_MAX`), sin
 allocación: PID 1 arranca en `/`, `fork` lo copia y `execve` lo conserva, como
 Linux. `chdir` resuelve la ruta contra el cwd con
@@ -98,15 +110,15 @@ comprueban `MountFlags::RDONLY` y devuelven `-EROFS`; `unlink`/`rmdir` siguen
 delegando en el driver. El `flock` es independiente del filesystem y se indexa
 por `cache_id`, así que overlay, devfs y procfs devuelven `-EOPNOTSUPP`.
 
-Cada proceso tiene su propia tabla de `FD_MAX = 64` descriptores; los hilos
+Cada proceso tiene su propia tabla de `FD_MAX = 512` descriptores; los hilos
 usan la tabla del líder del grupo (`current_resource_slot`), igual que sus VMAs
 y su root:
 
 | Rango | Uso |
 |---|---|
 | 0..=2 | consola inicial (0 lectura, 1/2 escritura), cerrables y duplicables |
-| 3..=63 | primer hueco libre para `open`/`dup`; el menor fd libre, incluidos 0..=2 |
-| >= 64 | inválido (`-EBADF`) |
+| 3..=511 | primer hueco libre para `open`/`dup`; el menor fd libre, incluidos 0..=2 |
+| >= 512 | inválido (`-EBADF`) |
 
 `FdSlot` guarda un `Arc<SpinLock<FdObject>>` y el bit close-on-exec.
 `FdObject` es `Console { read, write }`, `File(FileObject)`,
@@ -117,7 +129,8 @@ y su root:
 que `dup`/`fork` comparten ruta, offset y lock. El pipe usa un buffer de 4 KiB y
 extremos con contadores, `EpollState` guarda la lista de intereses compartida
 por los duplicados, `Eventfd` conserva el contador y los flags
-`EFD_SEMAPHORE`/`O_NONBLOCK` a través de `dup`/`fork` y `NetSocket` (UDP o TCP)
+`EFD_SEMAPHORE`/`O_NONBLOCK` a través de `dup`/`fork`, el pidfd comparte su
+identidad por `dup`/`fork` y `NetSocket` (UDP o TCP)
 conserva puerto y peer; su `Drop` libera el puerto cuando cae el último
 duplicado. `fork` clona los Arcs (padre e hijo comparten ficheros y offsets, no
 la tabla) y `exec` cierra solo los CLOEXEC. Un `read` de socket sin datos duerme

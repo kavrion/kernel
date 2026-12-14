@@ -46,8 +46,10 @@ mod fifo;
 mod flock;
 mod inotify;
 mod ops;
+mod pidfd;
 mod pipe;
 mod poll;
+mod range;
 mod signalfd;
 mod socket;
 mod table;
@@ -83,8 +85,10 @@ pub use ops::{
     fd_pty_nonblock, fd_read, fd_set_cloexec, fd_set_status_flags, fd_socket, fd_socket_alloc,
     fd_stat, fd_status_flags, fd_tcp_socket_alloc, fd_truncate, fd_unix_socket_alloc, fd_write,
 };
+pub use pidfd::{fd_pidfd_open, fd_pidfd_pid};
 pub use pipe::{PIPE_CAPACITY, Pipe, PipeReadEnd, PipeWriteEnd};
 pub use poll::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, fd_poll};
+pub use range::{close_range as fd_close_range, set_cloexec_range as fd_set_cloexec_range};
 pub(crate) use signalfd::store_siginfo as signalfd_store_siginfo;
 pub use signalfd::{
     SFD_CLOEXEC, SFD_NONBLOCK, SIGNALFD_SIGINFO_SIZE, Signalfd, fd_signalfd, fd_signalfd_object,

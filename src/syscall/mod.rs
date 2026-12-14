@@ -8,6 +8,10 @@
 //! `fork`, `wait4` and `exit` maintain the process table; the syscall exit
 //! hook and the timer hook switch tasks around this dispatcher.
 
+mod caps;
+mod clone3;
+mod close_range;
+mod cred;
 mod flock;
 mod fs;
 mod futex;
@@ -40,6 +44,13 @@ use kernel_abi::types::at;
 #[cfg(not(test))]
 use kernel_core::console::Console;
 
+use caps::{sys_capget, sys_capset};
+use clone3::sys_clone3;
+use close_range::sys_close_range;
+use cred::{
+    sys_getgroups, sys_getresgid, sys_getresuid, sys_setfsgid, sys_setfsuid, sys_setgid,
+    sys_setgroups, sys_setregid, sys_setresgid, sys_setresuid, sys_setreuid, sys_setuid,
+};
 use flock::sys_flock;
 use fs::{
     sys_access, sys_chdir, sys_chmod, sys_chown, sys_chroot, sys_close, sys_dup, sys_dup2,
@@ -58,7 +69,7 @@ use io::{
 };
 use misc::{
     sys_arch_prctl, sys_eventfd, sys_eventfd2, sys_getrandom, sys_memfd_create, sys_prctl,
-    sys_reboot, sys_uname,
+    sys_reboot, sys_sysinfo, sys_uname,
 };
 use mm::{sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_munmap};
 use net::{
@@ -67,11 +78,12 @@ use net::{
     sys_socket, sys_socketpair,
 };
 use poll::{
-    sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait, sys_epoll_wait, sys_poll, sys_ppoll,
+    sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait, sys_epoll_pwait2, sys_epoll_wait, sys_poll,
+    sys_ppoll,
 };
 use process::{
-    sys_clone, sys_execve, sys_fork, sys_getrlimit, sys_prlimit64, sys_sched_getaffinity,
-    sys_set_tid_address, sys_umask, sys_wait4, sys_waitid,
+    sys_clone, sys_execve, sys_fork, sys_getrlimit, sys_pidfd_open, sys_pidfd_send_signal,
+    sys_prlimit64, sys_sched_getaffinity, sys_set_tid_address, sys_umask, sys_wait4, sys_waitid,
 };
 use select::{sys_pselect6, sys_select};
 use signal::{
@@ -210,11 +222,13 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::EPOLL_CTL => sys_epoll_ctl(a1, a2, a3, a4),
         nr::EPOLL_WAIT => sys_epoll_wait(a1, a2, a3, a4),
         nr::EPOLL_PWAIT => sys_epoll_pwait(a1, a2, a3, a4, a5, a6),
+        nr::EPOLL_PWAIT2 => sys_epoll_pwait2(a1, a2, a3, a4, a5, a6),
         nr::READV => sys_readv(a1, a2, a3),
         nr::WRITEV => sys_writev(a1, a2, a3),
         nr::OPEN => sys_openat(at::FDCWD as i64, a1, a2, a3),
         nr::OPENAT => sys_openat(a1 as i64, a2, a3, a4),
         nr::CLOSE => sys_close(a1),
+        nr::CLOSE_RANGE => sys_close_range(a1, a2, a3),
         nr::DUP => sys_dup(a1),
         nr::DUP2 => sys_dup2(a1, a2),
         nr::DUP3 => sys_dup3(a1, a2, a3),
@@ -249,7 +263,24 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::GETPID => crate::process::current_tgid() as i64,
         nr::GETTID => crate::process::current_pid() as i64,
         nr::GETPPID => crate::process::current_ppid() as i64,
-        nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0,
+        nr::GETUID => crate::process::current_uid().unwrap_or(0) as i64,
+        nr::GETEUID => crate::process::current_euid().unwrap_or(0) as i64,
+        nr::GETGID => crate::process::current_gid().unwrap_or(0) as i64,
+        nr::GETEGID => crate::process::current_egid().unwrap_or(0) as i64,
+        nr::GETRESUID => sys_getresuid(a1, a2, a3),
+        nr::GETRESGID => sys_getresgid(a1, a2, a3),
+        nr::SETUID => sys_setuid(a1),
+        nr::SETGID => sys_setgid(a1),
+        nr::SETREUID => sys_setreuid(a1, a2),
+        nr::SETREGID => sys_setregid(a1, a2),
+        nr::SETRESUID => sys_setresuid(a1, a2, a3),
+        nr::SETRESGID => sys_setresgid(a1, a2, a3),
+        nr::SETGROUPS => sys_setgroups(a1, a2),
+        nr::GETGROUPS => sys_getgroups(a1, a2),
+        nr::SETFSUID => sys_setfsuid(a1),
+        nr::SETFSGID => sys_setfsgid(a1),
+        nr::CAPGET => sys_capget(a1, a2),
+        nr::CAPSET => sys_capset(a1, a2),
         nr::SENDFILE => sys_sendfile(a1, a2, a3, a4),
         nr::SOCKET => sys_socket(a1, a2, a3),
         nr::CONNECT => sys_connect(a1, a2, a3),
@@ -306,7 +337,8 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::LREMOVEXATTR => sys_lremovexattr(a1, a2),
         nr::FREMOVEXATTR => sys_fremovexattr(a1, a2),
         nr::UNAME => sys_uname(a1),
-        nr::PRCTL => sys_prctl(a1),
+        nr::SYSINFO => sys_sysinfo(a1),
+        nr::PRCTL => sys_prctl(a1, a2, a3, a4, a5),
         nr::ARCH_PRCTL => sys_arch_prctl(a1, a2),
         nr::SET_TID_ADDRESS => sys_set_tid_address(a1),
         nr::SET_ROBUST_LIST => sys_set_robust_list(a1, a2),
@@ -337,6 +369,8 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::TIMERFD_GETTIME => sys_timerfd_gettime(a1, a2),
         nr::KILL => sys_kill(a1, a2),
         nr::TGKILL => sys_tgkill(a1, a2, a3),
+        nr::PIDFD_OPEN => sys_pidfd_open(a1, a2),
+        nr::PIDFD_SEND_SIGNAL => sys_pidfd_send_signal(a1, a2, a3, a4),
         nr::GETPGRP => crate::process::current_pgid() as i64,
         nr::GETPGID => match crate::process::pgid_of(decode_pid(a1)) {
             Ok(pgid) => pgid as i64,
@@ -356,6 +390,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         },
         nr::FORK | nr::VFORK => sys_fork(),
         nr::CLONE => sys_clone(a1, a2, a3, a4, a5),
+        nr::CLONE3 => sys_clone3(a1, a2),
         nr::PIPE => sys_pipe(a1),
         nr::PIPE2 => sys_pipe2(a1, a2),
         nr::EVENTFD => sys_eventfd(a1),

@@ -99,7 +99,11 @@ de este crate.
   (`-EFAULT`) y `ARCH_SET_FS` sin tabla de procesos (`-EAGAIN`), `uname` y
   `getrandom` con punteros inválidos (`-EFAULT`) y bits de flags desconocidos
   (`-EINVAL`),
-  `prctl` desconocido (`-EINVAL`), `set_tid_address` (PID 1 de fallback),
+  `prctl` desconocido (`-EINVAL`) y de capabilities/securebits/ambient sobre
+  credenciales explícitas, `capget`/`capset` (roundtrip de palabras de 64
+  bits, versión, `-EPERM` de subconjuntos y `-EFAULT`) y `sysinfo` (tamaño y
+  offsets de 112 bytes, fuentes y `-EFAULT`), `set_tid_address` (PID 1 de
+  fallback),
   `set_robust_list` con longitud inválida (`-EINVAL`) y punteros fuera de
   ventana (`-EFAULT`), y `get_robust_list` con punteros nulos (`-EFAULT`). El
   dominio `syscall::futex` añade tests de la comparación pura `WAIT`, bloqueo

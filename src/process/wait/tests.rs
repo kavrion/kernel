@@ -1,4 +1,5 @@
 use super::*;
+use crate::process::Credentials;
 use crate::process::DEFAULT_UMASK;
 use crate::process::RobustList;
 use crate::process::pending::{PENDING_TEST_LOCK, has_pending, take_pending};
@@ -42,6 +43,7 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: i32) -> Proc
         in_sigsuspend: false,
         sigsuspend_old_mask: 0,
         umask: DEFAULT_UMASK,
+        cred: Credentials::root(),
         robust_list: RobustList::EMPTY,
         exit_status,
     }

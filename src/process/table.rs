@@ -16,6 +16,7 @@ use crate::sched::NICE_0_LOAD;
 use crate::signals::{SIGNAL_COUNT, SigAction};
 use crate::user::USER_STACK_BOTTOM;
 
+use super::cred::Credentials;
 use super::robust::RobustList;
 use super::sched::{on_page_fault, on_syscall_exit, on_timer};
 use super::{CWD_MAX, DEFAULT_UMASK, KERNEL_STACK_SIZE, MAX_PROCESSES};
@@ -129,6 +130,10 @@ pub(super) struct Process {
     pub(super) sigsuspend_old_mask: u64,
     /// File-creation mask.
     pub(super) umask: u32,
+    /// POSIX identity, supplementary groups and capability sets.
+    ///
+    /// PID 1 starts as root; `fork` and `CLONE_THREAD` copy the caller's value.
+    pub(super) cred: Credentials,
     /// Robust futex list saved by `set_robust_list` (stored, not processed).
     pub(super) robust_list: RobustList,
     pub(super) exit_status: i32,
@@ -233,6 +238,7 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
                 in_sigsuspend: false,
                 sigsuspend_old_mask: 0,
                 umask: DEFAULT_UMASK,
+                cred: Credentials::root(),
                 robust_list: RobustList::EMPTY,
                 exit_status: 0,
             });

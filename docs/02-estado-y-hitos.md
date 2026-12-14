@@ -201,10 +201,12 @@ compartido o con copia privada, loader dinámico (`PT_INTERP`, `AT_PHDR`/
 `AT_BASE`, ventana alta de main y pila alta de 8 MiB), bash/coreutils
 dinámicos, `/proc` dinámico,
 PTY/`/dev/pts` con bloqueo de E/S, job control completo de PTY y pthreads
-básicos. Quedan `epoll` avanzado, `rseq`/`pselect` completos, robust list sin
-procesar y `clone3`. Límites de hilos: máximo 8 slots, exec solo desde el
-líder. Higher-half y SMP siguen pendientes; el heap tiene `alloc`/`free` reales
-y el reaping/exec liberan address spaces.
+básicos. `clone3` (435) cubre el subconjunto de systemd: `clone_args` de
+64/80/88 bytes, fork/hilo y `CLONE_PIDFD`. Quedan `epoll` avanzado,
+`rseq`/`pselect` completos, robust list sin procesar y los namespaces/
+`CLONE_INTO_CGROUP` de `clone3`. Límites de hilos: máximo 8 slots, exec solo
+desde el líder. Higher-half y SMP siguen pendientes; el heap tiene
+`alloc`/`free` reales y el reaping/exec liberan address spaces.
 
 
 ## F5 y F6 (2026-12-13)
@@ -218,14 +220,21 @@ desde el VFS, `inotify`, `waitid`, `memfd_create` con `ftruncate` y
 `F_ADD_SEALS`, netlink `KOBJECT_UEVENT` con cola y snapshot de dispositivos,
 `recvfrom`/`recvmsg` de netlink, `epoll_ctl` que rechaza ficheros regulares con
 `EPERM`, `mkdir` que devuelve `EEXIST` sobre la raíz de un montaje y cgroup2
-que acepta `chmod`/`chown`/`O_TRUNC`. Con ello systemd alcanza
-**Multi-User System** y completa el arranque (`Startup finished in ...`).
+que acepta `chmod`/`chown`/`O_TRUNC`. La cadena de ejecución ya funciona
+(capabilities/ambient caps, credenciales, `close_range`, `clone3` con pidfd y
+`vfork` con pila): los generadores salen con 0 y `systemd-executor` executa
+`/proc/self/fd/9`.
+
+El smoke **Multi-User System** está en rojo en el corte actual: tras la carga
+dinámica del executor el guest gira al 100 % y el timer deja de entregar IRQs
+(ticks parados, sin `halt` ni page fault). El multi-user anterior se alcanzaba
+porque los servicios fallaban al instante.
 
 El EIO intermitente de virtio-blk se atribuyó a una lectura no atómica de
 `used.idx` en `DmaBuffer::read_u16`; la corrección (carga alineada de 16 bits
 con fences) dejó 10 rondas de stress por virtio limpias y sin regresión NVMe.
 
-Pendiente para servicios y login: capabilities/ambient caps, namespaces y
-mount API, seccomp, `/sys` real con device units, udev/logind y los atributos
-`memory.*`/`pids.*` de cgroup2. La deuda detallada está en
+Pendiente: aislar el cuelgue del executor/loader, namespaces y mount API,
+seccomp, file capabilities y permisos VFS, `/sys` real con device units,
+udev/logind y login serie. La deuda detallada está en
 [`11-deuda-y-limites.md`](11-deuda-y-limites.md).

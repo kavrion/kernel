@@ -192,18 +192,19 @@ MADT/MCFG/FACP del timer/APs y ejecuta `AcpiTables::parse` para publicar
    0) para un hotplug o `mknod` completos.
 
 
-## F6 (2026-12-13): sistema arrancado, siguiente bloqueo
+## F6 (2026-12-13): executor en marcha, siguiente bloqueo
 
-systemd 262 llega a Multi-User System; los servicios con sandbox no arrancan
-porque faltan capabilities, namespaces/mount API y seccomp, y no hay login
-serie porque los `.device` no están soportados fuera de un `/sys` real. El
-siguiente bloque es:
+systemd 262 monta los sistemas de archivos y lanza generadores y
+`systemd-executor`. La cadena de ejecución ya funciona: capabilities/ambient
+caps, credenciales, `close_range`, `clone3` con pidfd y `vfork` con pila; el
+executor executa `/proc/self/fd/9`. Queda un cuelgue tras la carga dinámica
+del executor: el guest gira al 100 % y el timer deja de entregar IRQs, por lo
+que el smoke multi-user está en rojo. El siguiente bloque es:
 
-1. `capget`/`capset`, ambient caps (`prctl`) y `setgroups`/`setresuid` reales
-   o modelados con tests.
-2. Namespaces de montaje y la API moderna de montaje (`open_tree`,
-   `move_mount`, `fsopen`/`fsmount`, `mount_setattr`) para
-   `systemd-executor`.
-3. Seccomp y keyrings/memfd avanzado.
+1. Aislar ese cuelgue (LAPIC, spin con IF=0 o bucle del loader en
+   `mmap`/page-cache) y validar `f6-lab.service`, `tmp.mount` y journald.
+2. Namespaces de montaje y la API clásica/nueva (`open_tree`, `move_mount`,
+   `fsopen`/`fsmount`, `mount_setattr`) para el sandbox de `systemd-executor`.
+3. Seccomp, file capabilities y comprobación de permisos VFS.
 4. `/sys` real con `.device`, udev/logind y una consola serie que no dependa
    del modo contenedor.
