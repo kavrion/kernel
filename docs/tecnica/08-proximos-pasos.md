@@ -192,17 +192,45 @@ MADT/MCFG/FACP del timer/APs y ejecuta `AcpiTables::parse` para publicar
    0) para un hotplug o `mknod` completos.
 
 
-## F6 (2026-12-13): executor en marcha, siguiente bloqueo
+## F6 (2026-12-13): executor en marcha, cuelgue del fdinfo resuelto
 
 systemd 262 monta los sistemas de archivos y lanza generadores y
 `systemd-executor`. La cadena de ejecución ya funciona: capabilities/ambient
 caps, credenciales, `close_range`, `clone3` con pidfd y `vfork` con pila; el
-executor executa `/proc/self/fd/9`. Queda un cuelgue tras la carga dinámica
-del executor: el guest gira al 100 % y el timer deja de entregar IRQs, por lo
-que el smoke multi-user está en rojo. El siguiente bloque es:
+executor executa `/proc/self/fd/9`.
 
-1. Aislar ese cuelgue (LAPIC, spin con IF=0 o bucle del loader en
-   `mmap`/page-cache) y validar `f6-lab.service`, `tmp.mount` y journald.
+El cuelgue posterior tras la carga dinámica era una reentrada del lock global
+del VFS, no un problema del LAPIC ni del loader. Evidencia recogida con el
+gdbstub de QEMU sobre el guest colgado:
+
+- CPU en ring 0 (`cs=0x8`), `IF=0`, girando en
+  `SpinLock<kernel_fs::vfs::Vfs>::lock`.
+- LVT del timer periódica (vector 32) y `IRR=32` pendiente; `TICKS` congelado
+  en `0x158f`. El timer seguía armado: no llegaba el IRQ porque el syscall
+  mantiene las interrupciones enmascaradas.
+- `CURRENT_FRAME` apuntaba a una trama con `rax=257` (`openat`), `rdi=-100`
+  (`AT_FDCWD`) y `rsi="/proc/self/fdinfo/55"`.
+- La pila del kernel era
+  `proc_backend::fdinfo -> vfs::mount_table -> SpinLock<Vfs>::lock`.
+
+`fdinfo_lookup_with` consulta al backend durante el walk de la ruta. El
+backend calculaba `mnt_id` con `mount_table`, que vuelve a tomar `VFS` cuando
+`resolve_root_path` ya lo tiene: auto-deadlock en un solo CPU y con `IF=0`.
+La corrección introduce `mount_table_try` (instantánea no bloqueante) y hace
+que `fdinfo` use la tabla vacía cuando el registro ya está tomado; la lectura
+de `/proc/<pid>/fdinfo/<fd>` fuera del walk conserva el `mnt_id` real. El test
+directo en guest (`cat /proc/self/fdinfo/0`) devuelve `pos`, `flags`,
+`mnt_id: 1` e `ino` y sale con 0.
+
+Bloqueos restantes:
+
+1. La tabla de montajes plana actual descarta los montajes descendientes al
+   montar un padre (`Vfs::mount`). El laboratorio F6 montaba `/dev/shm` y
+   `/dev/pts` antes de `devtmpfs` sobre `/dev` y dependía de que el walker
+   resolviera el target exacto oculto; con el descarte, systemd no encuentra
+   `/dev/shm` y aborta en "Failed to mount API filesystems" antes de llegar a
+   journald. Hay que reconciliar el laboratorio con la semántica de montajes
+   (o dar a devtmpfs un directorio `shm`) antes de repetir el smoke multi-user.
 2. Namespaces de montaje y la API clásica/nueva (`open_tree`, `move_mount`,
    `fsopen`/`fsmount`, `mount_setattr`) para el sandbox de `systemd-executor`.
 3. Seccomp, file capabilities y comprobación de permisos VFS.

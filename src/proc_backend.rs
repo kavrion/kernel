@@ -314,7 +314,11 @@ impl ProcBackend for KernelProcBackend {
             Ok(crate::fd::FdFsClass::File(Some(path))) => path,
             _ => String::from("/"),
         };
-        let mounts = crate::vfs::mount_table();
+        // `fdinfo` is also called from the procfs lookup path while the VFS
+        // registry lock is held. Taking it here again would self-deadlock, so
+        // a reentrant call falls back to an empty table and reports mnt_id 0;
+        // the content read that runs outside the walk sees the live table.
+        let mounts = crate::vfs::mount_table_try().unwrap_or_default();
         let mnt_id = kernel_fs::mount::mount_id_for_path(&mounts, &path).unwrap_or(0);
         Some(ProcFdInfo {
             pos,

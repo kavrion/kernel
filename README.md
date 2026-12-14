@@ -13,10 +13,13 @@ y [`docs/tecnica/`](docs/tecnica/) mantiene el detalle canónico por dominio.
 dinámicos del rootfs Arch; `systemctl --version` y `systemd` arrancan como PID1.
 El smoke es `kernel-tests/qemu/f6-rootfs-smoke.py` (virtio/NVMe, `cache/f6/`).
 systemd monta los sistemas de archivos, lanza generadores y `systemd-executor`
-(que executa `/proc/self/fd/9`). Queda un cuelgue tras la carga dinámica del
-executor: el guest gira al 100 % y el timer deja de entregar IRQs, así que el
-smoke `multi-user.target` está en rojo. Después quedan namespaces/mount API,
-udev/logind y login serie.
+(que executa `/proc/self/fd/9`). El cuelgue del executor/loader era un
+auto-deadlock del VFS en `fdinfo` durante el path walk; ya está corregido. El
+siguiente bloqueo es el *credentials fs*: `systemd-executor` intenta montarlo
+con la API nueva (`fsopen`/`fsmount`/`move_mount`) y recibe `ENOSYS`, así que
+journald/udevd fallan en `CREDENTIALS` y el smoke `multi-user.target` sigue en
+rojo. Después quedan la API nueva de mount, namespaces/seccomp, udev/logind y
+login serie.
 
 **Estado:** F0-F4.3 cerrados; F5 software cerrado en VM: NVMe real, xHCI,
 e1000e con MSI-X e IRQ, remapping VT-d real (`iommu remap ok`, DMA traducido

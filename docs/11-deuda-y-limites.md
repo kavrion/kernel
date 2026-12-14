@@ -175,9 +175,13 @@ Pendiente:
   de entregar IRQs (ticks parados, sin `halt` ni page fault). El smoke
   multi-user está en rojo mientras no se aísle (LAPIC, spin con IF=0 o bucle
   del loader).
-- Sandbox real de systemd: faltan namespaces, mount API clásica/nueva y
-  seccomp. Las capabilities por proceso y `no_new_privs` ya están modeladas;
-  faltan file capabilities y comprobación de permisos VFS.
+- Sandbox real de systemd: la semántica clásica de `mount(2)`/`umount2(2)` ya
+  cubre `MS_BIND`/`MS_REC` (fichero y directorio), `MS_REMOUNT`, `MS_MOVE`,
+  sobremontaje, `MNT_DETACH` y las peticiones de propagación como no-op
+  controlado. Faltan namespaces de montaje por proceso (la tabla sigue siendo
+  global y plana), la nueva mount API, seccomp y la aplicación de `data`
+  (`tmpfs mode=`/`size=`). Las capabilities por proceso y `no_new_privs` ya
+  están modeladas; faltan file capabilities y comprobación de permisos VFS.
 - `/sys` real y device units: en modo contenedor systemd deshabilita
   `.device`, así que `serial-getty@ttyS0` no llega a login serie. Hace falta
   resolver la consulta XTGETTCAP de `/dev/console` para poder salir del modo

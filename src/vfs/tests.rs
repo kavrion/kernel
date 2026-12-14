@@ -399,12 +399,19 @@ fn mount_and_umount_proc() {
             .iter()
             .find(|point| point.target() == "/proc")
             .map(|point| point.flags()),
-        Some(MountFlags::RDONLY)
+        Some(MountFlags::empty())
     );
 
+    // Re-mounting an occupied target replaces the previous mount; the last
+    // one wins and no EEXIST is reported.
+    mount("/proc", "proc", "proc", 0).unwrap();
     assert_eq!(
-        mount("/proc", "proc", "proc", 0).unwrap_err(),
-        KernelError::AlreadyExists
+        VFS.lock()
+            .mounts()
+            .iter()
+            .filter(|point| point.target() == "/proc")
+            .count(),
+        1
     );
     umount("/proc").unwrap();
     assert_eq!(stat_path("/proc").unwrap().mode, S_IFDIR | 0o555);
@@ -442,7 +449,7 @@ fn mount_sysfs_exposes_class_tty_and_devpts_aliases_the_pty_layer() {
             .iter()
             .find(|point| point.target() == "/sys")
             .map(|point| point.flags()),
-        Some(MountFlags::RDONLY)
+        Some(MountFlags::empty())
     );
     umount("/sys").unwrap();
 
@@ -593,6 +600,273 @@ fn mount_tmpfs_and_map_ms_flags() {
         Some(MountFlags::NOEXEC)
     );
     umount("/tmp").unwrap();
+}
+
+#[test]
+fn mount_bind_directory_and_file_with_null_fstype() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    let _ = umount("/bind-dst");
+    let _ = umount("/bind-file");
+    let _ = mkdir("/bind-src", Mode::new(0o755));
+    let _ = mkdir("/bind-dst", Mode::new(0o755));
+
+    let fd = open(
+        "/bind-src/file",
+        OpenFlags::CREAT | OpenFlags::RDWR,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    close(fd).unwrap();
+    let fd = open(
+        "/bind-file",
+        OpenFlags::CREAT | OpenFlags::RDWR,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    close(fd).unwrap();
+
+    mount_with_data("/bind-dst", "/bind-src", None, MS_BIND | MS_REC, "").unwrap();
+    assert_eq!(stat_path("/bind-dst/file").unwrap().mode, S_IFREG | 0o644);
+
+    mount_with_data("/bind-file", "/hello.txt", None, MS_BIND, "").unwrap();
+    let fd = open("/bind-file", OpenFlags::RDONLY, Mode::new(0o644)).unwrap();
+    let mut buffer = [0u8; 32];
+    let read = read(fd, &mut buffer).unwrap();
+    assert_eq!(&buffer[..read], HELLO);
+    close(fd).unwrap();
+
+    umount("/bind-file").unwrap();
+    umount("/bind-dst").unwrap();
+}
+
+#[test]
+fn overmount_replaces_the_previous_mount_and_copies_data() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    let _ = umount("/tmp");
+
+    mount_with_data("/tmp", "tmpfs", Some("tmpfs"), 0, "mode=1777,size=4096").unwrap();
+    let fd = open(
+        "/tmp/first",
+        OpenFlags::CREAT | OpenFlags::RDWR,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    close(fd).unwrap();
+
+    mount_with_data("/tmp", "tmpfs", Some("tmpfs"), 0, "size=8192").unwrap();
+    assert_eq!(stat_path("/tmp/first").unwrap_err(), KernelError::NotFound);
+    let fd = open(
+        "/tmp/second",
+        OpenFlags::CREAT | OpenFlags::RDWR,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    close(fd).unwrap();
+    assert_eq!(
+        VFS.lock()
+            .mounts()
+            .iter()
+            .filter(|point| point.target() == "/tmp")
+            .count(),
+        1
+    );
+
+    umount("/tmp").unwrap();
+}
+
+#[test]
+fn mount_remount_changes_flags_only_for_the_request() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    let _ = umount("/tmp");
+
+    mount("/tmp", "tmpfs", "tmpfs", MS_NOEXEC).unwrap();
+    let fd = open(
+        "/tmp/data",
+        OpenFlags::CREAT | OpenFlags::RDWR,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    close(fd).unwrap();
+
+    // A classic remount replaces the mutable flag set.
+    mount_with_data("/tmp", "", None, MS_REMOUNT | MS_RDONLY, "").unwrap();
+    let flags = VFS
+        .lock()
+        .mounts()
+        .iter()
+        .find(|point| point.target() == "/tmp")
+        .map(|point| point.flags())
+        .unwrap();
+    assert!(flags.contains(MountFlags::RDONLY));
+    assert!(!flags.contains(MountFlags::NOEXEC));
+    assert_eq!(
+        open("/tmp/data", OpenFlags::RDWR, Mode::new(0o644)).unwrap_err(),
+        KernelError::Abi(Errno::EROFS)
+    );
+
+    // An empty remount clears the mutable set again.
+    mount_with_data("/tmp", "", None, MS_REMOUNT, "").unwrap();
+    let fd = open("/tmp/data", OpenFlags::RDWR, Mode::new(0o644)).unwrap();
+    close(fd).unwrap();
+
+    // Bind-style remount merges only the requested flags.
+    mount("/tmp", "tmpfs", "tmpfs", MS_NOEXEC).unwrap();
+    mount_with_data("/tmp", "", None, MS_REMOUNT | MS_BIND | MS_RDONLY, "").unwrap();
+    mount_with_data("/tmp", "", None, MS_REMOUNT | MS_BIND, "").unwrap();
+    let flags = VFS
+        .lock()
+        .mounts()
+        .iter()
+        .find(|point| point.target() == "/tmp")
+        .map(|point| point.flags())
+        .unwrap();
+    assert!(flags.contains(MountFlags::RDONLY));
+    assert!(flags.contains(MountFlags::NOEXEC));
+
+    umount("/tmp").unwrap();
+}
+
+#[test]
+fn mount_move_relocates_the_mount_and_keeps_its_id() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    let _ = umount("/mnt");
+    let _ = umount("/tmp");
+
+    mount("/tmp", "tmpfs", "tmpfs", 0).unwrap();
+    let fd = open(
+        "/tmp/file",
+        OpenFlags::CREAT | OpenFlags::RDWR,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    close(fd).unwrap();
+    let id = VFS
+        .lock()
+        .mounts()
+        .iter()
+        .find(|point| point.target() == "/tmp")
+        .map(|point| point.id())
+        .unwrap();
+
+    mount_with_data("/mnt", "/tmp", None, MS_MOVE, "").unwrap();
+
+    assert_eq!(stat_path("/mnt/file").unwrap().mode, S_IFREG | 0o644);
+    assert_eq!(stat_path("/tmp/file").unwrap_err(), KernelError::NotFound);
+    assert_eq!(
+        VFS.lock()
+            .mounts()
+            .iter()
+            .find(|point| point.target() == "/mnt")
+            .map(|point| point.id()),
+        Some(id)
+    );
+    umount("/mnt").unwrap();
+}
+
+#[test]
+fn umount_detach_removes_nested_mounts() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    let _ = umount("/tmp/sub");
+    let _ = umount("/tmp");
+
+    mount("/tmp", "tmpfs", "tmpfs", 0).unwrap();
+    mkdir("/tmp/sub", Mode::new(0o755)).unwrap();
+    mount("/tmp/sub", "tmpfs", "tmpfs", 0).unwrap();
+    assert_eq!(umount("/tmp").unwrap_err(), KernelError::Busy);
+
+    umount_with_flags("/tmp", MNT_DETACH).unwrap();
+    let mounts = VFS.lock().mounts().to_vec();
+    assert!(
+        !mounts
+            .iter()
+            .any(|point| point.target() == "/tmp" || point.target() == "/tmp/sub")
+    );
+    assert_eq!(stat_path("/tmp").unwrap().mode, S_IFDIR | 0o755);
+}
+
+#[test]
+fn null_fstype_propagation_is_a_checked_noop() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+
+    mount_with_data("/", "", None, MS_REC | MS_PRIVATE, "").unwrap();
+    mount_with_data("/", "", None, MS_SHARED, "").unwrap();
+    mount_with_data("/", "", None, MS_SLAVE, "").unwrap();
+    mount_with_data("/", "", None, MS_UNBINDABLE, "").unwrap();
+
+    assert_eq!(
+        mount_with_data("/", "", None, 0, "").unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    assert_eq!(
+        mount_with_data("/", "", None, MS_REC, "").unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    assert_eq!(
+        mount_with_data("/", "", None, MS_SHARED | MS_PRIVATE, "").unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    assert_eq!(
+        mount_with_data("/missing-prop", "", None, MS_REC | MS_PRIVATE, "").unwrap_err(),
+        KernelError::NotFound
+    );
+}
+
+#[test]
+fn mount_ignores_unknown_flag_bits_for_known_drivers() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    let _ = umount("/tmp");
+
+    mount_with_data("/tmp", "tmpfs", Some("tmpfs"), MS_RDONLY | 0x8000_0000, "").unwrap();
+    let flags = VFS
+        .lock()
+        .mounts()
+        .iter()
+        .find(|point| point.target() == "/tmp")
+        .map(|point| point.flags())
+        .unwrap();
+    assert_eq!(flags, MountFlags::RDONLY);
+    umount("/tmp").unwrap();
+
+    assert_eq!(
+        mount_with_data("/tmp", "", None, 0x8000_0000, "").unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    assert_eq!(
+        umount_with_flags("/tmp", 4).unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    assert_eq!(
+        umount_with_flags("/tmp", 0x8000_0000).unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    mount("/tmp", "tmpfs", "tmpfs", 0).unwrap();
+    umount_with_flags("/tmp", MNT_FORCE).unwrap();
+}
+
+#[test]
+fn mount_bind_move_and_remount_reject_missing_targets() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+
+    assert_eq!(
+        mount_with_data("/missing-bind", "/hello.txt", None, MS_BIND, "").unwrap_err(),
+        KernelError::NotFound
+    );
+    assert_eq!(
+        mount_with_data("/missing-move", "/tmp", None, MS_MOVE, "").unwrap_err(),
+        KernelError::NotFound
+    );
+    assert_eq!(
+        mount_with_data("/missing-remount", "", None, MS_REMOUNT, "").unwrap_err(),
+        KernelError::NotFound
+    );
 }
 
 #[test]
@@ -810,4 +1084,19 @@ fn resolve_root_path_walks_a_cgroup_mount_behind_a_chroot_prefix() {
 
     umount("/mnt/sys/fs/cgroup").unwrap();
     umount("/mnt").unwrap();
+}
+
+#[test]
+fn mount_table_try_reports_a_held_registry_instead_of_blocking() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    assert!(!mount_table().is_empty());
+    assert!(mount_table_try().is_some());
+
+    // A filesystem callback reached from a path walk runs with the registry
+    // already locked; the try variant must decline instead of spinning.
+    let vfs = VFS.lock();
+    assert!(mount_table_try().is_none());
+    drop(vfs);
+    assert!(mount_table_try().is_some());
 }

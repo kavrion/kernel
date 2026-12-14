@@ -150,29 +150,61 @@ aún tienen VMAs se marcan para liberar frames cuando llegue el último
 `release`. Los frames salen del asignador contiguo del boot y se devuelven en
 `DumbMemory::drop`.
 
-`vfs::mount(target, source, fstype, flags)` valida que el target sea absoluto
-y un directorio existente (`stat_path`), elige el driver (`proc` fuerza
-`MountFlags::RDONLY`, `tmpfs`, `devtmpfs`, `sysfs` y `ext4`; otro `-ENODEV`) y
-llama a `Vfs::mount_fs`. Cada `MountPoint` recibe un `id` monotónico al
-construirse (nunca 0 y nunca reutilizado); `kernel_fs::mount::covering_mount`
-elige el target más largo y `mount_id_for_path` expone el ID al kernel para
-`statx` y `fdinfo`. `devtmpfs` construye el árbol descrito; `ext4` resuelve
-`source` en el registro de devfs (`/dev/vda1` o el nombre desnudo `vda1`), monta
-siempre `RDONLY` y devuelve `-ENODEV` si la fuente está vacía, tiene componentes
-extra o no está registrada. `vfs::mount_9p(channel, tag)` construye `NinePFs` y
-monta la raíz 9P en `/host` con `MountFlags::empty`, de modo que el VFS reenvía
-las mutaciones al share; es una ruta de arranque, no una opción de `mount(2)`. El
-log de éxito es `kernel: 9p mounted rw tag=<tag>`. Sobre ese montaje,
+`vfs::mount_with_data(target, source, fstype, flags, data)` implementa la
+semántica clásica de `mount(2)` sin namespaces por proceso. El handler de la
+syscall copia `data` (máximo 4096 bytes) y `fstype`/`data` nulos llegan como
+`None`/cadena vacía:
+
+- `MS_BIND` con `fstype` nulo clona el subárbol de `source` sobre el target
+  existente. Admite fichero y directorio; los tipos deben coincidir o devuelve
+  `-ENOTDIR`. `MS_REC` clona además los montajes hijos y remapea sus targets
+  bajo el nuevo punto de montaje.
+- `MS_MOVE` mueve el montaje exacto de `source` a un target existente y
+  conserva su `id` (el `statx`/`fdinfo` del montaje no cambia).
+- `MS_REMOUNT` cambia los flags mutables (`RDONLY`, `NOSUID`, `NODEV`,
+  `NOEXEC`, `RELATIME`, `NOATIME`, `NODIRATIME`, `SYNCHRONOUS`, `MANDLOCK`).
+  Con `MS_BIND` aplica solo los flags pedidos y conserva el resto; sin
+  `MS_BIND` reemplaza el conjunto mutable, de modo que una petición vacía
+  vuelve a lectura/escritura.
+- `MS_SHARED`/`MS_SLAVE`/`MS_PRIVATE`/`MS_UNBINDABLE` (con `MS_REC`) validan
+  que el target exista y se aceptan como no-op controlado: no hay propagación
+  real ni namespaces por proceso todavía.
+- Un target ya montado se sobremonta: el último montaje gana y el anterior deja
+  de ser visible. La tabla es plana, así que no se apila el montaje viejo para
+  restaurarlo al desmontar.
+- `umount2(MNT_DETACH)` elimina el montaje y todos sus montajes hijos;
+  `MNT_FORCE` se acepta como un umount normal y cualquier otro bit devuelve
+  `-EINVAL`. Un umount normal de un punto con montajes hijos devuelve `-EBUSY`,
+  igual que `/`.
+
+Con `fstype` no nulo se conserva el comportamiento previo: `mount` valida que
+el target sea absoluto y un directorio existente (`stat_path`), elige el driver
+(`proc` fuerza `MountFlags::RDONLY`, `tmpfs`, `devtmpfs`, `devpts`, `sysfs`,
+`cgroup2`, `overlay`, `ext4`; otro `-ENODEV`) y llama a `Vfs::mount_fs`. Un
+target ya montado también se reemplaza en esta ruta (no hay `-EEXIST`). Los
+drivers actuales aceptan `data` pero no aplican opciones: `tmpfs mode=`/`size=`
+se copian y se ignoran hasta que el driver gane opciones de montaje.
+
+Cada `MountPoint` recibe un `id` monotónico al construirse (nunca 0 y nunca
+reutilizado); `kernel_fs::mount::covering_mount` elige el target más largo y
+`mount_id_for_path` expone el ID al kernel para `statx` y `fdinfo`. `devtmpfs`
+construye el árbol descrito; `ext4` resuelve `source` en el registro de devfs
+(`/dev/vda1` o el nombre desnudo `vda1`), monta siempre `RDONLY` y devuelve
+`-ENODEV` si la fuente está vacía, tiene componentes extra o no está
+registrada. `vfs::mount_9p(channel, tag)` construye `NinePFs` y monta la raíz 9P
+en `/host` con `MountFlags::empty`, de modo que el VFS reenvía las mutaciones
+al share; es una ruta de arranque, no una opción de `mount(2)`. El log de éxito
+es `kernel: 9p mounted rw tag=<tag>`. Sobre ese montaje,
 `vfs::mount_persistent_overlay` crea `/host/root/{lower,upper,work}` (ignorando
 `EEXIST`) y monta un `OverlayFs` en `/persist`; si `/host` no es un montaje 9p
 devuelve `NotFound`. El adaptador `OverlayBackingInode` normaliza
 `Abi(ENOENT)`/`Abi(EEXIST)` a `NotFound`/`AlreadyExists` y trata el listado de
 xattrs no soportado como lista vacía. Los logs son `kernel: persist overlay ok`,
 `kernel: persist overlay error` o `kernel: persist overlay none`.
-`vfs::umount(target)` delega en `Vfs::umount`. El montaje de `proc` adjunta el
-backend real de `/proc` cuando está instalado y conserva el árbol estático de
-respaldo en caso contrario (ver documentación de `kernel-fs`). Un target ya montado devuelve `-EEXIST` y `/` no se puede
-desmontar (`-EBUSY`).
+`vfs::umount(target)` delega en `Vfs::umount`; `vfs::umount_with_flags` aplica
+`MNT_DETACH`. El montaje de `proc` adjunta el backend real de `/proc` cuando
+está instalado y conserva el árbol estático de respaldo en caso contrario (ver
+documentación de `kernel-fs`).
 
 `vfs::unlink`/`vfs::rmdir` resuelven la ruta contra `/` y delegan en
 `Vfs::unlink`/`Vfs::rmdir`; el dispatcher ya entrega la ruta absoluta resuelta
@@ -367,6 +399,23 @@ Orden estricto, sin anidarlos:
 5. `flock` resuelve primero el `FileObject` y su owner (tabla y lock del
    objeto), suelta ambos y solo entonces toma `LOCKS` en `fd/flock.rs`; la
    liberación tampoco anida `LOCKS` con `FD_TABLES`.
+
+### Excepción del walk con raíz lógica
+
+`resolve_root_path` mantiene `VFS` mientras el walker resuelve la ruta contra
+el root lógico del proceso (`chroot`). Es la única ruta que lo hace: `open`,
+`stat` y el resto de operaciones clonan el `MountPoint` con
+`Vfs::mount_snapshot` y caminan después sin el lock global.
+
+Por eso ningún callback de filesystem invocado desde el walker puede volver a
+tomar `VFS`. El caso real es procfs: al resolver
+`/proc/<pid>/fdinfo/<fd>`, `fdinfo_lookup_with` consulta al backend, que
+necesita la tabla de montajes para calcular `mnt_id`. Si esa consulta llamara a
+`mount_table` se reintroduciría el lock y, como el syscall corre con `IF=0`, el
+CPU giraría para siempre mientras el timer LAPIC queda pendiente. Los callbacks
+que pueden ejecutarse dentro de un walk usan `mount_table_try`, que devuelve
+`None` en reentrada y un `mnt_id` placeholder; la lectura de contenido, fuera
+del walk, sigue viendo la tabla viva y reporta el id real.
 
 ## Tabla de descriptores por proceso
 

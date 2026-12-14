@@ -225,16 +225,22 @@ que acepta `chmod`/`chown`/`O_TRUNC`. La cadena de ejecución ya funciona
 `vfork` con pila): los generadores salen con 0 y `systemd-executor` executa
 `/proc/self/fd/9`.
 
-El smoke **Multi-User System** está en rojo en el corte actual: tras la carga
-dinámica del executor el guest gira al 100 % y el timer deja de entregar IRQs
-(ticks parados, sin `halt` ni page fault). El multi-user anterior se alcanzaba
-porque los servicios fallaban al instante.
+El cuelgue del executor/loader era un **auto-deadlock del VFS**: el backend de
+`fdinfo` consultaba la tabla de montajes durante el path walk, que ya tenía el
+lock, al resolver `/proc/self/fdinfo/N`. Se corrigió con una instantánea
+`mount_table_try` no bloqueante y el executor ya no se cuelga.
+
+El smoke **Multi-User System** sigue en rojo por el *credentials fs*:
+`systemd-executor` monta un tmpfs para credenciales con la API nueva
+(`fsopen`/`fsmount`/`move_mount`) y recibe `ENOSYS`; journald, udevd y
+tmpfiles fallan en `CREDENTIALS`. Hace falta implementar esa API (o un
+fallback clásico) antes de seguir con udev/logind y login.
 
 El EIO intermitente de virtio-blk se atribuyó a una lectura no atómica de
 `used.idx` en `DmaBuffer::read_u16`; la corrección (carga alineada de 16 bits
 con fences) dejó 10 rondas de stress por virtio limpias y sin regresión NVMe.
 
-Pendiente: aislar el cuelgue del executor/loader, namespaces y mount API,
-seccomp, file capabilities y permisos VFS, `/sys` real con device units,
+Pendiente: API nueva de montaje (`fsopen`/`fsmount`/`move_mount`) para el
+credentials fs, namespaces y seccomp, file capabilities y permisos VFS,
 udev/logind y login serie. La deuda detallada está en
 [`11-deuda-y-limites.md`](11-deuda-y-limites.md).

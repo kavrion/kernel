@@ -220,10 +220,12 @@ de este crate.
   contador y de `Poll`/`Epoll` cuando cambia un pipe o un eventfd, y deadlines
   de poll/epoll. Usan `PENDING_TEST_LOCK` y no mapean memoria real.
 - Tests de montaje y `sendfile`: `mount("proc", "/proc", "proc", 0)` tras
-  `init`, `stat_path("/proc/version")`, segundo montaje `-EEXIST`,
-  `umount("/proc")`, `fstype` desconocido (`-ENODEV`), target relativo
-  (`-EINVAL`), inexistente (`-ENOENT`) o no directorio (`-ENOTDIR`), mapeo de
-  `MS_*` y `tmpfs` en `/tmp`. Dispatcher: punteros inválidos de `mount`
+  `init`, `stat_path("/proc/version")`, segundo montaje sobre el mismo target
+  (sobremontaje, último gana), `umount("/proc")`, `fstype` desconocido
+  (`-ENODEV`), target relativo (`-EINVAL`), inexistente (`-ENOENT`) o no
+  directorio (`-ENOTDIR`), mapeo de `MS_*`, bind de directorio/fichero con
+  `fstype` nulo, `MS_REC`, `MS_REMOUNT`, `MS_MOVE`, propagación no-op,
+  `MNT_DETACH` y `tmpfs` en `/tmp`. Dispatcher: punteros inválidos de `mount`
   (165)/`umount2` (166) dan `-EFAULT`; `sendfile` (40) con fds 0..=2/3/64 o
   salida inválida da `-EBADF`, `offset` fuera de ventana `-EFAULT`, y la copia
   fichero->fichero usa `count = u64::MAX` (recortado a 1 MiB), comprueba el

@@ -53,11 +53,30 @@ pub use crate::fd::{
     read, set_cloexec, set_status_flags, stat_fd, status_flags, write,
 };
 
-/// Linux mount flags (`MS_*`) accepted by [`mount`].
+/// Linux mount flags (`MS_*`) understood by [`mount_with_data`].
+///
+/// `MS_REC` only qualifies a bind or a propagation request. The per-mount
+/// translation keeps the internal [`MountFlags`] independent from the ABI.
 const MS_RDONLY: u32 = 1;
 const MS_NOSUID: u32 = 2;
 const MS_NODEV: u32 = 4;
 const MS_NOEXEC: u32 = 8;
+const MS_SYNCHRONOUS: u32 = 16;
+const MS_REMOUNT: u32 = 32;
+const MS_MANDLOCK: u32 = 64;
+const MS_NOATIME: u32 = 1024;
+const MS_NODIRATIME: u32 = 2048;
+const MS_BIND: u32 = 4096;
+const MS_MOVE: u32 = 8192;
+const MS_REC: u32 = 16384;
+const MS_UNBINDABLE: u32 = 1 << 17;
+const MS_PRIVATE: u32 = 1 << 18;
+const MS_SLAVE: u32 = 1 << 19;
+const MS_SHARED: u32 = 1 << 20;
+const MS_RELATIME: u32 = 1 << 21;
+
+/// Propagation requests accepted as a no-op until mount namespaces exist.
+const MS_PROPAGATION: u32 = MS_SHARED | MS_SLAVE | MS_PRIVATE | MS_UNBINDABLE;
 
 /// Portable metadata subset reported by the `stat` family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,48 +286,121 @@ fn mount_flags_from_ms(flags: u32) -> MountFlags {
     if flags & MS_NOEXEC != 0 {
         mount_flags |= MountFlags::NOEXEC;
     }
+    if flags & MS_SYNCHRONOUS != 0 {
+        mount_flags |= MountFlags::SYNCHRONOUS;
+    }
+    if flags & MS_MANDLOCK != 0 {
+        mount_flags |= MountFlags::MANDLOCK;
+    }
+    if flags & MS_NOATIME != 0 {
+        mount_flags |= MountFlags::NOATIME;
+    }
+    if flags & MS_NODIRATIME != 0 {
+        mount_flags |= MountFlags::NODIRATIME;
+    }
+    if flags & MS_RELATIME != 0 {
+        mount_flags |= MountFlags::RELATIME;
+    }
     mount_flags
 }
 
-/// Monta `fstype` sobre `target`.
-///
-/// El destino debe ser una ruta absoluta a un directorio existente. Los
-/// drivers soportados son `proc` (siempre de solo lectura), `tmpfs`,
-/// `devtmpfs` (nodos de caracteres fijos más dispositivos de bloque
-/// registrados), `devpts` (vista mínima del registro PTY nativo), `sysfs`
-/// (solo lectura; `class/tty`), `cgroup2` (jerarquía unificada en memoria para
-/// systemd), `overlay` y `ext4` (dispositivo de bloque resuelto por el
-/// registro de devfs); cualquier otro devuelve `ENODEV`.
-/// `flags` usa los bits Linux `MS_*`; los bits no soportados se ignoran. Un
-/// destino que ya tiene un montaje devuelve `AlreadyExists` (`EEXIST`).
-///
-/// Para `ext4`, `source` acepta `/dev/vda1` o el nombre desnudo del registro
-/// `vda1`. Una fuente vacía o no registrada devuelve `ENODEV`. Sin
-/// `MS_RDONLY` el montaje es de lectura/escritura cuando el dispositivo
-/// declara soporte de escritura; con un dispositivo de solo lectura o con
-/// `MS_RDONLY` se adjunta de solo lectura. El montaje automático de disco
-/// completo o partición en `/mnt` durante el arranque sigue siendo de solo
-/// lectura e independiente de esta ruta.
-pub fn mount(target: &str, source: &str, fstype: &str, flags: u32) -> KernelResult<()> {
-    let target = path::normalize(target)?;
-    if !path::is_absolute(&target) {
+/// Normalize a `mount(2)` target or source and require an absolute path.
+fn absolute_mount_path(path: &str) -> KernelResult<String> {
+    let path = path::normalize(path)?;
+    if !path::is_absolute(&path) {
         return Err(KernelError::InvalidArgument);
     }
+    Ok(path)
+}
+
+/// Monta `fstype` sobre `target` sin opciones (`data` vacío).
+pub fn mount(target: &str, source: &str, fstype: &str, flags: u32) -> KernelResult<()> {
+    mount_with_data(target, source, Some(fstype), flags, "")
+}
+
+/// Implementación de `mount(2)` con `fstype` y `data` opcionales.
+///
+/// `fstype == None` habilita las operaciones que Linux identifica por flags en
+/// lugar de por driver: `MS_REMOUNT`, `MS_MOVE`, `MS_BIND` (con `MS_REC`) y
+/// las peticiones de propagación (`MS_SHARED`/`MS_SLAVE`/`MS_PRIVATE`/
+/// `MS_UNBINDABLE`). Sin `fstype` y sin una de esas operaciones devuelve
+/// `EINVAL`; con `fstype` monta el driver conocido como [`mount`] hacía antes.
+///
+/// `data` ya viene copiado de userland por el handler de la syscall. Los
+/// drivers actuales no consumen opciones (`tmpfs` acepta `mode=`/`size=`
+/// pero todavía no las aplica); el contrato es no fallar por su presencia y
+/// mantener el comportamiento previo para `proc`, `tmpfs`, `devtmpfs`,
+/// `devpts`, `sysfs`, `cgroup2`, `ext4` y `overlay`.
+///
+/// Los targets se normalizan y deben ser absolutos. Un montaje nuevo sobre un
+/// target ya montado reemplaza al anterior (último gana); no hay pila de
+/// montajes ni namespaces por proceso todavía.
+pub fn mount_with_data(
+    target: &str,
+    source: &str,
+    fstype: Option<&str>,
+    flags: u32,
+    data: &str,
+) -> KernelResult<()> {
+    // `MS_REMOUNT|MS_BIND` is the valid bind-style remount. A move cannot be
+    // combined with the other two operations.
+    if flags & MS_MOVE != 0 && flags & (MS_REMOUNT | MS_BIND) != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    if flags & MS_REMOUNT != 0 {
+        let target = absolute_mount_path(target)?;
+        let requested = mount_flags_from_ms(flags);
+        // `MS_REMOUNT|MS_BIND` only applies the requested flags; a plain
+        // remount replaces the mutable flag set.
+        return VFS.lock().remount(&target, requested, flags & MS_BIND != 0);
+    }
+    if flags & MS_MOVE != 0 {
+        let source = absolute_mount_path(source)?;
+        let target = absolute_mount_path(target)?;
+        return VFS.lock().move_mount(&source, &target);
+    }
+    if flags & MS_BIND != 0 {
+        let source = absolute_mount_path(source)?;
+        let target = absolute_mount_path(target)?;
+        return VFS.lock().bind_mount(
+            &source,
+            &target,
+            flags & MS_REC != 0,
+            mount_flags_from_ms(flags),
+        );
+    }
+    if flags & MS_PROPAGATION != 0 {
+        let target = absolute_mount_path(target)?;
+        let kinds = [MS_SHARED, MS_SLAVE, MS_PRIVATE, MS_UNBINDABLE]
+            .iter()
+            .filter(|bit| flags & **bit != 0)
+            .count();
+        if kinds != 1 {
+            return Err(KernelError::InvalidArgument);
+        }
+        // The path must exist, but there is no per-process mount namespace to
+        // mark yet. Accept the request so systemd's sandbox setup can proceed.
+        stat_path(&target)?;
+        return Ok(());
+    }
+
+    let Some(fstype) = fstype else {
+        return Err(KernelError::InvalidArgument);
+    };
+    let target = absolute_mount_path(target)?;
     let metadata = stat_path(&target)?;
     if metadata.mode & S_IFMT != S_IFDIR {
         return Err(KernelError::Abi(Errno::ENOTDIR));
     }
 
     let mount_flags = mount_flags_from_ms(flags);
+    let _ = data;
     match fstype {
         "proc" => {
             crate::proc_backend::install();
-            VFS.lock().mount_fs(
-                &target,
-                &ProcFs::new(),
-                source,
-                mount_flags | MountFlags::RDONLY,
-            )
+            VFS.lock()
+                .mount_fs(&target, &ProcFs::new(), source, mount_flags)
         }
         "tmpfs" => VFS
             .lock()
@@ -322,12 +414,9 @@ pub fn mount(target: &str, source: &str, fstype: &str, flags: u32) -> KernelResu
             source,
             mount_flags | MountFlags::NOSUID | MountFlags::NOEXEC,
         ),
-        "sysfs" => VFS.lock().mount_fs(
-            &target,
-            &SysFs::new(),
-            source,
-            mount_flags | MountFlags::RDONLY,
-        ),
+        "sysfs" => VFS
+            .lock()
+            .mount_fs(&target, &SysFs::new(), source, mount_flags),
         "cgroup2" => {
             // The hierarchy validates PIDs against the live process table
             // and reports the caller as populated once systemd reads procs.
@@ -542,9 +631,31 @@ impl Inode for OverlayBackingInode {
     }
 }
 
-/// Detach the mount at `target`.
+/// Detach the mount at `target` (equivalent to `umount2(target, 0)`).
 pub fn umount(target: &str) -> KernelResult<()> {
     VFS.lock().umount(target)
+}
+
+/// `MNT_FORCE`: force unmount; no special backend behavior is implemented.
+const MNT_FORCE: u32 = 1;
+/// `MNT_DETACH`: lazy detach of the mount and any nested mounts.
+const MNT_DETACH: u32 = 2;
+
+/// Detach the mount at `target` honoring `umount2(2)` flags.
+///
+/// `MNT_DETACH` removes the mount and every mount below it even when a nested
+/// mount would make a normal unmount fail with `EBUSY`. `MNT_FORCE` is
+/// accepted and otherwise behaves like a normal unmount; the root `/` stays
+/// busy and unknown flag bits return `EINVAL`.
+pub fn umount_with_flags(target: &str, flags: u32) -> KernelResult<()> {
+    if flags & !(MNT_FORCE | MNT_DETACH) != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    if flags & MNT_DETACH != 0 {
+        VFS.lock().umount_detach(target)
+    } else {
+        VFS.lock().umount(target)
+    }
 }
 
 /// Clone the live mount table for `/proc/mounts`.
@@ -553,6 +664,19 @@ pub fn umount(target: &str) -> KernelResult<()> {
 /// so procfs can format the entries after the registry is released.
 pub fn mount_table() -> Vec<MountPoint> {
     VFS.lock().mounts().to_vec()
+}
+
+/// Clone the live mount table without blocking on the VFS registry.
+///
+/// Filesystem callbacks can run while [`Vfs::walk_global`] holds the registry
+/// lock; a procfs `fdinfo` lookup reached from a path walk is the current
+/// example. Such a callback must never take the same spinlock again: with
+/// interrupts masked in the syscall path the CPU would spin forever and the
+/// LAPIC timer IRQ would stay pending. Callers that run inside a walk use the
+/// `None` answer to return a placeholder (`mnt_id = 0`) and keep the walk
+/// moving; readers outside the lock still observe the live table.
+pub fn mount_table_try() -> Option<Vec<MountPoint>> {
+    VFS.try_lock().map(|vfs| vfs.mounts().to_vec())
 }
 
 /// Remove the file at `path`.

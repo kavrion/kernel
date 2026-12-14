@@ -21,6 +21,9 @@ use super::user::{user_cstr, user_slice_mut, write_user};
 /// Linux `CGROUP2_SUPER_MAGIC`, reported for a mounted `cgroup2` hierarchy.
 const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
 
+/// Maximum `mount(2)` data length copied from userland (one page, like Linux).
+const MAX_MOUNT_DATA: usize = 4096;
+
 /// Decode a Linux `dirfd` argument.
 ///
 /// glibc passes `AT_FDCWD` (-100) as a 32-bit value in a 64-bit register, so
@@ -215,12 +218,20 @@ pub(super) fn sys_chroot(ptr: u64) -> i64 {
     0
 }
 
-/// `mount(source, target, fstype, flags, data)`: attach a VFS driver.
+/// `mount(source, target, fstype, flags, data)`: attach or reconfigure mounts.
 ///
-/// A null `source` becomes an empty string and `data` is ignored. The strings
-/// are copied with [`user_cstr`]; [`crate::vfs::mount`] validates the target and
-/// selects the driver. Returns 0 or `-errno`.
-pub(super) fn sys_mount(source_ptr: u64, target_ptr: u64, fstype_ptr: u64, flags: u64) -> i64 {
+/// A null `source` becomes an empty string. A null `fstype` selects the
+/// operation identified by the flags (`MS_BIND`, `MS_MOVE`, `MS_REMOUNT` or
+/// propagation); a null `data` becomes an empty string and any other value is
+/// copied with [`user_cstr`] before [`crate::vfs::mount_with_data`] validates
+/// the target and selects the driver. Returns 0 or `-errno`.
+pub(super) fn sys_mount(
+    source_ptr: u64,
+    target_ptr: u64,
+    fstype_ptr: u64,
+    flags: u64,
+    data_ptr: u64,
+) -> i64 {
     let source = if source_ptr == 0 {
         String::new()
     } else {
@@ -233,14 +244,26 @@ pub(super) fn sys_mount(source_ptr: u64, target_ptr: u64, fstype_ptr: u64, flags
         Ok(target) => target,
         Err(errno) => return errno.as_i64(),
     };
-    let fstype = match user_cstr(fstype_ptr, MAX_PATH_LEN) {
-        Ok(fstype) => fstype,
-        Err(errno) => return errno.as_i64(),
+    let fstype = if fstype_ptr == 0 {
+        None
+    } else {
+        match user_cstr(fstype_ptr, MAX_PATH_LEN) {
+            Ok(fstype) => Some(fstype),
+            Err(errno) => return errno.as_i64(),
+        }
+    };
+    let data = if data_ptr == 0 {
+        String::new()
+    } else {
+        match user_cstr(data_ptr, MAX_MOUNT_DATA) {
+            Ok(data) => data,
+            Err(errno) => return errno.as_i64(),
+        }
     };
     let Ok(flags) = u32::try_from(flags) else {
         return Errno::EINVAL.as_i64();
     };
-    match crate::vfs::mount(&target, &source, &fstype, flags) {
+    match crate::vfs::mount_with_data(&target, &source, fstype.as_deref(), flags, &data) {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }
@@ -248,14 +271,18 @@ pub(super) fn sys_mount(source_ptr: u64, target_ptr: u64, fstype_ptr: u64, flags
 
 /// `umount2(target, flags)`: detach the mount at `target`.
 ///
-/// The flags are ignored; [`crate::vfs::umount`] requires an exact target and
-/// refuses to unmount `/`.
-pub(super) fn sys_umount2(target_ptr: u64, _flags: u64) -> i64 {
+/// `MNT_DETACH` removes the mount and any nested mounts; `MNT_FORCE` is
+/// accepted as a normal unmount. Unknown flags are `EINVAL`; the root `/`
+/// stays busy.
+pub(super) fn sys_umount2(target_ptr: u64, flags: u64) -> i64 {
     let target = match user_cstr(target_ptr, MAX_PATH_LEN) {
         Ok(target) => target,
         Err(errno) => return errno.as_i64(),
     };
-    match crate::vfs::umount(&target) {
+    let Ok(flags) = u32::try_from(flags) else {
+        return Errno::EINVAL.as_i64();
+    };
+    match crate::vfs::umount_with_flags(&target, flags) {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }
@@ -505,6 +532,8 @@ fn fd_recorded_path(dirfd: i64) -> Option<String> {
 /// technical docs. The mount-root attribute is independent of the mask, like
 /// the other attribute bits.
 fn apply_statx_mount(abi: &mut Statx, mask: u64, mount: Option<&MountPoint>, path: Option<&str>) {
+    // The kernel supports MOUNT_ROOT regardless of this path having a mount.
+    abi.stx_attributes_mask |= STATX_ATTR_MOUNT_ROOT;
     let Some(mount) = mount else {
         return;
     };
@@ -516,7 +545,6 @@ fn apply_statx_mount(abi: &mut Statx, mask: u64, mount: Option<&MountPoint>, pat
     }
     if path == Some(mount.target()) {
         abi.stx_attributes |= STATX_ATTR_MOUNT_ROOT;
-        abi.stx_attributes_mask |= STATX_ATTR_MOUNT_ROOT;
     }
 }
 
@@ -1396,7 +1424,10 @@ mod mount_id_tests {
         let mut below = statx_to_abi(Metadata::default());
         apply_statx_mount(&mut below, 0, Some(&mount), Some("/mnt/file"));
         assert_eq!(below.stx_attributes & STATX_ATTR_MOUNT_ROOT, 0);
-        assert_eq!(below.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT, 0);
+        assert_eq!(
+            below.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT,
+            STATX_ATTR_MOUNT_ROOT
+        );
 
         let mut no_mount = statx_to_abi(Metadata::default());
         apply_statx_mount(
@@ -1455,7 +1486,10 @@ mod mount_id_tests {
             root.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT,
             STATX_ATTR_MOUNT_ROOT
         );
-        assert_eq!(child.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT, 0);
+        assert_eq!(
+            child.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT,
+            STATX_ATTR_MOUNT_ROOT
+        );
 
         crate::vfs::umount("/mnt").expect("umount");
     }

@@ -298,7 +298,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::GETSOCKNAME => sys_getsockname(a1, a2, a3),
         nr::GETPEERNAME => sys_getpeername(a1, a2, a3),
         nr::SOCKETPAIR => sys_socketpair(a1, a2, a3, a4),
-        nr::MOUNT => sys_mount(a1, a2, a3, a4),
+        nr::MOUNT => sys_mount(a1, a2, a3, a4, a5),
         nr::UMOUNT2 => sys_umount2(a1, a2),
         nr::UNLINK => sys_unlink(a1),
         nr::UNLINKAT => sys_unlinkat(a1, a2, a3),
