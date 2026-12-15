@@ -1,11 +1,130 @@
 //! Signal-related syscalls.
 
 use kernel_abi::Errno;
-use kernel_abi::signal::{SIGRTMAX, sig};
+use kernel_abi::signal::{SI_TKILL, SIGRTMAX, sig};
 
 use super::decode_pid;
-use super::user::{read_user_u64, user_slice_mut, write_user, write_user_u64};
+use super::user::{read_user_u64, user_slice, user_slice_mut, write_user, write_user_u64};
 use super::{KERNEL_SIGSET_SIZE, SIGACTION_SIZE};
+
+/// `siginfo_t` size on x86_64.
+const SIGINFO_SIZE: usize = 128;
+
+fn read_le_i32(bytes: &[u8], offset: usize) -> i32 {
+    i32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+fn read_le_u64(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
+}
+
+/// Validate a `sigqueue` signal number and read the `siginfo_t` payload.
+fn read_queued_signal(signal: u64, info_ptr: u64) -> Result<(u64, i32, u64), Errno> {
+    let signal = match i32::try_from(signal) {
+        Ok(value) if (1..=SIGRTMAX).contains(&value) => value as u64,
+        _ => return Err(Errno::EINVAL),
+    };
+    let bytes = user_slice(info_ptr, SIGINFO_SIZE).ok_or(Errno::EFAULT)?;
+    if read_le_i32(bytes, 0) != signal as i32 {
+        return Err(Errno::EINVAL);
+    }
+    let code = read_le_i32(bytes, 8);
+    if code >= 0 || code == SI_TKILL {
+        return Err(Errno::EPERM);
+    }
+    Ok((signal, code, read_le_u64(bytes, 24)))
+}
+
+fn record_queued_siginfo(target_pid: u64, signal: u64, code: i32, value: u64) -> Option<usize> {
+    let target = crate::process::process_info(target_pid)?;
+    let sender_pid = u32::try_from(crate::process::current_pid()).unwrap_or(u32::MAX);
+    let sender_uid = crate::process::current_uid().unwrap_or_default();
+    crate::fd::store_queued_siginfo(
+        target.slot,
+        signal,
+        crate::fd::QueuedSiginfo {
+            code,
+            pid: sender_pid,
+            uid: sender_uid,
+            value,
+        },
+    );
+    Some(target.slot)
+}
+
+/// Refresh signalfd caches and wake poll/epoll waiters of a signal target.
+pub(super) fn wake_signal_waiters(pid: i64, signal: u64) {
+    if signal != 0
+        && pid > 0
+        && let Some(target) = crate::process::process_info(pid as u64)
+    {
+        crate::fd::notify_signalfd_signal(target.slot, signal);
+    }
+    crate::process::wake_poll_waiters();
+}
+
+/// Send `signal` with a user `siginfo_t` payload to process `pid`.
+pub(super) fn queue_signal_info_to_pid(pid: i64, signal: u64, info_ptr: u64) -> i64 {
+    let (signal, code, value) = match read_queued_signal(signal, info_ptr) {
+        Ok(payload) => payload,
+        Err(errno) => return errno.as_i64(),
+    };
+    if pid <= 0 {
+        return Errno::ESRCH.as_i64();
+    }
+    match crate::process::send_signal(pid, signal) {
+        Ok(()) => {
+            if let Some(slot) = record_queued_siginfo(pid as u64, signal, code, value) {
+                crate::fd::notify_signalfd_signal(slot, signal);
+            }
+            crate::process::wake_poll_waiters();
+            0
+        }
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `rt_sigqueueinfo(pid, sig, info)`: queue a signal with a `siginfo_t`.
+pub(super) fn sys_rt_sigqueueinfo(pid: u64, signal: u64, info: u64) -> i64 {
+    queue_signal_info_to_pid(decode_pid(pid), signal, info)
+}
+
+/// `rt_tgsigqueueinfo(tgid, tid, sig, info)`: queue a signal to one thread.
+pub(super) fn sys_rt_tgsigqueueinfo(tgid: u64, tid: u64, signal: u64, info: u64) -> i64 {
+    let (signal, code, value) = match read_queued_signal(signal, info) {
+        Ok(payload) => payload,
+        Err(errno) => return errno.as_i64(),
+    };
+    let tgid = decode_pid(tgid);
+    let tid = decode_pid(tid);
+    if tgid <= 0 || tid <= 0 {
+        return Errno::ESRCH.as_i64();
+    }
+    match crate::process::tgkill(tgid, tid, signal) {
+        Ok(()) => {
+            if let Some(slot) = record_queued_siginfo(tid as u64, signal, code, value) {
+                crate::fd::notify_signalfd_signal(slot, signal);
+            }
+            crate::process::wake_poll_waiters();
+            0
+        }
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
 
 /// `signalfd4(fd, mask, sizemask, flags)`: create or update a signalfd.
 ///
@@ -205,7 +324,12 @@ pub(super) fn sys_kill(pid: u64, signal: u64) -> i64 {
         _ => return Errno::EINVAL.as_i64(),
     };
     match crate::process::send_signal(decode_pid(pid), signal) {
-        Ok(()) => 0,
+        Ok(()) => {
+            if signal != 0 {
+                wake_signal_waiters(decode_pid(pid), signal);
+            }
+            0
+        }
         Err(error) => error.as_errno().as_i64(),
     }
 }
@@ -220,7 +344,12 @@ pub(super) fn sys_tgkill(tgid: u64, tid: u64, signal: u64) -> i64 {
         _ => return Errno::EINVAL.as_i64(),
     };
     match crate::process::tgkill(decode_pid(tgid), decode_pid(tid), signal) {
-        Ok(()) => 0,
+        Ok(()) => {
+            if signal != 0 {
+                wake_signal_waiters(decode_pid(tid), signal);
+            }
+            0
+        }
         Err(error) => error.as_errno().as_i64(),
     }
 }

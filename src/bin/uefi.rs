@@ -37,10 +37,10 @@ const MAX_REGIONS: usize = 256;
 /// handoff. The initramfs is read into it before `ExitBootServices` (the
 /// busybox fixture pushes the cpio past 1 MiB) and the kernel later allocates
 /// VFS/process structures and 8 x 64 KiB kernel stacks. Unlike the old bump
-/// allocator, freed blocks are reused. 64 MiB leaves room for the fixture and
+/// allocator, freed blocks are reused. 128 MiB leaves room for the fixture and
 /// for fragmentation without stealing a large slice of physical memory
 /// (QEMU/OVMF runs with 2 GiB).
-const HEAP_SIZE: usize = 64 * 1024 * 1024;
+const HEAP_SIZE: usize = 128 * 1024 * 1024;
 
 #[repr(align(16))]
 struct HeapArena(UnsafeCell<[u8; HEAP_SIZE]>);

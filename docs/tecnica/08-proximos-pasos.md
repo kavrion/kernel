@@ -25,11 +25,13 @@ archivos 01 a 07.
    con ARP, IPv4, ICMP echo reply, UDP y TCP cliente; la pila global con
    configuración DHCP/estática de QEMU user-mode (`10.0.2.15/24`, gw
    `10.0.2.2`, DNS `10.0.2.3`); y los sockets
-   41-53 (`socket`, `bind`, `connect`, `sendto`, `recvfrom`, `shutdown`,
-   `getsockname`, `getpeername`) sobre `FdObject::Socket`. Después se añadieron
-   eventfd/eventfd2 (284/290), `getsockopt` 55 (`SOL_SOCKET`, `SO_ERROR`/
-   `SO_TYPE`/`SO_DOMAIN`/`SO_PROTOCOL`), `SOCK_CLOEXEC`/`SOCK_NONBLOCK` e
-   `IPPROTO_TCP`/`IPPROTO_UDP` en `socket`, y `sendto`/`recvfrom` sobre TCP con
+   41-55 (`socket`, `socketpair`, `bind`, `connect`, `listen`, `accept`/`accept4`,
+   `sendto`, `recvfrom`, `sendmsg`/`recvmsg`, `shutdown`, `getsockname`,
+   `getpeername`, `setsockopt`/`getsockopt`) sobre `FdObject::Socket`. Después se
+   añadieron eventfd/eventfd2 (284/290), opciones de socket (`SOL_SOCKET` con
+   timestamps/credenciales/filtros estructurales y `SOL_NETLINK` ADD/DROP/LIST),
+   `SOCK_CLOEXEC`/`SOCK_NONBLOCK` e `IPPROTO_TCP`/`IPPROTO_UDP` en `socket`,
+   `sendmsg`/`recvmsg` para todas las familias y `sendto`/`recvfrom` sobre TCP con
    dirección nula. `recv`/`read` bloquean con `Pending::NetRead`; `send`/`write`
    no bloquean. F3.2-a cerró la sincronización y búsqueda HTTP de la base de
    datos de `xpm` (`xpm -Sy` descarga `xaudit.db`, `xpm -Ss` lista
@@ -43,7 +45,8 @@ archivos 01 a 07.
    `Tlcreate`/`Twrite`/`Trenameat`/`Tsetattr`/`Tlink`/`Tmkdir`/`Tmknod`/
    `Tunlinkat` y `NinePInode` implementando las mutaciones. Quedan `fchdir`
    (81), `statfs` (137), `faccessat2` (439), `openat2` (437) y `fchmodat2`
-   (452); los locks POSIX de `fcntl` (`F_SETLK`/`F_SETLKW`/`F_GETLK`);
+   (452); la tabla real de conflictos de los locks POSIX de `fcntl`
+   (`F_SETLK`/`F_SETLKW`/`F_GETLK`, hoy validados como no-op);
    `O_RDWR` de FIFO y `mknod` de char/block/socket; el rename de directorios en
    overlay, la unificación de los alias lower no copiados y el workdir
    transaccional. El `dirfd` actual guarda la ruta absoluta al abrir; un rename
@@ -57,9 +60,10 @@ archivos 01 a 07.
    La sincronización y búsqueda HTTP de la base de datos (F3.2-a) está cerrada
    con el smoke `xpm-net`; quedan la descarga/instalación de paquetes por HTTP
    (falla después de la extracción), TLS/GPG y `xpm-aur`.
-4. `fcntl` completo (locks, flags) y pipes avanzados (`splice`/`tee`,
-   `F_SETPIPE_SZ`); la tabla por proceso, los pipes básicos, los FIFOs con
-   nombre, `flock` y los sockets ya están.
+4. `fcntl` completo (tabla de conflictos de locks POSIX, flags) y pipes
+   avanzados (`splice`/`tee`, `F_SETPIPE_SZ`); la tabla por proceso, los pipes
+   básicos, los FIFOs con nombre, `flock`, la validación de
+   `F_SETLK`/`F_SETLKW`/`F_GETLK` y los sockets ya están.
 5. Resolución de symlinks en el path walk (`MAX_SYMLINKS`), permisos POSIX
    reales, aplicación del `umask`, `siginfo`/`sigaltstack` y señales síncronas
    de hardware. En overlay faltan ACLs/opaque dirs/redirect, rename de
@@ -74,17 +78,23 @@ archivos 01 a 07.
   solo provoca un ACK con `rcv_nxt` y no se reensambla.
 - Servidor TCP: `listen`/`accept` con backlog y sockets pasivos ya existen;
   faltan retransmisión/RTO, temporizadores y ventana dinámica.
-- `O_NONBLOCK` y `MSG_DONTWAIT` por descriptor de socket, `sendmsg`/`recvmsg`
-  con `iovec` y `socketpair`; hoy `recv` siempre duerme y los vectores de socket
-  no existen.
+- `O_NONBLOCK` y `MSG_DONTWAIT` generales por descriptor de socket en UDP/TCP;
+  `socketpair`, `sendmsg` AF_UNIX/netlink y `recvmsg` con `SCM_CREDENTIALS`,
+  `SCM_RIGHTS` y timestamps ya están cableados. Quedan `SCM_PIDFD` (solo
+  `SO_PASSPIDFD` almacenado), el proxy cross-slot de `SCM_RIGHTS` sin
+  `fstat`/`lseek` de ficheros y los filtros BPF reales.
 - Checksum UDP de salida, reensamblado de fragmentos IPv4 y errores ICMP.
-- IPv6, renovación DHCP, resolución DNS en kernel, rutas múltiples,
-  `setsockopt` y varias interfaces. `getsockopt` ya cubre las cuatro opciones
-  `SOL_SOCKET` que usa un cliente HTTP; la pila actual tiene una sola interfaz
-  (virtio-net o e1000e) y configuración de arranque.
-- netlink `KOBJECT_UEVENT` con cola, multicast y snapshot de inventario;
-  `ROUTE` sigue discard-only y faltan el productor hotplug y el fuzzing de los
-  parsers ARP/IPv4/TCP/pila.
+- IPv6, renovación DHCP, resolución DNS en kernel, rutas múltiples y varias
+  interfaces. `setsockopt`/`getsockopt` ya cubren `SOL_SOCKET` (timestamps,
+  `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_PEERCRED`, buffers duplicados y
+  `*BUFFORCE`, filtros estructurales) y `SOL_NETLINK`; la pila actual tiene una
+  sola interfaz (virtio-net o e1000e) y configuración de arranque.
+- netlink `KOBJECT_UEVENT` (cola, grupos 1/2/3, envío usuario-usuario
+  unicast/multicast, snapshot de inventario, membresía ADD/DROP/LIST y hook de
+  `/sys/.../uevent`) y `recvmsg` con `SCM_CREDENTIALS`/`SCM_RIGHTS`/timestamps; `ROUTE`
+  comparte bind/cola/entrega pero no tiene atributos ni kernel input; faltan
+  productor hotplug, `NETLINK_PKTINFO`, uevent escribible general y el fuzzing
+  de los parsers ARP/IPv4/TCP/pila.
 
 ## Memoria y page cache
 
@@ -97,8 +107,10 @@ archivos 01 a 07.
   que dos `mmap` concurrentes no reserven el mismo hueco.
 - Contabilidad del heap: arena fija de 64 MiB con free-list (sin crecimiento
   ni compactación de fragmentos).
-- Page cache: sin writeback, sin páginas sucias y sin `MAP_SHARED` escribible;
-  la compartición se limita a inodos inmutables con `cache_sharable`.
+- Page cache: writeback básico para `MAP_SHARED` escribible de tmpfs
+  (`shared_writable`) al desmapear/`exit`/`msync`; faltan páginas sucias por
+  página y coherencia fuerte con `write(2)`/`truncate(2)` concurrentes; la
+  compartición RO sigue limitada a inodos inmutables con `cache_sharable`.
 
 ## IPC, futex y terminal
 
@@ -114,7 +126,8 @@ archivos 01 a 07.
 ## Scheduler
 
 - EEVDF real (deadline y slice objetivo) sobre el mismo `vruntime`.
-- Syscall `nice`/`setpriority` y pesos por proceso.
+- Integrar `setpriority`/`getpriority` (ya aceptados con tabla lateral por PID)
+  con el peso del scheduler y la comprobación de `CAP_SYS_NICE`.
 - Runqueue por CPU, balanceo SMP e IPI de reschedule.
 - Tickless y medición del tiempo real de CPU (no 1 tick = 1 unidad).
 - Quantum configurable; el bloqueo de `wait4`, pipes, PTY, futex privado y red
@@ -222,17 +235,18 @@ de `/proc/<pid>/fdinfo/<fd>` fuera del walk conserva el `mnt_id` real. El test
 directo en guest (`cat /proc/self/fdinfo/0`) devuelve `pos`, `flags`,
 `mnt_id: 1` e `ino` y sale con 0.
 
-Bloqueos restantes:
+Estado: **Multi-User System y login serie verdes en imagen release** (KVM).
+El getty de `ttyS0` inicia sesion con autologin root y da shell interactiva;
+`filemap-smoke.py` es verde. La imagen debug es ~3x mas lenta y no cabe en el
+timeout del laboratorio: usar `cargo xtask image --release`.
 
-1. La tabla de montajes plana actual descarta los montajes descendientes al
-   montar un padre (`Vfs::mount`). El laboratorio F6 montaba `/dev/shm` y
-   `/dev/pts` antes de `devtmpfs` sobre `/dev` y dependía de que el walker
-   resolviera el target exacto oculto; con el descarte, systemd no encuentra
-   `/dev/shm` y aborta en "Failed to mount API filesystems" antes de llegar a
-   journald. Hay que reconciliar el laboratorio con la semántica de montajes
-   (o dar a devtmpfs un directorio `shm`) antes de repetir el smoke multi-user.
-2. Namespaces de montaje y la API clásica/nueva (`open_tree`, `move_mount`,
-   `fsopen`/`fsmount`, `mount_setattr`) para el sandbox de `systemd-executor`.
-3. Seccomp, file capabilities y comprobación de permisos VFS.
-4. `/sys` real con `.device`, udev/logind y una consola serie que no dependa
-   del modo contenedor.
+Pendiente:
+
+1. Servicios no bloqueantes: `dbus-broker`, sockets `dm-event`/`systemd-coredump`,
+   `ldconfig` (`203/EXEC`) y symlink `/dev/log`.
+2. Sandbox real: namespaces de montaje por proceso, `open_tree`/`fspick`/
+   `mount_setattr`, seccomp, file capabilities y permisos VFS.
+3. cgroup2 (`cgroup.events`), inotify real sin shim por `(fs_id, ino)` y
+   netlink `ROUTE`/hotplug.
+4. KMA-M3, hardware real, Secure Boot/TPM, scheduler SMP real, aislamiento DMA
+   estricto y CI.

@@ -12,14 +12,17 @@ y [`docs/tecnica/`](docs/tecnica/) mantiene el detalle canónico por dominio.
 **F6a (rootfs Arch):** `chroot` + `execve` desde VFS ya ejecutan binarios
 dinámicos del rootfs Arch; `systemctl --version` y `systemd` arrancan como PID1.
 El smoke es `kernel-tests/qemu/f6-rootfs-smoke.py` (virtio/NVMe, `cache/f6/`).
-systemd monta los sistemas de archivos, lanza generadores y `systemd-executor`
-(que executa `/proc/self/fd/9`). El cuelgue del executor/loader era un
-auto-deadlock del VFS en `fdinfo` durante el path walk; ya está corregido. El
-siguiente bloqueo es el *credentials fs*: `systemd-executor` intenta montarlo
-con la API nueva (`fsopen`/`fsmount`/`move_mount`) y recibe `ENOSYS`, así que
-journald/udevd fallan en `CREDENTIALS` y el smoke `multi-user.target` sigue en
-rojo. Después quedan la API nueva de mount, namespaces/seccomp, udev/logind y
-login serie.
+systemd monta los sistemas de archivos, lanza generadores, `systemd-executor`
+(que executa `/proc/self/fd/9`), journald y udev; **alcanza Multi-User System**
+y **serial-getty@ttyS0 inicia sesión**: udev crea `/dev/ttyS0`, `agetty
+--autologin root` muestra el prompt y da shell root en `/dev/ttyS0`. El smoke
+completo debe ejecutarse con la imagen **release** (`cargo xtask image
+--release`): en debug el kernel es ~3x mas lento y el arranque no cabe en el
+timeout del laboratorio. Usa KVM; el arranque contenedor tarda ~42 s de pared y
+el modo `F6_SYSTEMD_NOCONTAINER=1` con login ~60 s. Quedan como deuda
+namespaces/seccomp/mount_setattr para el sandbox real, dbus-broker y otros
+servicios no bloqueantes, notificaciones de cgroup.events, inotify real sin
+shim y KMA-M3/hardware/CI.
 
 **Estado:** F0-F4.3 cerrados; F5 software cerrado en VM: NVMe real, xHCI,
 e1000e con MSI-X e IRQ, remapping VT-d real (`iommu remap ok`, DMA traducido

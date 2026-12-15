@@ -533,6 +533,16 @@ pub(super) fn resource_process(table: &ProcessTable) -> Option<&Process> {
     table.slots.get(index).and_then(|slot| slot.as_ref())
 }
 
+/// Root page table and resource slot of the running process.
+pub(super) fn mapping_target() -> KernelResult<(Frame, usize)> {
+    let table = PROCESSES.lock();
+    let index = resource_index(&table).ok_or(KernelError::WouldBlock)?;
+    let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
+        return Err(KernelError::WouldBlock);
+    };
+    Ok((process.root, index))
+}
+
 fn resource_process_mut(table: &mut ProcessTable) -> Option<&mut Process> {
     let index = resource_index(table)?;
     table.slots.get_mut(index).and_then(|slot| slot.as_mut())
@@ -675,12 +685,18 @@ pub(super) fn current_process_mut(table: &mut ProcessTable) -> Option<&mut Proce
         .and_then(|slot| slot.as_mut())
 }
 
-pub(super) fn free_slot(slots: &[Option<Process>; MAX_PROCESSES]) -> Option<usize> {
+/// Reserve the lowest free child slot, never slot 0 (PID 1).
+///
+/// A full table reports `NoMemory` (`ENOMEM`) instead of `WouldBlock`
+/// (`EAGAIN`): `fork`/`clone` fail with `ENOMEM` when the fixed process table
+/// has no free slot, and a reaped slot is returned by the next call.
+pub(super) fn free_slot(slots: &[Option<Process>; MAX_PROCESSES]) -> KernelResult<usize> {
     slots
         .iter()
         .enumerate()
         .skip(1)
         .find_map(|(index, slot)| slot.is_none().then_some(index))
+        .ok_or(KernelError::NoMemory)
 }
 
 fn init_kernel_stacks() {

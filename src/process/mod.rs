@@ -63,12 +63,12 @@ pub use mm::{brk, mmap, mprotect, munmap};
 pub(crate) use pending::PENDING_TEST_LOCK;
 pub use pending::{Pending, clear_pending, has_pending, pending, set_pending, take_pending};
 pub(crate) use pending::{
-    PipeWaiter, block_on_epoll, block_on_eventfd_read, block_on_flock, block_on_inotify_read,
-    block_on_net_accept, block_on_net_read, block_on_pipe_read, block_on_pipe_write, block_on_poll,
-    block_on_pty_read, block_on_pty_write, block_on_signalfd_read, block_on_timerfd_read,
-    block_on_vfork, completion_active, wake_eventfd_waiters, wake_flock_waiters,
-    wake_inotify_waiters, wake_net_waiters, wake_pipe_waiters, wake_poll_waiters, wake_pty_waiters,
-    wake_vfork_waiters,
+    PipeWaiter, block_on_console_read, block_on_epoll, block_on_eventfd_read, block_on_flock,
+    block_on_inotify_read, block_on_net_accept, block_on_net_read, block_on_pipe_read,
+    block_on_pipe_write, block_on_poll, block_on_pty_read, block_on_pty_write,
+    block_on_signalfd_read, block_on_timerfd_read, block_on_vfork, completion_active,
+    wake_eventfd_waiters, wake_flock_waiters, wake_inotify_waiters, wake_net_waiters,
+    wake_pipe_waiters, wake_poll_waiters, wake_pty_waiters, wake_vfork_waiters,
 };
 pub use robust::{ROBUST_LIST_HEAD_SIZE, RobustList, current_robust_list, set_current_robust_list};
 pub use sched::{on_page_fault, on_syscall_exit, on_timer, preemptions, yield_current};
@@ -97,7 +97,16 @@ pub use waitid::{SIGINFO_SIZE, waitid};
 pub(crate) use waitid::{WaitIdEvent, WaitIdOutcome, waitid_siginfo, waitid_test};
 
 /// Maximum number of processes, including PID 1.
-pub const MAX_PROCESSES: usize = 8;
+///
+/// 32 slots leave headroom for systemd, journald and udevd with its workers.
+/// PID 1 occupies slot 0; every slot owns a heap-backed kernel stack. The
+/// static pool in `kernel-core` has one stack per child slot, so its
+/// `CHILD_STACK_PROCESS_LIMIT` must match this constant.
+pub const MAX_PROCESSES: usize = 32;
+
+const _: () =
+    assert!(MAX_PROCESSES == kernel_core::arch::x86_64::syscall::CHILD_STACK_PROCESS_LIMIT);
+
 /// Size of each process kernel stack.
 ///
 /// The stack lives on the kernel heap and is leaked for the process lifetime.

@@ -1,7 +1,16 @@
 //! Memory-management syscalls.
 
+use alloc::vec::Vec;
+
 use kernel_abi::Errno;
 use kernel_core::KernelError;
+use kernel_core::KernelResult;
+use kernel_core::arch::x86_64::syscall::USER_BASE;
+use kernel_core::mem::PAGE_SIZE;
+use kernel_core::user_space::{USER_HIGH_BASE, USER_HIGH_LIMIT};
+
+use crate::process::Vma;
+use crate::user::USER_STACK_BOTTOM;
 
 /// `brk(addr)`: report or move the current program break.
 ///
@@ -14,12 +23,14 @@ pub(super) fn sys_brk(address: u64) -> i64 {
     }
 }
 
-/// `mmap(addr, length, prot, flags, fd, offset)`: private anonymous only.
+/// `mmap(addr, length, prot, flags, fd, offset)`.
 ///
-/// Anonymous mappings are placed in the high user region. `addr` is a hint
-/// unless `MAP_FIXED` is present. Zero length, unknown protection bits,
-/// writable plus executable, `MAP_SHARED`, a non-anonymous mapping or a
-/// non-zero file offset return `EINVAL`; exhausted memory returns `ENOMEM`.
+/// Anonymous mappings are placed in the high user region. File mappings also
+/// accept `MAP_SHARED` writable when the inode opts into shared writable
+/// mappings; other writable shared file mappings return `EINVAL`. `addr` is a
+/// hint unless `MAP_FIXED` is present. Zero length, unknown protection bits,
+/// writable plus executable, a non-anonymous mapping without sharing or an
+/// unaligned file offset return `EINVAL`; exhausted memory returns `ENOMEM`.
 pub(super) fn sys_mmap(
     address: u64,
     length: u64,
@@ -34,7 +45,10 @@ pub(super) fn sys_mmap(
     }
 }
 
-/// `munmap(addr, length)`: release high mappings and their frames.
+/// `munmap(addr, length)`: release high mappings, frames and page-cache pins.
+///
+/// Shared writable file mappings write their modified pages back to the inode
+/// before the pins are released.
 pub(super) fn sys_munmap(address: u64, length: u64) -> i64 {
     match crate::process::munmap(address, length) {
         Ok(()) => 0,
@@ -88,11 +102,115 @@ pub(super) fn sys_madvise(_address: u64, _length: u64, advice: u64) -> i64 {
 
 /// `mprotect(addr, length, prot)`: update high mapping permissions.
 ///
+/// Shared writable mappings keep their page-cache pins when write permission
+/// is enabled; other shared file mappings reject the transition with `EINVAL`.
 /// An uncovered range is reported as `ENOMEM`, matching Linux.
 pub(super) fn sys_mprotect(address: u64, length: u64, protection: u64) -> i64 {
     match crate::process::mprotect(address, length, protection) {
         Ok(()) => 0,
         Err(KernelError::NotFound) => Errno::ENOMEM.as_i64(),
         Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+const MS_ASYNC: u64 = 0x01;
+const MS_INVALIDATE: u64 = 0x02;
+const MS_SYNC: u64 = 0x04;
+const MS_FLAGS: u64 = MS_ASYNC | MS_INVALIDATE | MS_SYNC;
+const PAGE: u64 = PAGE_SIZE as u64;
+
+/// `msync(addr, length, flags)`: flush shared file mappings in the range.
+///
+/// Exactly one of `MS_ASYNC`/`MS_SYNC` is required and unknown flag bits are
+/// rejected; `MS_INVALIDATE` is accepted as a no-op because pages pinned by
+/// live VMAs cannot be invalidated. Both sync modes perform synchronous
+/// writeback of dirty shared mappings. The low user window keeps the no-op
+/// behavior of `munmap`/`mprotect`; an uncovered high range is `ENOMEM`.
+pub(super) fn sys_msync(address: u64, length: u64, flags: u64) -> i64 {
+    match msync(address, length, flags) {
+        Ok(()) => 0,
+        Err(KernelError::NotFound) => Errno::ENOMEM.as_i64(),
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+fn msync(address: u64, length: u64, flags: u64) -> KernelResult<()> {
+    if flags & !MS_FLAGS != 0
+        || flags & MS_ASYNC != 0 && flags & MS_SYNC != 0
+        || flags & (MS_ASYNC | MS_SYNC) == 0
+    {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    if !address.is_multiple_of(PAGE) {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    if length == 0 {
+        return Ok(());
+    }
+    let end = address
+        .checked_add(length)
+        .and_then(crate::user::page_align_up)
+        .ok_or(KernelError::Abi(Errno::EINVAL))?;
+    let high = address >= USER_HIGH_BASE && end <= USER_HIGH_LIMIT;
+    let low = address >= USER_BASE && end <= USER_STACK_BOTTOM;
+    if !high {
+        return if low {
+            Ok(())
+        } else {
+            Err(KernelError::Abi(Errno::EINVAL))
+        };
+    }
+    let slot = crate::process::current_resource_slot().ok_or(KernelError::WouldBlock)?;
+    let segments = crate::process::with_table(slot, |vmas| -> KernelResult<Vec<(Vma, u64, u64)>> {
+        let mut segments = Vec::new();
+        let mut cursor = address;
+        while cursor < end {
+            let vma = vmas
+                .as_slice()
+                .iter()
+                .flatten()
+                .find(|vma| vma.start <= cursor && cursor < vma.end)
+                .copied()
+                .ok_or(KernelError::NotFound)?;
+            let segment_end = vma.end.min(end);
+            segments.push((vma, cursor, segment_end));
+            cursor = segment_end;
+        }
+        Ok(segments)
+    })
+    .ok_or(KernelError::WouldBlock)??;
+    for (vma, segment_start, segment_end) in segments {
+        vma.writeback_shared_range(segment_start, segment_end)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kernel_abi::syscall::nr;
+
+    #[test]
+    fn msync_validates_flags_alignment_and_range() {
+        assert_eq!(sys_msync(USER_HIGH_BASE, 0, MS_SYNC), 0);
+        assert_eq!(
+            sys_msync(USER_HIGH_BASE + 1, PAGE, MS_SYNC),
+            Errno::EINVAL.as_i64()
+        );
+        assert_eq!(sys_msync(USER_BASE, PAGE, 0), Errno::EINVAL.as_i64());
+        assert_eq!(
+            sys_msync(USER_BASE, PAGE, MS_SYNC | MS_ASYNC),
+            Errno::EINVAL.as_i64()
+        );
+        assert_eq!(sys_msync(USER_BASE, PAGE, 0x08), Errno::EINVAL.as_i64());
+        assert_eq!(
+            sys_msync(USER_BASE, u64::MAX, MS_SYNC),
+            Errno::EINVAL.as_i64()
+        );
+        assert_eq!(sys_msync(USER_BASE, PAGE, MS_ASYNC | MS_INVALIDATE), 0);
+        assert_eq!(
+            crate::syscall::dispatch(nr::MSYNC, USER_HIGH_BASE, PAGE, MS_SYNC, 0, 0, 0),
+            Errno::EAGAIN.as_i64()
+        );
     }
 }

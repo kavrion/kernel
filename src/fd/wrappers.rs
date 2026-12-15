@@ -13,7 +13,7 @@ use super::eventfd::Eventfd;
 use super::ops::{
     fd_access, fd_close, fd_get_cloexec, fd_getdents, fd_getdents_classic, fd_is_console,
     fd_is_open, fd_is_tty, fd_lseek, fd_open, fd_pipe, fd_pipe_read, fd_pipe_write, fd_pread,
-    fd_read, fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags, fd_write,
+    fd_pwrite, fd_read, fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags, fd_write,
 };
 use super::pipe::{PipeReadEnd, PipeWriteEnd};
 use super::signalfd::Signalfd;
@@ -48,6 +48,11 @@ pub fn read(fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
 /// Slot-less [`fd_pread`] using the running process.
 pub fn pread(fd: u64, buffer: &mut [u8], offset: u64) -> KernelResult<usize> {
     fd_pread(active_slot(), fd, buffer, offset)
+}
+
+/// Slot-less [`fd_pwrite`] using the running process.
+pub fn pwrite(fd: u64, data: &[u8], offset: u64) -> KernelResult<usize> {
+    fd_pwrite(active_slot(), fd, data, offset)
 }
 
 /// Slot-less [`fd_write`] using the running process.

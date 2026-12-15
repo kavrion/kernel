@@ -1,6 +1,6 @@
 //! Host tests for the process domain.
 
-use super::fork::{child_context, child_scheduling};
+use super::fork::{child_context, child_scheduling, reserve_child_slot};
 use super::mm::{brk_limit, mmap_placement};
 use super::robust::RobustList;
 use super::sched::{
@@ -381,13 +381,52 @@ fn wait_reaps_an_exact_zombie_only() {
 #[test]
 fn free_slot_skips_the_pid_one_slot() {
     let mut slots = [None; MAX_PROCESSES];
-    assert_eq!(free_slot(&slots), Some(1));
+    assert_eq!(free_slot(&slots), Ok(1));
     slots[1] = Some(fake_process(2, 1, TaskState::Runnable, 0));
-    assert_eq!(free_slot(&slots), Some(2));
+    assert_eq!(free_slot(&slots), Ok(2));
     for slot in slots.iter_mut().skip(1) {
         *slot = Some(fake_process(2, 1, TaskState::Runnable, 0));
     }
-    assert_eq!(free_slot(&slots), None);
+    assert_eq!(free_slot(&slots), Err(KernelError::NoMemory));
+    assert_eq!(
+        free_slot(&slots).expect_err("full table").as_errno(),
+        Errno::ENOMEM
+    );
+    // Even if slot 0 were empty, PID 1's slot is never handed out.
+    slots[0] = None;
+    assert_eq!(free_slot(&slots), Err(KernelError::NoMemory));
+}
+
+#[test]
+fn fork_slot_reservation_fills_table_with_enomem_and_reuses_slots() {
+    let mut table = ProcessTable::new();
+    table.slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
+    let mut count = 0;
+    for pid in 2..=MAX_PROCESSES as u64 {
+        let slot = reserve_child_slot(&table).expect("free child slot");
+        table.slots[slot] = Some(fake_process(pid, 1, TaskState::Runnable, 0));
+        count += 1;
+    }
+    assert_eq!(count, MAX_PROCESSES - 1);
+    assert_eq!(reserve_child_slot(&table), Err(KernelError::NoMemory));
+    assert_eq!(
+        reserve_child_slot(&table)
+            .expect_err("full table")
+            .as_errno(),
+        Errno::ENOMEM
+    );
+
+    // Reaping frees the zombie slot; the next fork reuses the lowest hole.
+    table.slots[5] = None;
+    let reused = reserve_child_slot(&table).expect("reaped slot is reusable");
+    assert_eq!(reused, 5);
+    table.slots[reused] = Some(fake_process(
+        MAX_PROCESSES as u64 + 1,
+        1,
+        TaskState::Runnable,
+        0,
+    ));
+    assert_eq!(reserve_child_slot(&table), Err(KernelError::NoMemory));
 }
 
 #[test]
@@ -1104,15 +1143,65 @@ fn init_rejects_invalid_arguments_without_creating_processes() {
 
 #[test]
 fn kernel_stacks_are_aligned_and_distinct() {
-    let pid1 = kernel_stack_top(0).expect("PID 1 stack");
-    let first = kernel_stack_top(1).expect("first child stack");
-    let second = kernel_stack_top(2).expect("second child stack");
-    assert_eq!(pid1 % 16, 0);
-    assert_eq!(first % 16, 0);
-    assert_eq!(second % 16, 0);
-    assert_ne!(pid1, first);
-    assert_ne!(first, second);
+    let mut tops = [0u64; MAX_PROCESSES];
+    for (slot, top) in tops.iter_mut().enumerate() {
+        let value = kernel_stack_top(slot).expect("kernel stack");
+        assert_eq!(value % 16, 0);
+        assert_ne!(value, 0);
+        *top = value;
+    }
+    tops.sort_unstable();
+    for pair in tops.windows(2) {
+        assert_ne!(pair[0], pair[1]);
+    }
     assert_eq!(kernel_stack_top(MAX_PROCESSES), None);
+}
+
+#[test]
+fn process_tables_fit_the_documented_static_footprint() {
+    use core::mem::size_of;
+
+    // Measured with the pinned Rust 1.100.0 toolchain for MAX_PROCESSES = 32.
+    let process_slot = size_of::<Option<Process>>();
+    assert_eq!(process_slot, 1600);
+    let process_table = MAX_PROCESSES * process_slot;
+    assert_eq!(process_table, 51_200);
+
+    assert_eq!(size_of::<Vma>(), 56);
+    let vma_table = MAX_PROCESSES * size_of::<VmaTable>();
+    assert_eq!(vma_table, 458_752);
+
+    assert_eq!(size_of::<Option<Pending>>(), 48);
+    let pending_table = MAX_PROCESSES * size_of::<Option<Pending>>();
+    assert_eq!(pending_table, 1_536);
+
+    assert_eq!(size_of::<SigAction>(), 32);
+    let signal_table = MAX_PROCESSES * crate::signals::SIGNAL_COUNT * size_of::<SigAction>();
+    assert_eq!(signal_table, 65_536);
+
+    let stack_tops = MAX_PROCESSES * size_of::<u64>();
+    assert_eq!(stack_tops, 256);
+    // The 32 heap-backed 128 KiB stacks live in the 64 MiB arena (4 MiB).
+    assert_eq!(MAX_PROCESSES * KERNEL_STACK_SIZE, 4 * 1024 * 1024);
+    // The static child pool in kernel-core is 31 * 16 KiB = 496 KiB, plus
+    // the 16 KiB native syscall stack.
+    let child_stacks = kernel_core::arch::x86_64::syscall::CHILD_STACK_COUNT
+        * kernel_core::arch::x86_64::syscall::CHILD_STACK_SIZE;
+    assert_eq!(child_stacks, 496 * 1024);
+    let syscall_stack = kernel_core::arch::x86_64::syscall::SYSCALL_STACK_SIZE;
+
+    // FD_TABLES is 32 * 512 * 16 = 256 KiB (asserted in fd/table.rs). The
+    // selected static tables stay around 1.3 MiB, a tiny fraction of the
+    // 2 GiB QEMU guest even with the 64 MiB bootstrap heap.
+    let total = process_table
+        + 256 * 1024
+        + vma_table
+        + pending_table
+        + signal_table
+        + stack_tops
+        + child_stacks
+        + syscall_stack;
+    assert_eq!(total, 1_363_712);
 }
 
 #[test]

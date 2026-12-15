@@ -17,9 +17,18 @@ use super::pending::clear_pending;
 use super::robust::RobustList;
 use super::signal::{clear_actions_for_slot, copy_actions_for_slot, set_action_leader};
 use super::table::{
-    INIT_OK, PROCESSES, Process, current_process, free_slot, kernel_stack_top, resource_index,
+    INIT_OK, PROCESSES, Process, ProcessTable, current_process, free_slot, kernel_stack_top,
+    resource_index,
 };
 use super::vma::copy_slot;
+
+/// Reserve the lowest free child slot for `fork` or `clone_thread`.
+///
+/// A full process table reports `NoMemory` (`ENOMEM`); `WouldBlock` is only
+/// used for missing syscall/frame state, never for a full slot table.
+pub(super) fn reserve_child_slot(table: &ProcessTable) -> KernelResult<usize> {
+    free_slot(&table.slots)
+}
 
 /// Copy a parent context for the child, returning zero from the syscall.
 ///
@@ -83,6 +92,7 @@ pub fn fork_with_stack(stack: Option<u64>) -> KernelResult<u64> {
     // Copy only the small fields needed to build the child. Copying the whole
     // `Process` would put an extra 512-byte FPU image on a 64 KiB kernel stack.
     let (
+        parent_pid,
         parent_pgid,
         parent_sid,
         parent_ppid,
@@ -114,9 +124,10 @@ pub fn fork_with_stack(stack: Option<u64>) -> KernelResult<u64> {
             .get(parent_slot)
             .and_then(|slot| slot.as_ref())
             .ok_or(KernelError::WouldBlock)?;
-        let slot = free_slot(&table.slots).ok_or(KernelError::WouldBlock)?;
+        let slot = reserve_child_slot(&table)?;
         let (child_vruntime, child_weight) = child_scheduling(parent);
         (
+            parent.pid,
             leader.pgid,
             leader.sid,
             parent.tgid,
@@ -229,6 +240,8 @@ pub fn fork_with_stack(stack: Option<u64>) -> KernelResult<u64> {
     if let Some(child) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut()) {
         fpu::save_scratch_to(&mut child.fpu);
     }
+    drop(table);
+    crate::syscall::inherit_priority(parent_pid, pid);
     Ok(pid)
 }
 
@@ -260,6 +273,7 @@ pub fn clone_thread(
     child_user.rsp = child_stack;
 
     let (
+        parent_pid,
         leader_index,
         tgid,
         ppid,
@@ -289,9 +303,10 @@ pub fn clone_thread(
             .get(leader_index)
             .and_then(|slot| slot.as_ref())
             .ok_or(KernelError::WouldBlock)?;
-        let slot = free_slot(&table.slots).ok_or(KernelError::WouldBlock)?;
+        let slot = reserve_child_slot(&table)?;
         let (child_vruntime, child_weight) = child_scheduling(parent);
         (
+            parent.pid,
             leader_index,
             leader.tgid,
             leader.ppid,
@@ -376,6 +391,8 @@ pub fn clone_thread(
     clear_actions_for_slot(slot);
     clear_pending(slot);
     super::vma::reset_slot(slot);
+    drop(table);
+    crate::syscall::inherit_priority(parent_pid, pid);
     Ok(pid)
 }
 

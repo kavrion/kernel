@@ -7,11 +7,19 @@
 //! queue 0 and polls the used ring until the device completes it. There is no
 //! interrupt path, no block layer and no modern (virtio 1.0) transport.
 //!
-//! The DMA buffer is never released: `kernel-core` has no frame free path for
-//! `DmaBuffer` yet, so its four frames leak for the lifetime of the kernel.
+//! The four-page ring buffer also holds the inline 4 KiB request payload. An
+//! optional second contiguous DMA buffer of up to 32 KiB lets a single request
+//! carry larger block ranges (one data descriptor still describes all of it);
+//! when that allocation is unavailable the driver keeps using the inline
+//! 4 KiB payload and splits larger transfers internally. The ring layout is
+//! unchanged in both cases.
 //!
-//! Every request uses 512-byte sectors and at most eight sectors (4 KiB), the
-//! data area reserved after the rings.
+//! The DMA buffers are never released: `kernel-core` has no frame free path
+//! for `DmaBuffer` yet, so their frames leak for the lifetime of the kernel.
+//!
+//! Every request uses 512-byte sectors. The inline payload is at most eight
+//! sectors (4 KiB); with the bulk buffer a request carries up to 64 sectors
+//! (32 KiB).
 
 use alloc::format;
 use alloc::string::String;
@@ -62,11 +70,15 @@ const MIN_QUEUE_SIZE: u16 = 8;
 const MAX_QUEUE_SIZE: u16 = 256;
 /// Contiguous DMA frames backing the rings and request buffers.
 const DMA_FRAMES: usize = 4;
+/// Contiguous DMA frames for optional larger request payloads (8 pages = 32 KiB).
+const BULK_DMA_FRAMES: usize = 8;
 
 /// Legacy virtio-blk sector size.
 const SECTOR_SIZE: usize = 512;
-/// Maximum payload per request (eight sectors).
+/// Maximum payload in the inline request area (eight sectors).
 const MAX_REQUEST_BYTES: usize = 8 * SECTOR_SIZE;
+/// Maximum payload when the optional bulk DMA buffer is available (32 KiB).
+const MAX_BULK_REQUEST_BYTES: usize = BULK_DMA_FRAMES * PAGE_SIZE;
 /// Size of `virtio_blk_req` (`type`, `reserved`, `sector`).
 const REQUEST_HEADER_BYTES: u32 = 16;
 /// Polling budget for a single request.
@@ -94,6 +106,8 @@ static VIRTIO_BLK: SpinLock<Option<VirtioBlk>> = SpinLock::new(None);
 struct VirtioBlk {
     transport: LegacyVirtioPci<X86PortIo>,
     dma: DmaBuffer,
+    /// Optional contiguous payload buffer used for requests above 4 KiB.
+    bulk: Option<DmaBuffer>,
     layout: RingLayout,
     capacity: u64,
     bus: u8,
@@ -191,9 +205,9 @@ const fn next_avail(index: u16) -> u16 {
     index.wrapping_add(1)
 }
 
-/// Reject empty, oversized, unaligned or out-of-range requests.
-fn validate_request(capacity: u64, sector: u64, len: usize) -> KernelResult<()> {
-    if len == 0 || len > MAX_REQUEST_BYTES || !len.is_multiple_of(SECTOR_SIZE) {
+/// Reject empty, unaligned or out-of-range sector ranges.
+fn validate_range(capacity: u64, sector: u64, len: usize) -> KernelResult<()> {
+    if len == 0 || !len.is_multiple_of(SECTOR_SIZE) {
         return Err(KernelError::InvalidArgument);
     }
     let sectors = (len / SECTOR_SIZE) as u64;
@@ -204,6 +218,24 @@ fn validate_request(capacity: u64, sector: u64, len: usize) -> KernelResult<()> 
         return Err(KernelError::InvalidArgument);
     }
     Ok(())
+}
+
+/// Reject requests larger than `max_len` in addition to range checks.
+fn validate_request_with_limit(
+    capacity: u64,
+    sector: u64,
+    len: usize,
+    max_len: usize,
+) -> KernelResult<()> {
+    if len == 0 || len > max_len || !len.is_multiple_of(SECTOR_SIZE) {
+        return Err(KernelError::InvalidArgument);
+    }
+    validate_range(capacity, sector, len)
+}
+
+/// Reject empty, oversized, unaligned or out-of-range inline requests.
+fn validate_request(capacity: u64, sector: u64, len: usize) -> KernelResult<()> {
+    validate_request_with_limit(capacity, sector, len, MAX_REQUEST_BYTES)
 }
 
 /// Translate the device status byte into a kernel result.
@@ -230,6 +262,14 @@ fn log(message: &str) {
 }
 
 impl VirtioBlk {
+    /// Largest payload accepted by one request with the current DMA buffers.
+    fn request_capacity(&self) -> usize {
+        match self.bulk {
+            Some(bulk) => bulk.len().min(MAX_BULK_REQUEST_BYTES),
+            None => MAX_REQUEST_BYTES,
+        }
+    }
+
     fn write_descriptor(&mut self, index: usize, descriptor: VirtqDesc) -> KernelResult<()> {
         let offset = self.layout.descriptors + index * VIRTQ_DESC_ALIGN;
         checked(self.dma.write_u32(offset, descriptor.addr as u32))?;
@@ -244,6 +284,9 @@ impl VirtioBlk {
     }
 
     /// Publish one descriptor chain and notify queue 0.
+    ///
+    /// `data` is the payload for write requests and only carries the requested
+    /// length for read requests (the device overwrites it).
     fn submit(
         &mut self,
         sector: u64,
@@ -251,12 +294,25 @@ impl VirtioBlk {
         data: &[u8],
         device_writes: bool,
     ) -> KernelResult<()> {
-        validate_request(self.capacity, sector, data.len())?;
+        let len = data.len();
+        let use_bulk = len > MAX_REQUEST_BYTES;
+        if use_bulk {
+            let bulk = self.bulk.ok_or(KernelError::InvalidArgument)?;
+            let max_len = bulk.len().min(MAX_BULK_REQUEST_BYTES);
+            validate_request_with_limit(self.capacity, sector, len, max_len)?;
+        } else {
+            validate_request(self.capacity, sector, len)?;
+        }
 
         let base = self.dma.phys().get();
         let header = self.layout.header;
         let data_offset = self.layout.data;
         let status_offset = self.layout.status;
+        let data_addr = if use_bulk {
+            self.bulk.ok_or(KernelError::InvalidArgument)?.phys().get()
+        } else {
+            base + data_offset as u64
+        };
 
         self.write_descriptor(
             0,
@@ -270,8 +326,8 @@ impl VirtioBlk {
         self.write_descriptor(
             1,
             VirtqDesc::new(
-                base + data_offset as u64,
-                data.len() as u32,
+                data_addr,
+                len as u32,
                 data_descriptor_flags(device_writes),
                 2,
             ),
@@ -285,7 +341,14 @@ impl VirtioBlk {
         checked(self.dma.write_u32(header + 4, 0))?;
         checked(self.dma.write_u32(header + 8, sector as u32))?;
         checked(self.dma.write_u32(header + 12, (sector >> 32) as u32))?;
-        checked(self.dma.copy_in(data_offset, data))?;
+        if !device_writes {
+            if use_bulk {
+                let mut bulk = self.bulk.ok_or(KernelError::InvalidArgument)?;
+                checked(bulk.copy_in(0, data))?;
+            } else {
+                checked(self.dma.copy_in(data_offset, data))?;
+            }
+        }
         checked(self.dma.write_u8(status_offset, blk::STATUS_OK))?;
 
         let slot = avail_slot(self.avail_idx, self.layout.size);
@@ -330,14 +393,37 @@ impl VirtioBlk {
     }
 
     fn read_sectors(&mut self, sector: u64, out: &mut [u8]) -> KernelResult<()> {
-        self.submit(sector, blk::REQ_IN, out, true)?;
-        self.wait()?;
-        checked(self.dma.copy_out(self.layout.data, out))
+        validate_range(self.capacity, sector, out.len())?;
+        let capacity = self.request_capacity();
+        let mut sector = sector;
+        for chunk in out.chunks_mut(capacity) {
+            self.submit(sector, blk::REQ_IN, chunk, true)?;
+            self.wait()?;
+            if chunk.len() > MAX_REQUEST_BYTES {
+                let bulk = self.bulk.ok_or(KernelError::Corrupted)?;
+                checked(bulk.copy_out(0, chunk))?;
+            } else {
+                checked(self.dma.copy_out(self.layout.data, chunk))?;
+            }
+            sector = sector
+                .checked_add((chunk.len() / SECTOR_SIZE) as u64)
+                .ok_or(KernelError::InvalidArgument)?;
+        }
+        Ok(())
     }
 
     fn write_sectors(&mut self, sector: u64, data: &[u8]) -> KernelResult<()> {
-        self.submit(sector, blk::REQ_OUT, data, false)?;
-        self.wait()
+        validate_range(self.capacity, sector, data.len())?;
+        let capacity = self.request_capacity();
+        let mut sector = sector;
+        for chunk in data.chunks(capacity) {
+            self.submit(sector, blk::REQ_OUT, chunk, false)?;
+            self.wait()?;
+            sector = sector
+                .checked_add((chunk.len() / SECTOR_SIZE) as u64)
+                .ok_or(KernelError::InvalidArgument)?;
+        }
+        Ok(())
     }
 }
 
@@ -399,9 +485,14 @@ fn probe() -> KernelResult<VirtioBlk> {
         command | PCI_COMMAND_IO | PCI_COMMAND_BUS_MASTER,
     )?;
 
-    // Allocate before touching the device so a failure leaves it reset.
-    let dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DMA_FRAMES))
-        .ok_or(KernelError::NoMemory)?;
+    // Allocate before touching the device so a failure leaves it reset. The
+    // bulk payload buffer is optional: without it requests stay at 4 KiB.
+    let allocated: Option<(DmaBuffer, Option<DmaBuffer>)> = crate::init::with_frames(|frames| {
+        let dma = DmaBuffer::alloc(frames, DMA_FRAMES)?;
+        let bulk = DmaBuffer::alloc(frames, BULK_DMA_FRAMES);
+        Some((dma, bulk))
+    });
+    let (dma, bulk) = allocated.ok_or(KernelError::NoMemory)?;
 
     let mut transport = LegacyVirtioPci::new(base as u16, X86PortIo);
     transport.set_status(0);
@@ -438,6 +529,7 @@ fn probe() -> KernelResult<VirtioBlk> {
     Ok(VirtioBlk {
         transport,
         dma,
+        bulk,
         layout,
         capacity,
         bus: address.bus(),

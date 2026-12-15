@@ -8,8 +8,8 @@ el estado de las esperas y de los grupos, en
 
 ## Procesos y scheduler con preempción por timer
 
-`process` mantiene una tabla global `SpinLock<ProcessTable>` con 8 slots
-(`MAX_PROCESSES`). Cada `Process` guarda `pid`, `ppid`, el estado
+`process` mantiene una tabla global `SpinLock<ProcessTable>` con 32 slots
+(`MAX_PROCESSES`, PID 1 en el slot 0 y 31 hijos). Cada `Process` guarda `pid`, `ppid`, el estado
 (`kernel_core::task::TaskState`), el `Frame` raíz de sus page tables, el tope de
 su pila de kernel, el `InterruptFrame` guardado **por valor** (`Process::user`),
 el `fs_base` (base del segmento FS, puntero TLS), el estado FPU/SSE por tarea
@@ -23,11 +23,23 @@ slot (`SpinLock<[[SigAction; 64]; MAX_PROCESSES]>`) para no inflar `Process` y
 las comparten `fork` (copia), `execve` (handlers capturados a `SIG_DFL`,
 `SIG_IGN` se conserva, pending a 0) y `exit` (limpia).
 PID 1 se crea en `process::init` con el root de arranque y una pila de kernel
-de 64 KiB en el heap; los hijos reciben otra pila de 64 KiB del mismo pool
-(`STACK_TOPS`, reservado una vez en `process::init`). Las pilas estáticas de
-16 KiB de `kernel-core` quedan como respaldo de la entrada temprana, pero el
-planificador ya no las usa: `clone_address_space` es demasiado profundo para
-ellas y desbordaba la zona GS adyacente.
+de 128 KiB en el heap; los hijos reciben otra pila de 128 KiB del mismo pool
+(`STACK_TOPS`, reservado una vez en `process::init` con 32 entradas, 4 MiB en
+la arena de 64 MiB). Las pilas estáticas de 16 KiB de `kernel-core` (una pila
+de syscall y un pool de 31 pilas hijas, `CHILD_STACK_PROCESS_LIMIT = 32`)
+quedan como respaldo de la entrada temprana, pero el planificador ya no las
+usa: `clone_address_space` es demasiado profundo para ellas y desbordaba la
+zona GS adyacente.
+
+El coste estático de las tablas por proceso es de unos 1.3 MiB de BSS:
+`PROCESSES` 51 200 B (32 × 1 600 B), `FD_TABLES` 256 KiB (32 × 512 × 16),
+`VMA_TABLES` 448 KiB (32 × 256 × 56), `SIG_ACTIONS` 64 KiB (32 × 64 × 32),
+`PENDING` 1 536 B (32 × 48) y `STACK_TOPS` 256 B, más 512 KiB del pool estático
+de `kernel-core` (31 × 16 KiB + pila de syscall). En QEMU con 2 GiB de RAM es
+una fracción despreciable y deja margen para systemd, journald y udevd con
+workers; 16 slots dejarían solo 15 hijos y es insuficiente para una ráfaga de
+udev. El detalle está en
+[tecnica/02-procesos-scheduler-senales.md](tecnica/02-procesos-scheduler-senales.md#tabla-de-procesos).
 
 El scheduler combina dos hooks. `on_syscall_exit`, registrado con
 `set_syscall_exit_hook`, se ejecuta al final de cada syscall nativa.
@@ -94,8 +106,9 @@ frames nuevos, kernel compartido), hereda el `fs_base` del padre, busca slot y
 pila, copia el contexto del padre por valor con `rax = 0` (`child_context`) y
 publica el hijo como `Runnable`. El padre recibe el PID
 en rax; el hijo continúa tras el `syscall` con rax = 0. Los recursos se eligen
-antes de ocupar el slot: sin slot se devuelve `-EAGAIN` y sin frames o pila
-`-ENOMEM`; no quedan procesos a medias.
+antes de ocupar el slot: sin slot se devuelve `-ENOMEM` (`free_slot` mapea a
+`NoMemory`, no `EAGAIN`) y sin frames o pila también `-ENOMEM`; no quedan
+procesos a medias y un slot reapeado se reutiliza en el siguiente `fork`.
 
 `vfork` (58) se sirve con el mismo `process::fork`: el hijo recibe una copia
 privada del address space y ejecuta enseguida. `clone` (56) solo se acepta si
@@ -223,7 +236,7 @@ El despertar del padre lo hace `exit`/la muerte por señal: además de poner
 acepta al hijo que salió, lo marca `Runnable`. Si el padre no espera, el zombie
 permanece en la tabla hasta `wait4`. Una señal entregable cancela la espera con
 `-EINTR` (sin `SA_RESTART`); `SIGKILL` termina el proceso y limpia el pending.
-La tabla `Pending` está indexada por slot (`SpinLock<[Option<Pending>; 8]>`) y
+La tabla `Pending` está indexada por slot (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`, 32 × 48 B) y
 contiene `Wait`, `PipeRead`, `PipeWrite`, `EventfdRead`, `PtyRead`, `PtyWrite`,
 `NetRead`, `Poll`, `Epoll`, `Futex` y `Flock`; se vacía al reapear, en
 `exit`/muerte por señal y al reutilizar un slot en `fork`, para que un slot

@@ -7,10 +7,10 @@
 
 use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
-use kernel_abi::syscall::inotify::ALL_EVENTS;
+use kernel_abi::syscall::inotify::{ALL_EVENTS, DONT_FOLLOW};
 use kernel_fs::path::MAX_PATH_LEN;
 
-use super::fs::resolve_user_path;
+use super::fs::{resolve_user_path, resolve_user_path_nofollow};
 use super::user::user_cstr;
 
 /// `IN_NONBLOCK` shares the `O_NONBLOCK` value.
@@ -66,7 +66,11 @@ pub(super) fn sys_inotify_add_watch(fd: u64, ptr: u64, mask: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let absolute = match resolve_user_path(&path) {
+    let absolute = match if mask & DONT_FOLLOW != 0 {
+        resolve_user_path_nofollow(&path)
+    } else {
+        resolve_user_path(&path)
+    } {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };

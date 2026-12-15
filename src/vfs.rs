@@ -14,14 +14,16 @@
 //! console descriptors of process slot 0 so the first user image can run
 //! before `process::init` re-installs PID 1's table.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
+use kernel_abi::mount as mount_abi;
 use kernel_abi::structs::Timespec;
 use kernel_abi::types::{Ino, Mode};
 use kernel_core::console::Console;
@@ -36,7 +38,7 @@ use kernel_fs::tmpfs::Tmpfs;
 #[cfg(test)]
 use kernel_fs::vfs::S_IFCHR;
 use kernel_fs::vfs::{
-    DirEntry, FileType, Inode, InodeFile, InodeRef, S_IFDIR, S_IFMT, S_IFREG, Vfs,
+    DirEntry, FileType, Inode, InodeFile, InodeRef, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Vfs,
 };
 use kernel_fs::{Cgroup2Fs, CpioEntrySpec, CpioFs, DevFs, DevPtsFs, OverlayFs, ProcFs, SysFs};
 use kernel_libs::cpio::CpioArchive;
@@ -81,6 +83,10 @@ const MS_PROPAGATION: u32 = MS_SHARED | MS_SLAVE | MS_PRIVATE | MS_UNBINDABLE;
 /// Portable metadata subset reported by the `stat` family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Metadata {
+    /// Non-zero filesystem/device identifier used to populate `st_dev`.
+    pub dev: u64,
+    /// Linux `dev_t` major/minor encoding for `st_rdev` on device nodes.
+    pub rdev: u64,
     pub ino: u64,
     pub mode: u32,
     pub size: u64,
@@ -95,6 +101,8 @@ pub struct Metadata {
 impl Default for Metadata {
     fn default() -> Self {
         Self {
+            dev: 0,
+            rdev: 0,
             ino: 0,
             mode: 0,
             size: 0,
@@ -111,6 +119,42 @@ impl Default for Metadata {
 static VFS: SpinLock<Vfs> = SpinLock::new(Vfs::new());
 static INIT: Once = Once::new();
 static INIT_OK: AtomicBool = AtomicBool::new(false);
+static NEXT_DETACHED_MOUNT: AtomicU64 = AtomicU64::new(1);
+/// Monotonic generation of the user-visible mount table.
+///
+/// `/proc/self/mountinfo` readers (libmount's epoll monitor) poll this counter
+/// to receive one edge-triggered notification per visible mount change.
+static MOUNT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Current visible mount-table generation.
+pub fn mount_generation() -> u64 {
+    MOUNT_GENERATION.load(Ordering::Acquire)
+}
+
+fn bump_mount_generation() {
+    MOUNT_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+fn bump_result(result: KernelResult<()>) -> KernelResult<()> {
+    if result.is_ok() {
+        bump_mount_generation();
+    }
+    result
+}
+
+/// Prefix of the synthetic mount targets used by `fsmount(2)` before
+/// `move_mount(2)` attaches the mount to a user-visible path.
+///
+/// The component is a single level below `/` so the VFS walker finds the
+/// mount exact match without requiring a parent directory, and the entries are
+/// filtered out of `mount_table()`/`mount_table_try()` so `/proc/mounts` and
+/// mount IDs never expose them.
+const DETACHED_MOUNT_PREFIX: &str = "/@kavrion-mnt-";
+
+/// True when `path` names an internal detached-mount target.
+pub fn is_detached_mount_path(path: &str) -> bool {
+    path.starts_with(DETACHED_MOUNT_PREFIX)
+}
 
 /// Serializes host tests that touch the global VFS and descriptor state.
 #[cfg(test)]
@@ -313,6 +357,128 @@ fn absolute_mount_path(path: &str) -> KernelResult<String> {
     Ok(path)
 }
 
+/// Translate the accepted Linux `MOUNT_ATTR_*` bits from `fsmount(2)` into
+/// internal per-mount flags.
+///
+/// `MOUNT_ATTR_NOSYMFOLLOW` is accepted (systemd passes it for credentials
+/// mounts) but the in-memory VFS does not model symlink-follow denial yet, so
+/// it is ignored. Unknown bits and `MOUNT_ATTR_IDMAP` (which needs user
+/// namespaces and a `userns_fd`) are rejected with `EINVAL`.
+pub(crate) fn mount_flags_from_attr(attrs: u32) -> KernelResult<MountFlags> {
+    const KNOWN: u32 = mount_abi::MOUNT_ATTR_RDONLY
+        | mount_abi::MOUNT_ATTR_NOSUID
+        | mount_abi::MOUNT_ATTR_NODEV
+        | mount_abi::MOUNT_ATTR_NOEXEC
+        | mount_abi::MOUNT_ATTR_ATIME
+        | mount_abi::MOUNT_ATTR_NODIRATIME
+        | mount_abi::MOUNT_ATTR_NOSYMFOLLOW;
+    if attrs & !KNOWN != 0 {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    if attrs & mount_abi::MOUNT_ATTR_NOATIME != 0 && attrs & mount_abi::MOUNT_ATTR_STRICTATIME != 0
+    {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    let mut flags = MountFlags::empty();
+    if attrs & mount_abi::MOUNT_ATTR_RDONLY != 0 {
+        flags |= MountFlags::RDONLY;
+    }
+    if attrs & mount_abi::MOUNT_ATTR_NOSUID != 0 {
+        flags |= MountFlags::NOSUID;
+    }
+    if attrs & mount_abi::MOUNT_ATTR_NODEV != 0 {
+        flags |= MountFlags::NODEV;
+    }
+    if attrs & mount_abi::MOUNT_ATTR_NOEXEC != 0 {
+        flags |= MountFlags::NOEXEC;
+    }
+    if attrs & mount_abi::MOUNT_ATTR_NOATIME != 0 {
+        flags |= MountFlags::NOATIME;
+    }
+    if attrs & mount_abi::MOUNT_ATTR_NODIRATIME != 0 {
+        flags |= MountFlags::NODIRATIME;
+    }
+    if attrs & mount_abi::MOUNT_ATTR_STRICTATIME == 0 && attrs & mount_abi::MOUNT_ATTR_NOATIME == 0
+    {
+        // `MOUNT_ATTR_RELATIME` is value 0, so the absence of both NOATIME
+        // and STRICTATIME selects the relative-atime mode.
+        flags |= MountFlags::RELATIME;
+    }
+    Ok(flags)
+}
+
+/// Attach a freshly created filesystem root at a hidden detached-mount target.
+///
+/// Returns the synthetic target path. The mount is visible to VFS path walks
+/// (so `openat(mount_fd, ".", ...)` works before `move_mount(2)`) but hidden
+/// from `mount_table()` and `/proc`. Callers must eventually either move it
+/// with [`move_detached_mount`] or remove it with [`remove_detached_mount`].
+pub(crate) fn attach_detached_mount(root: InodeRef, flags: MountFlags) -> KernelResult<String> {
+    let id = NEXT_DETACHED_MOUNT.fetch_add(1, Ordering::Relaxed);
+    let target = format!("{DETACHED_MOUNT_PREFIX}{id}");
+    let mount = MountPoint::new(&target, root, flags, "tmpfs")?;
+    VFS.lock().mount(mount)?;
+    Ok(target)
+}
+
+/// Remove a detached mount that was never attached to a user-visible target.
+///
+/// Uses `try_lock` so a descriptor drop path never deadlocks if the VFS lock
+/// is already held; leaking an invisible detached mount is safer than a
+/// self-deadlock in that corner case.
+pub(crate) fn remove_detached_mount(path: &str) {
+    if !is_detached_mount_path(path) {
+        return;
+    }
+    let Some(mut vfs) = VFS.try_lock() else {
+        return;
+    };
+    let _ = vfs.umount_detach(path);
+}
+
+/// Update the internal flags of the mount currently attached at `target`.
+pub(crate) fn set_mount_flags(target: &str, flags: MountFlags) -> KernelResult<()> {
+    bump_result(VFS.lock().remount(target, flags, false))
+}
+
+/// Validate a user-visible mount target and move the detached mount `source`
+/// there.
+///
+/// The target must exist and be a directory, and it may not be `/` or an
+/// internal detached-mount path. The mount keeps its identity (`MountPoint`
+/// id) across the move.
+pub(crate) fn move_detached_mount(source: &str, target: &str) -> KernelResult<()> {
+    if !is_detached_mount_path(source) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let target = absolute_mount_path(target)?;
+    if target == "/" || is_detached_mount_path(&target) {
+        return Err(KernelError::Busy);
+    }
+    let metadata = stat_path(&target)?;
+    if metadata.mode & S_IFMT != S_IFDIR {
+        return Err(KernelError::Abi(Errno::ENOTDIR));
+    }
+    bump_result(VFS.lock().move_mount(source, &target))
+}
+
+/// Move an already attached mount referenced by path to `target`.
+///
+/// This is the path-based variant of `move_mount(2)`: both paths are absolute
+/// and the destination must exist and be a directory.
+pub(crate) fn move_mount_path(source: &str, target: &str) -> KernelResult<()> {
+    let source = absolute_mount_path(source)?;
+    let target = absolute_mount_path(target)?;
+    if target == "/" || is_detached_mount_path(&target) {
+        return Err(KernelError::Busy);
+    }
+    let metadata = stat_path(&target)?;
+    if metadata.mode & S_IFMT != S_IFDIR {
+        return Err(KernelError::Abi(Errno::ENOTDIR));
+    }
+    bump_result(VFS.lock().move_mount(&source, &target))
+}
+
 /// Monta `fstype` sobre `target` sin opciones (`data` vacío).
 pub fn mount(target: &str, source: &str, fstype: &str, flags: u32) -> KernelResult<()> {
     mount_with_data(target, source, Some(fstype), flags, "")
@@ -353,22 +519,22 @@ pub fn mount_with_data(
         let requested = mount_flags_from_ms(flags);
         // `MS_REMOUNT|MS_BIND` only applies the requested flags; a plain
         // remount replaces the mutable flag set.
-        return VFS.lock().remount(&target, requested, flags & MS_BIND != 0);
+        return bump_result(VFS.lock().remount(&target, requested, flags & MS_BIND != 0));
     }
     if flags & MS_MOVE != 0 {
         let source = absolute_mount_path(source)?;
         let target = absolute_mount_path(target)?;
-        return VFS.lock().move_mount(&source, &target);
+        return bump_result(VFS.lock().move_mount(&source, &target));
     }
     if flags & MS_BIND != 0 {
         let source = absolute_mount_path(source)?;
         let target = absolute_mount_path(target)?;
-        return VFS.lock().bind_mount(
+        return bump_result(VFS.lock().bind_mount(
             &source,
             &target,
             flags & MS_REC != 0,
             mount_flags_from_ms(flags),
-        );
+        ));
     }
     if flags & MS_PROPAGATION != 0 {
         let target = absolute_mount_path(target)?;
@@ -396,7 +562,7 @@ pub fn mount_with_data(
 
     let mount_flags = mount_flags_from_ms(flags);
     let _ = data;
-    match fstype {
+    bump_result(match fstype {
         "proc" => {
             crate::proc_backend::install();
             VFS.lock()
@@ -441,7 +607,7 @@ pub fn mount_with_data(
                 .mount_fs(&target, &filesystem, source, mount_flags)
         }
         _ => Err(KernelError::Abi(Errno::ENODEV)),
-    }
+    })
 }
 
 /// Resuelve una `source` ext4 mediante el registro de bloque de devfs.
@@ -465,8 +631,10 @@ fn block_device_from_source(source: &str) -> KernelResult<Arc<dyn BlockDevice>> 
 /// `kernel: ext4 mounted`.
 pub fn mount_ext4(device: Arc<dyn BlockDevice>) -> KernelResult<()> {
     let filesystem = Ext4Fs::new(device)?;
-    VFS.lock()
-        .mount_fs("/mnt", &filesystem, "virtio-blk", MountFlags::RDONLY)?;
+    bump_result(
+        VFS.lock()
+            .mount_fs("/mnt", &filesystem, "virtio-blk", MountFlags::RDONLY),
+    )?;
     crate::console::EARLY_CONSOLE.write_str("kernel: ext4 mounted\n");
     Ok(())
 }
@@ -491,8 +659,10 @@ pub fn mount_ext4_disk(device: Arc<dyn BlockDevice>, capacity_sectors: u64) -> K
         let Ok(filesystem) = Ext4Fs::new(block_device) else {
             continue;
         };
-        VFS.lock()
-            .mount_fs("/mnt", &filesystem, "virtio-blk", MountFlags::RDONLY)?;
+        bump_result(
+            VFS.lock()
+                .mount_fs("/mnt", &filesystem, "virtio-blk", MountFlags::RDONLY),
+        )?;
         crate::console::EARLY_CONSOLE.write_str("kernel: ext4 mounted partition=");
         crate::console::write_u64(u64::from(partition.index));
         crate::console::EARLY_CONSOLE.write_str("\n");
@@ -514,8 +684,10 @@ pub fn mount_9p(
     tag: &str,
 ) -> KernelResult<()> {
     let filesystem = kernel_fs::NinePFs::new(channel, tag)?;
-    VFS.lock()
-        .mount_fs("/host", &filesystem, tag, MountFlags::empty())?;
+    bump_result(
+        VFS.lock()
+            .mount_fs("/host", &filesystem, tag, MountFlags::empty()),
+    )?;
     Ok(())
 }
 
@@ -546,8 +718,10 @@ pub fn mount_persistent_overlay() -> KernelResult<()> {
     let upper = OverlayBackingInode::wrap(inode_at("/host/root/upper")?);
     let work = OverlayBackingInode::wrap(inode_at("/host/root/work")?);
     let overlay = OverlayFs::new(lower, upper, work)?;
-    VFS.lock()
-        .mount_fs("/persist", &overlay, "overlay", MountFlags::empty())
+    bump_result(
+        VFS.lock()
+            .mount_fs("/persist", &overlay, "overlay", MountFlags::empty()),
+    )
 }
 
 /// Normalizes overlay control-flow errnos on a 9P backing (`Abi(ENOENT)`/`Abi(EEXIST)`).
@@ -633,28 +807,34 @@ impl Inode for OverlayBackingInode {
 
 /// Detach the mount at `target` (equivalent to `umount2(target, 0)`).
 pub fn umount(target: &str) -> KernelResult<()> {
-    VFS.lock().umount(target)
+    bump_result(VFS.lock().umount(target))
 }
 
 /// `MNT_FORCE`: force unmount; no special backend behavior is implemented.
 const MNT_FORCE: u32 = 1;
 /// `MNT_DETACH`: lazy detach of the mount and any nested mounts.
 const MNT_DETACH: u32 = 2;
+/// `UMOUNT_NOFOLLOW`: do not follow a symlink at the final component.
+///
+/// The path walker already resolves the target through the VFS; the flag is
+/// accepted as a no-op because systemd passes it for credentials teardown.
+const UMOUNT_NOFOLLOW: u32 = 8;
 
 /// Detach the mount at `target` honoring `umount2(2)` flags.
 ///
 /// `MNT_DETACH` removes the mount and every mount below it even when a nested
 /// mount would make a normal unmount fail with `EBUSY`. `MNT_FORCE` is
-/// accepted and otherwise behaves like a normal unmount; the root `/` stays
-/// busy and unknown flag bits return `EINVAL`.
+/// accepted and otherwise behaves like a normal unmount, and
+/// `UMOUNT_NOFOLLOW` is accepted as a no-op. The root `/` stays busy and
+/// unknown flag bits return `EINVAL`.
 pub fn umount_with_flags(target: &str, flags: u32) -> KernelResult<()> {
-    if flags & !(MNT_FORCE | MNT_DETACH) != 0 {
+    if flags & !(MNT_FORCE | MNT_DETACH | UMOUNT_NOFOLLOW) != 0 {
         return Err(KernelError::InvalidArgument);
     }
     if flags & MNT_DETACH != 0 {
-        VFS.lock().umount_detach(target)
+        bump_result(VFS.lock().umount_detach(target))
     } else {
-        VFS.lock().umount(target)
+        bump_result(VFS.lock().umount(target))
     }
 }
 
@@ -663,7 +843,9 @@ pub fn umount_with_flags(target: &str, flags: u32) -> KernelResult<()> {
 /// The returned handles keep their roots alive without holding the VFS lock,
 /// so procfs can format the entries after the registry is released.
 pub fn mount_table() -> Vec<MountPoint> {
-    VFS.lock().mounts().to_vec()
+    let mut mounts = VFS.lock().mounts().to_vec();
+    mounts.retain(|mount| !is_detached_mount_path(mount.target()));
+    mounts
 }
 
 /// Clone the live mount table without blocking on the VFS registry.
@@ -676,7 +858,11 @@ pub fn mount_table() -> Vec<MountPoint> {
 /// `None` answer to return a placeholder (`mnt_id = 0`) and keep the walk
 /// moving; readers outside the lock still observe the live table.
 pub fn mount_table_try() -> Option<Vec<MountPoint>> {
-    VFS.try_lock().map(|vfs| vfs.mounts().to_vec())
+    VFS.try_lock().map(|vfs| {
+        let mut mounts = vfs.mounts().to_vec();
+        mounts.retain(|mount| !is_detached_mount_path(mount.target()));
+        mounts
+    })
 }
 
 /// Remove the file at `path`.
@@ -687,6 +873,14 @@ pub fn mount_table_try() -> Option<Vec<MountPoint>> {
 pub fn unlink(path: &str) -> KernelResult<()> {
     if path.is_empty() {
         return Err(KernelError::InvalidArgument);
+    }
+    let absolute = path::resolve_at("/", path)?;
+    if let Some((_, Some(_))) = dev_virtual_path(&absolute) {
+        if DEV_LINKS.lock().remove(&absolute).is_none() {
+            return Err(KernelError::NotFound);
+        }
+        crate::fd::notify_delete(&absolute, false);
+        return Ok(());
     }
     let (parent, name) = mutable_parent(path)?;
     parent.unlink(&name)?;
@@ -745,8 +939,115 @@ pub fn rmdir(path: &str) -> KernelResult<()> {
     Ok(())
 }
 
-pub(crate) fn metadata_for(inode: &dyn Inode) -> Metadata {
+/// Encode `(major, minor)` in the Linux `dev_t` layout used by `st_rdev`.
+fn encode_rdev(major: u32, minor: u32) -> u64 {
+    let low_minor = u64::from(minor & 0xff);
+    let major_bits = u64::from(major & 0xfff) << 8;
+    let high_minor = u64::from(minor & !0xff) << 12;
+    major_bits | low_minor | high_minor
+}
+
+/// `dev_t` for a device node path inside devtmpfs, when it names one.
+fn devfs_rdev(path: &str) -> u64 {
+    let Some(position) = path.rfind("/dev/") else {
+        return 0;
+    };
+    let relative = &path[position + 5..];
+    if relative.is_empty() {
+        return 0;
+    }
+    let numbers = if let Some(pair) = kernel_fs::devfs::fixed_device_numbers(relative) {
+        Some(pair)
+    } else if let Some((_, major, minor)) = kernel_fs::devfs::char_device_numbers()
+        .into_iter()
+        .find(|(name, _, _)| name == relative)
+    {
+        Some((major, minor))
+    } else {
+        kernel_fs::devfs::block_device_numbers(relative)
+    };
+    numbers.map_or(0, |(major, minor)| encode_rdev(major, minor))
+}
+
+/// Fill `rdev` for a descriptor opened through a devtmpfs device node.
+pub(crate) fn apply_devfs_rdev(meta: &mut Metadata, path: &str) {
+    if meta.rdev == 0 {
+        meta.rdev = devfs_rdev(path);
+    }
+}
+
+/// Synthetic symlinks created for the devtmpfs `char`/`block` directories.
+///
+/// The lab devtmpfs exposes a fixed read-only tree without `/dev/char` or
+/// `/dev/block`. systemd-udevd creates `/dev/char/<major>:<minor>` for every
+/// device; without these directories the whole event fails with `ENOSYS`.
+/// Keeping the links in the kernel VFS lets udev finish and emit the `systemd`
+/// device tag while leaving the devtmpfs driver untouched.
+static DEV_LINKS: SpinLock<BTreeMap<String, String>> = SpinLock::new(BTreeMap::new());
+
+/// Split `.../dev/char[/name]` or `.../dev/block[/name]` into its kind and leaf.
+fn dev_virtual_path(path: &str) -> Option<(&'static str, Option<&str>)> {
+    let position = path.rfind("/dev/")?;
+    let rest = &path[position + 5..];
+    let (kind, tail) = if let Some(tail) = rest.strip_prefix("char") {
+        ("char", tail)
+    } else {
+        let tail = rest.strip_prefix("block")?;
+        ("block", tail)
+    };
+    if tail.is_empty() {
+        return Some((kind, None));
+    }
+    let name = tail.strip_prefix('/')?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some((kind, Some(name)))
+}
+
+fn dev_virtual_dir_meta() -> Metadata {
     Metadata {
+        dev: u64::MAX,
+        ino: 1,
+        mode: S_IFDIR | 0o755,
+        nlink: 2,
+        ..Metadata::default()
+    }
+}
+
+fn dev_virtual_link_target(path: &str) -> Option<String> {
+    DEV_LINKS.lock().get(path).cloned()
+}
+
+fn dev_virtual_meta(path: &str) -> Option<Metadata> {
+    match dev_virtual_path(path)? {
+        (_, None) => Some(dev_virtual_dir_meta()),
+        (_, Some(_)) => {
+            let target = dev_virtual_link_target(path)?;
+            Some(Metadata {
+                dev: u64::MAX,
+                ino: 2,
+                mode: S_IFLNK | 0o777,
+                size: target.len() as u64,
+                nlink: 1,
+                ..Metadata::default()
+            })
+        }
+    }
+}
+
+pub(crate) fn metadata_for(inode: &dyn Inode) -> Metadata {
+    // systemd's `stat_is_set()` treats st_dev == 0 as an uninitialized stat
+    // and `stat_inode_unmodified()` then always reports a change, making udevd
+    // reload its rules on every event. Derive a stable non-zero device from
+    // the filesystem instance id; filesystems without one share a fixed id.
+    let dev = inode
+        .filesystem_id()
+        .filter(|id| *id != 0)
+        .unwrap_or(u64::MAX);
+    Metadata {
+        dev,
+        rdev: 0,
         ino: inode.ino().get(),
         mode: inode.mode().get(),
         size: inode.size(),
@@ -825,6 +1126,13 @@ pub(crate) fn resolve_root_path(
                 return Err(KernelError::NotFound);
             }
             let logical = logical_absolute(&cwd, path)?;
+            if dev_virtual_path(&logical).is_some() {
+                return if root == "/" {
+                    Ok(logical)
+                } else {
+                    Ok(format!("{root}{logical}"))
+                };
+            }
             let (parent, name) = match path::split_parent(&logical) {
                 Ok(split) => split,
                 Err(_) => return Err(KernelError::NotFound),
@@ -869,12 +1177,27 @@ pub fn stat_path(path: &str) -> KernelResult<Metadata> {
         return Err(KernelError::InvalidArgument);
     }
     let absolute = path::resolve_at("/", path)?;
+    if let Some((_, None)) = dev_virtual_path(&absolute) {
+        return Ok(dev_virtual_dir_meta());
+    }
+    if let Some(target) = dev_virtual_link_target(&absolute) {
+        let parent = absolute.rsplit_once('/').map_or("/", |(parent, _)| parent);
+        let resolved = path::resolve_at(parent, &target)?;
+        if resolved == absolute {
+            return Err(KernelError::Abi(Errno::ELOOP));
+        }
+        return stat_path(&resolved);
+    }
     let (mount, normalized) = {
         let vfs = VFS.lock();
         vfs.mount_snapshot(&absolute)?
     };
     let inode = kernel_fs::vfs::walk_mount(&mount, &normalized)?;
-    Ok(metadata_for(&*inode))
+    let mut meta = metadata_for(&*inode);
+    if mount.fs_name() == "devtmpfs" {
+        apply_devfs_rdev(&mut meta, &normalized);
+    }
+    Ok(meta)
 }
 
 /// Report metadata for `path` without following a final symbolic link.
@@ -883,12 +1206,19 @@ pub fn lstat_path(path: &str) -> KernelResult<Metadata> {
         return Err(KernelError::InvalidArgument);
     }
     let absolute = path::resolve_at("/", path)?;
+    if let Some(meta) = dev_virtual_meta(&absolute) {
+        return Ok(meta);
+    }
     let (mount, normalized) = {
         let vfs = VFS.lock();
         vfs.mount_snapshot(&absolute)?
     };
     let inode = kernel_fs::vfs::walk_mount_nofollow(&mount, &normalized)?;
-    Ok(metadata_for(&*inode))
+    let mut meta = metadata_for(&*inode);
+    if mount.fs_name() == "devtmpfs" {
+        apply_devfs_rdev(&mut meta, &normalized);
+    }
+    Ok(meta)
 }
 
 /// Read the payload of the symbolic link at `path`.
@@ -903,6 +1233,9 @@ pub fn readlink(path: &str) -> KernelResult<Vec<u8>> {
         return Err(KernelError::InvalidArgument);
     }
     let absolute = path::resolve_at("/", path)?;
+    if let Some(target) = dev_virtual_link_target(&absolute) {
+        return Ok(target.into_bytes());
+    }
     let (mount, normalized) = {
         let vfs = VFS.lock();
         vfs.mount_snapshot(&absolute)?
@@ -967,6 +1300,17 @@ pub fn symlink(target: &str, link_path: &str) -> KernelResult<()> {
     if target.is_empty() {
         return Err(KernelError::InvalidArgument);
     }
+    let absolute = path::resolve_at("/", link_path)?;
+    if let Some((_, Some(_))) = dev_virtual_path(&absolute) {
+        let mut links = DEV_LINKS.lock();
+        if links.contains_key(&absolute) {
+            return Err(KernelError::AlreadyExists);
+        }
+        links.insert(absolute.clone(), String::from(target));
+        drop(links);
+        crate::fd::notify_create(&absolute, false);
+        return Ok(());
+    }
     let (parent, name) = mutable_parent(link_path)?;
     parent.symlink(&name, target)?;
     crate::fd::notify_create(link_path, false);
@@ -996,6 +1340,21 @@ pub fn rename(old_path: &str, new_path: &str) -> KernelResult<()> {
     let old_absolute = path::resolve_at("/", old_path)?;
     let new_absolute = path::resolve_at("/", new_path)?;
     if old_absolute == new_absolute {
+        return Ok(());
+    }
+    let old_virtual = dev_virtual_path(&old_absolute);
+    let new_virtual = dev_virtual_path(&new_absolute);
+    if matches!(old_virtual, Some((_, Some(_)))) || matches!(new_virtual, Some((_, Some(_)))) {
+        let Some((_, Some(_))) = new_virtual else {
+            return Err(KernelError::InvalidArgument);
+        };
+        let mut links = DEV_LINKS.lock();
+        let Some(target) = links.remove(&old_absolute) else {
+            return Err(KernelError::NotFound);
+        };
+        links.insert(new_absolute.clone(), target);
+        drop(links);
+        crate::fd::notify_move(&old_absolute, &new_absolute, false);
         return Ok(());
     }
     let is_dir = inode_at(&old_absolute)

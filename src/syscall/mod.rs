@@ -19,6 +19,7 @@ mod inotify;
 mod io;
 mod misc;
 mod mm;
+mod mount_api;
 mod net;
 mod poll;
 mod process;
@@ -32,7 +33,7 @@ mod xattr;
 mod tests;
 
 pub use fs::{stat_to_abi, statx_to_abi};
-pub(crate) use io::console_read;
+pub(crate) use io::{ConsoleReadOutcome, console_has_input, console_read, console_try_read};
 pub(crate) use poll::{poll_scan_for, poll_timerfd_deadline_for, write_epoll_events_for};
 pub(crate) use user::{user_slice, user_slice_for, user_slice_mut, user_slice_mut_for};
 
@@ -54,24 +55,29 @@ use cred::{
 use flock::sys_flock;
 use fs::{
     sys_access, sys_chdir, sys_chmod, sys_chown, sys_chroot, sys_close, sys_dup, sys_dup2,
-    sys_dup3, sys_faccessat, sys_faccessat2, sys_fchmod, sys_fchmodat, sys_fchown, sys_fchownat,
-    sys_fstat, sys_fstatfs, sys_fsync, sys_ftruncate, sys_getcwd, sys_getdents, sys_getdents64,
-    sys_linkat, sys_lstat, sys_mkdir, sys_mkdirat, sys_mknod, sys_mknodat, sys_mount,
-    sys_newfstatat, sys_openat, sys_readlink, sys_readlinkat, sys_rename, sys_renameat, sys_rmdir,
+    sys_dup3, sys_faccessat, sys_faccessat2, sys_fallocate, sys_fchmod, sys_fchmodat,
+    sys_fchmodat2, sys_fchown, sys_fchownat, sys_fcntl, sys_fstat, sys_fstatfs, sys_fsync,
+    sys_ftruncate, sys_getcwd, sys_getdents, sys_getdents64, sys_linkat, sys_lstat, sys_mkdir,
+    sys_mkdirat, sys_mknod, sys_mknodat, sys_mount, sys_newfstatat, sys_openat, sys_preadv,
+    sys_pwrite64, sys_pwritev, sys_readlink, sys_readlinkat, sys_rename, sys_renameat, sys_rmdir,
     sys_stat, sys_statfs, sys_statx, sys_symlinkat, sys_sync, sys_umount2, sys_unlink,
     sys_unlinkat, sys_utimensat,
 };
 use futex::{sys_futex, sys_get_robust_list, sys_set_robust_list};
 use inotify::{sys_inotify_add_watch, sys_inotify_init, sys_inotify_init1, sys_inotify_rm_watch};
 use io::{
-    sys_fcntl, sys_ioctl, sys_lseek, sys_pipe, sys_pipe2, sys_pread64, sys_read, sys_readv,
-    sys_sendfile, sys_write, sys_writev,
+    sys_ioctl, sys_lseek, sys_pipe, sys_pipe2, sys_pread64, sys_read, sys_readv, sys_sendfile,
+    sys_write, sys_writev,
 };
 use misc::{
-    sys_arch_prctl, sys_eventfd, sys_eventfd2, sys_getrandom, sys_memfd_create, sys_prctl,
-    sys_reboot, sys_sysinfo, sys_uname,
+    sys_arch_prctl, sys_eventfd, sys_eventfd2, sys_getrandom, sys_keyctl, sys_memfd_create,
+    sys_prctl, sys_reboot, sys_sysinfo, sys_uname,
 };
-use mm::{sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_munmap};
+use mm::{sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_msync, sys_munmap};
+use mount_api::{
+    sys_fsconfig, sys_fsmount, sys_fsopen, sys_fspick, sys_mount_setattr, sys_move_mount,
+    sys_open_tree,
+};
 use net::{
     sys_accept, sys_bind, sys_connect, sys_getpeername, sys_getsockname, sys_getsockopt,
     sys_listen, sys_recvfrom, sys_recvmsg, sys_sendmsg, sys_sendto, sys_setsockopt, sys_shutdown,
@@ -81,28 +87,44 @@ use poll::{
     sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait, sys_epoll_pwait2, sys_epoll_wait, sys_poll,
     sys_ppoll,
 };
+pub(crate) use process::inherit_priority;
 use process::{
-    sys_clone, sys_execve, sys_fork, sys_getrlimit, sys_pidfd_open, sys_pidfd_send_signal,
-    sys_prlimit64, sys_sched_getaffinity, sys_set_tid_address, sys_umask, sys_wait4, sys_waitid,
+    sys_clone, sys_execve, sys_fork, sys_getpriority, sys_getrlimit, sys_pidfd_open,
+    sys_pidfd_send_signal, sys_prlimit64, sys_sched_getaffinity, sys_set_tid_address,
+    sys_setpriority, sys_umask, sys_vhangup, sys_wait4, sys_waitid,
 };
 use select::{sys_pselect6, sys_select};
 use signal::{
-    sys_kill, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigreturn,
-    sys_rt_sigsuspend, sys_signalfd4, sys_tgkill,
+    sys_kill, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigqueueinfo,
+    sys_rt_sigreturn, sys_rt_sigsuspend, sys_rt_tgsigqueueinfo, sys_signalfd4, sys_tgkill,
 };
+pub(crate) use time::{ALARM_SLOTS, next_alarm_deadline, take_expired_timers};
 use time::{
-    sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_gettimeofday, sys_nanosleep,
-    sys_time, sys_timerfd_create, sys_timerfd_gettime, sys_timerfd_settime,
+    sys_alarm, sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_getitimer,
+    sys_gettimeofday, sys_nanosleep, sys_setitimer, sys_time, sys_timerfd_create,
+    sys_timerfd_gettime, sys_timerfd_settime,
 };
 use xattr::{
     sys_fgetxattr, sys_flistxattr, sys_fremovexattr, sys_fsetxattr, sys_getxattr, sys_lgetxattr,
     sys_listxattr, sys_llistxattr, sys_lremovexattr, sys_lsetxattr, sys_removexattr, sys_setxattr,
 };
 
-/// Maximum number of `argv`/`envp` entries accepted by `execve`.
-const MAX_EXEC_ARGS: usize = 32;
+/// Maximum number of `argv` entries accepted by `execve`.
+///
+/// systemd and udevd pass long argument lists; 128 entries per vector covers
+/// them while the initial stack builder still enforces the real byte budget
+/// and reports `E2BIG` when the frame does not fit.
+const MAX_EXEC_ARGS: usize = 128;
+/// Maximum number of `envp` entries accepted by `execve`.
+///
+/// Environments are larger than argument vectors (systemd exports many
+/// variables to udev workers), so `envp` has its own, larger entry limit.
+const MAX_EXEC_ENVP: usize = 256;
 /// Maximum length of one `argv`/`envp` string (excluding the NUL).
 const MAX_EXEC_STRING: usize = 4096;
+
+const _: () = assert!(MAX_EXEC_ARGS > 32);
+const _: () = assert!(MAX_EXEC_ENVP >= MAX_EXEC_ARGS);
 /// Syscall numbers covered by the one-shot `ENOSYS` log (8 * 64 = 512).
 const ENOSYS_SLOTS: usize = 8;
 
@@ -112,10 +134,16 @@ const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
 const ARCH_GET_GS: u64 = 0x1004;
 
-/// `prctl` options answered with a success no-op.
+/// `prctl` options answered with a success no-op or a fixed query value.
+const PR_GET_DUMPABLE: u64 = 3;
 const PR_SET_DUMPABLE: u64 = 4;
 const PR_SET_NAME: u64 = 15;
 const PR_SET_NO_NEW_PRIVS: u64 = 38;
+
+/// Linux x86_64 syscall numbers missing from `kernel-abi::syscall::nr`.
+const SYS_GETPRIORITY: u64 = 140;
+const SYS_SETPRIORITY: u64 = 141;
+const SYS_VHANGUP: u64 = 153;
 
 /// Maximum number of entries accepted by `readv`/`writev` (Linux `UIO_MAXIOV`).
 const MAX_IOV_COUNT: u64 = 1024;
@@ -214,6 +242,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::READ => sys_read(a1, a2, a3),
         nr::WRITE => sys_write(a1, a2, a3),
         nr::PREAD64 => sys_pread64(a1, a2, a3, a4),
+        nr::PWRITE64 => sys_pwrite64(a1, a2, a3, a4),
         nr::POLL => sys_poll(a1, a2, a3),
         nr::SELECT => sys_select(a1, a2, a3, a4, a5),
         nr::PSELECT6 => sys_pselect6(a1, a2, a3, a4, a5, a6),
@@ -225,6 +254,8 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::EPOLL_PWAIT2 => sys_epoll_pwait2(a1, a2, a3, a4, a5, a6),
         nr::READV => sys_readv(a1, a2, a3),
         nr::WRITEV => sys_writev(a1, a2, a3),
+        nr::PREADV => sys_preadv(a1, a2, a3, a4),
+        nr::PWRITEV => sys_pwritev(a1, a2, a3, a4),
         nr::OPEN => sys_openat(at::FDCWD as i64, a1, a2, a3),
         nr::OPENAT => sys_openat(a1 as i64, a2, a3, a4),
         nr::CLOSE => sys_close(a1),
@@ -245,6 +276,13 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::CLOCK_GETTIME => sys_clock_gettime(a1, a2),
         nr::CLOCK_GETRES => sys_clock_getres(a1, a2),
         nr::CLOCK_NANOSLEEP => sys_clock_nanosleep(a1, a2, a3),
+        nr::GETITIMER => sys_getitimer(a1, a2),
+        nr::ALARM => sys_alarm(a1),
+        nr::SETITIMER => sys_setitimer(a1, a2, a3),
+        SYS_GETPRIORITY => sys_getpriority(a1, a2),
+        SYS_SETPRIORITY => sys_setpriority(a1, a2, a3),
+        SYS_VHANGUP => sys_vhangup(),
+        nr::KEYCTL => sys_keyctl(a1, a2, a3, a4, a5),
         nr::NEWFSTATAT => sys_newfstatat(a1, a2, a3, a4),
         nr::STATX => sys_statx(a1, a2, a3, a4, a5),
         nr::FACCESSAT => sys_faccessat(a1, a2),
@@ -255,6 +293,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::MADVISE => sys_madvise(a1, a2, a3),
         nr::MPROTECT => sys_mprotect(a1, a2, a3),
         nr::MUNMAP => sys_munmap(a1, a2),
+        nr::MSYNC => sys_msync(a1, a2, a3),
         nr::BRK => sys_brk(a1),
         nr::GETDENTS => sys_getdents(a1, a2, a3),
         nr::GETDENTS64 => sys_getdents64(a1, a2, a3),
@@ -288,7 +327,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::ACCEPT4 => sys_accept(a1, a2, a3, a4),
         nr::SENDTO => sys_sendto(a1, a2, a3, a4, a5, a6),
         nr::RECVFROM => sys_recvfrom(a1, a2, a3, a4, a5, a6),
-        nr::SENDMSG => sys_sendmsg(),
+        nr::SENDMSG => sys_sendmsg(a1, a2, a3),
         nr::RECVMSG => sys_recvmsg(a1, a2, a3),
         nr::SHUTDOWN => sys_shutdown(a1, a2),
         nr::BIND => sys_bind(a1, a2, a3),
@@ -300,6 +339,22 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::SOCKETPAIR => sys_socketpair(a1, a2, a3, a4),
         nr::MOUNT => sys_mount(a1, a2, a3, a4, a5),
         nr::UMOUNT2 => sys_umount2(a1, a2),
+        nr::OPEN_TREE => {
+            log_enosys(number);
+            sys_open_tree(a1, a2, a3)
+        }
+        nr::MOVE_MOUNT => sys_move_mount(a1, a2, a3, a4, a5),
+        nr::FSOPEN => sys_fsopen(a1, a2),
+        nr::FSCONFIG => sys_fsconfig(a1, a2, a3, a4, a5),
+        nr::FSMOUNT => sys_fsmount(a1, a2, a3),
+        nr::FSPICK => {
+            log_enosys(number);
+            sys_fspick(a1, a2, a3)
+        }
+        nr::MOUNT_SETATTR => {
+            log_enosys(number);
+            sys_mount_setattr(a1, a2, a3, a4, a5)
+        }
         nr::UNLINK => sys_unlink(a1),
         nr::UNLINKAT => sys_unlinkat(a1, a2, a3),
         nr::MKDIR => sys_mkdir(a1, a2),
@@ -317,11 +372,13 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::CHMOD => sys_chmod(a1, a2),
         nr::FCHMOD => sys_fchmod(a1, a2),
         nr::FCHMODAT => sys_fchmodat(a1, a2, a3),
+        nr::FCHMODAT2 => sys_fchmodat2(a1, a2, a3, a4),
         nr::CHOWN | nr::LCHOWN => sys_chown(a1, a2, a3),
         nr::FCHOWN => sys_fchown(a1, a2, a3),
         nr::FCHOWNAT => sys_fchownat(a1, a2, a3, a4, a5),
         nr::FSYNC | nr::FDATASYNC => sys_fsync(a1),
         nr::FTRUNCATE => sys_ftruncate(a1, a2),
+        nr::FALLOCATE => sys_fallocate(a1, a2, a3, a4),
         nr::SYNC => sys_sync(),
         nr::UTIMENSAT => sys_utimensat(a1, a2, a3, a4),
         nr::SETXATTR => sys_setxattr(a1, a2, a3, a4, a5),
@@ -356,6 +413,8 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::RT_SIGACTION => sys_rt_sigaction(a1, a2, a3, a4),
         nr::RT_SIGPROCMASK => sys_rt_sigprocmask(a1, a2, a3, a4),
         nr::RT_SIGPENDING => sys_rt_sigpending(a1),
+        nr::RT_SIGQUEUEINFO => sys_rt_sigqueueinfo(a1, a2, a3),
+        nr::RT_TGSIGQUEUEINFO => sys_rt_tgsigqueueinfo(a1, a2, a3, a4),
         nr::RT_SIGSUSPEND => sys_rt_sigsuspend(a1, a2),
         nr::RT_SIGRETURN => sys_rt_sigreturn(),
         nr::INOTIFY_INIT => sys_inotify_init(),

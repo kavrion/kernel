@@ -47,9 +47,11 @@ fn mountinfo_reports_a_cgroup2_mount() {
         .expect("cgroup2 mount"),
     ];
     let text = String::from_utf8(format_mountinfo(&mounts, "/")).expect("utf8");
-    assert!(text.contains(
-        "2 1 0:1 / /sys/fs/cgroup rw,nosuid,nodev,noexec - cgroup2 cgroup2 rw,nosuid,nodev,noexec\n"
-    ));
+    let root_id = mounts[0].id();
+    let cgroup_id = mounts[1].id();
+    assert!(text.contains(&format!(
+        "{cgroup_id} {root_id} 0:1 / /sys/fs/cgroup rw,nosuid,nodev,noexec - cgroup2 cgroup2 rw,nosuid,nodev,noexec\n"
+    )));
 }
 
 #[test]
@@ -61,8 +63,132 @@ fn mountinfo_uses_the_linux_field_layout() {
         MountPoint::new("/proc", tmpfs.root(), MountFlags::RDONLY, "proc").expect("proc mount"),
     ];
     let text = String::from_utf8(format_mountinfo(&mounts, "/")).expect("utf8");
-    assert!(text.contains("1 1 0:0 / / rw - tmpfs tmpfs rw\n"));
-    assert!(text.contains("2 1 0:1 / /proc ro - proc proc ro\n"));
+    let root_id = mounts[0].id();
+    let proc_id = mounts[1].id();
+    assert!(text.contains(&format!(
+        "{root_id} {root_id} 0:0 / / rw - tmpfs tmpfs rw\n"
+    )));
+    assert!(text.contains(&format!(
+        "{proc_id} {root_id} 0:1 / /proc ro - proc proc ro\n"
+    )));
+}
+
+fn mountinfo_line(text: &str, target: &str) -> Option<(u64, u64)> {
+    let line = text
+        .lines()
+        .find(|line| line.split_whitespace().nth(4) == Some(target))?;
+    let mut fields = line.split_whitespace();
+    let id = fields.next()?.parse().ok()?;
+    let parent = fields.next()?.parse().ok()?;
+    Some((id, parent))
+}
+
+#[test]
+fn mountinfo_ids_match_statx_mount_ids_for_the_same_path() {
+    let tmpfs = kernel_fs::Tmpfs::new();
+    let root = tmpfs.root();
+    let mounts = [
+        MountPoint::new("/", root, MountFlags::empty(), "tmpfs").expect("root mount"),
+        MountPoint::new("/dev", tmpfs.root(), MountFlags::empty(), "devtmpfs").expect("dev mount"),
+        MountPoint::new("/sys", tmpfs.root(), MountFlags::empty(), "sysfs").expect("sys mount"),
+        MountPoint::new(
+            "/sys/fs/cgroup",
+            tmpfs.root(),
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            "cgroup2",
+        )
+        .expect("cgroup2 mount"),
+    ];
+    let text = String::from_utf8(format_mountinfo(&mounts, "/")).expect("utf8");
+
+    for (path, target) in [
+        ("/", "/"),
+        ("/hello.txt", "/"),
+        ("/dev", "/dev"),
+        ("/dev/ttyS0", "/dev"),
+        ("/sys", "/sys"),
+        ("/sys/class/tty/ttyS0", "/sys"),
+        ("/sys/fs/cgroup", "/sys/fs/cgroup"),
+        ("/sys/fs/cgroup/system.slice", "/sys/fs/cgroup"),
+    ] {
+        // Same lookup as statx: longest covering mount, falling back to the
+        // root mount when no path-specific mount exists.
+        let statx_mnt_id = kernel_fs::mount::covering_mount(&mounts, path)
+            .or_else(|| kernel_fs::mount::covering_mount(&mounts, "/"))
+            .map(MountPoint::id)
+            .expect("statx mount id");
+        let (mountinfo_id, _) = mountinfo_line(&text, target).expect("mountinfo line");
+        assert_eq!(mountinfo_id, statx_mnt_id, "path {path}");
+        assert_eq!(
+            mountinfo_id,
+            kernel_fs::mount::mount_id_for_path(&mounts, path).expect("mount id for path"),
+            "path {path}"
+        );
+    }
+
+    let root_id = mounts[0].id();
+    let sys_id = mounts[2].id();
+    let cgroup_id = mounts[3].id();
+    assert_eq!(mountinfo_line(&text, "/").unwrap().1, root_id);
+    assert_eq!(mountinfo_line(&text, "/sys").unwrap().1, root_id);
+    assert_eq!(mountinfo_line(&text, "/sys/fs/cgroup").unwrap().1, sys_id);
+    assert_ne!(root_id, cgroup_id);
+}
+
+#[test]
+fn mountinfo_ids_follow_the_live_mount_table_order() {
+    let _vfs = crate::vfs::TEST_LOCK.lock();
+    crate::vfs::init().expect("vfs init");
+    let mounts = crate::vfs::mount_table();
+    let try_mounts = crate::vfs::mount_table_try().expect("mount table try");
+    let ids: Vec<u64> = mounts.iter().map(MountPoint::id).collect();
+    let try_ids: Vec<u64> = try_mounts.iter().map(MountPoint::id).collect();
+    assert_eq!(ids, try_ids, "visible mount order must match");
+
+    let text = String::from_utf8(format_mountinfo(&mounts, "/")).expect("utf8");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), mounts.len());
+    for (line, mount) in lines.iter().zip(&mounts) {
+        let mut fields = line.split_whitespace();
+        let id: u64 = fields.next().expect("id").parse().expect("numeric id");
+        assert_eq!(id, mount.id());
+        let target = fields.nth(3).expect("mount point field");
+        assert_eq!(target, mount.target());
+    }
+
+    let dev_id = mountinfo_line(&text, "/dev").expect("/dev line").0;
+    assert_eq!(
+        dev_id,
+        kernel_fs::mount::mount_id_for_path(&mounts, "/dev").expect("statx mount id")
+    );
+}
+
+#[test]
+fn mountinfo_chroot_keeps_ids_and_hides_outside_mounts() {
+    let tmpfs = kernel_fs::Tmpfs::new();
+    let root = tmpfs.root();
+    let mounts = [
+        MountPoint::new("/", root, MountFlags::empty(), "tmpfs").expect("root mount"),
+        MountPoint::new("/mnt", tmpfs.root(), MountFlags::empty(), "ext4").expect("mnt mount"),
+        MountPoint::new("/mnt/sys", tmpfs.root(), MountFlags::empty(), "sysfs").expect("sys mount"),
+        MountPoint::new("/var", tmpfs.root(), MountFlags::empty(), "tmpfs").expect("var mount"),
+    ];
+    let text = String::from_utf8(format_mountinfo(&mounts, "/mnt")).expect("utf8");
+    assert_eq!(text.lines().count(), 2);
+    assert!(!text.contains("/var"));
+
+    let mnt_id = mounts[1].id();
+    let sys_id = mounts[2].id();
+    let (root_line_id, root_parent) = mountinfo_line(&text, "/").expect("chroot root line");
+    assert_eq!(root_line_id, mnt_id);
+    assert_eq!(root_parent, mnt_id);
+    let (sys_line_id, sys_parent) = mountinfo_line(&text, "/sys").expect("chroot sys line");
+    assert_eq!(sys_line_id, sys_id);
+    assert_eq!(sys_parent, mnt_id);
+    assert_eq!(
+        kernel_fs::mount::mount_id_for_path(&mounts, "/mnt/sys/fs").expect("statx id"),
+        sys_line_id
+    );
 }
 
 #[test]

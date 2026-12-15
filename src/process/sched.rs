@@ -18,8 +18,8 @@ use crate::signals::{self, SIGKILL, SIGSEGV, valid_user_context};
 
 use super::MAX_PROCESSES;
 use super::pending::{
-    PendingOutcome, complete_pending, has_net_waiters, has_pending, next_io_deadline,
-    wake_expired_io,
+    PendingOutcome, complete_pending, has_console_waiters, has_net_waiters, has_pending,
+    next_io_deadline, wake_console_waiters_locked, wake_expired_io,
 };
 use super::signal::{DeliveryOutcome, deliver_pending};
 use super::table::{INIT_OK, PROCESSES, Process, ProcessTable, current_process_mut};
@@ -28,6 +28,29 @@ use super::table::{INIT_OK, PROCESSES, Process, ProcessTable, current_process_mu
 static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
 /// Console lines emitted for the first preemptions of a boot.
 const PREEMPT_LOG_LIMIT: u64 = 8;
+
+/// Snapshot expired `ITIMER_REAL` pids without holding `PROCESSES`.
+fn collect_expired_alarms() -> ([u64; crate::syscall::ALARM_SLOTS], usize) {
+    let mut expired = [0u64; crate::syscall::ALARM_SLOTS];
+    let count = crate::syscall::take_expired_timers(&mut expired);
+    (expired, count)
+}
+
+/// Queue `SIGALRM` for expired timer PIDs in the locked process table.
+fn mark_expired_alarms(table: &mut ProcessTable, pids: &[u64]) {
+    if pids.is_empty() {
+        return;
+    }
+    let bit = signals::signal_bit(kernel_abi::signal::SIGALRM as u64);
+    for process in table.slots.iter_mut().flatten() {
+        if pids.contains(&process.pid) {
+            process.sig_pending |= bit;
+            if process.state == TaskState::Blocked && process.sig_blocked & bit == 0 {
+                process.state = TaskState::Runnable;
+            }
+        }
+    }
+}
 
 /// Snapshot the runnable task with the smallest `(vruntime, index)`.
 ///
@@ -187,10 +210,10 @@ fn activate_target(
 /// it. A leader killed while its threads are alive keeps the table until the
 /// last thread exits; the scan also catches a group whose last thread was
 /// freed by the signal path, because its zombie leader is still present.
-fn close_slot_fds(dead: u8) {
+fn close_slot_fds(dead: u64) {
     let close = {
         let table = PROCESSES.lock();
-        let mut close = 0u8;
+        let mut close = 0u64;
         for slot in 0..MAX_PROCESSES {
             let Some(process) = table.slots.get(slot).and_then(|slot| slot.as_ref()) else {
                 continue;
@@ -260,11 +283,16 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     // helpers take PROCESSES.
     crate::net::poll();
     crate::input::poll();
+    let (expired, expired_count) = collect_expired_alarms();
 
     let mut table = PROCESSES.lock();
+    mark_expired_alarms(&mut table, &expired[..expired_count]);
     // Expired poll/epoll deadlines become runnable before the scheduler picks
     // the next task; their completion then returns 0 (or the ready events).
     wake_expired_io(&mut table);
+    if crate::syscall::console_has_input() {
+        wake_console_waiters_locked(&mut table);
+    }
     let current = table.current;
     let mut current_saved = false;
     if let Some(process) = table.slots.get_mut(current).and_then(|slot| slot.as_mut())
@@ -281,7 +309,7 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         .and_then(|slot| slot.as_ref())
         .map_or(0, |process| process.pid);
 
-    let mut dead = 0u8;
+    let mut dead = 0u64;
     let mut selected = match timer_select(&mut table, &saved) {
         TimerDecision::Stay => {
             let running = table
@@ -506,7 +534,11 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     // afterwards.
     crate::net::poll();
     crate::input::poll();
+    let (expired, expired_count) = collect_expired_alarms();
     let mut table = PROCESSES.lock();
+    if crate::syscall::console_has_input() {
+        wake_console_waiters_locked(&mut table);
+    }
     let initial = table.current;
 
     let Some(saved) = read_frame(frame) else {
@@ -537,7 +569,8 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         }
     }
 
-    let mut dead = 0u8;
+    let mut dead = 0u64;
+    mark_expired_alarms(&mut table, &expired[..expired_count]);
     loop {
         let current = table.current;
         let Some(next) = next_runnable(&table) else {
@@ -546,24 +579,40 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
             // in ring 0 do not run the process hook, so idle one tick at a
             // time and poll explicitly until traffic wakes a waiter or the
             // deadline expires.
-            let deadline = next_io_deadline(&table);
+            let io_deadline = next_io_deadline(&table);
+            let alarm_deadline = crate::syscall::next_alarm_deadline();
+            let deadline = match (io_deadline, alarm_deadline) {
+                (Some(io), Some(alarm)) => Some(io.min(alarm)),
+                (io, alarm) => io.or(alarm),
+            };
             let network = has_net_waiters(&table);
-            if deadline.is_none() && !network {
+            let console = has_console_waiters(&table);
+            if deadline.is_none() && !network && !console {
                 drop(table);
                 close_slot_fds(dead);
                 halt_forever();
             }
             drop(table);
+            if console && !crate::syscall::console_has_input() {
+                let next_tick = timer::ticks().saturating_add(1);
+                wait_until(deadline.map_or(next_tick, |deadline| deadline.min(next_tick)));
+            }
             if network {
                 crate::input::poll();
                 if !crate::net::poll() {
-                    wait_until(timer::ticks().saturating_add(1));
+                    let next_tick = timer::ticks().saturating_add(1);
+                    wait_until(deadline.map_or(next_tick, |deadline| deadline.min(next_tick)));
                 }
             } else if let Some(deadline) = deadline {
                 wait_until(deadline);
             }
+            let (expired, expired_count) = collect_expired_alarms();
             table = PROCESSES.lock();
+            mark_expired_alarms(&mut table, &expired[..expired_count]);
             wake_expired_io(&mut table);
+            if crate::syscall::console_has_input() {
+                wake_console_waiters_locked(&mut table);
+            }
             continue;
         };
 
@@ -649,5 +698,41 @@ fn wait_until(deadline: u64) {
 fn halt_forever() -> ! {
     loop {
         kernel_core::cpu::halt();
+    }
+}
+
+#[cfg(test)]
+mod alarm_tests {
+    use super::*;
+    use crate::process::test_support;
+    use kernel_core::task::TaskState;
+
+    #[test]
+    fn expired_alarms_queue_sigalrm_and_wake_blocked_tasks() {
+        let mut table = ProcessTable::new();
+        let mut process = test_support::fake_process(77, TaskState::Blocked);
+        process.sig_blocked = 0;
+        table.slots[0] = Some(process);
+        mark_expired_alarms(&mut table, &[77]);
+        let process = table.slots[0].as_ref().expect("process");
+        let bit = signals::signal_bit(kernel_abi::signal::SIGALRM as u64);
+        assert_ne!(process.sig_pending & bit, 0);
+        assert_eq!(process.state, TaskState::Runnable);
+
+        // A blocked signal stays pending without waking the task.
+        let mut table = ProcessTable::new();
+        let mut process = test_support::fake_process(78, TaskState::Blocked);
+        process.sig_blocked = bit;
+        table.slots[0] = Some(process);
+        mark_expired_alarms(&mut table, &[78]);
+        let process = table.slots[0].as_ref().expect("process");
+        assert_ne!(process.sig_pending & bit, 0);
+        assert_eq!(process.state, TaskState::Blocked);
+
+        // Unrelated pids are untouched.
+        let mut table = ProcessTable::new();
+        table.slots[0] = Some(test_support::fake_process(79, TaskState::Running));
+        mark_expired_alarms(&mut table, &[80]);
+        assert_eq!(table.slots[0].as_ref().map(|p| p.sig_pending), Some(0));
     }
 }

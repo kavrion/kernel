@@ -45,6 +45,7 @@ pub(crate) fn complete_pending(
             options,
         } => crate::process::wait::complete_wait(table, slot, frame, status_ptr, pid, options),
         Pending::Vfork { child, released } => complete_vfork(table, slot, frame, child, released),
+        Pending::ConsoleRead { ptr, len } => complete_console_read(table, slot, frame, ptr, len),
         Pending::Futex { .. } => complete_futex(table, slot, frame),
         Pending::PipeRead { end, ptr, len } => {
             complete_pipe_read(table, slot, frame, &end, ptr, len)
@@ -130,6 +131,67 @@ pub(crate) fn complete_pending(
     };
     super::leave_completion(previous);
     outcome
+}
+
+/// Retry a blocked console read in the target address space.
+fn complete_console_read(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    ptr: u64,
+    len: u64,
+) -> PendingOutcome {
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let root = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(Frame::default(), |process| process.root);
+    let Ok(len) = usize::try_from(len) else {
+        set_frame_result(frame, Errno::EINVAL.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    let Some(buffer) = crate::syscall::user_slice_mut_for(root, ptr, len) else {
+        set_frame_result(frame, Errno::EFAULT.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    };
+    match crate::syscall::console_try_read(buffer) {
+        crate::syscall::ConsoleReadOutcome::Read(read) => {
+            set_frame_result(frame, read as i64);
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+        crate::syscall::ConsoleReadOutcome::WouldBlock => {
+            set_slot_state(table, slot, TaskState::Blocked);
+            PendingOutcome::Blocked
+        }
+        crate::syscall::ConsoleReadOutcome::Signal(signal) => {
+            let pgrp = crate::console::console_pgrp();
+            let mut delivered = false;
+            if pgrp > 0 && send_signal_in(table, -i64::from(pgrp), signal).is_ok() {
+                delivered = true;
+            }
+            if !delivered
+                && let Some(pid) = table
+                    .slots
+                    .get(slot)
+                    .and_then(|slot| slot.as_ref())
+                    .map(|process| process.tgid)
+                && let Ok(pid) = i64::try_from(pid)
+            {
+                let _ = send_signal_in(table, pid, signal);
+            }
+            set_frame_result(frame, Errno::EINTR.as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+    }
 }
 
 /// Finish a woken `flock` request.

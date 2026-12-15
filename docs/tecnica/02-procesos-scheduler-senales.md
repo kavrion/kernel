@@ -8,11 +8,11 @@ Tabla de procesos, planificación fair, FPU por tarea, `fork`/`clone`, señales,
 `process` es la capa de procesos del crate `kernel`:
 
 ```text
-MAX_PROCESSES = 8
-KERNEL_STACK_SIZE = 64 KiB
+MAX_PROCESSES = 32
+KERNEL_STACK_SIZE = 128 KiB
 CWD_MAX = 256
 PROCESSES: SpinLock<ProcessTable>
-  slots: [Option<Process>; 8]
+  slots: [Option<Process>; 32]
   current: usize
   next_pid: u64
 Process { pid, ppid, pgid, sid, tgid, group_leader, is_thread,
@@ -24,22 +24,45 @@ Process { pid, ppid, pgid, sid, tgid, group_leader, is_thread,
           in_sigsuspend: bool, sigsuspend_old_mask: u64,
           umask: u32, cred: Credentials, robust_list: RobustList,
           exit_status: i32 }
-SIG_ACTIONS: SpinLock<[[SigAction; 64]; 8]>   // por slot y señal-1
-CTTY: SpinLock<[Option<Arc<PtyPair>>; 8]>     // por slot del líder de sesión
+SIG_ACTIONS: SpinLock<[[SigAction; 64]; 32]>  // por slot y señal-1
+CTTY: SpinLock<[Option<Arc<PtyPair>>; 32]>    // por slot del líder de sesión
 Cwd { bytes: [u8; CWD_MAX], len: usize }   // absoluto, sin NUL, Copy
 Credentials { uid/euid/suid, gid/egid/sgid, fsuid/fsgid, groups, ngroups,
               caps: CapabilitySets, keepcaps, securebits }
 CapabilitySets { effective, permitted, inheritable, ambient, bounding }
 ```
 
+Huella estática con `MAX_PROCESSES = 32` (medida con Rust 1.100.0, x86_64):
+
+| Tabla | Tamaño por slot | Total |
+|---|---|---|
+| `PROCESSES` (`Option<Process>` = 1 600 B) | 1 600 B | 51 200 B en BSS |
+| `FD_TABLES` (`FD_MAX = 512`, `Option<FdSlot>` = 16 B) | 8 192 B | 262 144 B = 256 KiB en BSS |
+| `VMA_TABLES` (`MAX_VMAS = 256`, `Option<Vma>` = 56 B) | 14 336 B | 458 752 B = 448 KiB en BSS |
+| `PENDING` (`Option<Pending>` = 48 B) | 48 B | 1 536 B en BSS |
+| `SIG_ACTIONS` (`64 × SigAction` de 32 B) | 2 048 B | 65 536 B = 64 KiB en BSS |
+| `STACK_TOPS` | 8 B | 256 B en BSS |
+| `CHILD_STACKS` + `SYSCALL_STACK` (`kernel-core`) | 31 × 16 KiB + 16 KiB | 512 KiB en BSS |
+| pilas de kernel del scheduler | 32 × 128 KiB | 4 MiB en la arena de 64 MiB (no BSS) |
+
+La suma de las tablas listadas es 1 363 712 B (≈ 1.30 MiB, sin contar los
+bytes de los spinlocks), más la arena estática de 64 MiB que ya existía. En
+QEMU con 2 GiB de RAM es despreciable y deja 31 slots de hijo para systemd,
+journald y udevd con workers; con 16 slots se ahorrarían ~0.7 MiB pero solo
+quedarían 15 hijos, un margen insuficiente para una ráfaga de udev.
+
 - PID 1 se crea en `process::init(root, bootstrap_stack, brk)` con el root de
   arranque y el break del loader; `mmap_base` arranca en `USER_STACK_BOTTOM`,
   `vruntime` en 0 y `weight` en `NICE_0_LOAD`. `process` reserva una vez
-  `STACK_TOPS`, con 8 pilas de 64 KiB alineadas a 16 bytes en el heap; PID 1 y
-  los hijos usan esas pilas. La pila estática de 16 KiB de `kernel-core` queda
-  solo como respaldo de `bootstrap_stack`: `clone_address_space` es demasiado
-  profundo para ella y desbordaba el área GS adyacente. Las pilas se filtran
-  (no hay liberación) porque no existe un camino de release de stacks todavía.
+  `STACK_TOPS`, con 32 pilas de 128 KiB alineadas a 16 bytes en el heap
+  (4 MiB); PID 1 y los hijos usan esas pilas. La pila estática de 16 KiB y el
+  pool de 31 pilas hijas de 16 KiB de `kernel-core` (`CHILD_STACK_COUNT = 31`,
+  `CHILD_STACK_PROCESS_LIMIT = 32`) quedan como respaldo de la entrada
+  temprana; el assert de compilación exige que `MAX_PROCESSES` coincida con
+  `CHILD_STACK_PROCESS_LIMIT`. `clone_address_space` es demasiado profundo
+  para las pilas estáticas y desbordaba el área GS adyacente. Las pilas se
+  filtran (no hay liberación) porque no existe un camino de release de stacks
+  todavía.
 - `init` es idempotente (`Once`), no crea nada sin root, pila o `brk` válidos
   (`USER_BASE..=USER_STACK_BOTTOM`) y registra `on_syscall_exit` con
   `set_syscall_exit_hook` y `on_timer` con `set_timer_hook`; después deja
@@ -200,8 +223,10 @@ en `sched`/`process` porque necesita los `InterruptFrame`, la tabla, el FPU y
 el cambio de CR3.
 
 Limitaciones de esta versión: no hay EEVDF (sin deadline, slice objetivo ni
-`min_vruntime` global), no hay syscall `nice` (todos los pesos son
-`NICE_0_LOAD`), el tiempo de CPU no se mide con precisión (1 tick = 1 unidad y
+`min_vruntime` global), `getpriority`/`setpriority` (140/141) aceptan y guardan
+un nice por PID (con herencia en `fork`/`clone_thread`) pero todavía no lo
+aplican al peso del scheduler (todos los pesos son `NICE_0_LOAD`), el tiempo de
+CPU no se mide con precisión (1 tick = 1 unidad y
 las syscalls no cargan), el quantum es fijo (un tick del LAPIC), no hay
 runqueue por CPU ni balanceo SMP, y la inanición solo está acotada por
 `vruntime`, no por una garantía de latencia. Las propuestas de evolución están
@@ -251,9 +276,12 @@ del mismo modo, `fork` copia solo los campos pequeños del padre.
    `r11` reales) y pone `rax = 0`.
 3. Con la tabla bloqueada se copian solo los campos pequeños del `Process`
    actual (`root`, `pid`, `fs_base`, `brk`, `mmap_base`, `cwd`, `sig_blocked`,
-   `umask`) y se busca un slot libre (nunca el 0, reservado a PID 1). Sin
-   slot: `EAGAIN`. No se copia el `Process` entero para no añadir su
-   `FpuState` de 512 bytes a la pila de kernel.
+   `umask`) y se reserva un slot libre con `reserve_child_slot`/`free_slot`
+   (nunca el 0, reservado a PID 1). Sin slot: `NoMemory` y `fork`/`clone`
+   devuelven `-ENOMEM`; el `WouldBlock` (`EAGAIN`) queda solo para la falta
+   de frame/estado de syscall, no para la tabla llena. Un slot reapeado vuelve
+   a ser el siguiente candidato. No se copia el `Process` entero para no
+   añadir su `FpuState` de 512 bytes a la pila de kernel.
 4. `init::clone_address_space(root)` bloquea `FRAME_ALLOCATOR` y llama
    `user_space::clone_user_space`: copia la ventana baja y la región alta a
    frames nuevos, comparte las hojas supervisoras y el kernel, y libera todo lo
@@ -274,9 +302,11 @@ del mismo modo, `fork` copia solo los campos pequeños del padre.
    con 0.
 
 Los recursos se reservan antes de ocupar el slot, así que un fallo no deja
-procesos a medias. Sin frames o pila se devuelve `ENOMEM`; los errores del
-clonador se propagan como `-errno`. Ya no existe `fork_frame` ni copia del
-frame a la pila hija.
+procesos a medias. Sin slot, frames o pila se devuelve `ENOMEM`; los errores
+del clonador se propagan como `-errno`. Ya no existe `fork_frame` ni copia del
+frame a la pila hija. `free_slot` también se aplica en `clone_thread`, de modo
+que ambos caminos comparten el mismo error y reutilizan el menor hueco libre
+cuando se cosecha un zombie.
 
 Los hilos usan `clone(CLONE_THREAD|CLONE_VM)`: `clone_thread` reserva un slot
 con el líder del grupo, pila y TLS propios, y comparte `tgid`, root, VMAs y
@@ -286,8 +316,8 @@ tabla con `current_resource_slot`, así que un hilo ve los mismos descriptores
 que su líder. `tgkill` puede dirigirse a cualquier `tid` del grupo y
 `exit_group` termina el grupo completo.
 Los detalles de `tgid`/`group_leader` viven en la tabla de procesos; el estado
-de señales se mantiene por slot. El máximo es de 8 slots y `exec` solo se
-permite desde el líder.
+de señales se mantiene por slot. El máximo es de 32 slots (PID 1 más 31
+procesos/hilos) y `exec` solo se permite desde el líder.
 
 ## cwd por proceso
 
@@ -312,7 +342,7 @@ ruta absoluta, sin NUL y de longitud `<= CWD_MAX` (`ENAMETOOLONG` si no cabe) y
 
 Se modelan las señales 1..=64 con pending de 64 bits (señal `n` = bit `n-1`)
 y una tabla global de acciones por slot y `sig-1`
-(`SIG_ACTIONS: SpinLock<[[SigAction; 64]; 8]>`). `Process::sig_blocked` se
+(`SIG_ACTIONS: SpinLock<[[SigAction; 64]; 32]>`). `Process::sig_blocked` se
 hereda con `fork`; el hijo empieza con `sig_pending = 0`. `execve` pone la
 máscara y el pending a 0, convierte handlers capturados a `SIG_DFL` y conserva
 `SIG_IGN` (`reset_signals_for_exec`); `exit` y la muerte por señal limpian la
@@ -491,6 +521,17 @@ ambient vacíos.
 durante la operación: el closure no puede volver a entrar en `execve`,
 `clone_address_space` ni el loader.
 
+`sys_execve` copia `path`, `argv` y `envp` de memoria de usuario antes de
+llamar a `exec::execve`: acepta hasta 128 entradas de `argv`
+(`MAX_EXEC_ARGS`) y 256 de `envp` (`MAX_EXEC_ENVP`), con cadenas de hasta
+4096 bytes cada una (`MAX_EXEC_STRING`). `user_string_array`/`read_string_array`
+construyen `Vec<String>` en heap con reserva fallible, así que la pila del
+kernel solo contiene estado escalar; exceder cualquiera de los límites devuelve
+`E2BIG`, un fallo de reserva `ENOMEM`, un puntero inválido `EFAULT` y UTF-8
+inválido `EINVAL`. Después el constructor del stack SysV decide si el frame
+cabe: 16 KiB para binarios estáticos y 8 MiB de pila alta para dinámicos; si
+no cabe devuelve `E2BIG`.
+
 Flujo:
 
 1. `current_frame()` (si no hay, `EINVAL`) y `process::current_root()`.
@@ -508,7 +549,10 @@ Flujo:
    builtin `bb` de la shell ejecuta `bin/busybox` con
    `argv = ["busybox", NULL]`.
 3. `user::initial_stack_size` valida el tamaño antes de tocar memoria;
-   `argv`/`envp` que no caben devuelven `E2BIG`.
+   `argv`/`envp` que no caben en la pila de 16 KiB devuelven `E2BIG` (los
+   límites de número de entradas y longitud de cadena ya se aplicaron en
+   `sys_execve`; los binarios dinámicos usan el stack alto de 8 MiB con
+   `dynamic::stack_size`/`build_stack`).
 4. `clone_address_space(old_root)` copia ambas regiones a frames nuevos y
    comparte el kernel; las hojas `SHARED` conservan su página física.
    `user_space::clear_user_space` libera las hojas USER y los PT privados del
@@ -625,8 +669,8 @@ queda nadie, el CPU se detiene.
   devuelve 0. El hook de salida guarda el frame y elige otro proceso.
 - Sin hijos devuelve `ECHILD`. `rusage` se ignora.
 
-La tabla `Pending` (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`) contiene
-`Wait`, `PipeRead`, `PipeWrite`, `EventfdRead`, `PtyRead`, `PtyWrite`,
+La tabla `Pending` (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`, 32 × 48 B)
+contiene `Wait`, `PipeRead`, `PipeWrite`, `EventfdRead`, `PtyRead`, `PtyWrite`,
 `NetRead`, `Poll`, `Epoll`, `Futex` y `Flock`. Se vacía al reapear, en
 `exit`/muerte por señal y
 al reutilizar un
@@ -656,6 +700,9 @@ tabla; su finalización específica se describe en `04-ipc-terminal-proc.md` y
 
 Los límites del scheduler están al final de la sección de fórmulas CFS-like.
 
+- La tabla admite 32 procesos/hilos (PID 1 en el slot 0 y 31 hijos). No se
+  aplica `RLIMIT_NPROC` (se informa `RLIM_INFINITY`); cuando la tabla está
+  llena, `fork`/`clone` devuelven `-ENOMEM` y un slot cosechado se reutiliza.
 - `vfork` se sirve como `fork`; `clone` sin `CLONE_THREAD` también copia el
   address space, mientras que `CLONE_THREAD|CLONE_VM` crea un hilo real que
   comparte root y VMAs del líder. No hay compartición de address space entre

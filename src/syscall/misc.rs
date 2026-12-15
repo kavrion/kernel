@@ -19,9 +19,9 @@ use crate::process::{
 
 use super::user::{user_cstr, user_slice_mut, write_user, write_user_u64};
 use super::{
-    ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS, PR_SET_CHILD_SUBREAPER, PR_SET_DUMPABLE,
-    PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG, RANDOM_FALLBACK_SEED, RANDOM_STATE,
-    TIMER_TICKS_PER_SEC, XORSHIFT_MULTIPLIER,
+    ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS, PR_GET_DUMPABLE, PR_SET_CHILD_SUBREAPER,
+    PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG, RANDOM_FALLBACK_SEED,
+    RANDOM_STATE, TIMER_TICKS_PER_SEC, XORSHIFT_MULTIPLIER,
 };
 
 /// `uname(buf)`: copy a Linux `struct utsname` into the user buffer.
@@ -174,12 +174,19 @@ const SECURE_ALL_LOCKS: u32 = SECBIT_NOROOT_LOCKED
 /// `prctl(option, ...)`: modelled capability/securebits options plus the
 /// historical success no-op subset.
 ///
+/// `PR_GET_DUMPABLE` reports the traditional dumpable value `1`: util-linux
+/// `agetty` and `login` query it before loading credentials from
+/// `$CREDENTIALS_DIRECTORY`, and `-EINVAL` made them take the wrong branch.
+/// `PR_SET_DUMPABLE` stays an accepted no-op and does not change the reported
+/// value yet.
+///
 /// The no-op options (`PR_SET_NAME`, `PR_SET_DUMPABLE`, `PR_SET_NO_NEW_PRIVS`,
 /// `PR_SET_PDEATHSIG` and `PR_SET_CHILD_SUBREAPER`) never read user memory or
 /// the process table. Everything else runs under the caller credentials and is
 /// persisted only when the operation changes them.
 pub(super) fn sys_prctl(option: u64, arg2: u64, arg3: u64, _arg4: u64, _arg5: u64) -> i64 {
     match option {
+        PR_GET_DUMPABLE => 1,
         PR_SET_PDEATHSIG
         | PR_SET_DUMPABLE
         | PR_SET_NAME
@@ -522,6 +529,33 @@ fn next_random() -> u64 {
     }
 }
 
+/// `keyctl` commands used by `pam_keyinit`.
+const KEYCTL_GET_KEYRING_ID: u64 = 0;
+const KEYCTL_JOIN_SESSION_KEYRING: u64 = 1;
+const KEYCTL_REVOKE: u64 = 3;
+const KEYCTL_LINK: u64 = 8;
+
+/// `keyctl(cmd, arg2, arg3, arg4, arg5)`: minimal session-keyring stub.
+///
+/// The kernel has no keyring subsystem. `pam_keyinit` (optional in the Arch
+/// login stack) only needs the session-keyring queries and link/revoke calls to
+/// succeed so `pam_open_session` can proceed:
+///
+/// - `KEYCTL_GET_KEYRING_ID` and `KEYCTL_JOIN_SESSION_KEYRING` return success
+///   (`0`) without creating a keyring (the keyring name and special ids are
+///   not stored).
+/// - `KEYCTL_REVOKE` and `KEYCTL_LINK` return success as no-ops.
+/// - Every other command returns `-ENOSYS`.
+///
+/// The arguments are not dereferenced because no key object exists.
+pub(super) fn sys_keyctl(cmd: u64, _arg2: u64, _arg3: u64, _arg4: u64, _arg5: u64) -> i64 {
+    match cmd {
+        KEYCTL_GET_KEYRING_ID | KEYCTL_JOIN_SESSION_KEYRING => 0,
+        KEYCTL_REVOKE | KEYCTL_LINK => 0,
+        _ => Errno::ENOSYS.as_i64(),
+    }
+}
+
 /// Linux reboot(2) magic values.
 const LINUX_REBOOT_MAGIC1: u64 = 0xfee1dead;
 const LINUX_REBOOT_MAGIC2: u64 = 0x28121969;
@@ -627,6 +661,40 @@ mod tests {
         assert_eq!(
             dispatch(nr::SYSINFO, u64::MAX, 0, 0, 0, 0, 0),
             Errno::EFAULT.as_i64()
+        );
+    }
+
+    #[test]
+    fn prctl_get_dumpable_reports_enabled() {
+        for args in [(0, 0), (1, 0), (2, 0), (u64::MAX, 0)] {
+            assert_eq!(
+                dispatch(nr::PRCTL, PR_GET_DUMPABLE, args.0, args.1, 0, 0, 0),
+                1
+            );
+        }
+        assert_eq!(dispatch(nr::PRCTL, PR_SET_DUMPABLE, 0, 0, 0, 0, 0), 0);
+        assert_eq!(dispatch(nr::PRCTL, PR_GET_DUMPABLE, 0, 0, 0, 0, 0), 1);
+        assert_eq!(
+            dispatch(nr::PRCTL, 0xdead, 0, 0, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+    }
+
+    #[test]
+    fn keyctl_stub_covers_pam_keyinit_commands() {
+        assert_eq!(
+            dispatch(nr::KEYCTL, KEYCTL_GET_KEYRING_ID, 0, 0, 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            dispatch(nr::KEYCTL, KEYCTL_JOIN_SESSION_KEYRING, 0, 0, 0, 0, 0),
+            0
+        );
+        assert_eq!(dispatch(nr::KEYCTL, KEYCTL_LINK, 0, 0, 0, 0, 0), 0);
+        assert_eq!(dispatch(nr::KEYCTL, KEYCTL_REVOKE, 1, 0, 0, 0, 0), 0);
+        assert_eq!(
+            dispatch(nr::KEYCTL, 99, 0, 0, 0, 0, 0),
+            Errno::ENOSYS.as_i64()
         );
     }
 }

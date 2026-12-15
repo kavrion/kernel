@@ -10,8 +10,8 @@ no se compila el handler (evita conflicto con `std`).
 
 ## Tests de host
 
-**503 tests de host en este crate** (1790 en el workspace a fecha de
-2026-12-11). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
+**757 tests de host en este crate** (2091 en el workspace a fecha de
+2026-12-14). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
 eventfd, red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
 punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
@@ -19,13 +19,13 @@ punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 `stat_to_abi`, la resolución `AT_FDCWD`/absoluta/`AT_EMPTY_PATH`, el rechazo
 de punteros inválidos de `stat`/`fstat`/`newfstatat`/`access`/`faccessat`,
 los valores nominales de los relojes y sus errores (`-EINVAL`/`-EFAULT`), y
-número desconocido (`-ENOSYS`). El total de 1790 incluye 503 tests en `kernel`,
-168 en `kernel-fs`, 134 en `kernel-drivers`, 106 en `kernel-net`, 103 en
-`kernel-gfx`, 154 en `kernel-core`, 108 en `ext4-ro`, 61 en `kernel-libs` y 61
-entre `kernel-abi` (23), `kernel-boot` (3), `kernel-user` (23) y
-`free-list-alloc` (12).
-Los tests de los demás crates se ejecutan aparte y no forman parte de los 498
-de este crate.
+número desconocido (`-ENOSYS`). El total de 2091 incluye 757 tests en `kernel`,
+280 en `kernel-fs`, 279 en `kernel-drivers`, 149 en `kernel-net`, 103 en
+`kernel-gfx`, 185 en `kernel-core`, 108 en `ext4-ro`, 61 en `kernel-libs`, 86 en
+`kma`, 39 en `kernel-abi`, 23 en `kernel-user`, 12 en `free-list-alloc`, 6 en
+`kernel-tools` y 3 en `kernel-boot`.
+Los tests de los demás crates se ejecutan aparte y no forman parte de los de
+este crate.
 
 ### Scheduler y procesos
 
@@ -44,8 +44,10 @@ de este crate.
   `set_root` (slot actual, root cero/desalineado, tabla vacía), `process_fs_base`
   y `set_fs_base` (slot actual, tabla vacía), fallback 1/0 y FS base 0 antes de
   `init`, rechazo de `init` inválido sin crear procesos, `wait_child`
-  (zombie exacto/`-1`, hijos vivos, hijos de otro padre, `ECHILD`) y alineación
-  del pool de pilas. `Cwd` cubre default `/`, `set`/`as_str`, ruta relativa y
+  (zombie exacto/`-1`, hijos vivos, hijos de otro padre, `ECHILD`), llenado de
+  la tabla de 32 slots con `ENOMEM` y reutilización de huecos, alineación y
+  unicidad de las 32 pilas de 128 KiB y huella estática documentada (1 363 712 B)
+  de proceso/VMA/pending/señales/stacks. `Cwd` cubre default `/`, `set`/`as_str`, ruta relativa y
   NUL (`-EINVAL`) y `CWD_MAX + 1` (`-ENAMETOOLONG`); helpers de cwd, máscara de
   señales (`signal_mask_after` BLOCK/UNBLOCK/SETMASK) y `umask` (roundtrip
   `0o022 -> 0o077 -> 0o022`) sobre una tabla fake; `pid_exists` y `kill` con
@@ -93,7 +95,11 @@ de este crate.
 ### Syscalls
 
 - Tests de `syscall`: `user_cstr`/`user_string_array` con punteros nulos, fuera
-  de la ventana o con menos de ocho bytes, `NULL` como array vacío, `execve`
+  de la ventana o con menos de ocho bytes, `NULL` como array vacío, colección
+  de hasta `MAX_EXEC_ARGS`/`MAX_EXEC_ENVP` entradas (más de 32) con `-E2BIG` al
+  exceder y límite comprobado antes de decodificar, layout del stack SysV con
+  128 `argv` + 256 `envp` y rechazo `E2BIG` de frames estáticos demasiado
+  grandes, `execve`
   con rutas inválidas (`-EFAULT`) sin ejecutar nada real, `arch_prctl` con
   códigos inválidos/GS (`-EINVAL`), `ARCH_GET_FS` con punteros inválidos
   (`-EFAULT`) y `ARCH_SET_FS` sin tabla de procesos (`-EAGAIN`), `uname` y
@@ -142,9 +148,10 @@ de este crate.
   EOF, error de lectura sin insertar, invalidación por inodo, LRU con capacidad
   1/2/3, alineación de `PageBuf`, páginas pinned que no se desalojan ni
   invalidan y pueden superar la capacidad, `unpin`/`unpin_range`, underflows,
-  `pin_existing` sin página (`NotFound`) y pins duplicados al estilo `fork`.
-  Los tests de PTEs `SHARED`/`SOFTWARE_SHARED`, `clone_user_space` y
-  `clear_user_space` con hojas `PROT_NONE` altas viven en `kernel-core`.
+  `pin_existing` sin página (`NotFound`), pins duplicados al estilo `fork` y
+  `fd_read` a través del page cache con invalidación por escritura y cruce de
+  página/EOF. Los tests de PTEs `SHARED`/`SOFTWARE_SHARED`, `clone_user_space`
+  y `clear_user_space` con hojas `PROT_NONE` altas viven en `kernel-core`.
 - Tests de `process/vma`: insert/remove/protect, place top-down, splits y
   pinned/shared. La tabla usa `MAX_VMAS = 256` y los tests derivan el tamaño de
   esa constante, así que ya no hay conteos fijos de 64; las 256 entradas cubren
@@ -280,15 +287,24 @@ de este crate.
   alineaciones y offsets exactos, rechazo de tamaños inválidos, selección de
   Queue Size, límites de trama (MTU 1500, `MAX_FRAME_SIZE` 1514), longitudes
   del used ring, wrap de slots y flags RX/TX. Sin I/O ni DMA reales.
-- Tests de `syscall/net`: roundtrip de `sockaddr_in` con puerto e IP en orden
-  de red, `sin_family` en orden de host, rechazo de longitudes cortas y
-  familias distintas, y layout de `SockaddrIn` de 16 bytes. Los tests de
-  `socket` cubren `SOCK_CLOEXEC`/`SOCK_NONBLOCK`, `IPPROTO_TCP`/`IPPROTO_UDP`,
-  protocolo/type inválidos y `EAFNOSUPPORT`; los de `getsockopt` cubren
-  `ENOTSOCK`/`EBADF`, `ENOPROTOOPT` antes de tocar punteros y `EFAULT`; los de
-  TCP confirman que `sendto` con dirección nula usa el stream (`ENETDOWN` sin
-  pila), una dirección no nula da `EISCONN` y `recvfrom` ignora `addr`/`addrlen`
-  (lectura de longitud cero = 0).
+- Tests de `syscall/net`: roundtrip de `sockaddr_in`/`sockaddr_un`/`sockaddr_nl`,
+  rechazo de longitudes/familias inválidas, `socketpair`, `sendmsg`/`recvmsg` en
+  todas las familias, cmsgs `SCM_CREDENTIALS` y timestamps OLD/NEW,
+  `SO_TIMESTAMP*`/`SO_TIMESTAMPING*`, `SO_PASSRIGHTS`,
+  `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`, `SOL_NETLINK` ADD/DROP/LIST y hook de
+  uevent de sysfs (`uevent::tests`), `sendmsg` AF_UNIX a pathname/abstract y
+  errores, `SCM_RIGHTS` en datagramas/streams con fds de pipe/memfd, cierre del
+  original, `MSG_CMSG_CLOEXEC`, truncado con cierre de no entregados y cmsgs
+  malformados, buffers duplicados/`*BUFFORCE`, `SO_PASSPIDFD` y `SO_PEERCRED`.
+  Los ciclos de dos peticiones y dos respuestas sobre una misma conexión
+  stream cubren `poll`/`epoll` bloqueantes con finalización real, lecturas
+  parciales, `SCM_RIGHTS` en petición/respuesta, `SCM_CREDENTIALS` explícito y
+  `SO_PASSCRED`, el despertar de escritores `POLLOUT` al drenar el canal y
+  `accept4` bloqueante en dos conexiones sucesivas.
+  Los de `getsockopt` cubren `ENOTSOCK`/`EBADF`, `ENOPROTOOPT` antes de tocar
+  punteros y `EFAULT`; los de TCP confirman que `sendto` con dirección nula usa
+  el stream (`ENETDOWN` sin pila), una dirección no nula da `EISCONN` y
+  `recvfrom` ignora `addr`/`addrlen` (lectura de longitud cero = 0).
 - Tests de `fd`: un socket TCP y un socket UDP se crean, `fstat` devuelve
   `S_IFSOCK | 0o600`, `lseek` da `-ESPIPE`, `getdents` `-ENOTDIR` y
   `read`/`write`/`poll` devuelven `ENETDOWN`/sin readiness sin pila.
@@ -441,7 +457,9 @@ de este crate.
   (tmpfs) y `/usr/bin/hello-dyn` (`CpioFs`) con `mmap` file-backed; exige
   `filemap: ok`, `filemap: status=0` y, cuando el `CpioFs` está presente,
   `filemap: share ok` (las páginas RO de `CpioFs` se comparten desde la page
-  cache). Rechaza `offset` no alineado y `MAP_SHARED|PROT_WRITE`.
+  cache). El fixture histórico `filemap.rs` aún espera `EINVAL` de
+  `MAP_SHARED|PROT_WRITE` sobre `/hello.txt` (tmpfs), por lo que debe
+  actualizarse en `kernel-tests` ahora que tmpfs declara `shared_writable`.
 - Smoke `job` en QEMU/OVMF (`job-smoke.py`): el fixture `/bin/job` para un hijo
   girando con `SIGSTOP`, lo reporta con `wait4(WUNTRACED)`, lo reanuda con
   `SIGCONT`, comprueba `WCONTINUED`, lo vuelve a parar y lo mata con `SIGKILL`.

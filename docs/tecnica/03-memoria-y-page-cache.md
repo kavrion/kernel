@@ -52,8 +52,10 @@ ABI de seis argumentos:
   `MAP_SHARED`. Inserta una `Vma::anon` y materializa páginas zeroed.
 - Fichero: `fd` se resuelve con `vfs::fd_inode`, debe ser un fichero regular
   con `cache_id` y `offset` alineado a 4 KiB y menor que el tamaño. Se admiten
-  `MAP_PRIVATE` RO/RX/RW y `MAP_SHARED` RO; `MAP_SHARED` escribible devuelve
-  `EINVAL`. La VMA guarda `(fs_id, ino)`, `file_offset`, `pinned` y `shared`.
+  `MAP_PRIVATE` RO/RX/RW y `MAP_SHARED` RO/RW; un `MAP_SHARED` escribible exige
+  `Inode::shared_writable()` y devuelve `EINVAL` si el inodo no lo declara. La
+  VMA guarda `(fs_id, ino)`, `file_offset`, `pinned`, `shared` y
+  `shared_dirty`.
 - Sin `MAP_FIXED` busca el hueco más alto en
   `[USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP]` con guard page y lo inserta en la
   misma sección crítica de `VMA_TABLES`, de modo que dos `mmap` concurrentes no
@@ -64,29 +66,56 @@ ABI de seis argumentos:
   materializa cada página según el kind: zero para anónimo, contenido desde el
   page cache para fichero.
 - Un inodo con `Inode::cache_sharable() == true` (CpioFs y ext4 RO) comparte
-  la página física en mapeos RO/RX y `MAP_SHARED` RO: `pin_page` fija la
+  la página física en mapeos RO/RX (privados o compartidos): `pin_page` fija la
   entrada, `user::map_page_phys` mapea la dirección física con
-  `PageFlags::SHARED` y el pin cuenta un PTE. Los inodos mutables (tmpfs,
-  overlay, devtmpfs, procfs) devuelven `false` y usan `read_page` +
+  `PageFlags::SHARED` y el pin cuenta un PTE. Los inodos mutables que no
+  declaran `shared_writable` (overlay, devtmpfs, procfs) usan `read_page` +
   `map_page_bytes` con copia privada.
+- Un fichero tmpfs declara `shared_writable() == true` y `cache_sharable() ==
+  false`: los mapeos `MAP_SHARED` (RO o RW) comparten las páginas pinneadas del
+  page cache con PTEs `SHARED` y protección según `prot`; los `MAP_PRIVATE`
+  siguen copiando a frames privados. `MAP_SHARED|PROT_READ` también se fija en
+  el page cache para que un `mprotect` posterior a RW conserve la compartición
+  sin cambiar la página física; la VMA marca `shared_dirty` en cuanto se
+  concede escritura y lo conserva si luego se retira. Los inodos sin
+  `shared_writable` mantienen el rechazo de `MAP_SHARED` a RW con `EINVAL`.
 - `fork` clona los PTEs; las hojas `SHARED` conservan la página física y
   `pin_forked_file_pages` añade un `pin_existing` por página. Las hojas
   `PROT_NONE` altas se copian como datos del proceso.
 - `mprotect` a RW sobre un mapeo privado `pinned` privatiza: lee cada página
   del cache, la mapea en un frame privado, actualiza la VMA a `pinned = false`
   y suelta los pins; si falla a mitad, desmapea lo nuevo, remapea las hojas
-  `SHARED` y devuelve el error. Un `MAP_SHARED` a RW devuelve `EINVAL` porque
-  no hay writeback. `mprotect` `PROT_NONE` -> RO comparte si el inodo es
-  compartible; `PROT_NONE` -> RW materializa copias privadas.
+  `SHARED` y devuelve el error. Sobre un mapeo `MAP_SHARED` de un inodo
+  `shared_writable`, `mprotect` a RW conserva `pinned`, mantiene el PTE
+  `SHARED` y solo actualiza los bits de protección (y `shared_dirty`); en otros
+  inodos `MAP_SHARED` a RW devuelve `EINVAL`. `mprotect` `PROT_NONE` -> RO/RW
+  comparte y fija las páginas si el inodo es compartible/`shared_writable`;
+  `PROT_NONE` -> RW en un mapeo privado de un inodo no compartible materializa
+  copias privadas.
 - Si la asignación o la protección fallan, se liberan las páginas parciales,
   se sueltan los pins tomados y se retira la VMA. Al terminar se ejecuta
   `flush_tlb_range`.
+- Las lecturas normales de ficheros regulares (`fd_read`/`fd_pread` en
+  `kernel/src/fd/ops.rs`) usan el mismo page cache para inodos con `cache_id` y
+  `file_type == File` (tmpfs, ext4 y CpioFs): se leen páginas de 4 KiB con
+  `page_cache::read_page`, se copia el rango solicitado y se respeta EOF
+  (`offset >= size` devuelve 0 sin pedir páginas). `fd_read` avanza el cursor
+  del fichero; `fd_pread` no lo toca. Los descriptores solo de escritura,
+  directorios, symlinks y dispositivos siguen el camino genérico `File::read`.
+  `read_page` no registra el inodo en el mapa `CacheId -> InodeRef` (los
+  llamadores de `mmap` lo hacen explícitamente con `register_inode`), evitando
+  retener inodos por cada lectura; la invalidación por `notify_modified` en
+  `write`/`truncate` descarta las páginas no pinneadas.
 
 `process::munmap` y `process::mprotect` trabajan sobre las VMAs altas:
 `munmap` limpia PTEs (las `SHARED` sin liberar la página), libera frames
-privados, suelta pins con `unpin_removed` y parte/elimina VMAs; `mprotect`
-exige cobertura completa, actualiza VMA y PTEs, rechaza W^X, materializa
-`PROT_NONE` y conserva `kind/file/file_offset/pinned/shared` al dividir.
+privados, escribe de vuelta las páginas sucias de las VMAs `MAP_SHARED` de
+inodos `shared_writable`, suelta pins con `release_vma` y parte/elimina VMAs;
+`mprotect` exige cobertura completa, actualiza VMA y PTEs, rechaza W^X,
+materializa `PROT_NONE` y conserva `kind/file/file_offset/pinned/shared/
+shared_dirty` al dividir. `reset_slot` (reaping/exec/fin de hilo) copia las VMAs,
+vacía la tabla, suelta el lock y llama a `release_vma`, de modo que el writeback
+y el unpin no corren con `VMA_TABLES` tomado.
 
 `user::map_anon`/`map_zero_page`/`map_page_bytes` asignan un frame por página,
 lo zeroan o copian el contenido, y lo mapean con los flags pedidos;
@@ -108,46 +137,82 @@ la capacidad.
 
 API y contabilidad:
 
-- `read_page(id, inode, page)` rellena si falta y devuelve la página sin pin.
+- `read_page(id, inode, page)` rellena si falta y devuelve la página sin pin;
+  no añade el inodo al registro `CacheId -> InodeRef`, de modo que puede usarse
+  como read-through de `read(2)`/`pread(2)` sin crecimiento ilimitado del mapa
+  de inodos.
 - `pin_page` rellena si falta y suma un pin; `pin_existing` exige que la
   página ya esté residente (fork) y devuelve `NotFound` si la invariante se
   rompe; `unpin`/`unpin_range` descuentan y cuentan underflows.
 - `register_inode`/`inode` permiten resolver un `CacheId` a su inodo para
-  materializar un `PROT_NONE` y para `mprotect`.
+  materializar un `PROT_NONE`, para `mprotect` y para el writeback; `mmap` los
+  usa al crear la VMA. `pin_page` también registra el inodo.
+- `resident_page(id, page)` devuelve la página residente sin rellenar ni tocar
+  pines; el writeback la usa para leer el `PageBuf` y llamar a `Inode::write`
+  con el lock del page cache liberado.
 - `invalidate`/`invalidate_all` descartan solo entradas sin pin y cuentan los
   saltos; el hook de modificación de tmpfs sigue invalidando su inodo.
 - `CacheStats` expone páginas, bytes, páginas pinned, referencias, hits,
   misses, fills, evictions, pin/unpin y skips. `/proc/meminfo` publica
   `PageCachePages`, `PageCachePinned` y `PageCacheRefs` (y `Cached` en KiB).
 
-El lock global `PAGE_CACHE` se toma solo para probar, fijar e insertar; el
-relleno llama a `Inode::read` sin el lock (orden `PAGE_CACHE -> inode/FS ->
-block device`). No hay estado `Loading` ni cola de espera porque el kernel es
-mono-CPU; SMP lo necesitará. No hay páginas sucias, writeback ni COW, y
-`MAP_SHARED` escribible no está soportado: por eso solo los filesystems
-inmutables declaran `cache_sharable`.
+El lock global `PAGE_CACHE` se toma solo para probar, fijar, insertar y
+consultar páginas residentes; el relleno llama a `Inode::read` y el writeback a
+`Inode::write` sin el lock (orden `PAGE_CACHE -> inode/FS -> block device`). No
+hay estado `Loading` ni cola de espera porque el kernel es mono-CPU; SMP lo
+necesitará. No hay páginas sucias por página ni COW: la VMA `shared_dirty`
+indica que un mapeo compartido puede tener escrituras y el writeback se hace al
+desmapear, al reapear o en `msync`.
+
+Writeback y coherencia de mapeos compartidos escribibles:
+
+- `release_vma` escribe cada página del rango con `Inode::write(offset, data)`
+  antes de `unpin_range`; el `len` se recorta al tamaño actual del inodo para
+  no extender el fichero con ceros. Después de soltar los pins invalida el
+  inodo para descartar páginas obsoletas que la invalidación anterior hubiera
+  saltado por estar pinned. Los errores de writeback en teardown se ignoran
+  porque `munmap`/`exit` no pueden fallar; `msync` sí los propaga.
+- `msync(addr, len, flags)` (syscall 26) valida que haya exactamente uno de
+  `MS_SYNC`/`MS_ASYNC`, rechaza bits desconocidos y direcciones no alineadas,
+  acepta `MS_INVALIDATE` como no-op (las páginas pinneadas por VMAs vivas no se
+  pueden invalidar) y hace el writeback síncrono de los rangos sucios. El rango
+  bajo es no-op; un rango alto no cubierto por VMAs devuelve `ENOMEM`.
+- Varios mapeos `MAP_SHARED` del mismo fichero comparten la página física del
+  page cache y ven las escrituras entre sí. `write(2)`/`ftruncate(2)` sobre
+  tmpfs actualizan el inodo y llaman `notify_modified`, pero `invalidate` salta
+  las páginas pinneadas: el mapeo puede seguir viendo la página antigua y un
+  writeback posterior puede sobrescribir el cambio de `write(2)`. El truncado
+  está acotado porque el writeback se recorta al tamaño actual. No hay
+  seguimiento de páginas sucias ni bloqueo por página; los mapeos `MAP_PRIVATE`
+  y las copias de overlay/devfs/procfs mantienen la semántica privada.
 
 Ciclo de vida de una hoja `SHARED`:
 
-- `mmap` RO/RX de un inodo compartible hace `pin_page` y mapea la página con
-  `SHARED`; un fallo posterior en la materialización suelta el rango pinned y
-  deshace VMA/PTEs.
+- `mmap` RO/RX de un inodo compartible y `MAP_SHARED` (RO/RW) de un inodo
+  `shared_writable` hacen `pin_page` y mapean la página con `SHARED`; un fallo
+  posterior en la materialización suelta el rango pinned y deshace VMA/PTEs.
 - `fork`/`clone` copia la hoja por dirección y conserva la página física;
   `pin_forked_file_pages` añade un pin por PTE y lo revierte si el hijo no llega
   a publicarse. `clone_thread` no duplica pins.
 - `mprotect` privado pinned -> RW copia a frames privados y suelta los pins;
   `mprotect` a `PROT_NONE` mantiene la hoja present (sin `USER`) para que una
-  protección posterior la restaure. `MAP_SHARED` -> RW se rechaza con `EINVAL`.
-- `munmap`, `MAP_FIXED` y el reaping llaman a `unpin_removed`/`reset_slot`;
+  protección posterior la restaure. `mprotect` de `MAP_SHARED` -> RW conserva
+  pin y PTE `SHARED` si el inodo es `shared_writable`; en otro caso devuelve
+  `EINVAL`.
+- `munmap`, `MAP_FIXED` y el reaping llaman a `release_vma`/`reset_slot`:
+  writeback de páginas sucias antes del `unpin_range` y liberación de pins;
   `clear_user_space` limpia las hojas `SHARED` sin liberar la página. `exec`
   destruye el root viejo y suelta sus pins tras activar el nuevo.
 - Las hojas `PROT_NONE` altas que no son `SHARED` se copian y liberan como
   datos del proceso; las supervisoras de la ventana baja nunca se tocan.
 
-Límites: 256 VMAs por proceso (`MAX_VMAS`), sin COW, sin writeback y sin
-`MAP_SHARED` escribible; la pila dinámica de la región alta llega con
-`PT_INTERP`/ld.so. Los tests usan `MAX_VMAS` en vez de un 64 literal, y las 256
-entradas cubren los más de 64 mappings que reqwest/tokio crean con sus hilos.
+Límites: 256 VMAs por proceso (`MAX_VMAS`), sin COW y sin demanda de páginas;
+el writeback de `MAP_SHARED` escribible existe solo para inodos
+`shared_writable` (tmpfs) y se ejecuta al desmapear, al reapear o en `msync`,
+sin páginas sucias por página ni coherencia fuerte con `write(2)`/`truncate(2)`
+concurrentes. La pila dinámica de la región alta llega con `PT_INTERP`/ld.so.
+Los tests usan `MAX_VMAS` en vez de un 64 literal, y las 256 entradas cubren
+los más de 64 mappings que reqwest/tokio crean con sus hilos.
 
 ## Loader dinámico
 
@@ -184,21 +249,30 @@ después se aplican los
 permisos finales (W^X: RW y EX no pueden coexistir). El mapeo usa
 `user::map_page`, una versión out-of-line de `PageTableBuilder::map` que recorre
 las tablas con `PageTableMemory`/`FrameSource` y zeroa las tablas nuevas entrada
-a entrada. La pila de kernel por proceso es de 64 KiB y varios
+a entrada. La pila de kernel por proceso es de 128 KiB y varios
 `PageTable::new()` de 4 KiB alineados en el mismo frame la desbordaban.
 
 ## Límites de memoria
 
 - `munmap`/`mprotect` son reales en la región alta; `brk` al decrecer no libera
-  frames. Sin COW, sin writeback, sin `MAP_SHARED` escribible y sin page faults
-  de demanda.
+  frames. Sin COW y sin page faults de demanda; el writeback de `MAP_SHARED`
+  escribible se limita a tmpfs (`shared_writable`) y se hace al desmapear/`exit`
+  o en `msync`.
 - `execve` carga ELF estáticos y dinámicos (`PT_INTERP`); un `ET_DYN` que no
   cabe en la ventana baja usa la ventana alta de main de 16 MiB (`xpm`), el
   intérprete dispone de 8 MiB y no hay COW.
-- `envp` se copia a la pila; la shell pasa `NULL`, pero la closure dinámica
-  construye un entorno mínimo.
-- La página de page cache se comparte solo con inodos inmutables
-  (`cache_sharable`); tmpfs, overlay, devtmpfs y procfs usan copia privada en
-  los mapeos RO.
-- El page cache se usa en mappings file-backed; las lecturas normales de ext4
-  no pasan por él (ver [`06-virtio/01-blk.md`](06-virtio/01-blk.md)).
+- `argv`/`envp` se copian a `Vec<String>` en heap con límites de 128 `argv` y
+  256 `envp` (4096 B por cadena) y luego al stack inicial (16 KiB estático u
+  8 MiB dinámico); la shell pasa `NULL`, pero systemd/udev pueden pasar
+  entornos grandes sin desbordar la pila del kernel y un frame que no cabe
+  devuelve `E2BIG`.
+- La página de page cache se comparte con inodos inmutables (`cache_sharable`)
+  en mapeos RO/RX y con tmpfs (`shared_writable`) en mapeos `MAP_SHARED` RO/RW;
+  los `MAP_PRIVATE` de tmpfs y los mapeos de overlay, devtmpfs y procfs usan
+  copia privada.
+- El page cache se usa en mappings file-backed y en las lecturas normales de
+  ficheros regulares con `cache_id` (`fd_read`/`fd_pread`); las páginas pinned
+  por un mapping vivo no se invalidan, así que `write(2)`/`truncate(2)`
+  concurrentes sobre tmpfs o ext4 comparten la limitación de coherencia ya
+  descrita. Los inodos sin `cache_id` o que no son ficheros regulares siguen
+  yendo directos al inodo.

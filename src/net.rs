@@ -19,38 +19,53 @@
 //! conectado, filtrado de origen, liberación del puerto en `Drop` y, en TCP,
 //! el bucle acotado de `connect` hasta el handshake. [`NetSocket`] unifica los
 //! tres tipos detrás de [`crate::fd::FdObject::Socket`]; `AF_UNIX` cubre
-//! `socketpair(2)`, pathname/abstract, `listen`/`accept` y datagramas. Los
+//! `socketpair(2)`, pathname/abstract, `listen`/`accept`, datagramas,
+//! credenciales y `SCM_RIGHTS` (los duplicados ocultos viven en el módulo
+//! [`rights`]). Los
 //! bloqueos de lectura/aceptación usan `Pending::NetRead`/`NetAccept` y los
 //! `write`/`connect`/`shutdown` locales despiertan a los waiters. Los errores de una pila ausente se traducen
 //! a `ENETDOWN`; un puerto no enlazado en `send` es `EADDRNOTAVAIL`/`ENOTCONN`.
 //! `AF_NETLINK` acepta `NETLINK_ROUTE` y `NETLINK_KOBJECT_UEVENT` para que
 //! systemd/udev abran sus sockets: `bind` guarda pid/grupos y los envíos al
-//! kernel se descartan. Un socket uevent unido al grupo kernel recibe una cola
-//! acotada de eventos: [`uevent::push_snapshot`] reproduce el inventario de
-//! dispositivos al enlazar y `broadcast_uevent` de `kernel-net` entrega a todos
-//! los suscriptores. Con la cola vacía la recepción devuelve `EAGAIN`; el
-//! descriptor es legible en `poll` mientras queden datagramas.
+//! kernel se descartan; `SOL_NETLINK` permite unir/dejar grupos y listar la
+//! máscara. Un socket uevent unido al grupo kernel recibe una cola acotada de
+//! eventos: [`uevent::push_snapshot`] reproduce el inventario de dispositivos
+//! al enlazar, `broadcast_uevent` de `kernel-net` entrega a todos los
+//! suscriptores y el hook de sysfs instalado en [`uevent::init`] reenvía los
+//! cambios sintéticos de `/sys/.../uevent`. Con la cola vacía la recepción
+//! devuelve `EAGAIN`; el descriptor es legible en `poll` mientras queden
+//! datagramas.
 //!
 //! Current limits: `recv`/`recvfrom` sleep until a datagram or segment
 //! arrives (or a signal cancels them with `EINTR`), except with `MSG_DONTWAIT`,
 //! which returns `EAGAIN`; `send`/`write` never sleep in this phase (TCP
 //! accepts at most one MSS and UDP retries ARP a bounded number of times), so
 //! `MSG_DONTWAIT`/`MSG_NOSIGNAL` are accepted and ignored on send. `MSG_PEEK`
-//! is still unsupported because the queues only expose destructive pops.
-//! There is no `O_NONBLOCK` or `recvmsg`; TCP now implements passive
-//! `listen`/`accept` (with `accept4`/`SOCK_CLOEXEC` and `SOCK_NONBLOCK` stored
-//! on the accepted descriptor), but still has no retransmission, timers or
-//! dynamic window, and the stack only understands one interface, configured
-//! from the boot DHCP lease or the static fallback above. DHCP renewal after
-//! boot is not implemented. TCP `connect` exhausts a bounded number of
-//! drains and returns `EAGAIN` so the socket can retry. [`SockOptions`] stores
-//! the `setsockopt`/`getsockopt` values; buffers and timeouts are hints and do
-//! not change queue sizes or blocking duration yet.
+//! is only honored by the netlink `MSG_PEEK|MSG_TRUNC` size probe; other
+//! receives remain destructive. `recvmsg`/`sendmsg` exist for every socket
+//! family and attach `SCM_CREDENTIALS`, `SCM_RIGHTS` (`AF_UNIX`) and receive
+//! timestamp cmsgs (`SO_TIMESTAMP*`, `SO_TIMESTAMPNS*`, `SO_TIMESTAMPING*`
+//! OLD/NEW) when enabled. Cross-slot `SCM_RIGHTS` delivery uses a forwarding
+//! [`NetSocket::Proxy`] descriptor because the descriptor table is private to
+//! `fd/`; same-slot delivery duplicates the real object, so only the
+//! cross-process fallback keeps generic socket `fstat`/`lseek` answers. TCP implements
+//! passive `listen`/`accept` (with `accept4`/`SOCK_CLOEXEC` and
+//! `SOCK_NONBLOCK` stored on the accepted descriptor), but still has no
+//! retransmission, timers or dynamic window, and the stack only understands
+//! one interface, configured from the boot DHCP lease or the static fallback
+//! above. DHCP renewal after boot is not implemented. TCP `connect` exhausts a
+//! bounded number of drains and returns `EAGAIN` so the socket can retry.
+//! [`SockOptions`] stores the `setsockopt`/`getsockopt` values including the
+//! timestamp flags, `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_PEERCRED`,
+//! `SO_RCVBUF`/`SO_SNDBUF` (doubled and clamped like Linux, with the
+//! `*BUFFORCE` variants gated by `CAP_NET_ADMIN`) and timeout hints;
+//! `SO_ATTACH_FILTER` is accepted structurally as a no-op.
 
 use alloc::string::String;
 use alloc::sync::Arc;
 
 use kernel_abi::Errno;
+use kernel_abi::structs::Ucred;
 use kernel_core::console::Console;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
@@ -66,8 +81,11 @@ use crate::e1000e::E1000eNet;
 use crate::virtio_net::VirtioNet;
 
 mod boot_dhcp;
+pub(crate) mod cmsg;
 mod net_socket;
 mod netlink_socket;
+#[doc(hidden)]
+pub mod rights;
 mod sockopt;
 mod tcp_socket;
 mod uevent;
@@ -75,10 +93,14 @@ mod unix_socket;
 pub use net_socket::{AcceptedSocket, NetSocket};
 pub use netlink_socket::NetlinkSocket;
 pub use sockopt::{
-    DEFAULT_SOCKET_BUF, IP_TOS, IPPROTO_IP, SO_ACCEPTCONN, SO_DOMAIN, SO_ERROR, SO_KEEPALIVE,
-    SO_PASSCRED, SO_PROTOCOL, SO_RCVBUF, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDBUF, SO_SNDTIMEO,
-    SO_TYPE, SOCKOPT_INT_LEN, SOCKOPT_TIMEVAL_LEN, SOL_SOCKET, SockOptValue, SockOptions,
-    TCP_NODELAY,
+    DEFAULT_SOCKET_BUF, IP_TOS, IPPROTO_IP, SO_ACCEPTCONN, SO_ATTACH_FILTER, SO_DETACH_FILTER,
+    SO_DOMAIN, SO_ERROR, SO_KEEPALIVE, SO_PASSCRED, SO_PASSPIDFD, SO_PASSRIGHTS, SO_PEERCRED,
+    SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDBUF, SO_SNDBUFFORCE,
+    SO_SNDTIMEO, SO_TIMESTAMP, SO_TIMESTAMP_NEW, SO_TIMESTAMP_OLD, SO_TIMESTAMPING,
+    SO_TIMESTAMPING_NEW, SO_TIMESTAMPING_OLD, SO_TIMESTAMPNS, SO_TIMESTAMPNS_NEW,
+    SO_TIMESTAMPNS_OLD, SO_TYPE, SOCKOPT_INT_LEN, SOCKOPT_TIMESTAMPING_LEN, SOCKOPT_TIMEVAL_LEN,
+    SOF_TIMESTAMPING_RX_SOFTWARE, SOF_TIMESTAMPING_SOFTWARE, SOL_SOCKET, SockOptValue, SockOptions,
+    TCP_NODELAY, TimestampState,
 };
 pub use tcp_socket::TcpSocket;
 pub use unix_socket::UnixSocket;
@@ -174,6 +196,18 @@ static DEVICE_KIND: SpinLock<Option<&'static str>> = SpinLock::new(None);
 /// Effective boot configuration: DHCP lease or static fallback.
 static BOOT: SpinLock<Option<boot_dhcp::BootNetwork>> = SpinLock::new(None);
 
+/// Credentials of the running process for `SCM_CREDENTIALS` on local sockets.
+///
+/// Host tests and early boot without a process table fall back to the same
+/// root `pid_t` convention used by the getuid/getgid syscalls.
+pub(crate) fn current_ucred() -> Ucred {
+    Ucred {
+        pid: crate::process::current_tgid() as i32,
+        uid: crate::process::current_uid().unwrap_or(0),
+        gid: crate::process::current_gid().unwrap_or(0),
+    }
+}
+
 /// Initialize the global stack exactly once.
 ///
 /// Probing order is fixed: legacy virtio-net first and e1000e as the fallback
@@ -186,6 +220,7 @@ static BOOT: SpinLock<Option<boot_dhcp::BootNetwork>> = SpinLock::new(None);
 /// propagates the error from [`crate::virtio_net::init`] or
 /// [`crate::e1000e::init`] and leaves the stack unpublished.
 pub fn init() -> KernelResult<()> {
+    uevent::init();
     let mut slot = STACK.lock();
     if slot.is_some() {
         return Ok(());
@@ -617,6 +652,11 @@ impl UdpSocket {
     /// Answer one stored `getsockopt` value on this UDP socket.
     pub fn get_option(&self, level: u64, optname: u64) -> Result<SockOptValue, Errno> {
         self.options.lock().get(level, optname, false)
+    }
+
+    /// Receive timestamp configuration for `recvmsg(2)`.
+    pub fn timestamp_state(&self) -> TimestampState {
+        self.options.lock().timestamp_state()
     }
 
     /// Enlaza un puerto efímero si el socket todavía no tiene uno.

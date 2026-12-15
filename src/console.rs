@@ -34,6 +34,13 @@ pub const VTIME: usize = 5;
 /// `c_cc` index of `VMIN` on Linux x86_64.
 pub const VMIN: usize = 6;
 
+/// `TCFLSH` queue selector: discard pending input.
+pub const TCIFLUSH: u64 = 0;
+/// `TCFLSH` queue selector: discard pending output.
+pub const TCOFLUSH: u64 = 1;
+/// `TCFLSH` queue selector: discard both queues.
+pub const TCIOFLUSH: u64 = 2;
+
 /// `VINTR` byte (`Ctrl-C`).
 pub const VINTR: u8 = 0x03;
 /// `VQUIT` byte (`Ctrl-\`).
@@ -85,11 +92,14 @@ pub const DEFAULT_WINSIZE: WinSize = WinSize {
 
 /// Foreground process group of PID 1's session at boot.
 pub const INITIAL_CONSOLE_PGRP: i32 = 1;
+/// Session ID of PID 1's session at boot.
+pub const INITIAL_CONSOLE_SID: i32 = 1;
 
 struct ConsoleState {
     termios: Termios,
     winsize: WinSize,
     pgrp: i32,
+    sid: i32,
 }
 
 impl ConsoleState {
@@ -98,6 +108,7 @@ impl ConsoleState {
             termios: default_termios(),
             winsize: DEFAULT_WINSIZE,
             pgrp: INITIAL_CONSOLE_PGRP,
+            sid: INITIAL_CONSOLE_SID,
         }
     }
 }
@@ -132,6 +143,29 @@ pub fn console_pgrp() -> i32 {
 /// Replace the foreground process group of the console.
 pub fn set_console_pgrp(pgrp: i32) {
     CONSOLE_STATE.lock().pgrp = pgrp;
+}
+
+/// Session ID currently associated with the console.
+pub fn console_sid() -> i32 {
+    CONSOLE_STATE.lock().sid
+}
+
+/// Associate the console with a session and foreground process group.
+///
+/// Unlike a PTY pair the serial console is a singleton shared by the boot
+/// aliases (`/dev/console`, `/dev/ttyS0`, `/dev/tty` fallback), so the latest
+/// `TIOCSCTTY` updates both values directly.
+pub fn set_console_controlling_terminal(pgrp: i32, sid: i32) {
+    let mut state = CONSOLE_STATE.lock();
+    state.pgrp = pgrp;
+    state.sid = sid;
+}
+
+/// Detach the console from its session and foreground process group.
+pub fn clear_console_controlling_terminal() {
+    let mut state = CONSOLE_STATE.lock();
+    state.pgrp = 0;
+    state.sid = 0;
 }
 
 /// Restore the boot terminal state. Used by host tests.
@@ -268,6 +302,8 @@ mod tests {
         assert_eq!(termios.c_ispeed, B38400);
         assert_eq!(console_winsize(), DEFAULT_WINSIZE);
         assert_eq!(console_pgrp(), INITIAL_CONSOLE_PGRP);
+        assert_eq!(console_sid(), INITIAL_CONSOLE_SID);
+        assert_eq!((TCIFLUSH, TCOFLUSH, TCIOFLUSH), (0, 1, 2));
     }
 
     #[test]
@@ -305,8 +341,16 @@ mod tests {
         set_console_pgrp(7);
         assert_eq!(console_pgrp(), 7);
 
+        set_console_controlling_terminal(11, 12);
+        assert_eq!(console_pgrp(), 11);
+        assert_eq!(console_sid(), 12);
+        clear_console_controlling_terminal();
+        assert_eq!(console_pgrp(), 0);
+        assert_eq!(console_sid(), 0);
+
         reset_console_state();
         assert_eq!(console_termios(), default_termios());
         assert_eq!(console_pgrp(), INITIAL_CONSOLE_PGRP);
+        assert_eq!(console_sid(), INITIAL_CONSOLE_SID);
     }
 }

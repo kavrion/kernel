@@ -382,13 +382,14 @@ fn setsockopt_and_getsockopt_roundtrip() {
     let tcp = new_socket(SOCK_STREAM);
     let udp = new_socket(SOCK_DGRAM);
 
-    // Buffer sizes are stored and reported verbatim as storage hints.
+    // Buffer sizes follow Linux: the input is doubled on storage and that
+    // doubled value is what getsockopt reports.
     for (option, size) in [(SO_RCVBUF, 65_536), (SO_SNDBUF, 32_768)] {
         scratch::write_i32(value, size);
         assert_eq!(setsockopt(tcp, SOL_SOCKET, option, value, 4), 0);
         scratch::write_u32(len, 4);
         assert_eq!(getsockopt(tcp, SOL_SOCKET, option, value, len), 0);
-        assert_eq!(scratch::read_i32(value), size);
+        assert_eq!(scratch::read_i32(value), size * 2);
         assert_eq!(scratch::read_u32(len), 4);
     }
 
@@ -496,8 +497,8 @@ mod netlink {
     use crate::net::{SO_DOMAIN, SO_PROTOCOL, SO_TYPE, SOL_SOCKET};
     use crate::syscall::dispatch;
     use crate::syscall::net::{
-        AF_NETLINK, MSG_DONTWAIT, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM,
-        encode_sockaddr,
+        AF_NETLINK, MSG_CTRUNC, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SOCK_CLOEXEC, SOCK_DGRAM,
+        SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, encode_sockaddr,
     };
 
     use super::scratch;
@@ -507,6 +508,11 @@ mod netlink {
     const DATA: usize = 32;
     const SOCKADDR2: usize = 64;
     const ADDRLEN2: usize = 80;
+    const MSGHDR: usize = 256;
+    const MSG_NAME: usize = 384;
+    const MSG_IOV: usize = 448;
+    const MSG_CONTROL: usize = 512;
+    const PAYLOAD: usize = 1024;
 
     fn setup() {
         crate::vfs::init().unwrap();
@@ -560,6 +566,123 @@ mod netlink {
             0,
             0,
         )
+    }
+
+    fn bound_address(fd: u64) -> (u32, u32) {
+        assert_eq!(getsockname(fd), 0);
+        bound_pid_groups()
+    }
+
+    fn read_u64_at(page: u64, offset: usize) -> u64 {
+        let mut raw = [0u8; 8];
+        scratch::read_bytes(page + offset as u64, &mut raw);
+        u64::from_ne_bytes(raw)
+    }
+
+    fn put_msghdr(
+        page: u64,
+        name_ptr: u64,
+        name_len: u32,
+        iov_ptr: u64,
+        iov_len: u64,
+        control_ptr: u64,
+        control_len: u64,
+    ) {
+        scratch::write_bytes(page + MSGHDR as u64, &[0u8; 56]);
+        scratch::write_u64(page + MSGHDR as u64, name_ptr);
+        scratch::write_u32(page + MSGHDR as u64 + 8, name_len);
+        scratch::write_u64(page + MSGHDR as u64 + 16, iov_ptr);
+        scratch::write_u64(page + MSGHDR as u64 + 24, iov_len);
+        scratch::write_u64(page + MSGHDR as u64 + 32, control_ptr);
+        scratch::write_u64(page + MSGHDR as u64 + 40, control_len);
+    }
+
+    fn put_iovec(page: u64, index: usize, base: u64, len: u64) {
+        let offset = MSG_IOV + index * 16;
+        scratch::write_u64(page + offset as u64, base);
+        scratch::write_u64(page + offset as u64 + 8, len);
+    }
+
+    fn set_pascred(fd: u64) {
+        let page = scratch::user_page();
+        scratch::write_i32(page + ADDRLEN as u64, 1);
+        assert_eq!(
+            dispatch(
+                nr::SETSOCKOPT,
+                fd,
+                SOL_SOCKET,
+                crate::net::SO_PASSCRED,
+                page + ADDRLEN as u64,
+                4,
+                0,
+            ),
+            0
+        );
+    }
+
+    fn sendmsg_direct(fd: u64, msg: usize, flags: u64) -> i64 {
+        crate::syscall::net::sys_sendmsg(fd, scratch::user_page() + msg as u64, flags)
+    }
+
+    fn recvmsg_direct(fd: u64, msg: usize, flags: u64) -> i64 {
+        dispatch(
+            nr::RECVMSG,
+            fd,
+            scratch::user_page() + msg as u64,
+            flags,
+            0,
+            0,
+            0,
+        )
+    }
+
+    fn put_control_header(page: u64, offset: usize, len: usize, level: i32, cmsg_type: i32) {
+        scratch::write_bytes(page + offset as u64, &[0u8; 64]);
+        scratch::write_bytes(page + offset as u64, &len.to_ne_bytes());
+        scratch::write_i32(page + offset as u64 + 8, level);
+        scratch::write_i32(page + offset as u64 + 12, cmsg_type);
+    }
+
+    fn put_credentials(page: u64, offset: usize, pid: i32, uid: u32, gid: u32) {
+        scratch::write_i32(page + offset as u64, pid);
+        scratch::write_u32(page + offset as u64 + 4, uid);
+        scratch::write_u32(page + offset as u64 + 8, gid);
+    }
+
+    fn drain_netlink(fd: u64) {
+        let mut buffer = [0u8; 512];
+        while fd_read(0, fd, &mut buffer).is_ok() {}
+    }
+
+    fn setsockopt_int(fd: u64, level: u64, optname: u64, value: i32) -> i64 {
+        let page = scratch::user_page();
+        scratch::write_i32(page + DATA as u64, value);
+        dispatch(nr::SETSOCKOPT, fd, level, optname, page + DATA as u64, 4, 0)
+    }
+
+    fn getsockopt_int(fd: u64, level: u64, optname: u64) -> (i64, i32, u32) {
+        let page = scratch::user_page();
+        scratch::write_u32(page + ADDRLEN as u64, 4);
+        let result = dispatch(
+            nr::GETSOCKOPT,
+            fd,
+            level,
+            optname,
+            page + DATA as u64,
+            page + ADDRLEN as u64,
+            0,
+        );
+        (
+            result,
+            scratch::read_i32(page + DATA as u64),
+            scratch::read_u32(page + ADDRLEN as u64),
+        )
+    }
+
+    fn opt_value(page: u64, offset: usize) -> u64 {
+        let mut raw = [0u8; 8];
+        scratch::read_bytes(page + offset as u64, &mut raw);
+        u64::from_ne_bytes(raw)
     }
 
     #[test]
@@ -657,15 +780,12 @@ mod netlink {
         let (addr, len) = sockaddr_nl(SOCKADDR, 4321, 0x3);
         assert_eq!(
             dispatch(nr::BIND, fd, addr, u64::from(len), 0, 0, 0),
-            Errno::EINVAL.as_i64(),
-            "KOBJECT_UEVENT only exposes group 1"
+            0,
+            "groups 1|2 combination is accepted"
         );
 
-        let (addr, len) = sockaddr_nl(SOCKADDR, 4321, 1);
-        assert_eq!(dispatch(nr::BIND, fd, addr, u64::from(len), 0, 0, 0), 0);
-
         assert_eq!(getsockname(fd), 0);
-        assert_eq!(bound_pid_groups(), (4321, 1));
+        assert_eq!(bound_pid_groups(), (4321, 3));
         assert_eq!(
             scratch::read_u32(scratch::user_page() + SOCKADDR2 as u64),
             u32::from(AF_NETLINK)
@@ -673,6 +793,13 @@ mod netlink {
         assert_eq!(
             scratch::read_u32(scratch::user_page() + ADDRLEN2 as u64),
             12
+        );
+
+        // Unknown group bits stay EINVAL.
+        let (addr, len) = sockaddr_nl(SOCKADDR, 4321, 0x4);
+        assert_eq!(
+            dispatch(nr::BIND, fd, addr, u64::from(len), 0, 0, 0),
+            Errno::EINVAL.as_i64()
         );
 
         // Rebinding updates the group mask without changing the port id.
@@ -731,7 +858,11 @@ mod netlink {
             "source family"
         );
         assert_eq!(scratch::read_u32(page + NAME + 4), 0, "kernel port id");
-        assert_eq!(scratch::read_u32(page + NAME + 8), 0, "kernel groups");
+        assert_eq!(
+            scratch::read_u32(page + NAME + 8),
+            kernel_net::netlink::KOBJECT_UEVENT_KERNEL_GROUP,
+            "kernel event source group"
+        );
         let mut payload = [0u8; 32];
         scratch::read_bytes(page + DATA, &mut payload);
         assert!(
@@ -809,19 +940,34 @@ mod netlink {
     }
 
     #[test]
-    fn netlink_sendto_accepts_and_discards_while_groups_are_denied() {
+    fn netlink_sendto_accepts_kernel_and_user_unicast_and_multicast() {
         let _guard = crate::vfs::TEST_LOCK.lock();
         setup();
 
-        let fd = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let sender = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let receiver = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let group_two = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 5101, 0);
+        assert_eq!(dispatch(nr::BIND, sender, addr, u64::from(len), 0, 0, 0), 0);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 5102, 0);
+        assert_eq!(
+            dispatch(nr::BIND, receiver, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+        let (addr, len) = sockaddr_nl(SOCKADDR, 5103, 2);
+        assert_eq!(
+            dispatch(nr::BIND, group_two, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+
         let page = scratch::user_page();
         scratch::write_bytes(page + DATA as u64, b"hello");
-
+        // Destination (0, 0) is the kernel default peer and is discarded.
         let (addr, len) = sockaddr_nl(SOCKADDR, 0, 0);
         assert_eq!(
             dispatch(
                 nr::SENDTO,
-                fd,
+                sender,
                 page + DATA as u64,
                 5,
                 0,
@@ -830,24 +976,86 @@ mod netlink {
             ),
             5
         );
-        // A null destination behaves like send(2) with the kernel as peer.
-        assert_eq!(dispatch(nr::SENDTO, fd, page + DATA as u64, 5, 0, 0, 0), 5);
-        // write(2) goes through the same discard path.
-        assert_eq!(fd_write(0, fd, b"hello").unwrap(), 5);
+        assert_eq!(
+            dispatch(nr::SENDTO, sender, page + DATA as u64, 5, 0, 0, 0),
+            5
+        );
+        assert_eq!(fd_write(0, sender, b"hello").unwrap(), 5);
 
-        // Multicast groups need privilege, like Linux without CAP_NET_ADMIN.
-        let (addr, len) = sockaddr_nl(SOCKADDR, 0, 1);
+        // User-to-user unicast to the receiver port id.
+        let (addr, len) = sockaddr_nl(SOCKADDR, 5102, 0);
         assert_eq!(
             dispatch(
                 nr::SENDTO,
-                fd,
+                sender,
                 page + DATA as u64,
                 5,
                 0,
                 addr,
                 u64::from(len),
             ),
-            Errno::EPERM.as_i64()
+            5
+        );
+        let mut buffer = [0u8; 16];
+        scratch::write_u32(page + ADDRLEN2 as u64, 12);
+        assert_eq!(
+            dispatch(
+                nr::RECVFROM,
+                receiver,
+                page + PAYLOAD as u64,
+                16,
+                MSG_DONTWAIT,
+                page + SOCKADDR2 as u64,
+                page + ADDRLEN2 as u64,
+            ),
+            5
+        );
+        scratch::read_bytes(page + PAYLOAD as u64, &mut buffer[..5]);
+        assert_eq!(&buffer[..5], b"hello");
+        assert_eq!(scratch::read_u32(page + SOCKADDR2 as u64 + 4), 5101);
+        assert_eq!(scratch::read_u32(page + SOCKADDR2 as u64 + 8), 0);
+
+        // User multicast to group 2 (the udev processed-event group).
+        let (addr, len) = sockaddr_nl(SOCKADDR, 0, 2);
+        assert_eq!(
+            dispatch(
+                nr::SENDTO,
+                sender,
+                page + DATA as u64,
+                5,
+                0,
+                addr,
+                u64::from(len),
+            ),
+            5
+        );
+        scratch::write_u32(page + ADDRLEN2 as u64, 12);
+        assert_eq!(
+            dispatch(
+                nr::RECVFROM,
+                group_two,
+                page + PAYLOAD as u64,
+                16,
+                MSG_DONTWAIT,
+                page + SOCKADDR2 as u64,
+                page + ADDRLEN2 as u64,
+            ),
+            5
+        );
+        assert_eq!(scratch::read_u32(page + SOCKADDR2 as u64 + 4), 5101);
+        assert_eq!(scratch::read_u32(page + SOCKADDR2 as u64 + 8), 2);
+        assert_eq!(
+            dispatch(
+                nr::RECVFROM,
+                receiver,
+                page + PAYLOAD as u64,
+                16,
+                MSG_DONTWAIT,
+                0,
+                0,
+            ),
+            Errno::EAGAIN.as_i64(),
+            "group 2 multicast must not reach group 0"
         );
 
         // An AF_INET destination is not a netlink address.
@@ -856,7 +1064,7 @@ mod netlink {
         assert_eq!(
             dispatch(
                 nr::SENDTO,
-                fd,
+                sender,
                 page + DATA as u64,
                 5,
                 0,
@@ -866,7 +1074,94 @@ mod netlink {
             Errno::EINVAL.as_i64()
         );
 
-        fd_close(0, fd).unwrap();
+        fd_close(0, sender).unwrap();
+        fd_close(0, receiver).unwrap();
+        fd_close(0, group_two).unwrap();
+        cleanup();
+    }
+
+    #[test]
+    fn netlink_recvfrom_peek_trunc_reports_size_without_consuming() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+
+        let sender = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let receiver = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6601, 0);
+        assert_eq!(dispatch(nr::BIND, sender, addr, u64::from(len), 0, 0, 0), 0);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6602, 0);
+        assert_eq!(
+            dispatch(nr::BIND, receiver, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+        let page = scratch::user_page();
+        scratch::write_bytes(page + DATA as u64, b"hello");
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6602, 0);
+        assert_eq!(
+            dispatch(
+                nr::SENDTO,
+                sender,
+                page + DATA as u64,
+                5,
+                0,
+                addr,
+                u64::from(len),
+            ),
+            5
+        );
+        assert_eq!(
+            dispatch(
+                nr::RECVFROM,
+                receiver,
+                0,
+                0,
+                MSG_PEEK | u64::from(MSG_TRUNC),
+                0,
+                0,
+            ),
+            5,
+            "systemd next_datagram_size_fd probe"
+        );
+        assert_eq!(
+            dispatch(
+                nr::RECVFROM,
+                receiver,
+                0,
+                0,
+                MSG_PEEK | u64::from(MSG_TRUNC),
+                0,
+                0,
+            ),
+            5,
+            "peek must not dequeue the datagram"
+        );
+        assert_eq!(
+            dispatch(
+                nr::RECVFROM,
+                receiver,
+                page + PAYLOAD as u64,
+                16,
+                MSG_DONTWAIT,
+                0,
+                0,
+            ),
+            5
+        );
+        assert_eq!(
+            dispatch(
+                nr::RECVFROM,
+                receiver,
+                0,
+                0,
+                MSG_PEEK | u64::from(MSG_TRUNC),
+                0,
+                0,
+            ),
+            Errno::EAGAIN.as_i64()
+        );
+
+        fd_close(0, sender).unwrap();
+        fd_close(0, receiver).unwrap();
         cleanup();
     }
 
@@ -963,6 +1258,1154 @@ mod netlink {
         fd_close(0, udp).unwrap();
         fd_close(0, tcp as u64).unwrap();
         fd_close(0, netlink).unwrap();
+        cleanup();
+    }
+
+    #[test]
+    fn netlink_bind_groups_duplicates_and_autobind() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+
+        for (index, groups) in [1u32, 2, 3].into_iter().enumerate() {
+            let fd = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+            let (addr, len) = sockaddr_nl(SOCKADDR, 0, groups);
+            assert_eq!(dispatch(nr::BIND, fd, addr, u64::from(len), 0, 0, 0), 0);
+            let (pid, stored) = bound_address(fd);
+            assert_ne!(pid, 0, "autobind case {index}");
+            assert_eq!(stored, groups);
+            fd_close(0, fd).unwrap();
+        }
+
+        let foreign = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 0, 0x4);
+        assert_eq!(
+            dispatch(nr::BIND, foreign, addr, u64::from(len), 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+        fd_close(0, foreign).unwrap();
+
+        let first = new_netlink(NETLINK_ROUTE, SOCK_RAW);
+        let second = new_netlink(NETLINK_ROUTE, SOCK_RAW);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6001, 0);
+        assert_eq!(dispatch(nr::BIND, first, addr, u64::from(len), 0, 0, 0), 0);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6001, 0);
+        assert_eq!(
+            dispatch(nr::BIND, second, addr, u64::from(len), 0, 0, 0),
+            Errno::EADDRINUSE.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::BIND, second, addr, 0, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+        fd_close(0, first).unwrap();
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6001, 0);
+        assert_eq!(dispatch(nr::BIND, second, addr, u64::from(len), 0, 0, 0), 0);
+        fd_close(0, second).unwrap();
+        cleanup();
+    }
+
+    #[test]
+    fn netlink_sendmsg_scatters_and_recvmsg_delivers_credentials() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+
+        let sender = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let receiver = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        set_pascred(receiver);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6101, 0);
+        assert_eq!(dispatch(nr::BIND, sender, addr, u64::from(len), 0, 0, 0), 0);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6102, 0);
+        assert_eq!(
+            dispatch(nr::BIND, receiver, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+
+        let page = scratch::user_page();
+        scratch::write_bytes(page + PAYLOAD as u64, b"libudev");
+        scratch::write_bytes(page + PAYLOAD as u64 + 64, b"-event!");
+        put_iovec(page, 0, page + PAYLOAD as u64, 7);
+        put_iovec(page, 1, page + PAYLOAD as u64 + 64, 7);
+        scratch::write_bytes(
+            page + MSG_NAME as u64,
+            &netlink::encode_sockaddr_nl(6102, 0),
+        );
+        put_msghdr(
+            page,
+            page + MSG_NAME as u64,
+            12,
+            page + MSG_IOV as u64,
+            2,
+            0,
+            0,
+        );
+        assert_eq!(sendmsg_direct(sender, MSGHDR, 0), 14);
+
+        put_iovec(page, 0, page + PAYLOAD as u64 + 256, 64);
+        put_msghdr(
+            page,
+            page + SOCKADDR2 as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            64,
+        );
+        let result = recvmsg_direct(
+            receiver,
+            MSGHDR,
+            MSG_DONTWAIT | 0x4000_0000, // MSG_CMSG_CLOEXEC
+        );
+        assert_eq!(result, 14);
+        let mut payload = [0u8; 14];
+        scratch::read_bytes(page + PAYLOAD as u64 + 256, &mut payload);
+        assert_eq!(&payload, b"libudev-event!");
+        assert_eq!(scratch::read_u32(page + MSGHDR as u64 + 8), 12);
+        assert_eq!(scratch::read_u32(page + SOCKADDR2 as u64 + 4), 6101);
+        assert_eq!(scratch::read_u32(page + SOCKADDR2 as u64 + 8), 0);
+        assert_eq!(read_u64_at(page, MSGHDR + 40), 32);
+        assert_eq!(scratch::read_u32(page + MSGHDR as u64 + 48), 0);
+        assert_eq!(read_u64_at(page, MSG_CONTROL), 28);
+        assert_eq!(scratch::read_i32(page + MSG_CONTROL as u64 + 8), 1);
+        assert_eq!(scratch::read_i32(page + MSG_CONTROL as u64 + 12), 2);
+        assert_eq!(scratch::read_i32(page + MSG_CONTROL as u64 + 16), 1);
+        assert_eq!(scratch::read_u32(page + MSG_CONTROL as u64 + 20), 0);
+        assert_eq!(scratch::read_u32(page + MSG_CONTROL as u64 + 24), 0);
+        assert_eq!(scratch::read_u32(page + MSG_CONTROL as u64 + 28), 0);
+
+        assert_eq!(
+            recvmsg_direct(receiver, MSGHDR, MSG_DONTWAIT),
+            Errno::EAGAIN.as_i64()
+        );
+        fd_close(0, sender).unwrap();
+        fd_close(0, receiver).unwrap();
+        cleanup();
+    }
+
+    #[test]
+    fn netlink_sendmsg_multicast_group_two_and_closed_receiver() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+
+        let sender = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let monitor = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let closed = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6201, 2);
+        assert_eq!(dispatch(nr::BIND, sender, addr, u64::from(len), 0, 0, 0), 0);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6202, 2);
+        assert_eq!(
+            dispatch(nr::BIND, monitor, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6203, 0);
+        assert_eq!(dispatch(nr::BIND, closed, addr, u64::from(len), 0, 0, 0), 0);
+
+        let page = scratch::user_page();
+        scratch::write_bytes(page + PAYLOAD as u64, b"libudev");
+        put_iovec(page, 0, page + PAYLOAD as u64, 7);
+        scratch::write_bytes(page + MSG_NAME as u64, &netlink::encode_sockaddr_nl(0, 2));
+        put_msghdr(
+            page,
+            page + MSG_NAME as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            0,
+            0,
+        );
+        assert_eq!(sendmsg_direct(sender, MSGHDR, 0), 7);
+
+        put_iovec(page, 0, page + PAYLOAD as u64 + 128, 32);
+        put_msghdr(
+            page,
+            page + SOCKADDR2 as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            0,
+            0,
+        );
+        assert_eq!(recvmsg_direct(monitor, MSGHDR, MSG_DONTWAIT), 7);
+        assert_eq!(scratch::read_u32(page + SOCKADDR2 as u64 + 4), 6201);
+        assert_eq!(scratch::read_u32(page + SOCKADDR2 as u64 + 8), 2);
+        assert_eq!(
+            recvmsg_direct(sender, MSGHDR, MSG_DONTWAIT),
+            Errno::EAGAIN.as_i64(),
+            "sender is excluded from its own multicast"
+        );
+
+        fd_close(0, closed).unwrap();
+        scratch::write_bytes(page + PAYLOAD as u64, b"libudev");
+        put_iovec(page, 0, page + PAYLOAD as u64, 7);
+        scratch::write_bytes(page + MSG_NAME as u64, &netlink::encode_sockaddr_nl(0, 2));
+        put_msghdr(
+            page,
+            page + MSG_NAME as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            0,
+            0,
+        );
+        assert_eq!(
+            sendmsg_direct(sender, MSGHDR, 0),
+            7,
+            "closed group-0 receiver does not affect group-2 multicast"
+        );
+        put_iovec(page, 0, page + PAYLOAD as u64 + 128, 32);
+        put_msghdr(
+            page,
+            page + SOCKADDR2 as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            0,
+            0,
+        );
+        assert_eq!(recvmsg_direct(monitor, MSGHDR, MSG_DONTWAIT), 7);
+
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6203, 0);
+        scratch::write_bytes(page + DATA as u64, b"hello");
+        assert_eq!(
+            dispatch(
+                nr::SENDTO,
+                sender,
+                page + DATA as u64,
+                5,
+                0,
+                addr,
+                u64::from(len),
+            ),
+            Errno::ECONNREFUSED.as_i64(),
+            "unicast to a closed receiver is refused"
+        );
+        let replacement = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6203, 0);
+        assert_eq!(
+            dispatch(nr::BIND, replacement, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+
+        fd_close(0, sender).unwrap();
+        fd_close(0, monitor).unwrap();
+        fd_close(0, replacement).unwrap();
+        cleanup();
+    }
+
+    #[test]
+    fn netlink_sendmsg_validates_malformed_and_explicit_controls() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+
+        let sender = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let receiver = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6301, 0);
+        assert_eq!(dispatch(nr::BIND, sender, addr, u64::from(len), 0, 0, 0), 0);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6302, 0);
+        assert_eq!(
+            dispatch(nr::BIND, receiver, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+
+        let page = scratch::user_page();
+        scratch::write_bytes(page + PAYLOAD as u64, b"payload");
+        put_iovec(page, 0, page + PAYLOAD as u64, 7);
+        scratch::write_bytes(
+            page + MSG_NAME as u64,
+            &netlink::encode_sockaddr_nl(6302, 0),
+        );
+
+        // Null control pointer with a non-zero length.
+        put_msghdr(
+            page,
+            page + MSG_NAME as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            0,
+            16,
+        );
+        assert_eq!(sendmsg_direct(sender, MSGHDR, 0), Errno::EFAULT.as_i64());
+
+        // Length above INT_MAX.
+        put_msghdr(
+            page,
+            page + MSG_NAME as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            u64::from(i32::MAX as u32) + 1,
+        );
+        assert_eq!(sendmsg_direct(sender, MSGHDR, 0), Errno::EINVAL.as_i64());
+
+        // cmsg_len smaller than struct cmsghdr.
+        put_control_header(page, MSG_CONTROL, 8, 1, 2);
+        put_msghdr(
+            page,
+            page + MSG_NAME as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            32,
+        );
+        assert_eq!(sendmsg_direct(sender, MSGHDR, 0), Errno::EINVAL.as_i64());
+
+        // cmsg_len past the control buffer.
+        put_control_header(page, MSG_CONTROL, 64, 1, 2);
+        assert_eq!(sendmsg_direct(sender, MSGHDR, 0), Errno::EINVAL.as_i64());
+
+        // SCM_RIGHTS is not supported on netlink.
+        put_control_header(page, MSG_CONTROL, 16, 1, 1);
+        assert_eq!(sendmsg_direct(sender, MSGHDR, 0), Errno::EINVAL.as_i64());
+
+        // Wrong SCM_CREDENTIALS payload length.
+        put_control_header(page, MSG_CONTROL, 24, 1, 2);
+        assert_eq!(sendmsg_direct(sender, MSGHDR, 0), Errno::EINVAL.as_i64());
+
+        assert_eq!(
+            fd_read(0, receiver, &mut [0u8; 16]).unwrap_err(),
+            KernelError::WouldBlock,
+            "malformed sends must not enqueue a datagram"
+        );
+
+        // Unknown control level is structurally validated and ignored.
+        put_control_header(page, MSG_CONTROL, 16, 1234, 7);
+        put_msghdr(
+            page,
+            page + MSG_NAME as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            16,
+        );
+        assert_eq!(sendmsg_direct(sender, MSGHDR, 0), 7);
+        let mut read_buffer = [0u8; 16];
+        assert_eq!(fd_read(0, receiver, &mut read_buffer).unwrap(), 7);
+        assert_eq!(&read_buffer[..7], b"payload");
+
+        // A valid explicit SCM_CREDENTIALS override is accepted.
+        put_control_header(page, MSG_CONTROL, 28, 1, 2);
+        put_credentials(page, MSG_CONTROL + 16, 1, 0, 0);
+        put_msghdr(
+            page,
+            page + MSG_NAME as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            32,
+        );
+        assert_eq!(sendmsg_direct(sender, MSGHDR, 0), 7);
+        assert_eq!(fd_read(0, receiver, &mut read_buffer).unwrap(), 7);
+
+        fd_close(0, sender).unwrap();
+        fd_close(0, receiver).unwrap();
+        cleanup();
+    }
+
+    #[test]
+    fn netlink_recvmsg_validates_control_buffer_and_truncates_cmsg() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+
+        let sender = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let receiver = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        set_pascred(receiver);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6401, 0);
+        assert_eq!(dispatch(nr::BIND, sender, addr, u64::from(len), 0, 0, 0), 0);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6402, 0);
+        assert_eq!(
+            dispatch(nr::BIND, receiver, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+        let page = scratch::user_page();
+        let send_one = |payload: &[u8]| {
+            scratch::write_bytes(page + PAYLOAD as u64, payload);
+            let (addr, len) = sockaddr_nl(SOCKADDR, 6402, 0);
+            assert_eq!(
+                dispatch(
+                    nr::SENDTO,
+                    sender,
+                    page + PAYLOAD as u64,
+                    payload.len() as u64,
+                    0,
+                    addr,
+                    u64::from(len),
+                ),
+                payload.len() as i64
+            );
+        };
+
+        send_one(b"hello");
+        put_iovec(page, 0, page + PAYLOAD as u64 + 128, 16);
+        put_msghdr(page, 0, 0, page + MSG_IOV as u64, 1, 0, 32);
+        assert_eq!(
+            recvmsg_direct(receiver, MSGHDR, MSG_DONTWAIT),
+            Errno::EFAULT.as_i64(),
+            "null control pointer with length is EFAULT"
+        );
+        put_msghdr(
+            page,
+            0,
+            0,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            u64::from(i32::MAX as u32) + 1,
+        );
+        assert_eq!(
+            recvmsg_direct(receiver, MSGHDR, MSG_DONTWAIT),
+            Errno::EINVAL.as_i64(),
+            "large control length is EINVAL"
+        );
+        // Invalid control validation leaves the queued datagram untouched.
+        put_msghdr(
+            page,
+            page + SOCKADDR2 as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            8,
+        );
+        assert_eq!(recvmsg_direct(receiver, MSGHDR, MSG_DONTWAIT), 5);
+        assert_eq!(scratch::read_u32(page + MSGHDR as u64 + 48), MSG_CTRUNC);
+        assert_eq!(read_u64_at(page, MSGHDR + 40), 0);
+        let mut data = [0u8; 5];
+        scratch::read_bytes(page + PAYLOAD as u64 + 128, &mut data);
+        assert_eq!(&data, b"hello");
+
+        // Full CMSG_SPACE(12) receives header, ucred and msg_controllen=32.
+        send_one(b"world");
+        put_msghdr(
+            page,
+            page + SOCKADDR2 as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            64,
+        );
+        assert_eq!(recvmsg_direct(receiver, MSGHDR, MSG_DONTWAIT), 5);
+        assert_eq!(read_u64_at(page, MSGHDR + 40), 32);
+        assert_eq!(scratch::read_u32(page + MSGHDR as u64 + 48), 0);
+        assert_eq!(read_u64_at(page, MSG_CONTROL), 28);
+        assert_eq!(scratch::read_i32(page + MSG_CONTROL as u64 + 16), 1);
+
+        // A 20-byte control buffer gets a truncated cmsg and MSG_CTRUNC.
+        send_one(b"again");
+        put_msghdr(
+            page,
+            page + SOCKADDR2 as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            20,
+        );
+        assert_eq!(recvmsg_direct(receiver, MSGHDR, MSG_DONTWAIT), 5);
+        assert_eq!(scratch::read_u32(page + MSGHDR as u64 + 48), MSG_CTRUNC);
+        assert_eq!(read_u64_at(page, MSGHDR + 40), 20);
+        assert_eq!(read_u64_at(page, MSG_CONTROL), 20);
+
+        fd_close(0, sender).unwrap();
+        fd_close(0, receiver).unwrap();
+        cleanup();
+    }
+
+    #[test]
+    fn netlink_kernel_uevents_stay_in_group_one_with_zero_credentials() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+
+        let kernel_group = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let udev_group = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        set_pascred(kernel_group);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 0, 1);
+        assert_eq!(
+            dispatch(nr::BIND, kernel_group, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+        let (addr, len) = sockaddr_nl(SOCKADDR, 0, 2);
+        assert_eq!(
+            dispatch(nr::BIND, udev_group, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+        drain_netlink(kernel_group);
+        assert_eq!(
+            fd_read(0, udev_group, &mut [0u8; 16]).unwrap_err(),
+            KernelError::WouldBlock,
+            "group 2 receives no kernel snapshot"
+        );
+
+        let event = b"add@/devices/virtual/test0\0ACTION=add\0\0";
+        let delivered = kernel_net::netlink::broadcast_uevent(event);
+        assert!(delivered >= 1);
+
+        let page = scratch::user_page();
+        put_iovec(page, 0, page + PAYLOAD as u64, 256);
+        put_msghdr(
+            page,
+            page + SOCKADDR2 as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            64,
+        );
+        assert_eq!(
+            recvmsg_direct(kernel_group, MSGHDR, MSG_DONTWAIT),
+            event.len() as i64
+        );
+        let mut payload = [0u8; 64];
+        scratch::read_bytes(page + PAYLOAD as u64, &mut payload[..event.len()]);
+        assert_eq!(&payload[..event.len()], event);
+        assert_eq!(scratch::read_u32(page + SOCKADDR2 as u64 + 4), 0);
+        assert_eq!(scratch::read_u32(page + SOCKADDR2 as u64 + 8), 1);
+        assert_eq!(read_u64_at(page, MSG_CONTROL), 28);
+        assert_eq!(scratch::read_i32(page + MSG_CONTROL as u64 + 16), 0);
+        assert_eq!(scratch::read_u32(page + MSG_CONTROL as u64 + 20), 0);
+        assert_eq!(scratch::read_u32(page + MSG_CONTROL as u64 + 24), 0);
+
+        put_msghdr(
+            page,
+            page + SOCKADDR2 as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            64,
+        );
+        assert_eq!(
+            recvmsg_direct(udev_group, MSGHDR, MSG_DONTWAIT),
+            Errno::EAGAIN.as_i64(),
+            "kernel group 1 uevent is not delivered to group 2"
+        );
+
+        fd_close(0, kernel_group).unwrap();
+        fd_close(0, udev_group).unwrap();
+        cleanup();
+    }
+
+    #[test]
+    fn netlink_manager_worker_and_libudev_pair_roundtrip() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+
+        let manager = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let worker = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let monitor = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        set_pascred(manager);
+        set_pascred(worker);
+        set_pascred(monitor);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 0, 1);
+        assert_eq!(
+            dispatch(nr::BIND, manager, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+        let (addr, len) = sockaddr_nl(SOCKADDR, 0, 0);
+        assert_eq!(dispatch(nr::BIND, worker, addr, u64::from(len), 0, 0, 0), 0);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 0, 2);
+        assert_eq!(
+            dispatch(nr::BIND, monitor, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+        drain_netlink(manager);
+        let manager_pid = bound_address(manager).0;
+        let worker_pid = bound_address(worker).0;
+        let monitor_pid = bound_address(monitor).0;
+        assert_ne!(worker_pid, 0);
+        assert_ne!(monitor_pid, 0);
+
+        let page = scratch::user_page();
+        scratch::write_bytes(page + PAYLOAD as u64, b"libudev");
+        scratch::write_bytes(page + PAYLOAD as u64 + 32, b"-work");
+        put_iovec(page, 0, page + PAYLOAD as u64, 7);
+        put_iovec(page, 1, page + PAYLOAD as u64 + 32, 5);
+        scratch::write_bytes(
+            page + MSG_NAME as u64,
+            &netlink::encode_sockaddr_nl(worker_pid, 0),
+        );
+        put_msghdr(
+            page,
+            page + MSG_NAME as u64,
+            12,
+            page + MSG_IOV as u64,
+            2,
+            0,
+            0,
+        );
+        assert_eq!(sendmsg_direct(manager, MSGHDR, 0), 12);
+
+        put_iovec(page, 0, page + PAYLOAD as u64 + 128, 64);
+        put_msghdr(
+            page,
+            page + SOCKADDR2 as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            64,
+        );
+        assert_eq!(recvmsg_direct(worker, MSGHDR, MSG_DONTWAIT), 12);
+        let mut payload = [0u8; 12];
+        scratch::read_bytes(page + PAYLOAD as u64 + 128, &mut payload);
+        assert_eq!(&payload, b"libudev-work");
+        assert_eq!(scratch::read_u32(page + SOCKADDR2 as u64 + 4), manager_pid);
+        assert_eq!(scratch::read_u32(page + SOCKADDR2 as u64 + 8), 0);
+        assert_eq!(scratch::read_i32(page + MSG_CONTROL as u64 + 16), 1);
+
+        scratch::write_bytes(page + PAYLOAD as u64 + 256, b"libudev-event");
+        put_iovec(page, 0, page + PAYLOAD as u64 + 256, 13);
+        scratch::write_bytes(page + MSG_NAME as u64, &netlink::encode_sockaddr_nl(0, 2));
+        put_msghdr(
+            page,
+            page + MSG_NAME as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            0,
+            0,
+        );
+        assert_eq!(sendmsg_direct(worker, MSGHDR, 0), 13);
+
+        put_iovec(page, 0, page + PAYLOAD as u64 + 512, 64);
+        put_msghdr(
+            page,
+            page + SOCKADDR2 as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            64,
+        );
+        assert_eq!(recvmsg_direct(monitor, MSGHDR, MSG_DONTWAIT), 13);
+        scratch::read_bytes(page + PAYLOAD as u64 + 512, &mut payload[..12]);
+        assert_eq!(&payload[..12], b"libudev-even");
+        assert_eq!(scratch::read_u32(page + SOCKADDR2 as u64 + 4), worker_pid);
+        assert_eq!(scratch::read_u32(page + SOCKADDR2 as u64 + 8), 2);
+        assert_eq!(scratch::read_i32(page + MSG_CONTROL as u64 + 16), 1);
+
+        put_msghdr(
+            page,
+            page + SOCKADDR2 as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            0,
+            0,
+        );
+        assert_eq!(
+            recvmsg_direct(manager, MSGHDR, MSG_DONTWAIT),
+            Errno::EAGAIN.as_i64(),
+            "group 1 manager does not receive group 2 processed events"
+        );
+
+        fd_close(0, manager).unwrap();
+        fd_close(0, worker).unwrap();
+        fd_close(0, monitor).unwrap();
+        cleanup();
+    }
+
+    #[test]
+    fn netlink_sendto_queue_full_and_response_after_drain() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+
+        let sender = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let receiver = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6501, 0);
+        assert_eq!(dispatch(nr::BIND, sender, addr, u64::from(len), 0, 0, 0), 0);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6502, 0);
+        assert_eq!(
+            dispatch(nr::BIND, receiver, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+        let page = scratch::user_page();
+        scratch::write_bytes(page + DATA as u64, b"e\0");
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6502, 0);
+        for _ in 0..netlink::MAX_QUEUED_MESSAGES {
+            assert_eq!(
+                dispatch(
+                    nr::SENDTO,
+                    sender,
+                    page + DATA as u64,
+                    2,
+                    0,
+                    addr,
+                    u64::from(len),
+                ),
+                2
+            );
+        }
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6502, 0);
+        assert_eq!(
+            dispatch(
+                nr::SENDTO,
+                sender,
+                page + DATA as u64,
+                2,
+                0,
+                addr,
+                u64::from(len),
+            ),
+            Errno::EAGAIN.as_i64()
+        );
+        scratch::write_u32(page + ADDRLEN2 as u64, 12);
+        assert_eq!(
+            dispatch(
+                nr::RECVFROM,
+                receiver,
+                page + PAYLOAD as u64,
+                8,
+                MSG_DONTWAIT,
+                page + SOCKADDR2 as u64,
+                page + ADDRLEN2 as u64,
+            ),
+            2
+        );
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6502, 0);
+        assert_eq!(
+            dispatch(
+                nr::SENDTO,
+                sender,
+                page + DATA as u64,
+                2,
+                0,
+                addr,
+                u64::from(len),
+            ),
+            2
+        );
+
+        fd_close(0, sender).unwrap();
+        fd_close(0, receiver).unwrap();
+        cleanup();
+    }
+    #[test]
+    fn timestamp_and_netlink_options_validate_and_roundtrip() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+        let _ = drain_netlink; // keep helper available in this module
+        let fd = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let page = scratch::user_page();
+
+        let (result, value, len) = (
+            setsockopt_int(fd, SOL_SOCKET, crate::net::SO_TIMESTAMP, 1),
+            0,
+            0,
+        );
+        assert_eq!(result, 0);
+        let _ = (value, len);
+        let (result, value, len) = getsockopt_int(fd, SOL_SOCKET, crate::net::SO_TIMESTAMP);
+        assert_eq!((result, value, len), (0, 1, 4));
+        let (_, newer, _) = getsockopt_int(fd, SOL_SOCKET, crate::net::SO_TIMESTAMP_NEW);
+        assert_eq!(newer, 0);
+        let (_, ns, _) = getsockopt_int(fd, SOL_SOCKET, crate::net::SO_TIMESTAMPNS_OLD);
+        assert_eq!(ns, 0);
+
+        assert_eq!(
+            setsockopt_int(fd, SOL_SOCKET, crate::net::SO_TIMESTAMPNS_NEW, 1),
+            0
+        );
+        let (_, ns_new, _) = getsockopt_int(fd, SOL_SOCKET, crate::net::SO_TIMESTAMPNS_NEW);
+        let (_, ts_new, _) = getsockopt_int(fd, SOL_SOCKET, crate::net::SO_TIMESTAMP_NEW);
+        let (_, ts_old, _) = getsockopt_int(fd, SOL_SOCKET, crate::net::SO_TIMESTAMP_OLD);
+        let (_, ns_old, _) = getsockopt_int(fd, SOL_SOCKET, crate::net::SO_TIMESTAMPNS_OLD);
+        assert_eq!((ns_new, ts_new, ts_old, ns_old), (1, 1, 0, 0));
+
+        // SO_TIMESTAMPING accepts a 4-byte flags int or an 8-byte
+        // `struct so_timestamping`.
+        let flags = (crate::net::SOF_TIMESTAMPING_RX_SOFTWARE
+            | crate::net::SOF_TIMESTAMPING_SOFTWARE) as i32;
+        scratch::write_i32(page + DATA as u64, flags);
+        scratch::write_i32(page + DATA as u64 + 4, 0);
+        assert_eq!(
+            dispatch(
+                nr::SETSOCKOPT,
+                fd,
+                SOL_SOCKET,
+                crate::net::SO_TIMESTAMPING_OLD,
+                page + DATA as u64,
+                8,
+                0,
+            ),
+            0
+        );
+        scratch::write_u32(page + ADDRLEN as u64, 8);
+        assert_eq!(
+            dispatch(
+                nr::GETSOCKOPT,
+                fd,
+                SOL_SOCKET,
+                crate::net::SO_TIMESTAMPING_OLD,
+                page + DATA as u64,
+                page + ADDRLEN as u64,
+                0,
+            ),
+            0
+        );
+        assert_eq!(scratch::read_i32(page + DATA as u64), flags);
+        assert_eq!(scratch::read_i32(page + DATA as u64 + 4), 0);
+        assert_eq!(scratch::read_u32(page + ADDRLEN as u64), 8);
+
+        for bad in [1 << 19, -1] {
+            assert_eq!(
+                setsockopt_int(fd, SOL_SOCKET, crate::net::SO_TIMESTAMPING_OLD, bad),
+                Errno::EINVAL.as_i64(),
+                "flags {bad:#x}"
+            );
+        }
+        assert_eq!(
+            setsockopt_int(fd, SOL_SOCKET, crate::net::SO_TIMESTAMPING_OLD, 1 << 16),
+            Errno::EINVAL.as_i64()
+        );
+        assert_eq!(
+            setsockopt_int(fd, SOL_SOCKET, crate::net::SO_TIMESTAMPING_OLD, 1 << 12),
+            Errno::EINVAL.as_i64()
+        );
+
+        assert_eq!(
+            setsockopt_int(fd, SOL_SOCKET, crate::net::SO_PASSRIGHTS, 1),
+            0
+        );
+        let (_, passrights, _) = getsockopt_int(fd, SOL_SOCKET, crate::net::SO_PASSRIGHTS);
+        assert_eq!(passrights, 1);
+
+        // SO_ATTACH_FILTER/DETACH_FILTER accept a structurally valid fprog.
+        scratch::write_bytes(page + DATA as u64, &[0u8; 16]);
+        scratch::write_bytes(page + DATA as u64, &1u16.to_ne_bytes());
+        scratch::write_bytes(
+            page + DATA as u64 + 8,
+            &(page + PAYLOAD as u64).to_ne_bytes(),
+        );
+        scratch::write_bytes(page + PAYLOAD as u64, &[0u8; 8]);
+        assert_eq!(
+            dispatch(
+                nr::SETSOCKOPT,
+                fd,
+                SOL_SOCKET,
+                crate::net::SO_ATTACH_FILTER,
+                page + DATA as u64,
+                16,
+                0,
+            ),
+            0
+        );
+        assert_eq!(
+            dispatch(
+                nr::SETSOCKOPT,
+                fd,
+                SOL_SOCKET,
+                crate::net::SO_ATTACH_FILTER,
+                page + DATA as u64,
+                8,
+                0,
+            ),
+            Errno::EINVAL.as_i64()
+        );
+        assert_eq!(
+            dispatch(
+                nr::SETSOCKOPT,
+                fd,
+                SOL_SOCKET,
+                crate::net::SO_ATTACH_FILTER,
+                0,
+                16,
+                0,
+            ),
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(
+            dispatch(
+                nr::SETSOCKOPT,
+                fd,
+                SOL_SOCKET,
+                crate::net::SO_DETACH_FILTER,
+                page + DATA as u64,
+                16,
+                0,
+            ),
+            0
+        );
+
+        // SOL_NETLINK membership and LIST_MEMBERSHIPS. Membership works before
+        // bind; explicit bind with nl_groups = 0 replaces it.
+        scratch::write_u32(page + ADDRLEN2 as u64, 0);
+        assert_eq!(
+            dispatch(nr::GETSOCKOPT, fd, 270, 9, 0, page + ADDRLEN2 as u64, 0,),
+            0
+        );
+        assert_eq!(scratch::read_u32(page + ADDRLEN2 as u64), 4);
+        let list_memberships = |len: u32| {
+            scratch::write_u32(page + ADDRLEN2 as u64, len);
+            assert_eq!(
+                dispatch(
+                    nr::GETSOCKOPT,
+                    fd,
+                    270,
+                    9,
+                    page + DATA as u64,
+                    page + ADDRLEN2 as u64,
+                    0,
+                ),
+                0
+            );
+            assert_eq!(scratch::read_u32(page + ADDRLEN2 as u64), 4);
+            scratch::read_u32(page + DATA as u64)
+        };
+        assert_eq!(list_memberships(4), 0);
+        assert_eq!(setsockopt_int(fd, 270, 1, 1), 0);
+        assert_eq!(list_memberships(4), 1);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6701, 0);
+        assert_eq!(dispatch(nr::BIND, fd, addr, u64::from(len), 0, 0, 0), 0);
+        assert_eq!(list_memberships(4), 0);
+        assert_eq!(setsockopt_int(fd, 270, 1, 1), 0);
+        assert_eq!(setsockopt_int(fd, 270, 1, 2), 0);
+        assert_eq!(setsockopt_int(fd, 270, 2, 1), 0);
+        assert_eq!(list_memberships(4), 2);
+        assert_eq!(setsockopt_int(fd, 270, 1, 3), Errno::EINVAL.as_i64());
+        assert_eq!(setsockopt_int(fd, 270, 1, 0), Errno::EINVAL.as_i64());
+
+        fd_close(0, fd).unwrap();
+        cleanup();
+    }
+
+    #[test]
+    fn netlink_recvmsg_attaches_timestamp_and_timestamping_cmsgs() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+        let sender = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let receiver = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6801, 0);
+        assert_eq!(dispatch(nr::BIND, sender, addr, u64::from(len), 0, 0, 0), 0);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6802, 0);
+        assert_eq!(
+            dispatch(nr::BIND, receiver, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+        set_pascred(receiver);
+        assert_eq!(
+            setsockopt_int(receiver, SOL_SOCKET, crate::net::SO_TIMESTAMP, 1),
+            0
+        );
+        let page = scratch::user_page();
+        scratch::write_bytes(page + PAYLOAD as u64, b"ts");
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6802, 0);
+        assert_eq!(
+            dispatch(
+                nr::SENDTO,
+                sender,
+                page + PAYLOAD as u64,
+                2,
+                0,
+                addr,
+                u64::from(len),
+            ),
+            2
+        );
+        put_iovec(page, 0, page + PAYLOAD as u64 + 128, 32);
+        put_msghdr(
+            page,
+            page + SOCKADDR2 as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            256,
+        );
+        assert_eq!(recvmsg_direct(receiver, MSGHDR, MSG_DONTWAIT), 2);
+        assert_eq!(opt_value(page, MSGHDR + 40), 64);
+        assert_eq!(scratch::read_u32(page + MSGHDR as u64 + 48), 0);
+        assert_eq!(read_u64_at(page, MSG_CONTROL), 28);
+        assert_eq!(scratch::read_i32(page + MSG_CONTROL as u64 + 8), 1);
+        assert_eq!(scratch::read_i32(page + MSG_CONTROL as u64 + 12), 2);
+        let second = MSG_CONTROL + 32;
+        assert_eq!(read_u64_at(page, second), 32);
+        assert_eq!(scratch::read_i32(page + second as u64 + 8), 1);
+        assert_eq!(scratch::read_i32(page + second as u64 + 12), 29);
+        let tv_sec = opt_value(page, second + 16) as i64;
+        let tv_usec = opt_value(page, second + 24) as i64;
+        assert!(tv_sec > 0);
+        assert!((0..1_000_000).contains(&tv_usec));
+
+        // NEW nanosecond timestamp plus software timestamping cmsg.
+        let receiver2 = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6803, 0);
+        assert_eq!(
+            dispatch(nr::BIND, receiver2, addr, u64::from(len), 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            setsockopt_int(receiver2, SOL_SOCKET, crate::net::SO_TIMESTAMPNS_NEW, 1),
+            0
+        );
+        let flags = (crate::net::SOF_TIMESTAMPING_RX_SOFTWARE
+            | crate::net::SOF_TIMESTAMPING_SOFTWARE) as i32;
+        scratch::write_i32(page + DATA as u64, flags);
+        scratch::write_i32(page + DATA as u64 + 4, 0);
+        assert_eq!(
+            dispatch(
+                nr::SETSOCKOPT,
+                receiver2,
+                SOL_SOCKET,
+                crate::net::SO_TIMESTAMPING_NEW,
+                page + DATA as u64,
+                8,
+                0,
+            ),
+            0
+        );
+        scratch::write_bytes(page + PAYLOAD as u64, b"ns");
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6803, 0);
+        assert_eq!(
+            dispatch(
+                nr::SENDTO,
+                sender,
+                page + PAYLOAD as u64,
+                2,
+                0,
+                addr,
+                u64::from(len),
+            ),
+            2
+        );
+        put_msghdr(
+            page,
+            page + SOCKADDR2 as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            256,
+        );
+        assert_eq!(recvmsg_direct(receiver2, MSGHDR, MSG_DONTWAIT), 2);
+        assert_eq!(opt_value(page, MSGHDR + 40), 96);
+        assert_eq!(read_u64_at(page, MSG_CONTROL), 32);
+        assert_eq!(scratch::read_i32(page + MSG_CONTROL as u64 + 12), 64);
+        let nsec = opt_value(page, MSG_CONTROL + 24) as i64;
+        assert!((0..1_000_000_000).contains(&nsec));
+        let third = MSG_CONTROL + 32;
+        assert_eq!(read_u64_at(page, third), 64);
+        assert_eq!(scratch::read_i32(page + third as u64 + 12), 65);
+        assert!(opt_value(page, third + 16) > 0);
+        assert_eq!(opt_value(page, third + 16 + 16), 0);
+        assert_eq!(opt_value(page, third + 16 + 32), 0);
+
+        // Too-small control buffer reports MSG_CTRUNC without losing data.
+        scratch::write_bytes(page + PAYLOAD as u64, b"short");
+        let (addr, len) = sockaddr_nl(SOCKADDR, 6802, 0);
+        assert_eq!(
+            dispatch(
+                nr::SENDTO,
+                sender,
+                page + PAYLOAD as u64,
+                5,
+                0,
+                addr,
+                u64::from(len),
+            ),
+            5
+        );
+        put_msghdr(
+            page,
+            page + SOCKADDR2 as u64,
+            12,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            8,
+        );
+        assert_eq!(recvmsg_direct(receiver, MSGHDR, MSG_DONTWAIT), 5);
+        assert_eq!(opt_value(page, MSGHDR + 40), 0);
+        assert_ne!(scratch::read_u32(page + MSGHDR as u64 + 48) & MSG_CTRUNC, 0);
+
+        fd_close(0, sender).unwrap();
+        fd_close(0, receiver).unwrap();
+        fd_close(0, receiver2).unwrap();
+        cleanup();
+    }
+
+    #[test]
+    fn unix_recvmsg_delivers_credentials_and_timestamp() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+        let page = scratch::user_page();
+        assert_eq!(
+            dispatch(
+                nr::SOCKETPAIR,
+                1,
+                SOCK_DGRAM,
+                0,
+                page + SOCKADDR as u64,
+                0,
+                0
+            ),
+            0
+        );
+        let sender = scratch::read_i32(page + SOCKADDR as u64) as u64;
+        let receiver = scratch::read_i32(page + SOCKADDR as u64 + 4) as u64;
+        assert_eq!(
+            setsockopt_int(receiver, SOL_SOCKET, crate::net::SO_PASSCRED, 1),
+            0
+        );
+        assert_eq!(
+            setsockopt_int(receiver, SOL_SOCKET, crate::net::SO_TIMESTAMP, 1),
+            0
+        );
+        assert_eq!(fd_write(0, sender, b"jrnl").unwrap(), 4);
+
+        put_iovec(page, 0, page + PAYLOAD as u64, 32);
+        put_msghdr(
+            page,
+            page + MSG_NAME as u64,
+            16,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            256,
+        );
+        assert_eq!(recvmsg_direct(receiver, MSGHDR, MSG_DONTWAIT), 4);
+        let mut data = [0u8; 4];
+        scratch::read_bytes(page + PAYLOAD as u64, &mut data);
+        assert_eq!(&data, b"jrnl");
+        assert_eq!(scratch::read_u32(page + MSGHDR as u64 + 8), 2);
+        assert_eq!(scratch::read_u32(page + MSG_NAME as u64), 1);
+        assert_eq!(opt_value(page, MSGHDR + 40), 64);
+        assert_eq!(read_u64_at(page, MSG_CONTROL), 28);
+        assert_eq!(scratch::read_i32(page + MSG_CONTROL as u64 + 12), 2);
+        assert_eq!(scratch::read_i32(page + MSG_CONTROL as u64 + 16), 1);
+        assert_eq!(scratch::read_u32(page + MSG_CONTROL as u64 + 20), 0);
+        assert_eq!(scratch::read_u32(page + MSG_CONTROL as u64 + 24), 0);
+        let second = MSG_CONTROL + 32;
+        assert_eq!(read_u64_at(page, second), 32);
+        assert_eq!(scratch::read_i32(page + second as u64 + 12), 29);
+        assert!(opt_value(page, second + 16) > 0);
+
+        // Without SO_PASSCRED only the timestamp cmsg is emitted.
+        assert_eq!(
+            setsockopt_int(receiver, SOL_SOCKET, crate::net::SO_PASSCRED, 0),
+            0
+        );
+        assert_eq!(fd_write(0, sender, b"next").unwrap(), 4);
+        put_msghdr(
+            page,
+            page + MSG_NAME as u64,
+            16,
+            page + MSG_IOV as u64,
+            1,
+            page + MSG_CONTROL as u64,
+            256,
+        );
+        assert_eq!(recvmsg_direct(receiver, MSGHDR, MSG_DONTWAIT), 4);
+        assert_eq!(opt_value(page, MSGHDR + 40), 32);
+        assert_eq!(read_u64_at(page, MSG_CONTROL), 32);
+        assert_eq!(scratch::read_i32(page + MSG_CONTROL as u64 + 12), 29);
+
+        fd_close(0, sender).unwrap();
+        fd_close(0, receiver).unwrap();
         cleanup();
     }
 }

@@ -11,19 +11,21 @@ El módulo `vfs` mantiene el registro de mounts y delega los descriptores en
 
 ```text
 VFS: SpinLock<Vfs>                        registro de mounts (kernel-fs)
-FD_TABLES: SpinLock<[FdTable; 8]>         una tabla de 64 fds por slot
-FdTable { slots: [Option<FdSlot>; 64] }
+FD_TABLES: SpinLock<[FdTable; 32]>        una tabla de 512 fds por slot
+FdTable { slots: [Option<FdSlot>; 512] }
 FdSlot { object: Arc<SpinLock<FdObject>>, cloexec: bool }
 FdObject = Console { read, write } | File(FileObject)
          | PipeRead(Arc<PipeReadEnd>) | PipeWrite(Arc<PipeWriteEnd>)
          | PtyMaster(PtyEnd) | PtySlave(PtyEnd) | Epoll(Arc<EpollState>)
          | Eventfd(Arc<Eventfd>) | Socket(Arc<NetSocket>)
-FileObject { file: Box<dyn File>, path: Option<String>, flock_owner: Option<u64> }
+         | FsContext(FsContext) | Mount(MountFd)
+FileObject { file: Box<dyn File>, path: Option<String>, flock_owner: Option<u64>, mountinfo_seen: u64 }
 ```
 
 La implementación vive en `fd/`: `table.rs` (objetos, tabla y helpers),
 `ops.rs` (init/copy/close/open/read/write/lseek/getdents/stat/dup/cloexec,
-`fd_dir_path`, `fd_flock_target`), `pipe.rs` (buffer y extremos), `fifo.rs`
+`fd_dir_path`, `fd_flock_target`), `mount.rs` (`FsContext`/`MountFd` y la API
+nueva de montaje), `pipe.rs` (buffer y extremos), `fifo.rs`
 (registro de FIFOs con nombre), `poll.rs` (readiness), `epoll.rs` (intereses y
 recogida), `eventfd.rs` (contador y wake), `flock.rs` (tabla global de advisory
 locks) y `tests.rs` (host).
@@ -173,9 +175,9 @@ syscall copia `data` (máximo 4096 bytes) y `fstype`/`data` nulos llegan como
   de ser visible. La tabla es plana, así que no se apila el montaje viejo para
   restaurarlo al desmontar.
 - `umount2(MNT_DETACH)` elimina el montaje y todos sus montajes hijos;
-  `MNT_FORCE` se acepta como un umount normal y cualquier otro bit devuelve
-  `-EINVAL`. Un umount normal de un punto con montajes hijos devuelve `-EBUSY`,
-  igual que `/`.
+  `MNT_FORCE` se acepta como un umount normal, `UMOUNT_NOFOLLOW` se acepta
+  como no-op y cualquier otro bit devuelve `-EINVAL`. Un umount normal de un
+  punto con montajes hijos devuelve `-EBUSY`, igual que `/`.
 
 Con `fstype` no nulo se conserva el comportamiento previo: `mount` valida que
 el target sea absoluto y un directorio existente (`stat_path`), elige el driver
@@ -187,7 +189,10 @@ se copian y se ignoran hasta que el driver gane opciones de montaje.
 
 Cada `MountPoint` recibe un `id` monotónico al construirse (nunca 0 y nunca
 reutilizado); `kernel_fs::mount::covering_mount` elige el target más largo y
-`mount_id_for_path` expone el ID al kernel para `statx` y `fdinfo`. `devtmpfs`
+`mount_id_for_path` expone el ID al kernel para `statx`, `fdinfo` y el primer
+campo de `/proc/self/mountinfo` (con padres calculados sobre los montajes
+visibles y el mismo orden/visibilidad de `mount_table`/`mount_table_try`).
+`devtmpfs`
 construye el árbol descrito; `ext4` resuelve `source` en el registro de devfs
 (`/dev/vda1` o el nombre desnudo `vda1`), monta siempre `RDONLY` y devuelve
 `-ENODEV` si la fuente está vacía, tiene componentes extra o no está
@@ -205,6 +210,83 @@ xattrs no soportado como lista vacía. Los logs son `kernel: persist overlay ok`
 `MNT_DETACH`. El montaje de `proc` adjunta el backend real de `/proc` cuando
 está instalado y conserva el árbol estático de respaldo en caso contrario (ver
 documentación de `kernel-fs`).
+
+
+### API nueva de montaje
+
+`syscall/mount_api.rs` y `fd/mount.rs` implementan el subconjunto mínimo que
+necesita systemd 262 para el credentials fs y los montajes de unidades:
+
+- `fsopen(name, flags)` (430): solo acepta `"tmpfs"` (`-ENODEV` para cualquier
+  otro `fstype`); `FSOPEN_CLOEXEC = 1`; devuelve un `FdObject::FsContext` con el
+  bit close-on-exec indicado.
+- `fsconfig(fd, cmd, key, value, aux)` (431): sigue el enum Linux
+  `SET_FLAG=0`, `SET_STRING=1`, `SET_BINARY=2`, `SET_PATH=3`,
+  `SET_PATH_EMPTY=4`, `SET_FD=5`, `CMD_CREATE=6`, `CMD_RECONFIGURE=7` y
+  `CMD_CREATE_EXCL=8`. Valida los punteros de usuario (`user_cstr`/`user_slice`,
+  máximos 256/4096/64 KiB) y los nombres de opción tmpfs (`source`, `size`,
+  `mode`, `uid`, `gid`, `nr_inodes`, `nr_blocks`, `noswap`, `ro`/`rw`,
+  `nosuid`/`nodev`/`noexec`, variantes de atime, etc.); un nombre desconocido
+  devuelve `-EINVAL` (la sonda `mount_option_supported` de systemd lo usa). Los
+  flags de montaje (`ro`, `nosuid`, `nodev`, `noexec`, atime) se registran en el
+  contexto; el resto de opciones se valida y se ignora, como en `mount(2)`
+  clásico. `CMD_CREATE` crea el superbloque `Tmpfs::new().root()` y marca el
+  contexto listo; `CMD_RECONFIGURE` aplica los flags actuales a los montajes ya
+  creados por `fsmount`. Se tolera el número comprimido legado
+  (`5` = create con punteros nulos, `6` = reconfigure tras crear).
+- `fsmount(fs_fd, flags, ms_flags)` (432): exige un contexto listo; valida
+  `FSMOUNT_CLOEXEC = 1` y los bits `MOUNT_ATTR_*` (`RDONLY=1`, `NOSUID=2`,
+  `NODEV=4`, `NOEXEC=8`, `NOATIME=0x10`, `STRICTATIME=0x20`, `NODIRATIME=0x80`,
+  `NOSYMFOLLOW` aceptado; `IDMAP` y bits desconocidos `-EINVAL`, y
+  `NOATIME|STRICTATIME` juntos `-EINVAL`). Crea un `FdObject::Mount` sobre el
+  root tmpfs.
+- `move_mount(from_dfd, from_path, to_dfd, to_path, flags)` (429): el origen
+  normal es el fd de montaje con `from_path` vacío y `MOVE_MOUNT_F_EMPTY_PATH`
+  (4); también acepta un origen por ruta. El destino se resuelve con
+  `AT_FDCWD`/`dirfd` o con `MOVE_MOUNT_T_EMPTY_PATH` (0x40), debe existir y ser
+  directorio (`-ENOENT`/`-ENOTDIR`), y no puede ser `/` ni un target interno.
+  `MOVE_MOUNT_BENEATH`, `MOVE_MOUNT_SET_GROUP` y bits desconocidos devuelven
+  `-EINVAL` para que systemd use su fallback de umount + move. El mount
+  conserva su `MountPoint::id` y el descriptor lo consume: un segundo
+  `move_mount` devuelve `-EINVAL` y un fd cerrado `-EBADF`.
+- `open_tree` (428), `fspick` (433) y `mount_setattr` (442) devuelven `-ENOSYS`
+  y se registran una sola vez. Es deliberado: `mount_new_api_supported()` de
+  systemd interpreta `ENOSYS`/`EOPNOTSUPP` como kernel sin soporte y elige sus
+  caminos clásicos; cualquier otro error haría que la sonda declarase soporte.
+
+Hasta que `move_mount` adjunta el montaje, el descriptor de `fsmount` vive en un
+target interno de un solo componente (`/@kavrion-mnt-<n>`, reservado por el
+kernel). Así `openat(mount_fd, ".", O_DIRECTORY)` y `fchmod`/`fstat` sobre el
+directorio de credenciales funcionan antes del montaje visible, mientras que
+`mount_table()`/`mount_table_try()` filtran esos targets para que
+`/proc/mounts`, `statx` y `fdinfo` no los vean. Al cerrar el último descriptor
+sin moverlo, `MountFd::drop` retira el montaje oculto; tras `move_mount` el
+montaje pasa a la tabla visible con sus flags y `fd_dir_path` del descriptor
+apunta al target final. `fd_fs_class` clasifica `Mount` como `Mount` y
+`FsContext` como `FsContext` (`anon_inodefs` en `fstatfs`), `fd_inode` expone el
+root tmpfs para `fchmod`/`fchown`/`futimens`, y ninguno de los dos tiene
+readiness de `poll` (el epoll los rechaza con `-EPERM`).
+
+El `mount(2)` clásico y `umount2(2)` de `syscall/fs.rs` resuelven ahora sus
+rutas en el root lógico del proceso (`chroot` + cwd), igual que `openat`; solo
+las fuentes de `MS_BIND`/`MS_MOVE` se traducen, mientras que etiquetas y
+dispositivos (`tmpfs`, `/dev/vda1`) se dejan intactos. `umount2` acepta
+`MNT_DETACH`, `MNT_FORCE` y `UMOUNT_NOFOLLOW` (no-op de resolución final sin
+seguir el enlace).
+
+`vfs.rs` mantiene además `MOUNT_GENERATION`, una generación monótona que sube
+en cada alta, baja, movimiento, bind, remount o cambio de flags visible. Los
+descriptores de `/proc/self/mountinfo` guardan en `FileObject::mountinfo_seen`
+la última generación observada y `fd_poll` reporta `POLLIN` una sola vez por
+cambio (comportamiento edge-triggered que usa el monitor de libmount 2.42);
+`epoll_ctl` acepta ese fichero concreto y sigue rechazando el resto de
+ficheros regulares/directorios con `-EPERM` para evitar bucles de sondeo. El
+monitor de libmount crea un epoll propio; al recibir `SIGCHLD`, systemd drena
+ese epoll, ve el cambio de generación y relee `/proc/self/mountinfo` para
+detectar montajes de unidades como `tmp.mount`. El primer campo de cada línea
+es el `MountPoint::id()` que también devuelve `statx(STX_MNT_ID)`, de modo que
+las comprobaciones de identidad de systemd como `dev_is_devtmpfs()` comparan
+el mismo valor.
 
 `vfs::unlink`/`vfs::rmdir` resuelven la ruta contra `/` y delegan en
 `Vfs::unlink`/`Vfs::rmdir`; el dispatcher ya entrega la ruta absoluta resuelta
@@ -262,8 +344,10 @@ del lower y conserva el campo omitido por `UTIME_OMIT`; `ctime` es el que genera
 la operación en upper. El copy-up también copia los xattrs del lower y, si esa
 copia falla, retira la entrada superior para no dejar metadatos a medias. No hay
 resolución de symlinks en el path walk: `open`/`stat` operan sobre el inodo del
-enlace y solo `readlink` lee el payload. Tampoco hay locks POSIX de `fcntl`;
-`mknod`/FIFOs, `flock` y los xattrs se describen a continuación.
+enlace y solo `readlink` lee el payload. Los locks POSIX de `fcntl`
+(`F_SETLK`/`F_SETLKW`/`F_GETLK`) validan fd y `struct flock` pero aún no
+mantienen conflictos (`F_GETLK` responde `F_UNLCK`); `mknod`/FIFOs, `flock` y
+los xattrs se describen a continuación.
 
 ## dirfd real
 
@@ -347,8 +431,9 @@ llama a `release_owner`, de modo que cerrar el último `dup`/hijo también liber
 
 Un fd que no es `FdObject::File` devuelve `-EINVAL` y un inodo sin `cache_id`
 (overlay, devfs, procfs) `-EOPNOTSUPP`; ext4 y `CpioFs` sí exponen `cache_id` y
-admiten `flock` aunque sean de solo lectura. No hay locks POSIX de `fcntl`, ni
-leases, ni `flock` por proceso: el owner es el open-file-description, no el
+admiten `flock` aunque sean de solo lectura. `fcntl` acepta y valida
+`F_GETLK`/`F_SETLK`/`F_SETLKW` como no-op sin tabla de conflictos; no hay
+leases ni `flock` por proceso: el owner es el open-file-description, no el
 PID.
 
 ## eventfd
@@ -428,8 +513,14 @@ del walk, sigue viendo la tabla viva y reporta el id real.
 La tabla creció de 64 a 512 entradas porque servicios de systemd agotan 64
 descriptores al mantener abiertos unit files, sockets de journal, timers y
 pidfds. El coste estático es `MAX_PROCESSES * FD_MAX * size_of<Option<FdSlot>>`
-= `8 * 512 * 16` = 64 KiB de BSS; no hay asignación por entrada hasta que se
-instala un descriptor. `RLIMIT_NOFILE` informa el mismo valor.
+= `32 * 512 * 16` = 256 KiB de BSS; no hay asignación por entrada hasta que se
+instala un descriptor. `RLIMIT_NOFILE` informa el mismo valor. Cada `FdSlot`
+ocupa 16 bytes: `Arc`, flags CLOEXEC y un token `u32` de vida del slot
+(`next_slot_token`); `fd_slot_token` lo consulta y `fd_copy` copia el token de
+cada slot heredado para que los intereses de `epoll` sigan siendo válidos.
+Cerrar y reabrir un número asigna otro token, así que `epoll_ctl` y
+`epoll_collect` purgan intereses obsoletos en lugar de devolver `EEXIST` o
+notificar eventos de un fd reciclado.
 
 Los hilos no tienen tabla propia: `active_slot`/`current_resource_slot`
 resuelven el slot del líder, así que `poll`, `epoll_create1`, `eventfd` y los
@@ -491,8 +582,9 @@ Operaciones sobre el descriptor:
 | Operación | Comportamiento |
 |---|---|
 | `read`/`write` | `fd_read`/`fd_write` delegan en `NetSocket::read`/`write`; `read` sin datos duerme con `Pending::NetRead`, TCP devuelve 0 tras FIN/RST y `write` TCP acepta un MSS; UDP `write` usa el peer conectado |
-| `recvfrom`/`sendto` | UDP: el primero devuelve el origen y el segundo exige `sockaddr`; TCP: dirección nula usa el stream conectado (`sendto` escribe, `recvfrom` lee e ignora los punteros) y `sendto` con dirección no nula devuelve `-EISCONN`; `flags != 0` `-EINVAL` |
-| `getsockopt` | `SOL_SOCKET`: `SO_ERROR` (0), `SO_TYPE`, `SO_DOMAIN` y `SO_PROTOCOL`; escribe un `i32` y fija `optlen = 4`; nivel/opción desconocidos `-ENOPROTOOPT`; no hay `setsockopt` |
+| `recvfrom`/`sendto` | UDP: el primero devuelve el origen y el segundo exige `sockaddr`; TCP: dirección nula usa el stream conectado y `sendto` no nula da `-EISCONN`; AF_UNIX soporta pathname/abstract/`socketpair`; netlink usa `sockaddr_nl`; `flags` acepta `MSG_DONTWAIT`/`MSG_NOSIGNAL`/`MSG_CMSG_CLOEXEC` y netlink la sonda `MSG_PEEK|MSG_TRUNC` con `len=0` |
+| `recvmsg`/`sendmsg` | iovecs y control en todas las familias; `sendmsg` AF_UNIX datagram/stream con `sockaddr_un` o peer y `SCM_RIGHTS`; `recvmsg` entrega `SCM_CREDENTIALS` (netlink/AF_UNIX con `SO_PASSCRED`; en streams son las credenciales del primer byte), `SCM_RIGHTS` (instala fds, `MSG_CMSG_CLOEXEC`, cierra no entregados y marca `MSG_CTRUNC`) y cmsgs de timestamp OLD/NEW; `MSG_TRUNC`/`MSG_CTRUNC` |
+| `setsockopt`/`getsockopt` | `SOL_SOCKET` (timestamps OLD/NEW, `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` estructurales, `SO_RCVBUF`/`SO_SNDBUF` duplicados con topes y mínimos Linux, `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` con `CAP_NET_ADMIN`, `SO_PEERCRED` en `AF_UNIX`), `IPPROTO_IP`/`TCP_NODELAY` y `SOL_NETLINK` ADD/DROP/LIST_MEMBERSHIPS; tamaños/punteros inválidos `-EINVAL`/`-EFAULT`, opción desconocida `-ENOPROTOOPT` |
 | `lseek` | `-ESPIPE` (no hay cursor) |
 | `ioctl` | `-ENOTTY` (no es tty) |
 | `getdents` | `-ENOTDIR` |
@@ -500,10 +592,11 @@ Operaciones sobre el descriptor:
 | `poll`/`epoll` | `NetSocket::readable`/`writable`: UDP con datagramas/pila, TCP con datos/EOF y `Established` |
 | `fcntl`/`flock` | `F_GETFD`/`F_SETFD` y `F_DUPFD*` funcionan; `F_GETFL` devuelve 0 y `F_SETFL` es no-op (no hay `O_NONBLOCK`); `flock` devuelve `-EINVAL` porque no es `File` |
 
-`getsockopt` (55) resuelve el socket y la opción antes de tocar memoria de
-usuario; `optlen` debe apuntar a un `socklen_t` legible de al menos 4 bytes y se
-reescribe a 4. La única opción de error modelada es `SO_ERROR = 0`; no hay
-cola de errores pendiente ni `setsockopt`. La semántica de bloqueo y wake de
+`setsockopt` (54) y `getsockopt` (55) resuelven el socket y la opción antes de
+tocar memoria de usuario para las opciones conocidas; `getsockopt` exige un
+`socklen_t` legible con capacidad suficiente, escribe el tamaño exacto (4 u 8
+bytes según la opción) y fija `optlen`; nivel/opción desconocidos devuelven
+`-ENOPROTOOPT` y un fd no socket `-ENOTSOCK`. La semántica de bloqueo y wake de
 `NetRead` está en `04-ipc-terminal-proc.md`; la pila y el driver, en
 [`06-virtio/04-net.md`](06-virtio/04-net.md) y en la documentación de `kernel-net`.
 
@@ -573,14 +666,22 @@ socket 12, desconocido 0. El registro clásico omite `d_type`: `d_ino @0`,
 
 Límites actuales: 512 descriptores por proceso, sin fds >= 512; los hilos usan
 la tabla del líder. `fcntl` modela `FD_CLOEXEC`, `F_DUPFD*` y `O_NONBLOCK` de
-pipes, PTY y eventfd; `flock` cubre `SH`/`EX`/`UN`/`NB` con bloqueo real, pero
-no hay locks POSIX (`F_SETLK`/`F_SETLKW`/`F_GETLK`), leases ni flags avanzados.
+pipes, PTY y eventfd, y valida `F_GETLK`/`F_SETLK`/`F_SETLKW` como no-op sin
+conflictos POSIX; `flock` cubre `SH`/`EX`/`UN`/`NB` con bloqueo real, pero no
+hay leases ni flags avanzados.
 Los sockets son descriptores sin cursor: una sola interfaz virtio-net, `recv`
-bloquea con `Pending::NetRead`, `send` no bloquea y TCP acepta un MSS; no hay
-`listen`/`accept`, `setsockopt` ni `O_NONBLOCK`; `getsockopt` solo cubre
-`SOL_SOCKET`. Un eventfd transfiere 8 bytes, no supera `u64::MAX - 1` y
-comparte contador/flags entre duplicados. No se aplican permisos ni umask, y el
-page cache solo se usa en mappings file-backed. tmpfs
+bloquea con `Pending::NetRead`, `send` no bloquea y TCP acepta un MSS. Existen
+`listen`/`accept`/`accept4`, `socketpair`, `sendmsg`/`recvmsg`, `setsockopt`/
+`getsockopt` con timestamps, `SCM_CREDENTIALS`, `SCM_RIGHTS`, `SO_PEERCRED`,
+`SO_PASSPIDFD`, buffers duplicados `SO_RCVBUF`/`SO_SNDBUF`, `*BUFFORCE` con
+`CAP_NET_ADMIN`, filtros estructurales y `SOL_NETLINK`; el no-bloqueo general
+(`O_NONBLOCK`/`MSG_DONTWAIT`) sigue pendiente en UDP/TCP aunque UNIX y
+`accept4` lo modelan. El proxy cross-slot de `SCM_RIGHTS` no conserva
+`fstat`/`lseek` de ficheros y `SCM_PIDFD` sigue pendiente. Un eventfd transfiere
+8 bytes y comparte contador/flags entre duplicados. No se aplican permisos ni
+umask, y el
+page cache se usa en mappings file-backed y en `fd_read`/`fd_pread` de ficheros
+regulares con `cache_id` (tmpfs, ext4, CpioFs). tmpfs
 crea symlinks, hard links, xattrs `user.*`, ficheros regulares y FIFOs con
 `mknod`; overlay implementa symlink, hard links, rename de ficheros y xattrs
 con copy-up, pero el rename de directorios devuelve `-EXDEV` y los alias lower
@@ -603,7 +704,8 @@ El heap es una arena estática de 64 MiB gestionada por el crate
 `libs/free-list-alloc`: lista libre ordenada por dirección, first-fit, split del
 sobrante y coalescing con los vecinos; `dealloc` devuelve los bloques a la
 lista. Está dimensionado para leer el initramfs completo con el fixture opcional
-de busybox (~1.2 MB), las 8 pilas de kernel de 64 KiB y las estructuras del VFS.
+de busybox (~1.2 MB), las 32 pilas de kernel de 128 KiB (4 MiB) y las
+estructuras del VFS.
 `getdents` (78) empaqueta el mismo listado con la cabecera clásica de 18 bytes
 (`d_ino`, `d_off`, `d_reclen`, nombre desde 18, sin `d_type`).
 
@@ -622,7 +724,7 @@ soportado. Los límites de terminal y de IPC están en
 
 ## Deuda de modularización
 
-`fd/` está dividido en `table`, `ops`, `char`, `dirent`, `dup`, `wrappers`,
+`fd/` está dividido en `table`, `mount`, `ops`, `char`, `dirent`, `dup`, `wrappers`,
 `pipe`, `fifo`, `poll`, `epoll`, `eventfd`, `flock` y `tests`; `kernel-fs`
 dividió el overlay en `overlay/{copy,links,xattr}.rs` y devtmpfs en
 `devfs/tests.rs`. F4.1 añadió `drm/{backend,backend/tests,memory,file,ioctl,
@@ -666,3 +768,8 @@ submódulos por responsabilidad.
   incluida la raíz de un montaje (systemd hace `mkdir` sobre
   `/sys/fs/cgroup`). Así no consulta el montaje padre, que puede ser de solo
   lectura (sysfs).
+- La API nueva de montaje (`fsopen`/`fsconfig`/`fsmount`/`move_mount`) permite a
+  `systemd-executor` montar el tmpfs de credenciales (`/run/credentials/<unit>`)
+  con `nosuid,nodev,noexec`, aplicar `ro` con `CMD_RECONFIGURE`, abrir el
+  directorio con `openat(mount_fd, ".")` antes de moverlo y consumir el fd en
+  `move_mount`; `open_tree`/`fspick`/`mount_setattr` siguen en `-ENOSYS`.

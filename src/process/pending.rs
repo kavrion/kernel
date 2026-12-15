@@ -76,6 +76,8 @@ pub enum Pending {
     /// `clone`/`clone3` with `CLONE_VFORK`: the parent sleeps until the child
     /// executes a new image or exits. `released` flips on either event.
     Vfork { child: u64, released: bool },
+    /// Blocking `read` of the serial console with no byte ready yet.
+    ConsoleRead { ptr: u64, len: u64 },
     /// A private `FUTEX_WAIT` blocked on the 32-bit word at `key.uaddr`.
     Futex { key: FutexKey },
     /// A pipe read blocked because the buffer was empty and a writer existed.
@@ -215,6 +217,16 @@ impl PartialEq for Pending {
                     released: right_released,
                 },
             ) => left_child == right_child && left_released == right_released,
+            (
+                Self::ConsoleRead {
+                    ptr: left_ptr,
+                    len: left_len,
+                },
+                Self::ConsoleRead {
+                    ptr: right_ptr,
+                    len: right_len,
+                },
+            ) => left_ptr == right_ptr && left_len == right_len,
             (
                 Self::PipeRead {
                     end: left_end,
@@ -710,6 +722,40 @@ pub(crate) fn block_on_epoll(
     })
 }
 
+pub(crate) fn block_on_console_read(ptr: u64, len: u64) -> KernelResult<()> {
+    block_on_io(Pending::ConsoleRead { ptr, len })
+}
+
+/// Wake blocked console readers (UART input arrived).
+///
+/// Caller must hold the process table.
+pub(super) fn wake_console_waiters_locked(table: &mut ProcessTable) {
+    let pending = PENDING.lock();
+    for (slot, entry) in pending.iter().enumerate() {
+        if !matches!(entry, Some(Pending::ConsoleRead { .. })) {
+            continue;
+        }
+        if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
+            && process.state == TaskState::Blocked
+        {
+            process.state = TaskState::Runnable;
+        }
+    }
+}
+
+/// Whether any process is blocked reading the serial console.
+pub(crate) fn has_console_waiters(table: &ProcessTable) -> bool {
+    let pending = PENDING.lock();
+    pending.iter().enumerate().any(|(slot, entry)| {
+        matches!(entry, Some(Pending::ConsoleRead { .. }))
+            && table
+                .slots
+                .get(slot)
+                .and_then(|slot| slot.as_ref())
+                .is_some_and(|process| process.state == TaskState::Blocked)
+    })
+}
+
 pub(crate) fn block_on_vfork(child: u64) -> KernelResult<()> {
     block_on_io(Pending::Vfork {
         child,
@@ -930,6 +976,14 @@ pub(crate) fn wake_net_waiters() {
 /// device driver independent from the descriptor set.
 pub(crate) fn wake_poll_waiters() {
     let mut table = PROCESSES.lock();
+    wake_poll_waiters_locked(&mut table);
+}
+
+/// [`wake_poll_waiters`] for callers that already hold the process table.
+///
+/// Child exit uses this so processes watching pidfds with epoll/poll wake and
+/// observe the zombie. Completion filters spurious wake-ups.
+pub(super) fn wake_poll_waiters_locked(table: &mut ProcessTable) {
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {
         if !matches!(entry, Some(Pending::Poll { .. } | Pending::Epoll { .. })) {

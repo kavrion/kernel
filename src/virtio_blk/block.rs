@@ -1,15 +1,17 @@
 //! Kernel block-layer adapter for the global virtio-blk driver.
 //!
 //! Both directions translate whole blocks into sector requests and split them
-//! into chunks of at most [`MAX_REQUEST_BYTES`] (eight 512-byte sectors). The
-//! legacy device has no negotiated flush feature, so the default no-op
-//! `flush` is used: requests complete synchronously through the used ring and
-//! the host persists the image when QEMU exits.
+//! into chunks of at most [`MAX_BULK_REQUEST_BYTES`] (64 sectors, 32 KiB). The
+//! driver itself lowers the chunk size to 4 KiB when its optional bulk DMA
+//! buffer could not be allocated. The legacy device has no negotiated flush
+//! feature, so the default no-op `flush` is used: requests complete
+//! synchronously through the used ring and the host persists the image when
+//! QEMU exits.
 
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::block::BlockDevice;
 
-use super::{MAX_REQUEST_BYTES, SECTOR_SIZE, read_sectors, write_sectors};
+use super::{MAX_BULK_REQUEST_BYTES, SECTOR_SIZE, read_sectors, write_sectors};
 
 /// Kernel block device backed by the initialized legacy virtio-blk queue.
 pub struct VirtioBlockDevice;
@@ -28,7 +30,7 @@ impl BlockDevice for VirtioBlockDevice {
             .ok_or(KernelError::InvalidArgument)?;
 
         let mut sector = first;
-        for chunk in buf.chunks_mut(MAX_REQUEST_BYTES) {
+        for chunk in buf.chunks_mut(MAX_BULK_REQUEST_BYTES) {
             read_sectors(sector, chunk)?;
             let sectors = chunk.len() / SECTOR_SIZE;
             sector = sector
@@ -51,7 +53,7 @@ impl BlockDevice for VirtioBlockDevice {
             .ok_or(KernelError::InvalidArgument)?;
 
         let mut sector = first;
-        for chunk in buf.chunks(MAX_REQUEST_BYTES) {
+        for chunk in buf.chunks(MAX_BULK_REQUEST_BYTES) {
             write_sectors(sector, chunk)?;
             let sectors = chunk.len() / SECTOR_SIZE;
             sector = sector
@@ -104,6 +106,31 @@ mod tests {
         assert_eq!(
             device.write_blocks(0, &[0u8; 512]),
             Err(KernelError::NotFound)
+        );
+    }
+
+    #[test]
+    fn bulk_request_limit_is_larger_but_bounded() {
+        use super::super::{MAX_REQUEST_BYTES, validate_request, validate_request_with_limit};
+
+        let bulk = MAX_BULK_REQUEST_BYTES;
+        assert_eq!(bulk, 64 * SECTOR_SIZE);
+        assert_eq!(
+            validate_request(1024, 0, MAX_REQUEST_BYTES + SECTOR_SIZE),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            validate_request_with_limit(1024, 0, MAX_BULK_REQUEST_BYTES, MAX_BULK_REQUEST_BYTES),
+            Ok(())
+        );
+        assert_eq!(
+            validate_request_with_limit(
+                1024,
+                0,
+                MAX_BULK_REQUEST_BYTES + SECTOR_SIZE,
+                MAX_BULK_REQUEST_BYTES
+            ),
+            Err(KernelError::InvalidArgument)
         );
     }
 }

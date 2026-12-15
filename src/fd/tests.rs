@@ -1019,3 +1019,116 @@ fn memfd_alloc_reads_writes_and_truncates() {
     fd_close(PARENT, fd).unwrap();
     fd_init(PARENT).unwrap();
 }
+
+#[test]
+fn fallocate_extends_regular_files_and_validates_modes() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let fd = fd_open(
+        PARENT,
+        "/tmp/fallocate-test",
+        OpenFlags::CREAT | OpenFlags::RDWR,
+        Mode::new(0o600),
+    )
+    .unwrap();
+    assert_eq!(fd_stat(PARENT, fd).unwrap().size, 0);
+
+    // Mode 0 extends the file with zeroed bytes.
+    fd_fallocate(PARENT, fd, 0, 0, 16).unwrap();
+    assert_eq!(fd_stat(PARENT, fd).unwrap().size, 16);
+    assert_eq!(fd_lseek(PARENT, fd, 0, seek::SET).unwrap(), 0);
+    let mut zeros = [0xffu8; 16];
+    assert_eq!(fd_read(PARENT, fd, &mut zeros).unwrap(), 16);
+    assert_eq!(zeros, [0u8; 16]);
+
+    // FALLOC_FL_KEEP_SIZE validates the range without changing the size.
+    fd_fallocate(PARENT, fd, 0x1, 32, 8).unwrap();
+    assert_eq!(fd_stat(PARENT, fd).unwrap().size, 16);
+
+    // The syscall dispatch reaches the same helper.
+    assert_eq!(
+        crate::syscall::dispatch(kernel_abi::syscall::nr::FALLOCATE, fd, 0, 0, 32, 0, 0),
+        0
+    );
+    assert_eq!(fd_stat(PARENT, fd).unwrap().size, 32);
+    assert_eq!(
+        crate::syscall::dispatch(kernel_abi::syscall::nr::FALLOCATE, fd, 0, u64::MAX, 1, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+
+    assert_eq!(
+        fd_fallocate(PARENT, fd, 0x2, 0, 8).unwrap_err(),
+        KernelError::Abi(Errno::EOPNOTSUPP)
+    );
+    let read_only = fd_open(PARENT, "/hello.txt", OpenFlags::RDONLY, Mode::new(0o644)).unwrap();
+    assert_eq!(
+        fd_fallocate(PARENT, read_only, 0, 0, 8).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    let (read_end, write_end) = fd_pipe(PARENT, false, false).unwrap();
+    assert_eq!(
+        fd_fallocate(PARENT, read_end, 0, 0, 8).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+
+    fd_close(PARENT, read_only).unwrap();
+    fd_close(PARENT, read_end).unwrap();
+    fd_close(PARENT, write_end).unwrap();
+    fd_close(PARENT, fd).unwrap();
+    crate::vfs::unlink("/tmp/fallocate-test").unwrap();
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn positional_pwrite_preserves_cursor_and_extends_regular_files() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let fd = fd_open(
+        PARENT,
+        "/tmp/pwrite-test",
+        OpenFlags::CREAT | OpenFlags::RDWR,
+        Mode::new(0o600),
+    )
+    .unwrap();
+    assert_eq!(fd_write(PARENT, fd, b"abcdef").unwrap(), 6);
+    assert_eq!(fd_lseek(PARENT, fd, 2, seek::SET).unwrap(), 2);
+
+    // Positional write at offset 4 leaves the descriptor cursor at 2.
+    assert_eq!(fd_pwrite(PARENT, fd, b"XY", 4).unwrap(), 2);
+    assert_eq!(fd_lseek(PARENT, fd, 0, seek::CUR).unwrap(), 2);
+    let mut contents = [0u8; 6];
+    assert_eq!(fd_pread(PARENT, fd, &mut contents, 0).unwrap(), 6);
+    assert_eq!(&contents, b"abcdXY");
+
+    // A write past EOF zero-fills the hole.
+    assert_eq!(fd_pwrite(PARENT, fd, b"!", 8).unwrap(), 1);
+    let mut extended = [0u8; 9];
+    assert_eq!(fd_pread(PARENT, fd, &mut extended, 0).unwrap(), 9);
+    assert_eq!(&extended, b"abcdXY\0\0!");
+    assert_eq!(fd_stat(PARENT, fd).unwrap().size, 9);
+
+    // Read-only and stream descriptors keep positional-write errors.
+    let read_only = fd_open(PARENT, "/hello.txt", OpenFlags::RDONLY, Mode::new(0o644)).unwrap();
+    assert_eq!(
+        fd_pwrite(PARENT, read_only, b"x", 0).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    let (read_end, write_end) = fd_pipe(PARENT, false, false).unwrap();
+    assert_eq!(
+        fd_pwrite(PARENT, write_end, b"x", 0).unwrap_err(),
+        KernelError::Abi(Errno::ESPIPE)
+    );
+    assert_eq!(
+        fd_pwrite(PARENT, read_end, b"x", 0).unwrap_err(),
+        KernelError::Abi(Errno::ESPIPE)
+    );
+
+    fd_close(PARENT, read_only).unwrap();
+    fd_close(PARENT, read_end).unwrap();
+    fd_close(PARENT, write_end).unwrap();
+    fd_close(PARENT, fd).unwrap();
+    crate::vfs::unlink("/tmp/pwrite-test").unwrap();
+    fd_init(PARENT).unwrap();
+}

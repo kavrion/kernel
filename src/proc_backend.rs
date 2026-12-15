@@ -515,24 +515,45 @@ fn format_mounts(mounts: &[MountPoint]) -> Vec<u8> {
 
 /// Build `/proc/self/mountinfo` from the live mount table.
 ///
-/// Mount IDs are assigned in table order and every entry reports the root
-/// mount as parent. The optional-fields section is empty and the separator is
-/// the usual `-`; this is enough for libmount/systemd to parse the list.
+/// The first field is [`MountPoint::id`], the same identity published by
+/// `statx(STATX_MNT_ID)`/`statx(STATX_MNT_ID_UNIQUE)` and `fdinfo`. Parent IDs
+/// point at the longest visible covering mount (or the mount itself for the
+/// visible root) so the tree matches the filtered order returned by
+/// `mount_table`/`mount_table_try`. The optional-fields section is empty and
+/// the separator is the usual `-`; this is enough for libmount/systemd to parse
+/// the list.
 fn format_mountinfo(mounts: &[MountPoint], root: &str) -> Vec<u8> {
     let mut text = String::new();
     for (index, mount) in mounts.iter().enumerate() {
         let Some(target) = mount_target_in_root(mount.target(), root) else {
             continue;
         };
-        let id = index + 1;
+        let id = mount.id();
+        let parent = parent_mount_id(mounts, root, mount);
         let filesystem = mount.fs_name();
         let options = mount_flags(mount.flags());
         let _ = writeln!(
             text,
-            "{id} 1 0:{index} / {target} {options} - {filesystem} {filesystem} {options}",
+            "{id} {parent} 0:{index} / {target} {options} - {filesystem} {filesystem} {options}",
         );
     }
     text.into_bytes()
+}
+
+/// ID of the longest visible mount that strictly covers `mount`.
+///
+/// The visible root mount reports itself as parent, matching Linux
+/// `/proc/self/mountinfo`. Candidates hidden by `root` are ignored so parent
+/// IDs stay inside the emitted list.
+fn parent_mount_id(mounts: &[MountPoint], root: &str, mount: &MountPoint) -> u64 {
+    mounts
+        .iter()
+        .filter(|candidate| mount_target_in_root(candidate.target(), root).is_some())
+        .filter(|candidate| {
+            candidate.target() != mount.target() && candidate.covers(mount.target())
+        })
+        .max_by_key(|candidate| candidate.target().len())
+        .map_or(mount.id(), MountPoint::id)
 }
 
 /// Translate a global mount target into the caller's logical root.

@@ -1,8 +1,9 @@
 //! Descriptor I/O syscalls.
 
-use core::mem::size_of;
+use core::mem::{offset_of, size_of};
 
 use kernel_abi::Errno;
+use kernel_abi::caps::CAP_SYS_ADMIN;
 use kernel_abi::flags::OpenFlags;
 use kernel_abi::structs::{Termios, WinSize};
 use kernel_abi::types::seek;
@@ -16,6 +17,42 @@ use super::{
     IOVEC_SIZE, MAX_IOV_COUNT, SENDFILE_CHUNK, SENDFILE_MAX, TCGETS, TCGETS2, TCSETS, TCSETS2,
     TCSETSF, TCSETSF2, TCSETSW, TCSETSW2, TIOCGPGRP, TIOCGPTN, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY,
     TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ,
+};
+
+/// `TCFLSH`: discard terminal input and/or output queues.
+const TCFLSH: u64 = 0x540b;
+/// `TIOCGSID`: session ID of the terminal.
+const TIOCGSID: u64 = 0x5429;
+/// `TIOCVHANGUP`: virtual hangup used by systemd `TTYVHangup=`.
+const TIOCVHANGUP: u64 = 0x5437;
+
+/// `fcntl` POSIX record-lock commands.
+const F_GETLK: u64 = 5;
+const F_SETLK: u64 = 6;
+const F_SETLKW: u64 = 7;
+/// `struct flock` lock types on x86_64 Linux.
+const F_RDLCK: i16 = 0;
+const F_WRLCK: i16 = 1;
+const F_UNLCK: i16 = 2;
+
+/// Linux x86_64 `struct flock` (32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Flock {
+    l_type: i16,
+    l_whence: i16,
+    l_start: i64,
+    l_len: i64,
+    l_pid: i32,
+}
+
+const _: () = {
+    assert!(size_of::<Flock>() == 32);
+    assert!(offset_of!(Flock, l_type) == 0);
+    assert!(offset_of!(Flock, l_whence) == 2);
+    assert!(offset_of!(Flock, l_start) == 8);
+    assert!(offset_of!(Flock, l_len) == 16);
+    assert!(offset_of!(Flock, l_pid) == 24);
 };
 
 /// Linux `termios2`: the 44-byte ABI used by `TCGETS2`/`TCSETS*2`.
@@ -91,6 +128,28 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
     let Some(buffer) = user_slice_mut(ptr, len) else {
         return Errno::EFAULT.as_i64();
     };
+    // devtmpfs `console`/`tty` nodes open as plain File objects whose inode
+    // read callback cannot report WouldBlock (it maps an empty UART to 0,
+    // which a getty interprets as EOF and loops). Route every console
+    // descriptor through the blocking console path before the generic read.
+    let resource_slot = crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0);
+    if crate::fd::fd_console_readable(resource_slot, fd) {
+        return match console_read(buffer) {
+            Ok(read) => read as i64,
+            Err(KernelError::WouldBlock) => {
+                let Ok(len) = u64::try_from(len) else {
+                    return Errno::EINVAL.as_i64();
+                };
+                match crate::process::block_on_console_read(ptr, len) {
+                    Ok(()) => 0,
+                    Err(error) => error.as_errno().as_i64(),
+                }
+            }
+            Err(error) => error.as_errno().as_i64(),
+        };
+    }
     match crate::vfs::read(fd, buffer) {
         Ok(read) => {
             if let Some(slot) = crate::process::current_index()
@@ -175,6 +234,18 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
                     return Errno::EINVAL.as_i64();
                 };
                 return match crate::process::block_on_timerfd_read(timerfd, ptr, len) {
+                    Ok(()) => 0,
+                    Err(error) => error.as_errno().as_i64(),
+                };
+            }
+            let resource_slot = crate::process::current_resource_slot()
+                .or_else(crate::process::current_index)
+                .unwrap_or(0);
+            if crate::fd::fd_console_readable(resource_slot, fd) {
+                let Ok(len) = u64::try_from(len) else {
+                    return Errno::EINVAL.as_i64();
+                };
+                return match crate::process::block_on_console_read(ptr, len) {
                     Ok(()) => 0,
                     Err(error) => error.as_errno().as_i64(),
                 };
@@ -688,8 +759,62 @@ pub(super) fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
                 Err(error) => error.as_errno().as_i64(),
             }
         }
+        F_GETLK | F_SETLK | F_SETLKW => match posix_lock(fd, cmd, arg) {
+            Ok(()) => 0,
+            Err(errno) => errno.as_i64(),
+        },
         _ => Errno::EINVAL.as_i64(),
     }
+}
+
+/// Validate the `l_type` and `l_whence` fields of a `struct flock`.
+///
+/// `GETLK` only queries a read or write lock; `SETLK`/`SETLKW` also accept an
+/// unlock request. `l_start`/`l_len` are not interpreted because the kernel
+/// has no POSIX record-lock table yet.
+fn validate_flock(request: &Flock, getlk: bool) -> Result<(), Errno> {
+    let valid_type = match request.l_type {
+        F_RDLCK | F_WRLCK => true,
+        F_UNLCK => !getlk,
+        _ => false,
+    };
+    if !valid_type {
+        return Err(Errno::EINVAL);
+    }
+    let whence = i32::from(request.l_whence);
+    if whence != seek::SET && whence != seek::CUR && whence != seek::END {
+        return Err(Errno::EINVAL);
+    }
+    Ok(())
+}
+
+/// Apply the `F_GETLK`/`F_SETLK`/`F_SETLKW` fcntl commands.
+///
+/// The kernel has no cross-process POSIX record locks yet. The commands still
+/// validate the descriptor, copy and validate `struct flock`, and report no
+/// conflicting lock (`l_type = F_UNLCK`) so libc utmp/wtmp writers and
+/// `lckpwdf` proceed instead of failing with `EINVAL`. Real conflict tracking
+/// stays documented as pending work.
+fn posix_lock(fd: u64, cmd: u64, arg: u64) -> Result<(), Errno> {
+    if !crate::vfs::is_open(fd) {
+        return Err(Errno::EBADF);
+    }
+    let request = read_user::<Flock>(arg)?;
+    validate_flock(&request, cmd == F_GETLK)?;
+    if cmd == F_GETLK {
+        let free = Flock {
+            l_type: F_UNLCK,
+            l_whence: i16::try_from(seek::SET).map_err(|_| Errno::EINVAL)?,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        if write_user(arg, free) == 0 {
+            return Ok(());
+        }
+        return Err(Errno::EFAULT);
+    }
+    Ok(())
 }
 
 /// `ioctl(fd, request, arg)` for PTYs, the console and `/dev/tty`.
@@ -744,6 +869,13 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             crate::console::set_console_termios(termios);
             0
         }
+        TCFLSH => {
+            // The argument is the queue selector value, not a user pointer.
+            if arg > crate::console::TCIOFLUSH {
+                return Errno::EINVAL.as_i64();
+            }
+            0
+        }
         TIOCGWINSZ => write_user(arg, crate::console::console_winsize()),
         TIOCSWINSZ => {
             let winsize = match read_user::<WinSize>(arg) {
@@ -776,11 +908,51 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             crate::console::set_console_pgrp(pgrp);
             0
         }
-        // The serial console is the controlling terminal for the whole boot;
-        // detaching it is a no-op that libc and ash accept.
-        TIOCNOTTY => 0,
+        TIOCGSID => {
+            let sid = crate::console::console_sid();
+            if sid <= 0 {
+                return Errno::ENOTTY.as_i64();
+            }
+            write_user(arg, sid)
+        }
+        TIOCSCTTY => {
+            if !session_leader_or_privileged(arg) {
+                return Errno::EPERM.as_i64();
+            }
+            let pgrp = i32::try_from(crate::process::current_pgid()).unwrap_or(i32::MAX);
+            let sid = i32::try_from(crate::process::current_sid()).unwrap_or(i32::MAX);
+            crate::console::set_console_controlling_terminal(pgrp, sid);
+            0
+        }
+        // Detach only the caller's own session; TIOCNOTTY is accepted as a
+        // no-op during early boot and from processes without a process table.
+        TIOCNOTTY => {
+            if crate::process::current_is_session_leader() {
+                let current_sid = i32::try_from(crate::process::current_sid()).unwrap_or(i32::MAX);
+                if crate::console::console_sid() == current_sid {
+                    crate::console::clear_console_controlling_terminal();
+                }
+            }
+            0
+        }
+        // The serial line cannot be hung up in hardware; systemd's
+        // `TTYVHangup=yes` only needs the request to succeed.
+        TIOCVHANGUP => 0,
         _ => Errno::ENOTTY.as_i64(),
     }
+}
+
+/// Whether the caller may make a terminal its controlling terminal.
+///
+/// Linux requires a session leader; `arg == 1` additionally permits a
+/// privileged caller with `CAP_SYS_ADMIN` to steal the terminal.
+fn session_leader_or_privileged(arg: u64) -> bool {
+    if crate::process::current_is_session_leader() {
+        return true;
+    }
+    arg == 1
+        && crate::process::current_credentials()
+            .is_ok_and(|creds| creds.has_cap_effective(CAP_SYS_ADMIN))
 }
 
 /// PTY-specific `ioctl` requests.
@@ -827,6 +999,21 @@ fn pty_ioctl(
             pair.flush_input();
             0
         }
+        TCFLSH => {
+            if arg > crate::console::TCIOFLUSH {
+                return Errno::EINVAL.as_i64();
+            }
+            match arg {
+                crate::console::TCIFLUSH => pair.flush_input(),
+                crate::console::TCOFLUSH => pair.flush_output(),
+                crate::console::TCIOFLUSH => {
+                    pair.flush_input();
+                    pair.flush_output();
+                }
+                _ => return Errno::EINVAL.as_i64(),
+            }
+            0
+        }
         TIOCGWINSZ => write_user(arg, pair.winsize()),
         TIOCSWINSZ => {
             let winsize = match read_user::<WinSize>(arg) {
@@ -864,8 +1051,15 @@ fn pty_ioctl(
             pair.set_pgrp(pgrp);
             0
         }
+        TIOCGSID => {
+            let sid = pair.sid();
+            if sid <= 0 {
+                return Errno::ENOTTY.as_i64();
+            }
+            write_user(arg, sid)
+        }
         TIOCSCTTY => {
-            if !crate::process::current_is_session_leader() {
+            if !session_leader_or_privileged(arg) {
                 return Errno::EPERM.as_i64();
             }
             let pgrp = i32::try_from(crate::process::current_pgid()).unwrap_or(i32::MAX);
@@ -884,6 +1078,7 @@ fn pty_ioctl(
             crate::process::clear_current_tty();
             0
         }
+        TIOCVHANGUP => 0,
         TIOCGPTN if side == PtySide::Master => {
             let number = u32::try_from(pair.number()).unwrap_or(u32::MAX);
             write_user(arg, number)
@@ -915,10 +1110,23 @@ pub(super) fn sys_lseek(fd: u64, offset: u64, whence: u64) -> i64 {
     }
 }
 
+/// Result of one non-blocking console read.
+#[cfg_attr(not(all(target_arch = "x86_64", not(test))), allow(dead_code))]
+pub(crate) enum ConsoleReadOutcome {
+    /// Bytes copied from the UART.
+    Read(usize),
+    /// No byte was available; a blocking reader should sleep.
+    WouldBlock,
+    /// A line-discipline signal byte was consumed.
+    Signal(u64),
+}
+
 /// Read the serial console for the devtmpfs `console`/`tty` nodes.
 ///
-/// Wraps [`serial_read`]: the bare-metal path blocks until at least one byte,
-/// then drains what is ready. `ISIG` bytes are consumed by the terminal and
+/// The bare-metal path reads what is immediately available and returns
+/// [`KernelError::WouldBlock`] when no byte is ready so `sys_read` can block
+/// the task in [`crate::process::Pending::ConsoleRead`] instead of spinning
+/// with interrupts disabled. `ISIG` bytes are consumed by the terminal and
 /// raise `SIGINT` (`0x03`), `SIGQUIT` (`0x1c`) or `SIGTSTP` (`0x1a`) for the
 /// console foreground process group; the call then fails with
 /// [`KernelError::Interrupted`] so the syscall returns `EINTR` and the exit
@@ -927,40 +1135,68 @@ pub(crate) fn console_read(buffer: &mut [u8]) -> KernelResult<usize> {
     if buffer.is_empty() {
         return Ok(0);
     }
-    serial_read(buffer)
+    match console_try_read(buffer) {
+        ConsoleReadOutcome::Read(read) => Ok(read),
+        ConsoleReadOutcome::WouldBlock => Err(KernelError::WouldBlock),
+        ConsoleReadOutcome::Signal(signal) => {
+            let _ = crate::process::send_console_signal(signal);
+            Err(KernelError::Interrupted)
+        }
+    }
 }
 
-/// Fill `buffer` from COM1 with the terminal `ISIG` processing.
-fn serial_read(buffer: &mut [u8]) -> KernelResult<usize> {
+/// Try to read available console bytes without blocking or raising signals.
+pub(crate) fn console_try_read(buffer: &mut [u8]) -> ConsoleReadOutcome {
+    if buffer.is_empty() {
+        return ConsoleReadOutcome::Read(0);
+    }
     #[cfg(all(target_arch = "x86_64", not(test)))]
     {
         let termios = crate::console::console_termios();
         let mut read = 0;
         while read < buffer.len() {
             let Some(byte) = uart_try_read() else {
-                if read == 0 {
-                    core::hint::spin_loop();
-                    continue;
-                }
                 break;
             };
             if let Some(signal) = crate::console::isig_signal(&termios, byte) {
-                // The byte is consumed by the line discipline, never returned to
-                // the reader. An early process table failure still maps to
-                // EINTR: the reader is interrupted either way.
-                let _ = crate::process::send_console_signal(signal);
-                return Err(KernelError::Interrupted);
+                return ConsoleReadOutcome::Signal(signal);
             }
             buffer[read] = byte;
             read += 1;
         }
-        Ok(read)
+        if read == 0 {
+            ConsoleReadOutcome::WouldBlock
+        } else {
+            ConsoleReadOutcome::Read(read)
+        }
     }
     #[cfg(not(all(target_arch = "x86_64", not(test))))]
     {
         // Host builds have no UART; tests never reach this path.
         let _ = buffer;
-        Ok(0)
+        ConsoleReadOutcome::Read(0)
+    }
+}
+
+/// Whether the COM1 receive register holds at least one byte.
+pub(crate) fn console_has_input() -> bool {
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    {
+        let status: u8;
+        // SAFETY: COM1 LSR is a read-only UART register.
+        unsafe {
+            core::arch::asm!(
+                "in al, dx",
+                in("dx") 0x3fdu16,
+                out("al") status,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        status & 1 != 0
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    {
+        false
     }
 }
 
@@ -992,4 +1228,98 @@ fn uart_try_read() -> Option<u8> {
         );
     }
     Some(byte)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kernel_abi::types::seek;
+
+    fn setup_console() {
+        crate::vfs::init().unwrap();
+        crate::vfs::fd_init(0).unwrap();
+        crate::console::reset_console_state();
+    }
+
+    fn lock_request(l_type: i16, l_whence: i16) -> Flock {
+        Flock {
+            l_type,
+            l_whence,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        }
+    }
+
+    #[test]
+    fn flock_layout_matches_linux_x86_64() {
+        assert_eq!(size_of::<Flock>(), 32);
+        assert_eq!(offset_of!(Flock, l_type), 0);
+        assert_eq!(offset_of!(Flock, l_whence), 2);
+        assert_eq!(offset_of!(Flock, l_start), 8);
+        assert_eq!(offset_of!(Flock, l_len), 16);
+        assert_eq!(offset_of!(Flock, l_pid), 24);
+        assert_eq!((F_RDLCK, F_WRLCK, F_UNLCK), (0, 1, 2));
+    }
+
+    #[test]
+    fn flock_validation_checks_type_and_whence() {
+        let set = i16::try_from(seek::SET).unwrap();
+        let cur = i16::try_from(seek::CUR).unwrap();
+        let end = i16::try_from(seek::END).unwrap();
+        assert_eq!(validate_flock(&lock_request(F_RDLCK, set), false), Ok(()));
+        assert_eq!(validate_flock(&lock_request(F_WRLCK, cur), false), Ok(()));
+        assert_eq!(validate_flock(&lock_request(F_UNLCK, end), false), Ok(()));
+        assert_eq!(
+            validate_flock(&lock_request(F_UNLCK, set), true),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(validate_flock(&lock_request(F_RDLCK, set), true), Ok(()));
+        assert_eq!(
+            validate_flock(&lock_request(9, set), false),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            validate_flock(&lock_request(F_RDLCK, 9), false),
+            Err(Errno::EINVAL)
+        );
+    }
+
+    #[test]
+    fn fcntl_posix_locks_validate_descriptor_and_pointer() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup_console();
+
+        assert_eq!(sys_fcntl(999, F_GETLK, 0), Errno::EBADF.as_i64());
+        assert_eq!(sys_fcntl(999, F_SETLK, 0), Errno::EBADF.as_i64());
+        assert_eq!(sys_fcntl(999, F_SETLKW, 0), Errno::EBADF.as_i64());
+        assert_eq!(sys_fcntl(0, F_SETLK, 0), Errno::EFAULT.as_i64());
+        assert_eq!(sys_fcntl(0, F_SETLKW, 0), Errno::EFAULT.as_i64());
+        assert_eq!(sys_fcntl(0, F_GETLK, 0), Errno::EFAULT.as_i64());
+    }
+
+    #[test]
+    fn console_supports_login_terminal_ioctls() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup_console();
+
+        assert_eq!(sys_ioctl(0, TCFLSH, 0), 0);
+        assert_eq!(sys_ioctl(0, TCFLSH, 1), 0);
+        assert_eq!(sys_ioctl(0, TCFLSH, 2), 0);
+        assert_eq!(sys_ioctl(0, TCFLSH, 3), Errno::EINVAL.as_i64());
+        assert_eq!(sys_ioctl(0, TIOCVHANGUP, 0), 0);
+        // No process table in host tests: TIOCSCTTY cannot authorize the
+        // caller, while TIOCNOTTY keeps its early-boot no-op contract.
+        assert_eq!(sys_ioctl(0, TIOCSCTTY, 0), Errno::EPERM.as_i64());
+        assert_eq!(sys_ioctl(0, TIOCSCTTY, 1), Errno::EPERM.as_i64());
+        assert_eq!(sys_ioctl(0, TIOCNOTTY, 0), 0);
+        // TIOCGSID validates the output pointer.
+        assert_eq!(sys_ioctl(0, TIOCGSID, 0), Errno::EFAULT.as_i64());
+
+        crate::console::set_console_controlling_terminal(3, 4);
+        assert_eq!(crate::console::console_pgrp(), 3);
+        assert_eq!(crate::console::console_sid(), 4);
+        crate::console::clear_console_controlling_terminal();
+        assert_eq!(crate::console::console_sid(), 0);
+    }
 }

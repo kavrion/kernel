@@ -11,12 +11,15 @@
 //! close cannot take `PROCESSES` while the completion path already holds it.
 
 use kernel_abi::Errno;
+use kernel_abi::structs::Ucred;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
-use kernel_net::unix::{UnixAddr, UnixSocket as CoreUnixSocket, UnixSocketType};
+use kernel_net::unix::{
+    UnixAddr, UnixReceived, UnixRights, UnixSocket as CoreUnixSocket, UnixSocketType,
+};
 
-use super::{SockOptValue, SockOptions};
+use super::{SockOptValue, SockOptions, current_ucred};
 
 /// One end of an `AF_UNIX` socket pair or named socket.
 pub struct UnixSocket {
@@ -27,8 +30,10 @@ pub struct UnixSocket {
 impl UnixSocket {
     /// Create an unbound socket of `kind`.
     pub fn new(kind: UnixSocketType) -> Self {
+        let socket = CoreUnixSocket::new(kind);
+        socket.set_owner_creds(current_ucred());
         Self {
-            socket: CoreUnixSocket::new(kind),
+            socket,
             options: SpinLock::new(SockOptions::new()),
         }
     }
@@ -36,6 +41,11 @@ impl UnixSocket {
     /// Create a connected pair for `socketpair(2)`.
     pub fn pair(kind: UnixSocketType) -> (Self, Self) {
         let (first, second) = CoreUnixSocket::pair(kind);
+        let creds = current_ucred();
+        first.set_owner_creds(creds);
+        second.set_owner_creds(creds);
+        first.set_peer_creds(creds);
+        second.set_peer_creds(creds);
         (
             Self {
                 socket: first,
@@ -65,7 +75,11 @@ impl UnixSocket {
 
     /// Bind a pathname or abstract address.
     pub fn bind(&self, addr: UnixAddr) -> KernelResult<()> {
-        self.socket.bind(addr)
+        let result = self.socket.bind(addr);
+        if result.is_ok() {
+            self.socket.set_owner_creds(current_ucred());
+        }
+        result
     }
 
     /// Put a bound stream socket in passive mode.
@@ -75,7 +89,7 @@ impl UnixSocket {
 
     /// Connect to a bound address and wake waiting acceptors.
     pub fn connect(&self, addr: &UnixAddr) -> KernelResult<()> {
-        let result = self.socket.connect(addr);
+        let result = self.socket.connect_with_creds(addr, current_ucred());
         if result.is_ok() {
             crate::process::wake_net_waiters();
         }
@@ -84,16 +98,33 @@ impl UnixSocket {
 
     /// Pop a completed connection.
     ///
-    /// `nonblock` is the caller's `accept4` flag; the listener's stored
-    /// `SOCK_NONBLOCK` also turns an empty queue into `EAGAIN`.
+    /// An empty queue returns `Ok(None)`; the caller decides whether that is
+    /// `EAGAIN` from the listener's own `O_NONBLOCK`. `nonblock` is the
+    /// `accept4` flag applied to the accepted descriptor only, as on Linux.
     pub fn accept(&self, nonblock: bool) -> KernelResult<Option<Self>> {
         match self.socket.accept()? {
-            Some(socket) => Ok(Some(Self {
-                socket,
-                options: SpinLock::new(SockOptions::new()),
-            })),
-            None if nonblock || self.socket.nonblock() => Err(KernelError::Abi(Errno::EAGAIN)),
+            Some(socket) => {
+                let accepted = Self {
+                    socket,
+                    options: SpinLock::new(SockOptions::new()),
+                };
+                if nonblock {
+                    accepted.set_nonblock(true);
+                }
+                Ok(Some(accepted))
+            }
             None => Ok(None),
+        }
+    }
+
+    /// Wake waiters after a receive frees stream capacity.
+    ///
+    /// The completion path already holds `PROCESSES`, so it must not call
+    /// `wake_net_waiters` recursively; the scheduler re-evaluates readiness on
+    /// the next poll/epoll wait. Normal syscall reads run outside completion.
+    fn wake_after_read(&self) {
+        if !crate::process::completion_active() {
+            crate::process::wake_net_waiters();
         }
     }
 
@@ -104,7 +135,12 @@ impl UnixSocket {
     /// `O_NONBLOCK` without changes.
     pub fn read(&self, buf: &mut [u8]) -> KernelResult<usize> {
         match self.socket.recv(buf) {
-            Ok(Some(read)) => Ok(read),
+            Ok(Some(read)) => {
+                if read > 0 && self.kind() == UnixSocketType::Stream {
+                    self.wake_after_read();
+                }
+                Ok(read)
+            }
             Ok(None) if self.socket.nonblock() => Err(KernelError::Abi(Errno::EAGAIN)),
             Ok(None) => Err(KernelError::WouldBlock),
             Err(error) => Err(error),
@@ -113,7 +149,7 @@ impl UnixSocket {
 
     /// Stream/datagram write, waking blocked readers on success.
     pub fn write(&self, data: &[u8]) -> KernelResult<usize> {
-        let result = self.socket.send(data);
+        let result = self.socket.send_with_creds(data, current_ucred());
         if result.is_ok() {
             crate::process::wake_net_waiters();
         }
@@ -122,7 +158,53 @@ impl UnixSocket {
 
     /// Datagram send to an explicit address.
     pub fn send_to(&self, addr: &UnixAddr, data: &[u8]) -> KernelResult<usize> {
-        let result = self.socket.send_to(addr, data);
+        self.send_to_with_rights(addr, data, alloc::vec::Vec::new())
+    }
+
+    /// Connected send carrying optional `SCM_RIGHTS` handles.
+    pub fn send_with_rights(
+        &self,
+        data: &[u8],
+        rights: alloc::vec::Vec<UnixRights>,
+    ) -> KernelResult<usize> {
+        self.send_with_rights_and_creds(data, current_ucred(), rights)
+    }
+
+    /// Connected send carrying explicit credentials and optional rights.
+    pub fn send_with_rights_and_creds(
+        &self,
+        data: &[u8],
+        creds: Ucred,
+        rights: alloc::vec::Vec<UnixRights>,
+    ) -> KernelResult<usize> {
+        let result = self.socket.send_with_creds_rights(data, creds, rights);
+        if result.is_ok() {
+            crate::process::wake_net_waiters();
+        }
+        result
+    }
+
+    /// Datagram send to an explicit address carrying optional rights.
+    pub fn send_to_with_rights(
+        &self,
+        addr: &UnixAddr,
+        data: &[u8],
+        rights: alloc::vec::Vec<UnixRights>,
+    ) -> KernelResult<usize> {
+        self.send_to_with_rights_and_creds(addr, data, current_ucred(), rights)
+    }
+
+    /// Datagram send to an explicit address with credentials and rights.
+    pub fn send_to_with_rights_and_creds(
+        &self,
+        addr: &UnixAddr,
+        data: &[u8],
+        creds: Ucred,
+        rights: alloc::vec::Vec<UnixRights>,
+    ) -> KernelResult<usize> {
+        let result = self
+            .socket
+            .send_to_with_creds_rights(addr, data, creds, rights);
         if result.is_ok() {
             crate::process::wake_net_waiters();
         }
@@ -132,6 +214,30 @@ impl UnixSocket {
     /// Receive one message plus its optional source address.
     pub fn recv_from(&self, buf: &mut [u8]) -> KernelResult<Option<(Option<UnixAddr>, usize)>> {
         self.socket.recv_from(buf)
+    }
+
+    /// Receive one message with source address and sender credentials.
+    pub fn recv_from_with_creds(
+        &self,
+        buf: &mut [u8],
+    ) -> KernelResult<Option<(Option<UnixAddr>, Ucred, usize)>> {
+        self.socket.recv_from_with_creds(buf)
+    }
+
+    /// Receive one message with source, credentials, rights and truncation.
+    pub fn recv_with_metadata(&self, buf: &mut [u8]) -> KernelResult<Option<UnixReceived>> {
+        let received = self.socket.recv_with_metadata(buf)?;
+        if received.as_ref().is_some_and(|received| received.len > 0)
+            && self.kind() == UnixSocketType::Stream
+        {
+            self.wake_after_read();
+        }
+        Ok(received)
+    }
+
+    /// `SO_PEERCRED` credentials of the connected peer (zero when unknown).
+    pub fn peer_cred(&self) -> Ucred {
+        self.socket.peer_creds()
     }
 
     /// `shutdown(2)`; wakes blocked peers and local readiness waiters.
@@ -187,5 +293,15 @@ impl UnixSocket {
     /// Answer one stored `getsockopt` value on this socket.
     pub fn get_option(&self, level: u64, optname: u64) -> Result<SockOptValue, Errno> {
         self.options.lock().get(level, optname, false)
+    }
+
+    /// Whether `SO_PASSCRED` is enabled for `recvmsg(2)`.
+    pub fn passcred(&self) -> bool {
+        self.options.lock().passcred()
+    }
+
+    /// Receive timestamp configuration for `recvmsg(2)`.
+    pub fn timestamp_state(&self) -> super::TimestampState {
+        self.options.lock().timestamp_state()
     }
 }

@@ -20,8 +20,8 @@ use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use super::ops::fd_is_open;
-use super::poll::{POLLNVAL, fd_poll};
-use super::table::{FdObject, fd_insert, fd_object};
+use super::poll::{POLLNVAL, fd_poll, is_hostname_sysctl_path, is_mountinfo_path};
+use super::table::{FdObject, fd_insert, fd_object, fd_slot_token};
 
 /// Maximum number of events returned by one `epoll_wait`.
 pub const MAX_EPOLL_EVENTS: usize = 1024;
@@ -43,8 +43,12 @@ const _: () = assert!(core::mem::size_of::<EpollEvent>() == 12);
 
 /// Shared interest list of an epoll descriptor.
 pub struct EpollState {
-    /// `(fd, events, data)` entries registered with `epoll_ctl`.
-    interests: SpinLock<Vec<(u64, u32, u64)>>,
+    /// `(fd, events, data, token)` entries registered with `epoll_ctl`.
+    ///
+    /// `token` identifies one lifetime of the descriptor slot; when an fd is
+    /// closed and its number is reused, the old token no longer matches and the
+    /// stale interest is purged instead of making `ADD` fail with `EEXIST`.
+    interests: SpinLock<Vec<(u64, u32, u64, u32)>>,
 }
 
 impl EpollState {
@@ -62,7 +66,11 @@ impl EpollState {
 
     /// Copy the current interest list for deadline scans.
     pub(crate) fn interests_snapshot(&self) -> Vec<(u64, u32, u64)> {
-        self.interests.lock().clone()
+        self.interests
+            .lock()
+            .iter()
+            .map(|(fd, events, data, _)| (*fd, *events, *data))
+            .collect()
     }
 }
 
@@ -105,10 +113,16 @@ pub fn fd_epoll_state(slot: usize, epfd: u64) -> KernelResult<Arc<EpollState>> {
 /// Whether `fd` supports `poll` (and therefore `epoll_ctl`).
 ///
 /// Anonymous files created by `memfd_create` are shmem-backed and pollable;
-/// named VFS files, directories and `O_PATH` references are not.
+/// named VFS files, directories and `O_PATH` references are not, except the
+/// poll-capable procfs files used by systemd (`mountinfo` and the hostname
+/// sysctl).
 fn epoll_target_is_pollable(slot: usize, fd: u64) -> bool {
     match crate::fd::fd_fs_class(slot, fd) {
-        Ok(crate::fd::FdFsClass::File(path)) => path.is_none(),
+        Ok(crate::fd::FdFsClass::File(path)) => match path {
+            None => true,
+            Some(path) => is_mountinfo_path(&path) || is_hostname_sysctl_path(&path),
+        },
+        Ok(crate::fd::FdFsClass::Mount | crate::fd::FdFsClass::FsContext) => false,
         Ok(_) => true,
         Err(_) => false,
     }
@@ -137,14 +151,23 @@ pub fn fd_epoll_ctl(
         return Err(KernelError::Abi(Errno::EPERM));
     }
 
+    let token = fd_slot_token(slot, fd).ok_or(KernelError::Abi(Errno::EBADF))?;
     let mut interests = state.interests.lock();
-    let index = interests.iter().position(|entry| entry.0 == fd);
+    let mut index = interests.iter().position(|entry| entry.0 == fd);
+    if let Some(found) = index
+        && interests[found].3 != token
+    {
+        // The old descriptor was closed and this number was reused: drop the
+        // stale interest just like Linux auto-removes closed fds.
+        interests.swap_remove(found);
+        index = None;
+    }
     match op {
         EPOLL_CTL_ADD => {
             if index.is_some() {
                 return Err(KernelError::Abi(Errno::EEXIST));
             }
-            interests.push((fd, events, data));
+            interests.push((fd, events, data, token));
             Ok(())
         }
         EPOLL_CTL_DEL => match index {
@@ -156,7 +179,7 @@ pub fn fd_epoll_ctl(
         },
         EPOLL_CTL_MOD => match index {
             Some(index) => {
-                interests[index] = (fd, events, data);
+                interests[index] = (fd, events, data, token);
                 Ok(())
             }
             None => Err(KernelError::Abi(Errno::ENOENT)),
@@ -175,7 +198,11 @@ pub(crate) fn epoll_collect(slot: usize, state: &EpollState, maxevents: usize) -
     let mut interests = state.interests.lock();
     let mut index = 0;
     while index < interests.len() {
-        let (fd, events, data) = interests[index];
+        let (fd, events, data, token) = interests[index];
+        if fd_slot_token(slot, fd) != Some(token) {
+            interests.swap_remove(index);
+            continue;
+        }
         let revents = fd_poll(slot, fd, events as i16);
         if revents & POLLNVAL != 0 {
             interests.swap_remove(index);
@@ -284,6 +311,30 @@ mod tests {
     }
 
     #[test]
+    fn epoll_ctl_accepts_hostname_sysctl_without_spurious_events() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+        let _ = crate::vfs::umount("/proc");
+        crate::vfs::mount("/proc", "proc", "proc", 0).unwrap();
+        let epfd = fd_epoll_create(SLOT, false).unwrap();
+        let hostname = fd_open(
+            SLOT,
+            "/proc/sys/kernel/hostname",
+            OpenFlags::RDONLY,
+            Mode::new(0o644),
+        )
+        .unwrap();
+        fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, hostname, 0x0002, 0x73).unwrap();
+        let state = fd_epoll_state(SLOT, epfd).unwrap();
+        assert!(epoll_collect(SLOT, &state, 4).is_empty());
+        fd_close(SLOT, hostname).unwrap();
+        fd_close(SLOT, epfd).unwrap();
+        crate::vfs::umount("/proc").unwrap();
+        fd_close_all(SLOT);
+        fd_init(SLOT).unwrap();
+    }
+
+    #[test]
     fn epoll_collect_reports_pipe_readiness_and_data() {
         let _guard = crate::vfs::TEST_LOCK.lock();
         setup();
@@ -305,6 +356,79 @@ mod tests {
         assert_eq!(state.len(), 0);
 
         fd_close(SLOT, write_fd).unwrap();
+        fd_close(SLOT, epfd).unwrap();
+        fd_close_all(SLOT);
+        fd_init(SLOT).unwrap();
+    }
+
+    #[test]
+    fn mountinfo_epoll_reports_one_edge_per_mount_change() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+        let _ = crate::vfs::umount("/proc");
+        crate::vfs::mount("/proc", "proc", "proc", 0).unwrap();
+        let epfd = fd_epoll_create(SLOT, false).unwrap();
+        let mountinfo = fd_open(
+            SLOT,
+            "/proc/self/mountinfo",
+            OpenFlags::RDONLY,
+            Mode::new(0o444),
+        )
+        .unwrap();
+        fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, mountinfo, POLLIN as u32, 0x42).unwrap();
+        let state = fd_epoll_state(SLOT, epfd).unwrap();
+        // Opening the file snapshots the current generation: no initial edge.
+        assert!(epoll_collect(SLOT, &state, 4).is_empty());
+
+        crate::vfs::mount("/tmp", "tmpfs", "tmpfs", 0).unwrap();
+        assert_eq!(epoll_collect(SLOT, &state, 4), [(POLLIN as u32, 0x42)]);
+        // Edge-triggered: the same generation is not reported twice.
+        assert!(epoll_collect(SLOT, &state, 4).is_empty());
+
+        crate::vfs::umount("/tmp").unwrap();
+        assert_eq!(epoll_collect(SLOT, &state, 4), [(POLLIN as u32, 0x42)]);
+
+        // Other regular files remain rejected with EPERM.
+        let hello = fd_open(SLOT, "/hello.txt", OpenFlags::RDONLY, Mode::new(0o644)).unwrap();
+        assert_eq!(
+            fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, hello, POLLIN as u32, 0).unwrap_err(),
+            KernelError::Abi(Errno::EPERM)
+        );
+        fd_close(SLOT, hello).unwrap();
+        fd_close(SLOT, mountinfo).unwrap();
+        fd_close(SLOT, epfd).unwrap();
+        crate::vfs::umount("/proc").unwrap();
+        fd_close_all(SLOT);
+        fd_init(SLOT).unwrap();
+    }
+
+    #[test]
+    fn epoll_drops_stale_interest_when_fd_number_is_reused() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+        let epfd = fd_epoll_create(SLOT, false).unwrap();
+        let (read_fd, write_fd) = fd_pipe(SLOT, false, false).unwrap();
+        fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, read_fd, POLLIN as u32, 0x11).unwrap();
+
+        fd_close(SLOT, read_fd).unwrap();
+        fd_close(SLOT, write_fd).unwrap();
+        let (new_read, new_write) = fd_pipe(SLOT, false, false).unwrap();
+        assert_eq!(new_read, read_fd);
+        // The closed descriptor's interest must not make ADD fail with EEXIST.
+        fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, new_read, POLLIN as u32, 0x22).unwrap();
+        let state = fd_epoll_state(SLOT, epfd).unwrap();
+        assert!(epoll_collect(SLOT, &state, 4).is_empty());
+        fd_write(SLOT, new_write, b"x").unwrap();
+        assert_eq!(epoll_collect(SLOT, &state, 4), [(POLLIN as u32, 0x22)]);
+
+        // A closed and reused descriptor is dropped during collection too.
+        fd_close(SLOT, new_read).unwrap();
+        fd_close(SLOT, new_write).unwrap();
+        let (third_read, third_write) = fd_pipe(SLOT, false, false).unwrap();
+        assert_eq!(third_read, new_read);
+        assert!(epoll_collect(SLOT, &state, 4).is_empty());
+        fd_close(SLOT, third_read).unwrap();
+        fd_close(SLOT, third_write).unwrap();
         fd_close(SLOT, epfd).unwrap();
         fd_close_all(SLOT);
         fd_init(SLOT).unwrap();

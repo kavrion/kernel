@@ -45,6 +45,7 @@ mod eventfd;
 mod fifo;
 mod flock;
 mod inotify;
+mod mount;
 mod ops;
 mod pidfd;
 mod pipe;
@@ -77,19 +78,25 @@ pub use inotify::{
     fd_inotify_object, fd_inotify_rm_watch, fd_inotify_state,
 };
 pub(crate) use inotify::{notify_attrib, notify_create, notify_delete, notify_modify, notify_move};
+pub use mount::{
+    FsConfigCommand, fd_fs_check_context, fd_fsconfig, fd_fsmount, fd_fsopen, fd_mount_fd_path,
+    fd_move_mount_to,
+};
 pub use ops::{
-    FdFsClass, fd_access, fd_add_seals, fd_close, fd_close_all, fd_close_cloexec, fd_copy,
-    fd_dir_path, fd_flock_target, fd_flock_unlock, fd_fs_class, fd_get_cloexec, fd_get_seals,
-    fd_getdents, fd_getdents_classic, fd_init, fd_inode, fd_is_console, fd_is_open, fd_is_tty,
-    fd_lseek, fd_memfd_alloc, fd_open, fd_pipe, fd_pipe_read, fd_pipe_write, fd_pread, fd_pty,
-    fd_pty_nonblock, fd_read, fd_set_cloexec, fd_set_status_flags, fd_socket, fd_socket_alloc,
-    fd_stat, fd_status_flags, fd_tcp_socket_alloc, fd_truncate, fd_unix_socket_alloc, fd_write,
+    FdFsClass, fd_access, fd_add_seals, fd_close, fd_close_all, fd_close_cloexec,
+    fd_console_readable, fd_copy, fd_dir_path, fd_fallocate, fd_flock_target, fd_flock_unlock,
+    fd_fs_class, fd_get_cloexec, fd_get_seals, fd_getdents, fd_getdents_classic, fd_init, fd_inode,
+    fd_is_console, fd_is_open, fd_is_tty, fd_lseek, fd_memfd_alloc, fd_open, fd_pipe, fd_pipe_read,
+    fd_pipe_write, fd_pread, fd_pty, fd_pty_nonblock, fd_pwrite, fd_read, fd_set_cloexec,
+    fd_set_status_flags, fd_socket, fd_socket_alloc, fd_stat, fd_status_flags, fd_tcp_socket_alloc,
+    fd_truncate, fd_unix_socket_alloc, fd_write,
 };
 pub use pidfd::{fd_pidfd_open, fd_pidfd_pid};
 pub use pipe::{PIPE_CAPACITY, Pipe, PipeReadEnd, PipeWriteEnd};
 pub use poll::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, fd_poll};
 pub use range::{close_range as fd_close_range, set_cloexec_range as fd_set_cloexec_range};
 pub(crate) use signalfd::store_siginfo as signalfd_store_siginfo;
+pub(crate) use signalfd::{QueuedSiginfo, notify_signalfd_signal, store_queued_siginfo};
 pub use signalfd::{
     SFD_CLOEXEC, SFD_NONBLOCK, SIGNALFD_SIGINFO_SIZE, Signalfd, fd_signalfd, fd_signalfd_object,
     fd_signalfd_update,
@@ -103,6 +110,6 @@ pub use timerfd::{
 };
 pub use wrappers::{
     access, close, dup, dup_min, dup2, dup3, eventfd, get_cloexec, getdents, getdents64,
-    is_console, is_open, is_tty, lseek, open, pipe, pipe_read_end, pipe_write_end, pread, read,
-    set_cloexec, set_status_flags, signalfd, stat_fd, status_flags, timerfd, write,
+    is_console, is_open, is_tty, lseek, open, pipe, pipe_read_end, pipe_write_end, pread, pwrite,
+    read, set_cloexec, set_status_flags, signalfd, stat_fd, status_flags, timerfd, write,
 };

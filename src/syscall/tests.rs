@@ -31,7 +31,7 @@ use super::fs::{
 };
 use super::process::{CPU_AFFINITY_MASK, RLIMIT_NOFILE, RLIMIT_STACK, clone_is_fork, rlimit_for};
 use super::time::nominal_timespec;
-use super::user::{user_cstr, user_string_array};
+use super::user::{exec_string_error, read_string_array, user_cstr, user_string_array};
 use super::*;
 
 fn setup_vfs() {
@@ -581,9 +581,102 @@ fn user_string_array_rejects_invalid_pointers() {
         Err(Errno::EFAULT)
     );
     assert_eq!(
-        user_string_array(u64::MAX, MAX_EXEC_ARGS),
+        user_string_array(u64::MAX, MAX_EXEC_ENVP),
         Err(Errno::EFAULT)
     );
+}
+
+#[test]
+fn string_array_limits_accept_more_than_32_entries_and_return_e2big() {
+    const {
+        assert!(MAX_EXEC_ARGS > 32);
+        assert!(MAX_EXEC_ENVP >= MAX_EXEC_ARGS);
+        assert!(MAX_EXEC_STRING == 4096);
+    }
+    assert_eq!(exec_string_error(Errno::ENAMETOOLONG), Errno::E2BIG);
+    assert_eq!(exec_string_error(Errno::EFAULT), Errno::EFAULT);
+
+    let mut argv = Vec::new();
+    for _ in 0..MAX_EXEC_ARGS {
+        argv.push(String::from("arg"));
+    }
+    let mut index = 0usize;
+    let parsed = read_string_array(
+        MAX_EXEC_ARGS,
+        || {
+            let raw = (index < argv.len()).then_some(index as u64 + 1);
+            index += 1;
+            Ok(raw)
+        },
+        |raw| argv.get(raw as usize - 1).cloned().ok_or(Errno::EFAULT),
+    )
+    .expect("argv up to MAX_EXEC_ARGS");
+    assert_eq!(parsed.len(), MAX_EXEC_ARGS);
+    assert!(parsed.len() > 32);
+
+    let mut envp = Vec::new();
+    for _ in 0..MAX_EXEC_ENVP {
+        envp.push(String::from("ENV=1"));
+    }
+    let mut env_index = 0usize;
+    let parsed_envp = read_string_array(
+        MAX_EXEC_ENVP,
+        || {
+            let raw = (env_index < envp.len()).then_some(env_index as u64 + 1);
+            env_index += 1;
+            Ok(raw)
+        },
+        |raw| envp.get(raw as usize - 1).cloned().ok_or(Errno::EFAULT),
+    )
+    .expect("envp up to MAX_EXEC_ENVP");
+    assert_eq!(parsed_envp.len(), MAX_EXEC_ENVP);
+    assert!(parsed_envp.len() > MAX_EXEC_ARGS);
+
+    // Both exact limits reject the overflowing entry before decoding it.
+    for limit in [MAX_EXEC_ARGS, MAX_EXEC_ENVP] {
+        let mut served = 0usize;
+        let mut decoded = 0usize;
+        let overflow = read_string_array(
+            limit,
+            || {
+                let raw = (served <= limit).then_some(served as u64 + 1);
+                served += 1;
+                Ok(raw)
+            },
+            |_| {
+                decoded += 1;
+                Ok(String::from("value"))
+            },
+        );
+        assert_eq!(overflow, Err(Errno::E2BIG));
+        assert_eq!(decoded, limit);
+    }
+}
+
+#[test]
+fn exec_stack_layout_accepts_many_args_and_env_vars() {
+    let mut argv = Vec::new();
+    for _ in 0..MAX_EXEC_ARGS {
+        argv.push(String::from("arg"));
+    }
+    let mut envp = Vec::new();
+    for _ in 0..MAX_EXEC_ENVP {
+        envp.push(String::from("ENV=1"));
+    }
+
+    let static_size = crate::user::initial_stack_size(&argv, &envp)
+        .expect("128 argv and 256 envp entries fit the static 16 KiB stack");
+    assert!(static_size <= crate::user::USER_STACK_SIZE);
+    assert_eq!(static_size % 16, 0);
+    assert!(crate::dynamic::stack_size(&argv, &envp, "/bin/program").is_some());
+
+    // Combined byte payloads beyond the 16 KiB static stack are rejected by
+    // the stack builder; `execve` maps that `None` to `E2BIG`.
+    let mut oversized = Vec::new();
+    for _ in 0..MAX_EXEC_ARGS {
+        oversized.push(String::from("x").repeat(256));
+    }
+    assert_eq!(crate::user::initial_stack_size(&oversized, &[]), None);
 }
 
 #[test]
@@ -1413,6 +1506,69 @@ fn readv_and_writev_zero_count_return_zero() {
         assert_eq!(dispatch(nr::WRITEV, fd, 0, 0, 0, 0, 0), 0);
         assert_eq!(dispatch(nr::READV, fd, 0, 0, 0, 0, 0), 0);
     }
+}
+
+#[test]
+fn positional_io_ofd_locks_and_fchmodat2_validate_arguments() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+
+    for count in [MAX_IOV_COUNT + 1, u64::MAX] {
+        assert_eq!(
+            dispatch(nr::PWRITEV, 1, 0, count, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::PREADV, 0, 0, count, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+    }
+    // The x86_64 offset is the full 64-bit fourth argument.
+    assert_eq!(
+        dispatch(nr::PWRITEV, 1, 0, 1, u64::MAX, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PREADV, 0, 0, 1, u64::MAX, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PWRITEV, 64, 0, 1, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PREADV, 64, 0, 1, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PWRITE64, 64, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::PWRITE64, 1, 0, 1, u64::MAX, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+
+    // OFD locks accept the Linux command numbers and keep EBADF/EFAULT.
+    for cmd in [36u64, 37, 38] {
+        assert_eq!(
+            dispatch(nr::FCNTL, 64, cmd, 0, 0, 0, 0),
+            Errno::EBADF.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::FCNTL, 0, cmd, 0, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+    }
+    // fchmodat2 rejects unknown flags before reading the pathname.
+    assert_eq!(
+        dispatch(nr::FCHMODAT2, 0, 0, 0o644, 0x2000, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FCHMODAT2, 0, 0, 0o644, at::EMPTY_PATH as u64, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
 }
 
 #[test]
@@ -2533,15 +2689,16 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
             "syscall {number}"
         );
     }
-    // Socket vectors remain unsupported (except netlink recvmsg) and are not
-    // ENOSYS. A non-socket descriptor is ENOTSOCK in every case.
-    for number in [nr::SENDMSG, nr::SOCKETPAIR] {
-        assert_eq!(
-            dispatch(number, 0, 0, 0, 0, 0, 0),
-            Errno::EOPNOTSUPP.as_i64(),
-            "syscall {number}"
-        );
-    }
+    // sendmsg reaches the socket layer (ENOTSOCK on a console fd); socketpair
+    // remains unsupported and is not ENOSYS.
+    assert_eq!(
+        dispatch(nr::SENDMSG, 0, 0, 0, 0, 0, 0),
+        Errno::ENOTSOCK.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SOCKETPAIR, 0, 0, 0, 0, 0, 0),
+        Errno::EOPNOTSUPP.as_i64()
+    );
     assert_eq!(
         dispatch(nr::RECVMSG, 0, 0, 0, 0, 0, 0),
         Errno::ENOTSOCK.as_i64()

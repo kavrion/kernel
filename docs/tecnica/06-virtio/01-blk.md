@@ -9,9 +9,10 @@ Driver mínimo para el dispositivo legacy virtio-blk 0.9 sobre PCI
 `-device virtio-blk-pci,disable-modern=on`. Se inicializa en `kernel_main`
 después de `paging active` y antes de `process::init`/userland, cuando la
 identidad y el direct map ya están activos y `DmaBuffer` puede tocar los frames.
-No hay IRQ ni block layer con buffer cache; el driver se integra con devfs
-(registro de nodos de bloque) y con el VFS (ext4 read-only/read-write y montaje
-por fuente).
+No hay IRQ ni block layer genérico; el driver dispone de un búfer DMA extra
+opcional para peticiones de hasta 32 KiB y se integra con devfs (registro de
+nodos de bloque) y con el VFS (ext4 read-only/read-write y montaje por
+fuente). Las cachés de bloques e inodos de ext4 viven en `kernel-fs`.
 
 ## Descubrimiento y configuración
 
@@ -26,8 +27,11 @@ por fuente).
 3. Lee `command` (`0x04`) y activa I/O space (`bit0`) y bus master (`bit2`) sin
    tocar el resto de bits.
 4. Asigna antes de tocar el dispositivo un `DmaBuffer` contiguo de 4 páginas
-   (16 KiB) con `DmaBuffer::alloc`; si falla devuelve `NoMemory` y el
-   dispositivo queda intacto.
+   (16 KiB) con `DmaBuffer::alloc` para anillos, header y datos inline; si
+   falla devuelve `NoMemory` y el dispositivo queda intacto. Después intenta
+   reservar un segundo `DmaBuffer` opcional de 8 páginas contiguas (32 KiB)
+   para payloads mayores; si falla, el driver sigue funcionando con peticiones
+   de 4 KiB.
 5. Secuencia legacy: status `0` (reset), `ACKNOWLEDGE|DRIVER`, lectura e
    ignorado de las features del dispositivo, features de driver `0`, selección
    de la cola 0, lectura del `Queue Size`, PFN del buffer
@@ -59,30 +63,45 @@ El descriptor table empieza en el PFN; avail se alinea a 2 y used a 4096
 (`PAGE_SIZE`). Las regiones de header/datos/status se colocan después del used
 ring, alineadas a 16, y una función pura (`RingLayout::for_size`) rechaza
 cualquier tamaño que no sea potencia de dos entre 8 y 256 o que no quepa en el
-buffer. Para 128 descriptores los offsets son 2048/4096/5136/5152/9248.
+buffer. Para 128 descriptores los offsets son 2048/4096/5136/5152/9248. El
+búfer bulk opcional es independiente del layout de anillos: solo cambia la
+dirección física que se publica en el descriptor de datos cuando la petición
+supera 4 KiB, y los offsets de `RingLayout` no cambian.
 
 ## Peticiones
 
 Cada `read_sectors(sector, out)` o `write_sectors(sector, data)` valida que la
-longitud sea distinta de cero, múltiplo de 512, `<= 4096` y que
-`sector + sectores` no desborde ni supere `capacity`. Después:
+longitud sea distinta de cero, múltiplo de 512 y que `sector + sectores` no
+desborde ni supere `capacity`; las peticiones internas admiten hasta 32 KiB
+(64 sectores) si el búfer bulk está disponible y 4 KiB (8 sectores) si no.
+`VirtioBlk::read_sectors`/`write_sectors` trocean rangos mayores en tantas
+peticiones como haga falta. Cada petición:
 
 1. escribe tres descriptores: 0 header (`NEXT`, `next=1`), 1 datos
    (`NEXT|WRITE` solo si el dispositivo escribe, es decir, en lectura) y 2
-   status (`WRITE`, `next=0`);
-2. escribe el header `type=REQ_IN/REQ_OUT`, `reserved=0`, `sector` y copia los
-   datos de entrada en el área DMA;
+   status (`WRITE`, `next=0`); el descriptor de datos apunta al área inline de
+   4 KiB o al inicio del búfer bulk;
+2. escribe el header `type=REQ_IN/REQ_OUT`, `reserved=0`, `sector` y, solo en
+   escritura, copia los datos de entrada en el búfer DMA elegido (las lecturas
+   no copian datos de entrada; el dispositivo sobrescribe todo el payload);
 3. pone el status a `0`, publica `avail.idx` incrementado y
    `avail.ring[avail_idx % size] = 0`, ejecuta `fence(SeqCst)` y notifica la
    cola 0;
 4. hace polling de `used.idx` con `core::hint::spin_loop` y un máximo de
-   200.000.000 iteraciones (presupuesto amplio para escrituras del host); al
-   completar lee el ISR (read-to-clear) y el status:
-   `0` OK, `1` `KernelError::Io`, `2` `NotSupported`, otro `Corrupted`. En
-   timeout marca `FAILED` y devuelve `Timeout`.
+   200.000.000 iteraciones (presupuesto amplio para escrituras del host). La
+   carga de `used.idx` es una única carga `volatile` de 16 bits alineada en
+   `DmaBuffer::read_u16`, sin fences por iteración; al observar el cambio se
+   ejecuta `fence(SeqCst)` antes de leer el anillo used, el ISR
+   (read-to-clear) y el status: `0` OK, `1` `KernelError::Io`, `2`
+   `NotSupported`, otro `Corrupted`. En timeout marca `FAILED` y devuelve
+   `Timeout`.
 
 `last_used` conserva el último `used.idx` observado. Solo hay una petición en
-vuelo, así que un único descriptor chain es suficiente.
+vuelo, así que un único descriptor chain es suficiente. Eliminar los dos
+`fence(SeqCst)` de cada iteración de espera evita dos `mfence` por vuelta
+mientras el dispositivo tarda en completar; la corrección del tear se mantiene
+porque el índice se lee con una carga alineada de 16 bits y el fence se emite
+al detectar el cambio.
 
 ## Self-test y logs
 
@@ -108,7 +127,8 @@ Ningún fallo bloquea el boot.
 - `pub fn read_sectors(sector: u64, out: &mut [u8]) -> KernelResult<()>`.
 - `pub fn write_sectors(sector: u64, data: &[u8]) -> KernelResult<()>`.
 - `VirtioBlockDevice`: adaptador `kernel_fs::block::BlockDevice` en
-  `virtio_blk/block.rs`; trocea en <= 8 sectores, valida rango, expone
+  `virtio_blk/block.rs`; trocea en peticiones de hasta 32 KiB (64 sectores) que
+  el driver reduce a 4 KiB si no hay búfer bulk, valida rango, expone
   `is_writable() = true` y usa `REQ_OUT` para `write_blocks`. `flush` es no-op
   porque no se negocia `VIRTIO_BLK_F_FLUSH`; el host persiste la imagen al
   cerrar QEMU.
@@ -144,9 +164,11 @@ devuelve `ENODEV` si el nombre no está registrado. `mount -t ext4 /dev/vda1
 ext4 válida en `/mnt`; si no hay tabla o ninguna partición sirve, cae al disco
 completo (`mount_ext4`). `Ext4Fs::new` valida superbloque y descriptores mediante
 `libs/ext4-ro`; el I/O de montaje ocurre antes de tomar el lock del VFS. El
-parser y el dispositivo quedan bajo un `SpinLock` propio y los inodos ext4
-(`ino`, `mode`, `size`, ruta absoluta) implementan `lookup`, `readdir` y `read`;
-las mutaciones devuelven `EROFS`.
+parser y el dispositivo quedan bajo un `SpinLock` propio; el dispositivo lleva
+una caché de bloques de 4 KiB por montaje (2 MiB, read-ahead de 32 KiB que
+aprovecha las peticiones bulk de virtio-blk, invalidación en escrituras) y los
+inodos comparten un `InodeSlot` cacheado con su tamaño atómico. Las lecturas
+regulares por descriptor pasan por el page cache read-through de `kernel`.
 
 `kernel: ext4 mounted` indica éxito; `kernel: ext4 mounted partition=N` cuando se
 usó una partición; `kernel: ext4 none` cubre un disco ausente o una imagen sin
@@ -159,14 +181,15 @@ memoria. Ninguno altera el arranque normal.
 - Solo transporte PCI legacy 0.9; no se soporta `0x1042`/virtio 1.0, MMIO ni
   MSI-X.
 - Solo LBA con sectores de 512 bytes; MBR/GPT se parsean para publicar
-  `vdaN`, pero no hay block layer genérico con buffer cache, flush ni
-  writeback (ext4 usa el adaptador directo `VirtioBlockDevice`).
-- Sin caché ni segmentos múltiples; ext4 solo lee.
+  `vdaN`, pero no hay block layer genérico con flush ni writeback (ext4 usa el
+  adaptador directo `VirtioBlockDevice` y sus cachés en `kernel-fs`).
+- Sin segmentos múltiples; el payload máximo es 32 KiB con el búfer bulk
+  opcional y 4 KiB si no se pudo reservar.
 - Los nodos de bloque no tienen major/minor reales ni eventos hotplug; el
   registro de devfs es de solo lectura para ellos.
 - Una petición en vuelo y sin reutilización concurrente de la cola.
-- El `DmaBuffer` de 4 páginas no se libera: `kernel-core` todavía no tiene una
-  API de liberación de frames para DMA.
+- Los `DmaBuffer` (4 páginas de anillos y hasta 8 del bulk) no se liberan:
+  `kernel-core` todavía no tiene una API de liberación de frames para DMA.
 
 ## Guía de uso
 
