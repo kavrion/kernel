@@ -16,6 +16,7 @@ use crate::sched::NICE_0_LOAD;
 use crate::signals::{SIGNAL_COUNT, SigAction};
 use crate::user::USER_STACK_BOTTOM;
 
+use super::cred::Credentials;
 use super::robust::RobustList;
 use super::sched::{on_page_fault, on_syscall_exit, on_timer};
 use super::{CWD_MAX, DEFAULT_UMASK, KERNEL_STACK_SIZE, MAX_PROCESSES};
@@ -129,6 +130,10 @@ pub(super) struct Process {
     pub(super) sigsuspend_old_mask: u64,
     /// File-creation mask.
     pub(super) umask: u32,
+    /// POSIX identity, supplementary groups and capability sets.
+    ///
+    /// PID 1 starts as root; `fork` and `CLONE_THREAD` copy the caller's value.
+    pub(super) cred: Credentials,
     /// Robust futex list saved by `set_robust_list` (stored, not processed).
     pub(super) robust_list: RobustList,
     pub(super) exit_status: i32,
@@ -233,6 +238,7 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
                 in_sigsuspend: false,
                 sigsuspend_old_mask: 0,
                 umask: DEFAULT_UMASK,
+                cred: Credentials::root(),
                 robust_list: RobustList::EMPTY,
                 exit_status: 0,
             });
@@ -527,6 +533,16 @@ pub(super) fn resource_process(table: &ProcessTable) -> Option<&Process> {
     table.slots.get(index).and_then(|slot| slot.as_ref())
 }
 
+/// Root page table and resource slot of the running process.
+pub(super) fn mapping_target() -> KernelResult<(Frame, usize)> {
+    let table = PROCESSES.lock();
+    let index = resource_index(&table).ok_or(KernelError::WouldBlock)?;
+    let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
+        return Err(KernelError::WouldBlock);
+    };
+    Ok((process.root, index))
+}
+
 fn resource_process_mut(table: &mut ProcessTable) -> Option<&mut Process> {
     let index = resource_index(table)?;
     table.slots.get_mut(index).and_then(|slot| slot.as_mut())
@@ -669,12 +685,18 @@ pub(super) fn current_process_mut(table: &mut ProcessTable) -> Option<&mut Proce
         .and_then(|slot| slot.as_mut())
 }
 
-pub(super) fn free_slot(slots: &[Option<Process>; MAX_PROCESSES]) -> Option<usize> {
+/// Reserve the lowest free child slot, never slot 0 (PID 1).
+///
+/// A full table reports `NoMemory` (`ENOMEM`) instead of `WouldBlock`
+/// (`EAGAIN`): `fork`/`clone` fail with `ENOMEM` when the fixed process table
+/// has no free slot, and a reaped slot is returned by the next call.
+pub(super) fn free_slot(slots: &[Option<Process>; MAX_PROCESSES]) -> KernelResult<usize> {
     slots
         .iter()
         .enumerate()
         .skip(1)
         .find_map(|(index, slot)| slot.is_none().then_some(index))
+        .ok_or(KernelError::NoMemory)
 }
 
 fn init_kernel_stacks() {

@@ -4,12 +4,13 @@ use kernel_abi::Errno;
 use kernel_abi::structs::Rlimit;
 use kernel_abi::syscall::waitid as waitid_abi;
 use kernel_core::KernelError;
+use kernel_core::sync::SpinLock;
 use kernel_fs::path::MAX_PATH_LEN;
 
 use super::decode_pid;
 use super::fs::resolve_user_path;
 use super::user::{read_user, user_cstr, user_slice_mut, user_string_array, write_user};
-use super::{CLONE_THREAD, CLONE_VM, MAX_EXEC_ARGS};
+use super::{CLONE_THREAD, CLONE_VM, MAX_EXEC_ARGS, MAX_EXEC_ENVP};
 
 /// Linux `RLIMIT_*` resource numbers (x86_64).
 const RLIMIT_CPU: u64 = 0;
@@ -34,12 +35,249 @@ const RLIM_INFINITY: u64 = u64::MAX;
 /// Stack limit advertised to userspace: 8 MiB.
 const STACK_LIMIT: u64 = 8 * 1024 * 1024;
 /// Descriptor limit advertised to userspace; matches the per-process table.
-const NOFILE_LIMIT: u64 = 64;
+const NOFILE_LIMIT: u64 = crate::fd::FD_MAX as u64;
 /// Affinity mask reported by `sched_getaffinity`: one CPU, bit 0.
 pub(super) const CPU_AFFINITY_MASK: u64 = 1;
 /// Size of the affinity mask in bytes.
 const CPU_AFFINITY_BYTES: usize = 8;
 
+/// Linux `PRIO_*` selectors for `getpriority`/`setpriority`.
+const PRIO_PROCESS: u64 = 0;
+const PRIO_PGRP: u64 = 1;
+const PRIO_USER: u64 = 2;
+/// Bounded side table for per-process nice values.
+///
+/// `Process` is shared by tests in files outside the login-serie scope, so the
+/// nice value lives in a small side table keyed by PID instead of growing the
+/// process slot. `fork`/`clone_thread` copy the entry through
+/// [`inherit_priority`], which keeps the usual nice inheritance behavior.
+const PRIORITY_SLOTS: usize = crate::process::MAX_PROCESSES;
+const EMPTY_PRIORITY: PriorityEntry = PriorityEntry { pid: 0, nice: 0 };
+
+#[derive(Clone, Copy)]
+struct PriorityEntry {
+    pid: u64,
+    nice: i8,
+}
+
+static PRIORITIES: SpinLock<[PriorityEntry; PRIORITY_SLOTS]> =
+    SpinLock::new([EMPTY_PRIORITY; PRIORITY_SLOTS]);
+
+/// Stored nice value of `pid`, or zero when the PID has no entry.
+fn nice_for_pid(pid: u64) -> i8 {
+    PRIORITIES
+        .lock()
+        .iter()
+        .find(|entry| entry.pid == pid)
+        .map_or(0, |entry| entry.nice)
+}
+
+/// Store a nice value for `pid` in the bounded side table.
+fn set_nice_for_pid(pid: u64, nice: i8) {
+    if pid == 0 {
+        return;
+    }
+    let snapshot = crate::process::process_snapshot();
+    let mut entries = PRIORITIES.lock();
+    if nice == 0 {
+        for entry in entries.iter_mut() {
+            if entry.pid == pid {
+                *entry = EMPTY_PRIORITY;
+            }
+        }
+        return;
+    }
+    if let Some(entry) = entries.iter_mut().find(|entry| entry.pid == pid) {
+        entry.nice = nice;
+        return;
+    }
+    if let Some(entry) = entries.iter_mut().find(|entry| entry.pid == 0) {
+        *entry = PriorityEntry { pid, nice };
+        return;
+    }
+    for entry in entries.iter_mut() {
+        let live = snapshot
+            .iter()
+            .flatten()
+            .any(|process| process.pid == entry.pid);
+        if entry.pid != 0 && !live {
+            *entry = EMPTY_PRIORITY;
+        }
+    }
+    if let Some(entry) = entries.iter_mut().find(|entry| entry.pid == 0) {
+        *entry = PriorityEntry { pid, nice };
+        return;
+    }
+    let index = usize::try_from(pid % PRIORITY_SLOTS as u64).unwrap_or(0);
+    entries[index] = PriorityEntry { pid, nice };
+}
+
+/// Inherit the parent's stored nice value for a newly forked/cloned PID.
+pub(crate) fn inherit_priority(parent_pid: u64, child_pid: u64) {
+    let nice = nice_for_pid(parent_pid);
+    set_nice_for_pid(child_pid, nice);
+}
+
+/// Current real UID, or zero before the process table exists.
+fn current_uid_or_zero() -> u32 {
+    crate::process::current_credentials()
+        .map(|creds| creds.uid)
+        .unwrap_or(0)
+}
+
+/// Resolve the PIDs selected by `(which, who)` into `out`.
+fn priority_targets(
+    which: u64,
+    who: u64,
+    out: &mut [u64; crate::process::MAX_PROCESSES],
+) -> Result<usize, Errno> {
+    let id = u64::from(who as u32);
+    let snapshot = crate::process::process_snapshot();
+    let has_processes = snapshot.iter().any(Option::is_some);
+    match which {
+        PRIO_PROCESS => {
+            let pid = if id == 0 {
+                crate::process::current_pid()
+            } else {
+                id
+            };
+            if pid == 0 || pid > i32::MAX as u64 {
+                return Err(Errno::ESRCH);
+            }
+            if has_processes {
+                if !snapshot.iter().flatten().any(|process| process.pid == pid) {
+                    return Err(Errno::ESRCH);
+                }
+            } else if pid != crate::process::current_pid() {
+                return Err(Errno::ESRCH);
+            }
+            out[0] = pid;
+            Ok(1)
+        }
+        PRIO_PGRP => {
+            let pgid = if id == 0 {
+                crate::process::current_pgid()
+            } else {
+                id
+            };
+            if pgid == 0 || pgid > i32::MAX as u64 {
+                return Err(Errno::ESRCH);
+            }
+            let mut count = 0;
+            if has_processes {
+                for process in snapshot.iter().flatten() {
+                    if process.pgid == pgid && count < out.len() {
+                        out[count] = process.pid;
+                        count += 1;
+                    }
+                }
+            } else if pgid == crate::process::current_pgid() {
+                out[0] = crate::process::current_pid();
+                count = 1;
+            }
+            if count == 0 {
+                return Err(Errno::ESRCH);
+            }
+            Ok(count)
+        }
+        PRIO_USER => {
+            let uid = if id == 0 {
+                u64::from(current_uid_or_zero())
+            } else {
+                id
+            };
+            let mut count = 0;
+            if has_processes {
+                for process in snapshot.iter().flatten() {
+                    let matches = match crate::process::credentials_of(process.pid) {
+                        Ok(creds) => u64::from(creds.uid) == uid,
+                        // Host tests install a fake table while INIT_OK stays
+                        // false; credentials_of cannot read it, so treat its
+                        // default UID (0) as the caller's UID.
+                        Err(_) => uid == u64::from(current_uid_or_zero()),
+                    };
+                    if matches && count < out.len() {
+                        out[count] = process.pid;
+                        count += 1;
+                    }
+                }
+            } else if uid == u64::from(current_uid_or_zero()) {
+                out[0] = crate::process::current_pid();
+                count = 1;
+            }
+            if count == 0 {
+                return Err(Errno::ESRCH);
+            }
+            Ok(count)
+        }
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+/// `getpriority(which, who)`: return `20 - nice` of the selected process(es).
+///
+/// `which` accepts `PRIO_PROCESS` (0), `PRIO_PGRP` (1) and `PRIO_USER` (2).
+/// `who == 0` selects the caller for all three. Unknown selectors are `EINVAL`
+/// and a selector without matching processes is `ESRCH`; `PRIO_PGRP`/`PRIO_USER`
+/// report the highest priority (lowest nice) among the matching tasks.
+pub(super) fn sys_getpriority(which: u64, who: u64) -> i64 {
+    if which > PRIO_USER {
+        return Errno::EINVAL.as_i64();
+    }
+    let mut targets = [0u64; crate::process::MAX_PROCESSES];
+    let count = match priority_targets(which, who, &mut targets) {
+        Ok(count) => count,
+        Err(errno) => return errno.as_i64(),
+    };
+    let entries = PRIORITIES.lock();
+    let mut best: Option<i8> = None;
+    for &pid in &targets[..count] {
+        let nice = entries
+            .iter()
+            .find(|entry| entry.pid == pid)
+            .map_or(0, |entry| entry.nice);
+        best = Some(best.map_or(nice, |current| current.min(nice)));
+    }
+    let nice = best.unwrap_or(0);
+    20 - i64::from(nice)
+}
+
+/// `setpriority(which, who, prio)`: store a nice value in `-20..=19`.
+///
+/// The selector and priority are validated (`EINVAL` for an unknown selector
+/// or a nice value outside `-20..=19`, `ESRCH` when no task matches). The
+/// kernel stores the nice value per PID and does not apply capability checks
+/// yet; the scheduler weight stays at nice 0 until per-task weights use it.
+pub(super) fn sys_setpriority(which: u64, who: u64, prio: u64) -> i64 {
+    if which > PRIO_USER {
+        return Errno::EINVAL.as_i64();
+    }
+    let nice = prio as u32 as i32;
+    if !(-20..=19).contains(&nice) {
+        return Errno::EINVAL.as_i64();
+    }
+    let mut targets = [0u64; crate::process::MAX_PROCESSES];
+    let count = match priority_targets(which, who, &mut targets) {
+        Ok(count) => count,
+        Err(errno) => return errno.as_i64(),
+    };
+    for &pid in &targets[..count] {
+        set_nice_for_pid(pid, nice as i8);
+    }
+    0
+}
+
+/// `vhangup()`: the serial console cannot be hung up; accept as a no-op.
+///
+/// Systemd uses `TIOCVHANGUP` (also a no-op) and only `agetty -R` / the
+/// `login` read-only fallback call this syscall. Returning 0 lets both paths
+/// continue without changing the shared console state.
+pub(super) fn sys_vhangup() -> i64 {
+    0
+}
+
+/// `CLONE_VFORK`: suspend the parent until the child execs or exits.
+const CLONE_VFORK: u64 = 0x0000_4000;
 /// `CLONE_FS`: share cwd and umask (thread flag).
 const CLONE_FS: u64 = 0x0000_0200;
 /// `CLONE_FILES`: share the descriptor table (thread flag).
@@ -108,7 +346,21 @@ pub(super) fn sys_clone(flags: u64, child_stack: u64, ptid: u64, ctid: u64, tls:
         return Errno::EINVAL.as_i64();
     }
     if clone_is_fork(flags) {
-        return sys_fork();
+        let pid = if child_stack == 0 {
+            sys_fork()
+        } else {
+            match crate::process::fork_with_stack(Some(child_stack)) {
+                Ok(pid) => pid as i64,
+                Err(error) => error.as_errno().as_i64(),
+            }
+        };
+        if pid > 0 && flags & CLONE_VFORK != 0 {
+            if let Err(error) = crate::process::block_on_vfork(pid as u64) {
+                return error.as_errno().as_i64();
+            }
+            return 0;
+        }
+        return pid;
     }
     if flags & CLONE_VM == 0 || flags & !CLONE_THREAD_SUPPORTED != 0 {
         return Errno::EINVAL.as_i64();
@@ -143,11 +395,32 @@ pub(super) fn sys_umask(mask: u64) -> i64 {
     }
 }
 
+/// Recompute capabilities after a successful `execve`.
+///
+/// The image is already committed when this runs, so a missing process table
+/// (impossible on the live path, which needs `current_root`) cannot be turned
+/// into an `execve` failure; the refresh is best-effort and the syscall still
+/// reports success.
+fn after_exec_credentials() {
+    let Ok(mut creds) = crate::process::current_credentials() else {
+        return;
+    };
+    creds.after_exec();
+    // The store can only fail with `EAGAIN`/`EINVAL`; the process table is
+    // already live and `after_exec` keeps `ngroups` valid.
+    let _ = crate::process::set_current_credentials(creds);
+}
+
 /// `execve(path, argv, envp)`: replace the current image from the initramfs.
 ///
-/// `path`, `argv` and `envp` are copied out of user memory first; a null
-/// `argv`/`envp` becomes an empty vector. A relative path is resolved against
-/// the cwd before `exec` strips the leading `/`.
+/// `path`, `argv` and `envp` are copied out of user memory first into
+/// heap-owned vectors (never the kernel stack); a null `argv`/`envp` becomes
+/// an empty vector. Up to [`MAX_EXEC_ARGS`] arguments and [`MAX_EXEC_ENVP`]
+/// environment entries are accepted; exceeding either limit or an individual
+/// string limit returns `E2BIG`, and allocation failure returns `ENOMEM`. The
+/// initial stack builder still rejects frames that do not fit with `E2BIG`. A
+/// relative path is resolved against the cwd before `exec` strips the leading
+/// `/`.
 pub(super) fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
     let path = match user_cstr(path_ptr, MAX_PATH_LEN) {
         Ok(path) => path,
@@ -161,12 +434,16 @@ pub(super) fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
         Ok(argv) => argv,
         Err(errno) => return errno.as_i64(),
     };
-    let envp = match user_string_array(envp_ptr, MAX_EXEC_ARGS) {
+    let envp = match user_string_array(envp_ptr, MAX_EXEC_ENVP) {
         Ok(envp) => envp,
         Err(errno) => return errno.as_i64(),
     };
     match crate::exec::execve(&absolute, &argv, &envp) {
-        Ok(()) => 0,
+        Ok(()) => {
+            crate::process::wake_vfork_waiters(crate::process::current_pid());
+            after_exec_credentials();
+            0
+        }
         Err(error) => error.as_errno().as_i64(),
     }
 }
@@ -191,10 +468,12 @@ pub(super) fn sys_wait4(pid: u64, status_ptr: u64, options: u64) -> i64 {
 /// `waitid(idtype, id, infop, options, rusage)`: `rusage` is ignored.
 ///
 /// At least one of `WEXITED`, `WSTOPPED` and `WCONTINUED` must be selected.
-/// `P_ALL`, `P_PID` and `P_PGID` are supported; `P_PIDFD` is `EINVAL` because
-/// pidfd descriptors do not exist yet. A match writes the 128-byte
-/// `siginfo_t` and returns 0; `WNOHANG` without an event writes an empty
-/// record with `si_pid = 0`. `WNOWAIT` reports without reaping.
+/// `P_ALL`, `P_PID`, `P_PGID` and `P_PIDFD` are supported; a pidfd selector is
+/// resolved to its target PID inside `process::waitid` and then reuses the
+/// `P_PID` scan. An invalid pidfd descriptor returns `EBADF` and an unknown
+/// `idtype` is `EINVAL`. A match writes the 128-byte `siginfo_t` and returns 0;
+/// `WNOHANG` without an event writes an empty record with `si_pid = 0`.
+/// `WNOWAIT` reports without reaping.
 pub(super) fn sys_waitid(idtype: u64, id: u64, infop: u64, options: u64, _rusage: u64) -> i64 {
     let Ok(idtype) = i32::try_from(idtype) else {
         return Errno::EINVAL.as_i64();
@@ -214,7 +493,7 @@ pub(super) fn sys_waitid(idtype: u64, id: u64, infop: u64, options: u64, _rusage
     }
     if !matches!(
         idtype,
-        waitid_abi::P_ALL | waitid_abi::P_PID | waitid_abi::P_PGID
+        waitid_abi::P_ALL | waitid_abi::P_PID | waitid_abi::P_PGID | waitid_abi::P_PIDFD
     ) {
         return Errno::EINVAL.as_i64();
     }
@@ -227,6 +506,53 @@ pub(super) fn sys_waitid(idtype: u64, id: u64, infop: u64, options: u64, _rusage
     }
     match crate::process::waitid(idtype, id, infop, options) {
         Ok(result) => result,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `pidfd_open(pid, flags)`: create a handle for an existing process.
+///
+/// `O_CLOEXEC` is the only accepted flag; any other bit and a non-positive PID
+/// are `EINVAL`, while a PID with no process (zombies included) is `ESRCH`.
+/// The descriptor supports `dup`, `close`, `F_GETFD` and `poll`.
+pub(super) fn sys_pidfd_open(pid: u64, flags: u64) -> i64 {
+    match crate::fd::fd_pidfd_open(decode_pid(pid), flags) {
+        Ok(fd) => match i64::try_from(fd) {
+            Ok(fd) => fd,
+            Err(_) => Errno::EOVERFLOW.as_i64(),
+        },
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `pidfd_send_signal(pidfd, sig, info, flags)`: signal the pidfd target.
+///
+/// `flags` and `info` must be zero (`EINVAL`). A closed descriptor or one that
+/// is not a pidfd is `EBADF`. A non-null `info` carries a queued `siginfo_t`
+/// payload handled like `rt_sigqueueinfo`; without it delivery follows the
+/// regular `kill` path. An invalid signal is `EINVAL` and a target that has
+/// already been reaped is `ESRCH`.
+pub(super) fn sys_pidfd_send_signal(pidfd: u64, signal: u64, info: u64, flags: u64) -> i64 {
+    if flags != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    let pid = match crate::fd::fd_pidfd_pid(pidfd) {
+        Ok(pid) => pid,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    let Ok(pid) = i64::try_from(pid) else {
+        return Errno::ESRCH.as_i64();
+    };
+    if info != 0 {
+        return super::signal::queue_signal_info_to_pid(pid, signal, info);
+    }
+    match crate::process::send_signal(pid, signal) {
+        Ok(()) => {
+            if signal != 0 {
+                super::signal::wake_signal_waiters(pid, signal);
+            }
+            0
+        }
         Err(error) => error.as_errno().as_i64(),
     }
 }
@@ -338,4 +664,119 @@ pub(super) fn sys_sched_getaffinity(pid: u64, len: u64, ptr: u64) -> i64 {
     };
     buffer.copy_from_slice(&CPU_AFFINITY_MASK.to_le_bytes());
     CPU_AFFINITY_BYTES as i64
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::*;
+    use crate::syscall::dispatch;
+
+    static PRIORITY_TEST_LOCK: SpinLock<()> = SpinLock::new(());
+
+    fn reset_priorities() {
+        *PRIORITIES.lock() = [EMPTY_PRIORITY; PRIORITY_SLOTS];
+    }
+
+    #[test]
+    fn getpriority_defaults_to_twenty_and_setpriority_roundtrips() {
+        let _guard = PRIORITY_TEST_LOCK.lock();
+        reset_priorities();
+        assert_eq!(dispatch(140, PRIO_PROCESS, 0, 0, 0, 0, 0), 20);
+        assert_eq!(dispatch(141, PRIO_PROCESS, 0, 10, 0, 0, 0), 0);
+        assert_eq!(dispatch(140, PRIO_PROCESS, 0, 0, 0, 0, 0), 10);
+        // Negative nice values encoded as a sign-extended 32-bit argument.
+        assert_eq!(dispatch(141, PRIO_PROCESS, 0, (-5i64) as u64, 0, 0, 0), 0);
+        assert_eq!(dispatch(140, PRIO_PROCESS, 0, 0, 0, 0, 0), 25);
+        // Setting nice 0 clears the side-table entry back to the default.
+        assert_eq!(dispatch(141, PRIO_PROCESS, 0, 0, 0, 0, 0), 0);
+        assert_eq!(dispatch(140, PRIO_PROCESS, 0, 0, 0, 0, 0), 20);
+        reset_priorities();
+    }
+
+    #[test]
+    fn priority_validates_selector_nice_and_who() {
+        let _guard = PRIORITY_TEST_LOCK.lock();
+        reset_priorities();
+        for which in [3u64, 4, u64::MAX] {
+            assert_eq!(dispatch(140, which, 0, 0, 0, 0, 0), Errno::EINVAL.as_i64());
+            assert_eq!(dispatch(141, which, 0, 0, 0, 0, 0), Errno::EINVAL.as_i64());
+        }
+        for nice in [20i64, -21, 100] {
+            assert_eq!(
+                dispatch(141, PRIO_PROCESS, 0, nice as u64, 0, 0, 0),
+                Errno::EINVAL.as_i64()
+            );
+        }
+        for nice in [-20i64, 19] {
+            assert_eq!(dispatch(141, PRIO_PROCESS, 0, nice as u64, 0, 0, 0), 0);
+            assert_eq!(dispatch(140, PRIO_PROCESS, 0, 0, 0, 0, 0), 20 - nice);
+        }
+        reset_priorities();
+        // Without a live process table only PID 1 (the pseudo-current process)
+        // matches; other PIDs, groups and users are ESRCH.
+        assert_eq!(
+            dispatch(140, PRIO_PROCESS, 1234, 0, 0, 0, 0),
+            Errno::ESRCH.as_i64()
+        );
+        assert_eq!(
+            dispatch(140, PRIO_PGRP, 1234, 0, 0, 0, 0),
+            Errno::ESRCH.as_i64()
+        );
+        assert_eq!(
+            dispatch(140, PRIO_USER, 1234, 0, 0, 0, 0),
+            Errno::ESRCH.as_i64()
+        );
+        assert_eq!(
+            dispatch(140, PRIO_PROCESS, u64::MAX, 0, 0, 0, 0),
+            Errno::ESRCH.as_i64()
+        );
+    }
+
+    #[test]
+    fn priority_targets_follow_pgrp_and_user_with_fake_table() {
+        let _guard = PRIORITY_TEST_LOCK.lock();
+        let _table_guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+        reset_priorities();
+        crate::process::test_support::clear();
+        crate::process::test_support::install(0, 10, kernel_core::task::TaskState::Running);
+        crate::process::test_support::install_child(
+            1,
+            11,
+            10,
+            kernel_core::task::TaskState::Runnable,
+        );
+        crate::process::test_support::set_pgid(1, 10);
+        crate::process::test_support::set_current(0);
+        assert_eq!(
+            priority_targets(PRIO_PGRP, 10, &mut [0; crate::process::MAX_PROCESSES]),
+            Ok(2)
+        );
+        assert_eq!(
+            priority_targets(PRIO_USER, 0, &mut [0; crate::process::MAX_PROCESSES]),
+            Ok(2)
+        );
+        assert_eq!(
+            priority_targets(PRIO_PROCESS, 10, &mut [0; crate::process::MAX_PROCESSES]),
+            Ok(1)
+        );
+        assert_eq!(
+            priority_targets(PRIO_PROCESS, 99, &mut [0; crate::process::MAX_PROCESSES]),
+            Err(Errno::ESRCH)
+        );
+        crate::process::test_support::clear();
+        reset_priorities();
+    }
+
+    #[test]
+    fn inherit_priority_copies_parent_nice_and_vhangup_succeeds() {
+        let _guard = PRIORITY_TEST_LOCK.lock();
+        reset_priorities();
+        set_nice_for_pid(40, 7);
+        inherit_priority(40, 41);
+        assert_eq!(nice_for_pid(41), 7);
+        inherit_priority(99, 41);
+        assert_eq!(nice_for_pid(41), 0);
+        assert_eq!(dispatch(153, 0, 0, 0, 0, 0, 0), 0);
+        reset_priorities();
+    }
 }

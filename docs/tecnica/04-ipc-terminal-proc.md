@@ -19,6 +19,7 @@ Readiness por objeto:
 | pipe de lectura | `POLLIN` si hay datos o EOF (sin writers) y `POLLHUP` si no quedan writers |
 | pipe de escritura | `POLLOUT` si hay espacio y readers, `POLLERR`/`POLLHUP` si no quedan readers |
 | eventfd | `POLLIN` si el contador no es cero; `POLLOUT` si no ha llegado a `u64::MAX - 1` |
+| pidfd | `POLLIN` si el proceso es zombie o ya no existe; cero mientras vive |
 | socket UDP | `POLLIN` si hay datagramas en la cola; `POLLOUT` si la pila existe |
 | socket TCP | `POLLIN` con datos o EOF (FIN/RST); `POLLOUT` solo en `Established` |
 | fd cerrado | `POLLNVAL` |
@@ -31,13 +32,23 @@ waiters de `poll`/`epoll`. `POLLERR`/`POLLHUP` se reportan aunque no se pidieran
 Un `poll`/`ppoll` sin descriptores listos valida el deadline y bloquea el proceso
 con
 `Pending::Poll`; `ppoll` ignora la máscara de señales. Un `epoll_create1` crea
-un `FdObject::Epoll` con una lista de intereses `(fd, events, data)`; `dup` y
-`fork` comparten el `Arc<EpollState>`, y `epoll_ctl` aplica `ADD`/`DEL`/`MOD`
-con los errores `EBADF`/`EEXIST`/`ENOENT`/`EINVAL`. `epoll_event` está packed de
-12 bytes; un eventfd se registra como cualquier pipe/PTY y sus writes despiertan
-a los waiters. `epoll_wait`/`epoll_pwait` recogen hasta `maxevents`
-(1..=1024), descartan los fds cerrados y escriben los eventos; si no hay eventos
-duermen con `Pending::Epoll`.
+un `FdObject::Epoll` con una lista de intereses `(fd, events, data, token)`; el
+token es el de vida del slot (`fd_slot_token`), de modo que un fd cerrado y
+reutilizado no hereda el interés viejo: `epoll_ctl` purga la entrada obsoleta
+antes de `ADD`/`DEL`/`MOD` y `epoll_collect` la descarta al encontrar otro
+token. `dup` y `fork` comparten el `Arc<EpollState>` y `fd_copy` copia el token
+de cada slot heredado; `epoll_ctl` aplica `ADD`/`DEL`/`MOD` con los errores
+`EBADF`/`EEXIST`/`ENOENT`/`EINVAL`. `epoll_ctl` acepta además los ficheros
+procfs pollables que usa systemd: `/proc/self/mountinfo` (aristas por cambio de
+montaje) y `/proc/sys/kernel/hostname` (journald lo registra con `EPOLLPRI`;
+de momento no emite eventos espurios). `epoll_event` está packed de 12 bytes; un
+eventfd se registra como cualquier pipe/PTY y sus writes despiertan a los
+waiters. `epoll_wait`/`epoll_pwait` recogen hasta `maxevents` (1..=1024),
+descartan los fds cerrados o con token obsoleto y escriben los eventos; si no
+hay eventos duermen con `Pending::Epoll`. `epoll_pwait2` (441) usa la misma recogida y
+bloqueo, pero el timeout es un `timespec` de usuario: NULL espera para siempre,
+`tv_nsec` fuera de `0..1e9` o `tv_sec` negativo da `EINVAL` y un intervalo cero
+solo sondea. La máscara de señales sigue ignorándose.
 
 Los deadlines se expresan en ticks absolutos del LAPIC: `timeout` positivo se
 redondea hacia arriba a ticks (`TIMER_TICKS_PER_SEC = 100`), `0` solo sondea y
@@ -50,6 +61,20 @@ mientras se planificaba, se devuelven; si no, el deadline vencido devuelve 0 y
 un wake espurio vuelve a `Blocked`. Cualquier señal entregable, incluidas las
 que llegan mientras el proceso duerme en `poll`/`epoll`, cancela con `-EINTR`
 antes de ejecutar el handler.
+
+El monitor de montajes de libmount 2.42 abre `/proc/self/mountinfo` y lo
+registra en `epoll_ctl` con `EPOLLIN|EPOLLET`: ese fichero concreto se acepta
+y reporta una sola readiness por cambio de `vfs::mount_generation()`; el resto
+de ficheros regulares, directorios y `O_PATH` siguen devolviendo `-EPERM`.
+
+`format_mountinfo` publica como primer campo el `MountPoint::id()` del
+montaje, el mismo valor que `statx(STATX_MNT_ID)`/`statx(STATX_MNT_ID_UNIQUE)`
+y `fdinfo`. El segundo campo apunta al montaje visible que lo cubre (el propio
+montaje para la raíz visible) y las entradas se emiten en el mismo orden y con
+la misma visibilidad que `mount_table()`/`mount_table_try()`, sin montajes
+ocultos por el `chroot` ni targets internos. Así `dev_is_devtmpfs()` de systemd
+compara el ID de `statx("/dev")` con el primer campo de `/proc/self/mountinfo`
+y ambos coinciden, también tras remontar `/mnt`.
 
 ## Red y multiplexación
 
@@ -76,10 +101,15 @@ pila (`kernel-net::NetStack`) no conoce procesos. El puente es
   como mucho un MSS y devuelve los bytes aceptados. `sendto` sobre TCP escribe
   en el stream conectado si `sockaddr` es nulo y devuelve `-EISCONN` si no.
   `sendto`/`recvfrom` exigen `flags == 0`; `MSG_DONTWAIT` no está soportado.
-- `getsockopt` (55) cubre las consultas `SOL_SOCKET` que usa un cliente HTTP
-  sencillo: `SO_ERROR` (siempre 0), `SO_TYPE`, `SO_DOMAIN` y `SO_PROTOCOL`.
-  Escribe un `i32` y fija `optlen = 4`; nivel/opción desconocidos
-  `-ENOPROTOOPT` y fd no socket `-ENOTSOCK`. No hay `setsockopt`.
+- `setsockopt` (54) y `getsockopt` (55) cubren `SOL_SOCKET` (`SO_ERROR`,
+  `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`, `SO_ACCEPTCONN`, `SO_PASSCRED`,
+  `SO_PASSRIGHTS`, buffers/timeouts, timestamps OLD/NEW y
+  `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`), `IPPROTO_IP`/`IPPROTO_TCP` y
+  `SOL_NETLINK` (`NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/
+  `NETLINK_LIST_MEMBERSHIPS`). Validan tamaños y punteros (`-EINVAL`/`-EFAULT`),
+  devuelven `-ENOPROTOOPT` para nivel/opción desconocidos y `-ENOTSOCK` para
+  descriptores que no son socket; los filtros BPF se aceptan como no-op
+  estructural.
 
 `kernel::net::poll` drena la NIC una vez (consulta el used ring RX, procesa las
 tramas y encola datagramas o datos TCP). Devuelve `true` si procesó al menos
@@ -102,10 +132,20 @@ de modo que un `poll` del usuario ve los paquetes ya recibidos. Un
 `ppoll`/`epoll_pwait` siguen ignorando la máscara de señales.
 
 Limitaciones: la configuración es estática (`10.0.2.15/24`, gw `10.0.2.2`, DNS
-`10.0.2.3`), no hay `O_NONBLOCK`/`MSG_DONTWAIT` para sockets, `setsockopt`,
-`sendmsg`/`recvmsg` ni `socketpair`; TCP no retransmite, no
-estima RTT y usa una ventana fija. `recv` bloquea siempre y `send` no bloquea.
-`getsockopt` solo cubre las cuatro opciones `SOL_SOCKET` indicadas.
+`10.0.2.3`), no hay `O_NONBLOCK` ni `MSG_DONTWAIT` generales para sockets UDP/TCP
+(UNIX y `accept4` sí los modelan). `sendmsg`/`recvmsg` cubren todas las familias:
+en `AF_UNIX` `sendmsg` acepta `sockaddr_un` pathname/abstract o el peer
+conectado, encola streams y adjunta `SCM_RIGHTS` y credenciales al primer byte, mientras `recvmsg` instala los
+fds recibidos (con `MSG_CMSG_CLOEXEC`, `MSG_CTRUNC` y cierre de los no
+entregados) junto a `SCM_CREDENTIALS` y cmsgs de timestamp
+(`SO_TIMESTAMP*`, `SO_TIMESTAMPNS*`, `SO_TIMESTAMPING*` OLD/NEW); `socketpair`
+crea pares `AF_UNIX`. Las opciones incluyen `SO_RCVBUF`/`SO_SNDBUF` duplicados
+con topes, `*BUFFORCE` con `CAP_NET_ADMIN`, `SO_PASSPIDFD`, `SO_PEERCRED` en
+`AF_UNIX` y `SOL_NETLINK` ADD/DROP/LIST. TCP no retransmite, no estima RTT y
+usa una ventana fija. `recv` bloquea siempre salvo no-bloqueo y `send` no
+bloquea. Quedan pendientes `SCM_PIDFD`, el proxy cross-slot de `SCM_RIGHTS`
+(sin `fstat`/`lseek` de ficheros), los filtros BPF reales y el timestamping de
+hardware.
 
 ## futex privado y robust list
 
@@ -221,22 +261,40 @@ Job control del esclavo:
   `Ctrl-Z` detiene el grupo con `SIGTSTP`, y `jobs`/`bg`/`fg` de bash funcionan
   sobre `wait4(WUNTRACED|WCONTINUED)` y `SIGCONT`.
 - `setsid` limpia el terminal de control; `TIOCSCTTY` exige ser líder de
-  sesión y no robar un par asignado a otra sesión salvo `arg == 1`.
+  sesión o `arg == 1` con `CAP_SYS_ADMIN` y no robar un par asignado a otra
+  sesión salvo `arg == 1`.
+- `TIOCGSID` devuelve el `sid` del par (`-ENOTTY` sin sesión); `TCFLSH`
+  (0/1/2) vacía la cola de entrada, salida o ambas; `TIOCVHANGUP` se acepta
+  como no-op para systemd.
 
 La consola con `ISIG` consume `0x03`/`0x1c`/`0x1a` y envía
 `SIGINT`/`SIGQUIT`/`SIGTSTP` al pgrp de consola (fallback al proceso actual);
 el byte no se devuelve y `read` falla con `-EINTR`, que el hook de salida usa
 para entregar la señal. `Ctrl-C` mata un `cat` por defecto y ash recupera el
-prompt con su handler.
+prompt con su handler. La consola es un singleton con `termios`, `winsize`,
+`pgrp` y `sid` globales: `TIOCSCTTY` actualiza `pgrp`/`sid` con la sesión del
+llamador, `TIOCGSID` los consulta, `TCFLSH` valida el selector sin colas
+propias y `TIOCVHANGUP` es no-op.
 
 ## /proc dinámico
 
 `ProcFs` consulta un `ProcBackend` registrado por el kernel para uptime,
-meminfo, mounts, procesos, VMA, fds, cmdline, `exe` y `fd/N`; `/proc/self` es
-un alias de directorio al pid actual. Sin backend mantiene el árbol estático de
-fallback. `meminfo` usa frames libres y page cache (`PageCachePages`,
-`PageCachePinned`, `PageCacheRefs`); algunos contadores (`PageTables`, `Buffers`,
-`starttime`, RSS) son aproximados o cero.
+meminfo, mounts, procesos, VMA, fds, `fdinfo`, cmdline, `exe` y `fd/N`;
+`/proc/self` es un alias de directorio al pid actual. Sin backend mantiene el
+árbol estático de fallback. `fdinfo` tiene un directorio dinámico y un fichero
+por descriptor con `pos:`, `flags:` (octal con prefijo 0), `mnt_id:`, `ino:` y
+`Pid:\t<pid>` para pidfds; el backend rellena `ProcFdInfo` y procfs solo
+formatea. Un fd cerrado no aparece y su `lookup` devuelve `-ENOENT`; el acceso
+directo con un descriptor inválido sigue siendo `-EBADF` en la capa `fd`.
+Además de `oom_score`/`oom_score_adj`, procfs sirve nodos sintéticos de login:
+`/proc/<pid>/loginuid` (lectura `4294967295` si no se ha fijado, escritura
+decimal o `-1`, y `truncate(0)`; guarda el último pid escritor),
+`/proc/<pid>/uid_map` (contenido exacto del namespace inicial) y
+`/proc/<pid>/limits` (tabla de 16 límites coherente con `rlimit_for`). El
+resto de nodos sigue rechazando escrituras con `-EROFS`.
+`meminfo` usa frames libres y page cache (`PageCachePages`, `PageCachePinned`,
+`PageCacheRefs`); algunos contadores (`PageTables`, `Buffers`, `starttime`, RSS)
+son aproximados o cero.
 
 ## Consola de framebuffer (F4.0 preview)
 
@@ -273,24 +331,27 @@ externo modifica el framebuffer.
   ticks del LAPIC sin calibrar (redondeo hacia arriba y hasta un tick de
   retraso); no hay `poll` con `POLLPRI`; `ppoll`/`epoll_pwait` ignoran la
   máscara de señales. La familia `epoll` es básica: sin `epoll_create` (213),
-  `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE` ni anidamiento; `eventfd` ya se
-  puede observar, y solo existen `epoll_create1`, `epoll_ctl` y
-  `epoll_wait`/`epoll_pwait`.
+  `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE` ni anidamiento; `eventfd` y
+  `pidfd` ya se pueden observar, y solo existen `epoll_create1`, `epoll_ctl` y
+  `epoll_wait`/`epoll_pwait`/`epoll_pwait2`.
 - La red está limitada a una interfaz virtio-net legacy con configuración
   estática de QEMU. `recv`/`read` bloquean con `Pending::NetRead` sin
   `O_NONBLOCK` ni `MSG_DONTWAIT`; `send`/`write` no duermen y TCP acepta como
-  mucho un MSS. Hay `listen`/`accept`/`accept4`; falta retransmisión/RTO/ventana dinámica,
-  IPv6, DHCP, DNS en kernel, `setsockopt`, `sendmsg`/`recvmsg` ni `socketpair`;
-  `getsockopt` solo cubre `SOL_SOCKET` (`SO_ERROR`, `SO_TYPE`, `SO_DOMAIN` y
-  `SO_PROTOCOL`). La pila descarta fragmentos IPv4 y no calcula checksum UDP de
-  salida.
+  mucho un MSS. Hay `listen`/`accept`/`accept4`, `socketpair`, `sendmsg`/
+  `recvmsg` para todas las familias y `setsockopt`/`getsockopt` con timestamps,
+  credenciales y `SOL_NETLINK`; faltan retransmisión/RTO/ventana dinámica, `O_NONBLOCK`
+  general en UDP/TCP, IPv6, DHCP/DNS en kernel, `SCM_RIGHTS`, `SO_PEERCRED`,
+  `NETLINK_PKTINFO`, timestamps de hardware y filtros BPF reales. netlink cubre
+  `ROUTE`/`KOBJECT_UEVENT` con grupos 1/2/3, unicast/multicast, `SCM_CREDENTIALS`
+  en `recvmsg` y hook de `/sys/.../uevent`. La pila descarta fragmentos IPv4 y no
+  calcula checksum UDP de salida.
 - Los pipes usan un buffer único de 4 KiB (no `PIPE_BUF` atómico por
   escritor), contadores de extremos, `Pending::PipeRead`/`PipeWrite` y
   escrituras parciales; `readv`/`writev` no duermen sobre pipes, mientras que
   `poll`/`epoll` sí informan de datos y espacio libre. No hay `splice`/`tee`
   ni `F_SETPIPE_SZ`; los FIFOs con nombre reutilizan el mismo `Pipe` por inodo
-  y no admiten `O_RDWR`. La tabla de 64 descriptores
-  (`FD_MAX`, sin fds > 63) y los objetos de descriptor se detallan en
+  y no admiten `O_RDWR`. La tabla de 512 descriptores
+  (`FD_MAX`, sin fds >= 512) y los objetos de descriptor se detallan en
   `05-vfs-y-descriptores.md`.
 - La consola y cada PTY tienen `winsize`, `termios`/`termios2`, `ISIG` y pgrp
   de primer plano reales, y la sesión tiene terminal de control

@@ -8,6 +8,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use kernel_abi::Errno;
 use kernel_core::sync::SpinLock;
@@ -22,12 +23,23 @@ use crate::pty::PtyEnd;
 use super::epoll::EpollState;
 use super::eventfd::Eventfd;
 use super::inotify::Inotify;
+use super::mount::{FsContext, MountFd};
 use super::pipe::{PipeReadEnd, PipeWriteEnd};
 use super::signalfd::Signalfd;
 use super::timerfd::Timerfd;
 
 /// Maximum number of descriptors per process.
-pub const FD_MAX: usize = 64;
+///
+/// The previous limit of 64 descriptors was too small for systemd services
+/// that keep unit files, journal sockets, timers and pidfds open at the same
+/// time, which surfaced as `Too many open files` during boot. 512 leaves room
+/// for those workloads while keeping the static table bounded: the whole array
+/// is `MAX_PROCESSES * FD_MAX * size_of::<Option<FdSlot>>()`, that is
+/// 32 * 512 * 16 = 256 KiB of BSS. Entries are only allocated when a descriptor
+/// is installed, so an idle slot costs nothing beyond the array.
+pub const FD_MAX: usize = 512;
+
+const _: () = assert!(FD_MAX > 64);
 
 /// `F_SEAL_*` bits accepted by `F_ADD_SEALS`/`F_GET_SEALS`.
 pub const F_SEAL_SEAL: u32 = 0x1;
@@ -59,6 +71,8 @@ pub struct FileObject {
     pub(super) allow_sealing: bool,
     /// Applied `F_SEAL_*` mask.
     pub(super) seals: u32,
+    /// Last mount-table generation observed when polled (mountinfo fd).
+    pub(super) mountinfo_seen: u64,
 }
 
 impl FileObject {
@@ -99,6 +113,7 @@ impl FileObject {
             flock_owner: None,
             allow_sealing: false,
             seals: 0,
+            mountinfo_seen: crate::vfs::mount_generation(),
         }
     }
 
@@ -214,19 +229,46 @@ pub enum FdObject {
     PtySlave(PtyEnd),
     /// Socket UDP/TCP compartido por cada duplicado de este descriptor.
     Socket(Arc<NetSocket>),
+    /// Filesystem context created by `fsopen(2)`.
+    FsContext(FsContext),
+    /// Detached mount created by `fsmount(2)`.
+    Mount(MountFd),
+}
+
+/// Monotonic token identifying one lifetime of a descriptor slot.
+static NEXT_SLOT_TOKEN: AtomicU32 = AtomicU32::new(1);
+
+pub(super) fn next_slot_token() -> u32 {
+    loop {
+        let token = NEXT_SLOT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        if token != 0 {
+            return token;
+        }
+    }
 }
 
 /// One descriptor table entry.
 pub struct FdSlot {
     pub(super) object: Arc<SpinLock<FdObject>>,
     pub(super) cloexec: bool,
+    /// Lifetime token for this descriptor number; epoll interests compare it
+    /// to drop entries that refer to a closed and reused descriptor.
+    pub(super) token: u32,
 }
+
+/// Static footprint of every per-process descriptor table.
+///
+/// `Option<FdSlot>` has the same size as `FdSlot` (the `Arc` pointer provides
+/// the null niche), so the tables live in BSS and do not allocate on boot.
+const FD_TABLE_BYTES: usize = MAX_PROCESSES * FD_MAX * core::mem::size_of::<Option<FdSlot>>();
+const _: () = assert!(FD_TABLE_BYTES <= 256 * 1024);
 
 impl FdSlot {
     pub(super) fn console(read: bool, write: bool) -> Self {
         Self {
             object: Arc::new(SpinLock::new(FdObject::Console { read, write })),
             cloexec: false,
+            token: next_slot_token(),
         }
     }
 }
@@ -291,6 +333,14 @@ pub(super) fn fd_object(slot: usize, fd: u64) -> KernelResult<Arc<SpinLock<FdObj
         .ok_or(KernelError::Abi(Errno::EBADF))
 }
 
+/// Lifetime token of the descriptor currently installed at `fd`.
+pub(super) fn fd_slot_token(slot: usize, fd: u64) -> Option<u32> {
+    let index = fd_index(fd).ok()?;
+    let tables = FD_TABLES.lock();
+    let table = tables.get(slot)?;
+    table.slots.get(index)?.as_ref().map(|entry| entry.token)
+}
+
 /// Install `object` in the lowest free descriptor of `slot`.
 pub(super) fn fd_insert(slot: usize, object: FdObject, cloexec: bool) -> KernelResult<u64> {
     let mut tables = FD_TABLES.lock();
@@ -302,6 +352,55 @@ pub(super) fn fd_insert(slot: usize, object: FdObject, cloexec: bool) -> KernelR
     table.slots[index] = Some(FdSlot {
         object: Arc::new(SpinLock::new(object)),
         cloexec,
+        token: next_slot_token(),
     });
     Ok(index as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fd::ops;
+
+    const SLOT: usize = 0;
+
+    #[test]
+    fn table_holds_more_than_64_descriptors_and_reports_emfile() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        ops::fd_init(SLOT).unwrap();
+
+        for expected in 3..FD_MAX as u64 {
+            let fd = fd_insert(
+                SLOT,
+                FdObject::Console {
+                    read: true,
+                    write: false,
+                },
+                false,
+            )
+            .unwrap();
+            assert_eq!(fd, expected);
+        }
+        assert!(fd_object(SLOT, 3).is_ok());
+        assert!(fd_object(SLOT, FD_MAX as u64 - 1).is_ok());
+        assert_eq!(
+            fd_insert(
+                SLOT,
+                FdObject::Console {
+                    read: true,
+                    write: false
+                },
+                false
+            )
+            .unwrap_err(),
+            KernelError::Abi(Errno::EMFILE)
+        );
+        assert_eq!(
+            fd_index(FD_MAX as u64).unwrap_err(),
+            KernelError::Abi(Errno::EBADF)
+        );
+
+        ops::fd_close_all(SLOT);
+        ops::fd_init(SLOT).unwrap();
+    }
 }

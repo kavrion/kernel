@@ -251,11 +251,11 @@ impl Inotify {
                     continue;
                 };
                 let mut event_mask = mask & watch.mask;
+                if event_mask & ALL_EVENTS == 0 {
+                    continue;
+                }
                 if mask & ISDIR != 0 {
                     event_mask |= ISDIR;
-                }
-                if event_mask & (ALL_EVENTS | ISDIR) == 0 {
-                    continue;
                 }
                 pending.push(InotifyEvent {
                     wd: watch.wd,

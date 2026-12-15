@@ -1,10 +1,11 @@
 //! Inventory replay for `NETLINK_KOBJECT_UEVENT`.
 //!
 //! There is no hotplug notification path yet, so binding a uevent socket to
-//! the kernel group replays the current device inventory as `add` events. This
-//! is a laboratory model agreed with the sysfs work: udev/systemd receive a
-//! coherent view of the devices that already exist at bind time instead of a
-//! silent socket.
+//! the kernel group 1 replays the current device inventory as `add` events.
+//! This is a laboratory model agreed with the sysfs work: udev/systemd receive
+//! a coherent view of the devices that already exist at bind time instead of a
+//! silent socket. Group 2 (the udev broadcast group) gets no kernel snapshot:
+//! it only receives processed udev messages sent by userspace.
 //!
 //! Convention shared with sysfs (`/devices/virtual/...`):
 //!
@@ -16,7 +17,7 @@
 //! | net | `/devices/virtual/net/<interface>` |
 //!
 //! Every message is a raw uevent payload (no `nlmsghdr`):
-//! `action@devpath\0ACTION=add\0DEVPATH=...\0SUBSYSTEM=...\0...\0\0`. The
+//! `action@devpath\0ACTION=add\0DEVPATH=...\0SUBSYSTEM=...\0...\0`. The
 //! sequence number is global and monotonic for the whole kernel lifetime.
 //! Messages are pushed into the binding socket only; the constructor never
 //! blocks or probes hardware, it reads the devtmpfs registries and the active
@@ -28,7 +29,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use kernel_fs::devfs;
-use kernel_net::netlink::NetlinkSocket as RawNetlinkSocket;
+use kernel_fs::sysfs::{Uevent, set_uevent_hook};
+use kernel_net::netlink::{NetlinkSocket as RawNetlinkSocket, broadcast_uevent};
 
 /// Next `SEQNUM` handed to a uevent message.
 static NEXT_SEQNUM: AtomicU32 = AtomicU32::new(1);
@@ -92,8 +94,9 @@ fn push_property(message: &mut Vec<u8>, key: &str, value: &str) {
 /// Encode one uevent payload.
 ///
 /// The first token is `action@devpath`, followed by the `ACTION`, `DEVPATH`
-/// and `SUBSYSTEM` properties, the caller extras, `SEQNUM` and a final NUL
-/// that closes the environment (Linux emits two consecutive NULs at the end).
+/// and `SUBSYSTEM` properties, the caller extras and `SEQNUM`. Each property
+/// is NUL-terminated; an extra empty property makes `sd-device` reject the
+/// whole message, so no additional NUL follows `SEQNUM`.
 fn format_uevent(
     action: &str,
     devpath: &str,
@@ -113,7 +116,6 @@ fn format_uevent(
         push_property(&mut message, key, value);
     }
     push_property(&mut message, "SEQNUM", &seqnum.to_string());
-    message.push(0);
     message
 }
 
@@ -229,12 +231,62 @@ fn snapshot_messages(inventory: &Inventory) -> Vec<Vec<u8>> {
 /// Queue the current inventory snapshot on `socket`.
 ///
 /// Called by the descriptor wrapper after a successful bind to
-/// `NETLINK_KOBJECT_UEVENT` with the kernel group. A full queue drops the
-/// remaining messages and counts them in the socket overflow counter.
+/// `NETLINK_KOBJECT_UEVENT` whose mask includes the kernel group 1. Each event
+/// is queued with source port 0, source group 1 and zero credentials. A full
+/// queue drops the remaining messages and counts them in the socket overflow
+/// counter.
 pub fn push_snapshot(socket: &RawNetlinkSocket) {
     for message in snapshot_messages(&live_inventory()) {
         let _ = socket.push_event(message);
     }
+}
+
+/// Format one validated sysfs synthetic uevent as a raw `NETLINK_KOBJECT_UEVENT`
+/// payload (no `nlmsghdr`; each property is NUL-terminated).
+fn format_sysfs_uevent(event: &Uevent<'_>) -> Vec<u8> {
+    let action = event.action.as_str();
+    let mut message = Vec::with_capacity(160);
+    message.extend_from_slice(action.as_bytes());
+    message.push(b'@');
+    message.extend_from_slice(event.devpath.as_bytes());
+    message.push(0);
+    push_property(&mut message, "ACTION", action);
+    push_property(&mut message, "DEVPATH", event.devpath);
+    push_property(&mut message, "SUBSYSTEM", event.subsystem);
+    if let (Some(major), Some(minor)) = (event.major, event.minor) {
+        push_property(&mut message, "MAJOR", &major.to_string());
+        push_property(&mut message, "MINOR", &minor.to_string());
+    }
+    if !event.devname.is_empty() {
+        if event.subsystem == "net" {
+            push_property(&mut message, "INTERFACE", event.devname);
+        } else {
+            push_property(&mut message, "DEVNAME", event.devname);
+        }
+    }
+    if let Some(uuid) = event.uuid {
+        push_property(&mut message, "SYNTH_UUID", uuid);
+    }
+    push_property(&mut message, "SEQNUM", &next_seqnum().to_string());
+    message
+}
+
+/// Kernel-fs hook installed by [`init`]: re-emit synthetic sysfs writes on
+/// `NETLINK_KOBJECT_UEVENT` group 1.
+fn on_sysfs_uevent(event: &Uevent<'_>) {
+    let message = format_sysfs_uevent(event);
+    if broadcast_uevent(&message) > 0 {
+        crate::process::wake_net_waiters();
+    }
+}
+
+/// Install the sysfs uevent hook.
+///
+/// Idempotent: called when `net::init` runs and lazily when the first
+/// `NETLINK_KOBJECT_UEVENT` socket is created, so host tests and runtime both
+/// observe synthetic `/sys/.../uevent` writes.
+pub(crate) fn init() {
+    set_uevent_hook(on_sysfs_uevent);
 }
 
 #[cfg(test)]
@@ -322,7 +374,7 @@ mod tests {
         let mut previous = 0;
         for message in &messages {
             assert_eq!(message.last(), Some(&0));
-            assert_eq!(message[message.len() - 2], 0);
+            assert_ne!(message[message.len() - 2], 0);
             let seqnum = property(message, "SEQNUM");
             let seqnum = core::str::from_utf8(seqnum)
                 .unwrap()
@@ -350,5 +402,81 @@ mod tests {
         assert!(!is_partition_name("mmcblk0"));
         assert!(is_partition_name("mmcblk0p2"));
         assert!(!is_partition_name("loop0"));
+    }
+    #[test]
+    fn sysfs_uevent_formats_linux_payload() {
+        let event = Uevent {
+            action: kernel_fs::sysfs::UeventAction::Change,
+            devpath: "/devices/virtual/tty/ttyS0",
+            subsystem: "tty",
+            devname: "ttyS0",
+            major: Some(4),
+            minor: Some(64),
+            uuid: Some("01234567-89ab-cdef-0123-456789abcdef"),
+        };
+        let message = format_sysfs_uevent(&event);
+        assert_eq!(first_token(&message), b"change@/devices/virtual/tty/ttyS0");
+        assert_eq!(property(&message, "ACTION"), b"change");
+        assert_eq!(property(&message, "DEVPATH"), b"/devices/virtual/tty/ttyS0");
+        assert_eq!(property(&message, "SUBSYSTEM"), b"tty");
+        assert_eq!(property(&message, "MAJOR"), b"4");
+        assert_eq!(property(&message, "MINOR"), b"64");
+        assert_eq!(property(&message, "DEVNAME"), b"ttyS0");
+        assert_eq!(
+            property(&message, "SYNTH_UUID"),
+            b"01234567-89ab-cdef-0123-456789abcdef"
+        );
+        assert!(!property(&message, "SEQNUM").is_empty());
+        assert_ne!(message[message.len() - 2], 0);
+        assert_eq!(message.last(), Some(&0));
+
+        let net = Uevent {
+            action: kernel_fs::sysfs::UeventAction::Add,
+            devpath: "/devices/virtual/net/eth0",
+            subsystem: "net",
+            devname: "eth0",
+            major: None,
+            minor: None,
+            uuid: None,
+        };
+        let message = format_sysfs_uevent(&net);
+        assert_eq!(property(&message, "INTERFACE"), b"eth0");
+        assert!(message.windows(7).all(|window| window != b"DEVNAME"));
+    }
+
+    #[test]
+    fn sysfs_uevent_write_broadcasts_to_kernel_group() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        use kernel_fs::MountFlags;
+        use kernel_fs::sysfs::SysFs;
+        use kernel_fs::vfs::FileSystem;
+        use kernel_net::netlink::{
+            KOBJECT_UEVENT_KERNEL_GROUP, NetlinkProtocol, NetlinkSocketType,
+        };
+
+        init();
+        let socket = RawNetlinkSocket::new(NetlinkProtocol::KobjectUevent, NetlinkSocketType::Raw);
+        socket.bind(0, KOBJECT_UEVENT_KERNEL_GROUP).unwrap();
+        let root = SysFs::new()
+            .mount("sysfs", MountFlags::empty())
+            .expect("sysfs mount");
+        let mut node = root;
+        for component in ["devices", "virtual", "tty", "ttyS0", "uevent"] {
+            node = node.lookup(component).expect("sysfs lookup");
+        }
+        let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        let write = alloc::format!("change {uuid}\n");
+        assert_eq!(node.write(0, write.as_bytes()).unwrap(), write.len());
+
+        let mut buffer = [0u8; 512];
+        let received = socket.recv_message(&mut buffer).unwrap();
+        let message = &buffer[..received.len];
+        assert_eq!(first_token(message), b"change@/devices/virtual/tty/ttyS0");
+        assert_eq!(property(message, "ACTION"), b"change");
+        assert_eq!(property(message, "SUBSYSTEM"), b"tty");
+        assert_eq!(property(message, "DEVNAME"), b"ttyS0");
+        assert_eq!(property(message, "SYNTH_UUID"), uuid.as_bytes());
+        assert_eq!(received.source_pid, 0);
+        assert_eq!(received.source_groups, KOBJECT_UEVENT_KERNEL_GROUP);
     }
 }

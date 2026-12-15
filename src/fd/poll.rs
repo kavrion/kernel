@@ -15,6 +15,24 @@ use crate::pty::PtyReady;
 
 use super::table::{FdObject, fd_object};
 
+/// True for a file descriptor opened on `/proc/self/mountinfo`.
+///
+/// libmount 2.42 monitors this file through epoll; readiness is reported once
+/// per visible mount-table change instead of staying permanently readable.
+pub(crate) fn is_mountinfo_path(path: &str) -> bool {
+    path == "/proc/self/mountinfo" || path.ends_with("/proc/self/mountinfo")
+}
+
+/// True for `/proc/sys/kernel/hostname`.
+///
+/// Linux exposes this sysctl with poll support and systemd-journald registers
+/// it with `EPOLLPRI` to observe hostname changes. Until that change event is
+/// wired, the descriptor is accepted by epoll and simply never reports a
+/// spurious readiness event.
+pub(crate) fn is_hostname_sysctl_path(path: &str) -> bool {
+    path == "/proc/sys/kernel/hostname" || path.ends_with("/proc/sys/kernel/hostname")
+}
+
 /// Data may be read.
 pub const POLLIN: i16 = 0x0001;
 /// Data may be written.
@@ -36,7 +54,7 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
     let Ok(object) = fd_object(slot, fd) else {
         return POLLNVAL;
     };
-    let entry = object.lock();
+    let mut entry = object.lock();
     // Signalfd readiness needs the process pending set, which is protected by
     // `PROCESSES`; release the object lock before taking it.
     let signalfd = match &*entry {
@@ -52,7 +70,7 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
             0
         };
     }
-    match &*entry {
+    match &mut *entry {
         FdObject::Console { read, write } => {
             let mut revents = 0;
             if *read && events & POLLIN != 0 {
@@ -63,8 +81,21 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
             }
             revents
         }
-        // Regular files and directories never block.
-        FdObject::File(_) => events & (POLLIN | POLLOUT),
+        // Regular files and directories never block, except mountinfo which
+        // reports one readiness edge per visible mount-table change.
+        FdObject::File(file) => {
+            if file.path().is_some_and(is_mountinfo_path) {
+                let generation = crate::vfs::mount_generation();
+                if file.mountinfo_seen != generation {
+                    file.mountinfo_seen = generation;
+                    if events & POLLIN != 0 { POLLIN } else { 0 }
+                } else {
+                    0
+                }
+            } else {
+                events & (POLLIN | POLLOUT)
+            }
+        }
         FdObject::CharDevice(object) => object.device.poll(events),
         FdObject::PipeRead(end) => {
             let (ready, hangup) = end.poll_read();
@@ -134,6 +165,8 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
             }
             revents
         }
+        // Filesystem-context and mount descriptors have no poll readiness.
+        FdObject::FsContext(_) | FdObject::Mount(_) => 0,
     }
 }
 

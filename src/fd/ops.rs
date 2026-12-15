@@ -9,9 +9,7 @@ use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::{Mode, Off, seek};
 use kernel_core::console::Console;
 use kernel_core::{KernelError, KernelResult};
-use kernel_fs::vfs::{
-    CacheId, DirEntry, FileType, InodeRef, S_IFCHR, S_IFIFO, S_IFMT, S_IFREG, S_IFSOCK,
-};
+use kernel_fs::vfs::{CacheId, DirEntry, FileType, InodeRef, S_IFCHR, S_IFIFO, S_IFREG, S_IFSOCK};
 
 use crate::net::{NetSocket, TcpSocket, UdpSocket, UnixSocket};
 use crate::pty::{self, PtyEnd, PtyPath, PtySide};
@@ -31,6 +29,7 @@ use super::table::{
 /// Descriptors 0, 1 and 2 become the console: stdin read-only, stdout and
 /// stderr write-only. Returns `EINVAL` when `slot` is not a valid process slot.
 pub fn fd_init(slot: usize) -> KernelResult<()> {
+    super::signalfd::clear_queued_siginfo(slot);
     let removed = {
         let mut tables = FD_TABLES.lock();
         let table = table_mut(&mut tables, slot)?;
@@ -55,6 +54,7 @@ pub fn fd_init(slot: usize) -> KernelResult<()> {
 /// copied, so parent and child share file offsets, pipe ends and console
 /// objects. On error the child table is left untouched.
 pub fn fd_copy(parent: usize, child: usize) -> KernelResult<()> {
+    super::signalfd::clear_queued_siginfo(child);
     let mut tables = FD_TABLES.lock();
     if parent >= crate::process::MAX_PROCESSES || parent == child {
         return Err(KernelError::InvalidArgument);
@@ -78,6 +78,7 @@ pub fn fd_copy(parent: usize, child: usize) -> KernelResult<()> {
         *destination = source.as_ref().map(|entry| FdSlot {
             object: Arc::clone(&entry.object),
             cloexec: entry.cloexec,
+            token: entry.token,
         });
     }
     Ok(())
@@ -86,40 +87,50 @@ pub fn fd_copy(parent: usize, child: usize) -> KernelResult<()> {
 /// Close every descriptor of `slot`, including 0..=2. Invalid slots are
 /// ignored so `exit` can call this unconditionally.
 pub fn fd_close_all(slot: usize) {
-    let removed = {
+    let (removed, had_socket) = {
         let mut tables = FD_TABLES.lock();
         let Some(table) = tables.get_mut(slot) else {
             return;
         };
         let mut removed = Vec::new();
+        let mut had_socket = false;
         for entry in &mut table.slots {
             if let Some(slot) = entry.take() {
+                had_socket |= matches!(&*slot.object.lock(), FdObject::Socket(_));
                 removed.push(slot);
             }
         }
-        removed
+        (removed, had_socket)
     };
     drop(removed);
+    if had_socket {
+        crate::process::wake_net_waiters();
+    }
 }
 
 /// Close only the descriptors marked close-on-exec, keeping the rest.
 pub fn fd_close_cloexec(slot: usize) {
-    let removed = {
+    let (removed, had_socket) = {
         let mut tables = FD_TABLES.lock();
         let Some(table) = tables.get_mut(slot) else {
             return;
         };
         let mut removed = Vec::new();
+        let mut had_socket = false;
         for entry in &mut table.slots {
             if entry.as_ref().is_some_and(|slot| slot.cloexec)
                 && let Some(slot) = entry.take()
             {
+                had_socket |= matches!(&*slot.object.lock(), FdObject::Socket(_));
                 removed.push(slot);
             }
         }
-        removed
+        (removed, had_socket)
     };
     drop(removed);
+    if had_socket {
+        crate::process::wake_net_waiters();
+    }
 }
 
 /// Open `path` with `flags` and install it in the first free descriptor.
@@ -274,13 +285,16 @@ pub fn fd_flock_unlock(slot: usize, fd: u64) -> KernelResult<()> {
 pub fn fd_dir_path(slot: usize, fd: u64) -> KernelResult<Option<String>> {
     let object = fd_object(slot, fd)?;
     let entry = object.lock();
-    let FdObject::File(file) = &*entry else {
-        return Err(KernelError::Abi(Errno::ENOTDIR));
-    };
-    if !file.inode().file_type().is_dir() {
-        return Err(KernelError::Abi(Errno::ENOTDIR));
+    match &*entry {
+        FdObject::File(file) => {
+            if !file.inode().file_type().is_dir() {
+                return Err(KernelError::Abi(Errno::ENOTDIR));
+            }
+            Ok(file.path().map(String::from))
+        }
+        FdObject::Mount(mount) => Ok(Some(String::from(mount.path()))),
+        _ => Err(KernelError::Abi(Errno::ENOTDIR)),
     }
-    Ok(file.path().map(String::from))
 }
 
 /// Create an anonymous pipe in `slot` and install both ends.
@@ -345,6 +359,49 @@ pub fn fd_truncate(slot: usize, fd: u64, size: u64) -> KernelResult<()> {
         return Err(KernelError::Abi(Errno::EPERM));
     }
     file.inode().truncate(size)
+}
+
+/// `fallocate(fd, mode, offset, len)` for regular VFS files.
+///
+/// The in-memory filesystems allocate on demand, so mode 0 only extends the
+/// file to `offset + len` with zeroed bytes when that is larger than the
+/// current size. `FALLOC_FL_KEEP_SIZE` is accepted as a validated no-op; any
+/// other mode is `EOPNOTSUPP`. Read-only, path-only and non-file descriptors
+/// return `EBADF`.
+pub fn fd_fallocate(slot: usize, fd: u64, mode: u32, offset: u64, len: u64) -> KernelResult<()> {
+    const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
+    if mode & !FALLOC_FL_KEEP_SIZE != 0 {
+        return Err(KernelError::Abi(Errno::EOPNOTSUPP));
+    }
+    let end = offset
+        .checked_add(len)
+        .ok_or(KernelError::Abi(Errno::EFBIG))?;
+    if end > i64::MAX as u64 {
+        return Err(KernelError::Abi(Errno::EFBIG));
+    }
+    let object = fd_object(slot, fd)?;
+    let mut entry = object.lock();
+    let FdObject::File(file) = &mut *entry else {
+        return Err(KernelError::Abi(Errno::EBADF));
+    };
+    if file.path_only() || file.access_flags() == 0 {
+        return Err(KernelError::Abi(Errno::EBADF));
+    }
+    if file.inode().file_type() != FileType::File {
+        return Err(KernelError::Abi(Errno::EBADF));
+    }
+    if mode & FALLOC_FL_KEEP_SIZE != 0 {
+        return Ok(());
+    }
+    if end > file.inode().size() {
+        let path = file.path().map(String::from);
+        file.inode().truncate(end)?;
+        drop(entry);
+        if let Some(path) = path {
+            super::inotify::notify_modify(&path);
+        }
+    }
+    Ok(())
 }
 
 /// Add `F_SEAL_*` bits to a memfd descriptor.
@@ -481,6 +538,7 @@ pub fn fd_inode(slot: usize, fd: u64) -> KernelResult<InodeRef> {
     let entry = object.lock();
     let inode = match &*entry {
         FdObject::File(file) => Arc::clone(file.inode()),
+        FdObject::Mount(mount) => Arc::clone(mount.root()),
         FdObject::Console { .. }
         | FdObject::CharDevice(_)
         | FdObject::PipeRead(_)
@@ -492,7 +550,8 @@ pub fn fd_inode(slot: usize, fd: u64) -> KernelResult<InodeRef> {
         | FdObject::Timerfd(_)
         | FdObject::PtyMaster(_)
         | FdObject::PtySlave(_)
-        | FdObject::Socket(_) => return Err(KernelError::Abi(Errno::EINVAL)),
+        | FdObject::Socket(_)
+        | FdObject::FsContext(_) => return Err(KernelError::Abi(Errno::EINVAL)),
     };
     drop(entry);
     Ok(inode)
@@ -510,6 +569,36 @@ pub fn fd_pty(slot: usize, fd: u64) -> Option<(Arc<crate::pty::PtyPair>, PtySide
         FdObject::PtySlave(end) => Some((Arc::clone(end.pair()), PtySide::Slave)),
         _ => None,
     }
+}
+
+/// Whether `fd` reads from the serial console (fd 0/1/2 console or a
+/// devtmpfs console/tty character node).
+pub fn fd_console_readable(slot: usize, fd: u64) -> bool {
+    let Ok(object) = fd_object(slot, fd) else {
+        return false;
+    };
+    let entry = object.lock();
+    match &*entry {
+        FdObject::Console { read: true, .. } => true,
+        FdObject::CharDevice(object) => object.read && object.device.is_tty(),
+        FdObject::File(file) => file.access_flags() & 0o3 != 0o1 && is_devfs_console_file(file),
+        _ => false,
+    }
+}
+
+/// Whether `file` is one of the devtmpfs console/tty character nodes.
+///
+/// The path is checked by suffix because systemd runs chrooted and records
+/// `/mnt/dev/...` VFS paths. Mode bits cannot be used: udev changes
+/// `/dev/ttyS0` to `0660` (group `uucp`) and terminals must remain ttys.
+fn is_devfs_console_file(file: &FileObject) -> bool {
+    file.inode().file_type() == FileType::CharDevice
+        && file.path().is_some_and(|path| {
+            ["console", "tty", "tty1", "ttyS0"].iter().any(|name| {
+                path.strip_suffix(name)
+                    .is_some_and(|prefix| prefix.ends_with("/dev/"))
+            })
+        })
 }
 
 /// Whether the PTY descriptor behind `fd` is non-blocking.
@@ -576,6 +665,82 @@ fn blocking_char_read(
     }
 }
 
+/// Read regular file bytes through the page cache in 4 KiB pages.
+///
+/// Only `min(buffer.len(), size - offset)` bytes are requested; a page that
+/// starts beyond EOF is never fetched. Errors from the underlying
+/// [`kernel_fs::vfs::Inode::read`] propagate unchanged.
+fn read_paged(
+    inode: &InodeRef,
+    id: CacheId,
+    offset: u64,
+    buffer: &mut [u8],
+) -> KernelResult<usize> {
+    if buffer.is_empty() {
+        return Ok(0);
+    }
+    let size = inode.size();
+    if offset >= size {
+        return Ok(0);
+    }
+    let requested = u64::try_from(buffer.len()).map_err(|_| KernelError::InvalidArgument)?;
+    let count = usize::try_from(core::cmp::min(size - offset, requested))
+        .map_err(|_| KernelError::InvalidArgument)?;
+    let mut done = 0usize;
+    let mut position = offset;
+    while done < count {
+        let page_index = position / crate::page_cache::PAGE as u64;
+        let within = (position % crate::page_cache::PAGE as u64) as usize;
+        let take = core::cmp::min(crate::page_cache::PAGE - within, count - done);
+        let page = crate::page_cache::read_page(id, inode, page_index)?;
+        let source = page
+            .as_slice()
+            .get(within..within + take)
+            .ok_or(KernelError::Corrupted)?;
+        let destination = buffer
+            .get_mut(done..done + take)
+            .ok_or(KernelError::InvalidArgument)?;
+        destination.copy_from_slice(source);
+        done += take;
+        position = position
+            .checked_add(take as u64)
+            .ok_or(KernelError::InvalidArgument)?;
+    }
+    Ok(done)
+}
+
+/// Read bytes from an open [`FileObject`].
+///
+/// Regular files with a cache identity use the read-through page cache and
+/// advance the file cursor by the returned count. Write-only descriptors,
+/// inodes without a cache id, directories, symlinks and character/device
+/// inodes keep the generic [`kernel_fs::vfs::File::read`] path.
+fn read_file(file: &mut FileObject, buffer: &mut [u8]) -> KernelResult<usize> {
+    if file.access_flags() & 0o3 == 0o1 {
+        return file.read(buffer);
+    }
+    let inode = Arc::clone(file.inode());
+    if inode.file_type() == FileType::File
+        && let Some(id) = inode.cache_id()
+    {
+        let offset = file.offset();
+        let length = u64::try_from(buffer.len()).map_err(|_| KernelError::InvalidArgument)?;
+        let end = offset.checked_add(length);
+        if offset <= i64::MAX as u64 && end.is_some_and(|end| end <= i64::MAX as u64) {
+            let read = read_paged(&inode, id, offset, buffer)?;
+            if read > 0 {
+                let next = offset
+                    .checked_add(read as u64)
+                    .ok_or(KernelError::InvalidArgument)?;
+                let next_off = i64::try_from(next).map_err(|_| KernelError::InvalidArgument)?;
+                file.seek(Off::new(next_off), seek::SET)?;
+            }
+            return Ok(read);
+        }
+    }
+    file.read(buffer)
+}
+
 /// Read from `fd` respecting the console direction flags.
 ///
 /// Pipes are tried once: `WouldBlock` means the buffer is empty and a writer
@@ -592,7 +757,7 @@ pub fn fd_read(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
             if file.path_only() {
                 return Err(KernelError::Abi(Errno::EBADF));
             }
-            file.read(buffer)
+            read_file(file, buffer)
         }
         FdObject::CharDevice(object) => {
             if !object.read {
@@ -601,6 +766,15 @@ pub fn fd_read(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
             let device = Arc::clone(&object.device);
             let nonblock = object.nonblock;
             drop(entry);
+            if device.is_tty() {
+                return match crate::syscall::console_read(buffer) {
+                    Ok(read) => Ok(read),
+                    Err(KernelError::WouldBlock) if nonblock => {
+                        Err(KernelError::Abi(Errno::EAGAIN))
+                    }
+                    Err(error) => Err(error),
+                };
+            }
             if nonblock {
                 device.read(0, buffer)
             } else {
@@ -640,6 +814,7 @@ pub fn fd_read(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
             drop(entry);
             socket.read(buffer)
         }
+        FdObject::FsContext(_) | FdObject::Mount(_) => Err(KernelError::Abi(Errno::EINVAL)),
     }
 }
 
@@ -657,7 +832,13 @@ pub fn fd_pread(slot: usize, fd: u64, buffer: &mut [u8], offset: u64) -> KernelR
             if file.path_only() {
                 return Err(KernelError::Abi(Errno::EBADF));
             }
-            file.inode().read(offset, buffer)
+            let inode = file.inode();
+            if inode.file_type() == FileType::File
+                && let Some(id) = inode.cache_id()
+            {
+                return read_paged(inode, id, offset, buffer);
+            }
+            inode.read(offset, buffer)
         }
         FdObject::CharDevice(_) => Err(KernelError::Abi(Errno::ESPIPE)),
         FdObject::Console { .. }
@@ -670,7 +851,55 @@ pub fn fd_pread(slot: usize, fd: u64, buffer: &mut [u8], offset: u64) -> KernelR
         | FdObject::PtyMaster(_)
         | FdObject::PtySlave(_)
         | FdObject::Socket(_) => Err(KernelError::Abi(Errno::ESPIPE)),
-        FdObject::Epoll(_) => Err(KernelError::Abi(Errno::EINVAL)),
+        FdObject::Epoll(_) | FdObject::FsContext(_) | FdObject::Mount(_) => {
+            Err(KernelError::Abi(Errno::EINVAL))
+        }
+    }
+}
+
+/// Write to `fd` at an explicit offset without moving the descriptor cursor.
+///
+/// Only regular files support positional writes. Console, pipe and other
+/// stream descriptors report `ESPIPE`; epoll and mount objects report
+/// `EINVAL`; invalid slots and closed descriptors keep the errors from
+/// [`fd_object`]. The caller must hold a writable descriptor or the request
+/// fails with `EBADF`.
+pub fn fd_pwrite(slot: usize, fd: u64, data: &[u8], offset: u64) -> KernelResult<usize> {
+    let object = fd_object(slot, fd)?;
+    let entry = object.lock();
+    match &*entry {
+        FdObject::File(file) => {
+            if file.path_only() || file.access_flags() == 0 {
+                return Err(KernelError::Abi(Errno::EBADF));
+            }
+            if file.seals() & super::table::F_SEAL_WRITE != 0 {
+                return Err(KernelError::Abi(Errno::EPERM));
+            }
+            let path = file.path().map(String::from);
+            let result = file.inode().write(offset, data);
+            drop(entry);
+            if let Ok(written) = &result
+                && *written > 0
+                && let Some(path) = path
+            {
+                super::inotify::notify_modify(&path);
+            }
+            result
+        }
+        FdObject::CharDevice(_) => Err(KernelError::Abi(Errno::ESPIPE)),
+        FdObject::Console { .. }
+        | FdObject::PipeRead(_)
+        | FdObject::PipeWrite(_)
+        | FdObject::Eventfd(_)
+        | FdObject::Inotify(_)
+        | FdObject::Signalfd(_)
+        | FdObject::Timerfd(_)
+        | FdObject::PtyMaster(_)
+        | FdObject::PtySlave(_)
+        | FdObject::Socket(_) => Err(KernelError::Abi(Errno::ESPIPE)),
+        FdObject::Epoll(_) | FdObject::FsContext(_) | FdObject::Mount(_) => {
+            Err(KernelError::Abi(Errno::EINVAL))
+        }
     }
 }
 
@@ -754,6 +983,7 @@ pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
             drop(entry);
             socket.write(data)
         }
+        FdObject::FsContext(_) | FdObject::Mount(_) => Err(KernelError::Abi(Errno::EINVAL)),
     }
 }
 
@@ -774,7 +1004,9 @@ pub fn fd_lseek(slot: usize, fd: u64, offset: i64, whence: i32) -> KernelResult<
         | FdObject::Timerfd(_)
         | FdObject::PtyMaster(_)
         | FdObject::PtySlave(_)
-        | FdObject::Socket(_) => Err(KernelError::Abi(Errno::ESPIPE)),
+        | FdObject::Socket(_)
+        | FdObject::FsContext(_)
+        | FdObject::Mount(_) => Err(KernelError::Abi(Errno::ESPIPE)),
         FdObject::File(file) => {
             if file.path_only() {
                 return Err(KernelError::Abi(Errno::EBADF));
@@ -901,7 +1133,20 @@ pub fn fd_stat(slot: usize, fd: u64) -> KernelResult<Metadata> {
             size: 0,
             ..Metadata::default()
         }),
-        FdObject::File(file) => Ok(crate::vfs::metadata_for(&**file.inode())),
+        FdObject::Mount(mount) => Ok(crate::vfs::metadata_for(&**mount.root())),
+        FdObject::FsContext(_) => Ok(Metadata {
+            ino: fd + 1,
+            mode: S_IFREG | 0o600,
+            size: 0,
+            ..Metadata::default()
+        }),
+        FdObject::File(file) => {
+            let mut metadata = crate::vfs::metadata_for(&**file.inode());
+            if let Some(path) = file.path() {
+                crate::vfs::apply_devfs_rdev(&mut metadata, path);
+            }
+            Ok(metadata)
+        }
     }
 }
 
@@ -1004,9 +1249,9 @@ pub fn fd_is_console(slot: usize, fd: u64) -> Option<bool> {
 /// `None` if closed.
 ///
 /// Besides the three console descriptors, an opened devtmpfs `console`/`tty`
-/// node is a terminal too: it is a character device with mode `0o600`. That is
-/// what lets `/dev/tty` and its `F_DUPFD` duplicates answer `TCGETS` and
-/// `TIOCGPGRP`.
+/// node is a terminal too regardless of its current permission bits. That is
+/// what lets `/dev/ttyS0` and `F_DUPFD` duplicates answer `TCGETS` and
+/// `TIOCGPGRP` after udev changes their mode and group.
 pub fn fd_is_tty(slot: usize, fd: u64) -> Option<bool> {
     let object = fd_object(slot, fd).ok()?;
     let entry = object.lock();
@@ -1014,10 +1259,7 @@ pub fn fd_is_tty(slot: usize, fd: u64) -> Option<bool> {
         FdObject::Console { .. } => true,
         FdObject::PtyMaster(_) | FdObject::PtySlave(_) => true,
         FdObject::CharDevice(object) => object.device.is_tty(),
-        FdObject::File(file) => {
-            let mode = file.inode().mode().get();
-            mode & S_IFMT == S_IFCHR && mode & 0o777 == 0o600
-        }
+        FdObject::File(file) => is_devfs_console_file(file),
         FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
         | FdObject::Epoll(_)
@@ -1025,7 +1267,9 @@ pub fn fd_is_tty(slot: usize, fd: u64) -> Option<bool> {
         | FdObject::Inotify(_)
         | FdObject::Signalfd(_)
         | FdObject::Timerfd(_)
-        | FdObject::Socket(_) => false,
+        | FdObject::Socket(_)
+        | FdObject::FsContext(_)
+        | FdObject::Mount(_) => false,
     })
 }
 
@@ -1052,6 +1296,7 @@ pub fn fd_access(slot: usize, fd: u64) -> Option<(bool, bool)> {
             Some((end.readable(), end.writable()))
         }
         FdObject::Socket(socket) => Some((socket.readable(), socket.writable())),
+        FdObject::FsContext(_) | FdObject::Mount(_) => Some((false, false)),
     }
 }
 
@@ -1081,6 +1326,10 @@ pub enum FdFsClass {
     Pty,
     /// A UDP/TCP socket.
     Socket,
+    /// A detached or attached mount descriptor (`fsmount(2)`).
+    Mount,
+    /// A filesystem context descriptor (`fsopen(2)`).
+    FsContext,
 }
 
 /// Classify `fd` for `fstatfs` without exposing the descriptor object.
@@ -1088,7 +1337,13 @@ pub fn fd_fs_class(slot: usize, fd: u64) -> KernelResult<FdFsClass> {
     let object = fd_object(slot, fd)?;
     let entry = object.lock();
     Ok(match &*entry {
-        FdObject::File(file) => FdFsClass::File(file.path().map(String::from)),
+        FdObject::File(file) => match file.path() {
+            // Directory descriptors opened on a detached mount keep their
+            // hidden path for internal resolution, but never expose it
+            // through /proc or fs classification.
+            Some(path) if crate::vfs::is_detached_mount_path(path) => FdFsClass::File(None),
+            path => FdFsClass::File(path.map(String::from)),
+        },
         FdObject::Console { .. } => FdFsClass::Console,
         FdObject::CharDevice(_) => FdFsClass::CharDevice,
         FdObject::PipeRead(_) | FdObject::PipeWrite(_) => FdFsClass::Pipe,
@@ -1100,5 +1355,7 @@ pub fn fd_fs_class(slot: usize, fd: u64) -> KernelResult<FdFsClass> {
         FdObject::Timerfd(_) => FdFsClass::Timerfd,
         FdObject::PtyMaster(_) | FdObject::PtySlave(_) => FdFsClass::Pty,
         FdObject::Socket(_) => FdFsClass::Socket,
+        FdObject::Mount(_) => FdFsClass::Mount,
+        FdObject::FsContext(_) => FdFsClass::FsContext,
     })
 }

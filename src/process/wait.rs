@@ -75,7 +75,9 @@ pub(super) fn note_child_exit(
     child_pid: u64,
     child_pgid: u64,
 ) {
+    super::pending::wake_vfork_waiters_locked(table, child_pid);
     notify_parent(table, ppid, child_pid, child_pgid);
+    super::pending::wake_poll_waiters_locked(table);
 }
 
 /// Notify the parent that a child stopped (default stop action or job control).

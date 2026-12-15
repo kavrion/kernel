@@ -13,9 +13,11 @@
 
 use alloc::vec::Vec;
 
-use kernel_core::mem::PAGE_SIZE;
+use kernel_abi::Errno;
+use kernel_core::mem::{Frame, PAGE_SIZE, PageFlags};
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
+use kernel_fs::vfs::InodeRef;
 
 use super::MAX_PROCESSES;
 
@@ -23,6 +25,7 @@ use super::MAX_PROCESSES;
 pub const MAX_VMAS: usize = 256;
 
 const PAGE: u64 = PAGE_SIZE as u64;
+const PROT_READ_BIT: u8 = 1 << 0;
 const PROT_WRITE_BIT: u8 = 1 << 1;
 const PROT_EXEC_BIT: u8 = 1 << 2;
 const WX_BITS: u8 = PROT_WRITE_BIT | PROT_EXEC_BIT;
@@ -58,15 +61,23 @@ pub struct Vma {
     pub file_offset: u64,
     /// Every page of this file VMA has a page-cache pin and a shared PTE.
     ///
-    /// Anonymous VMAs are never pinned. A file VMA is pinned only while it is
-    /// read-only (or `PROT_NONE`) and its inode advertises sharable pages.
+    /// Anonymous and device VMAs are never pinned. A file VMA is pinned while
+    /// it shares page-cache pages: read-only mappings of `cache_sharable`
+    /// inodes and `MAP_SHARED` mappings of `shared_writable` inodes.
     pub pinned: bool,
     /// The mapping was created with `MAP_SHARED`.
     ///
-    /// F2 only supports read-only shared file mappings. Writable shared
-    /// mappings are rejected at `mmap`; `mprotect` uses this flag to reject a
-    /// later write request instead of silently privatizing the pages.
+    /// Shared file mappings over inodes that do not opt into
+    /// `shared_writable` remain read-only; `mprotect` rejects a write request
+    /// for them instead of silently privatizing the pages.
     pub shared: bool,
+    /// The shared mapping may have been written and must be written back.
+    ///
+    /// Set for `MAP_SHARED` writable mappings of `shared_writable` inodes and
+    /// preserved when a later `mprotect` drops write permission. Teardown and
+    /// `msync` write the pinned page-cache pages back to the inode only when
+    /// this flag is set.
+    pub shared_dirty: bool,
 }
 
 impl Vma {
@@ -81,6 +92,7 @@ impl Vma {
             file_offset: 0,
             pinned: false,
             shared: false,
+            shared_dirty: false,
         }
     }
 
@@ -98,6 +110,7 @@ impl Vma {
             file_offset: offset,
             pinned: false,
             shared: false,
+            shared_dirty: false,
         }
     }
 
@@ -116,6 +129,7 @@ impl Vma {
             file_offset: offset,
             pinned: false,
             shared: true,
+            shared_dirty: false,
         }
     }
 
@@ -129,6 +143,71 @@ impl Vma {
     pub const fn with_shared(mut self, shared: bool) -> Self {
         self.shared = shared;
         self
+    }
+
+    /// Record that the shared mapping may have been written.
+    pub const fn with_shared_dirty(mut self, shared_dirty: bool) -> Self {
+        self.shared_dirty = shared_dirty;
+        self
+    }
+
+    /// Page-cache page index covering `address` inside this VMA.
+    pub(crate) fn file_page_for(&self, address: u64) -> KernelResult<u64> {
+        let relative = address
+            .checked_sub(self.start)
+            .ok_or(KernelError::InvalidArgument)?;
+        let offset = self
+            .file_offset
+            .checked_add(relative)
+            .ok_or(KernelError::InvalidArgument)?;
+        Ok(offset / PAGE)
+    }
+
+    /// Write back `[start, end)` of this VMA to its backing inode.
+    ///
+    /// Only shared writable file VMAs that may have been written and still
+    /// hold page-cache pins do work; every other VMA returns `Ok(())`. Each
+    /// page is read from the resident cache entry, clamped to the current
+    /// inode size (writeback never extends the file) and written with the
+    /// cache lock released. Callers that cannot fail ignore the error.
+    pub(crate) fn writeback_shared_range(&self, start: u64, end: u64) -> KernelResult<()> {
+        if self.kind != VmaKind::File || !self.shared || !self.shared_dirty || !self.pinned {
+            return Ok(());
+        }
+        let Some(id) = self.file else {
+            return Ok(());
+        };
+        let Some(inode) = crate::page_cache::inode(id) else {
+            return Ok(());
+        };
+        if !inode.shared_writable() {
+            return Ok(());
+        }
+        let start = start.max(self.start);
+        let end = end.min(self.end);
+        if start >= end || !start.is_multiple_of(PAGE) || !end.is_multiple_of(PAGE) {
+            return Ok(());
+        }
+        let mut offset = self
+            .file_offset
+            .checked_add(start - self.start)
+            .ok_or(KernelError::InvalidArgument)?;
+        let pages = (end - start) / PAGE;
+        for _ in 0..pages {
+            let size = inode.size();
+            if offset >= size {
+                break;
+            }
+            let len = core::cmp::min(PAGE, size - offset) as usize;
+            let page =
+                crate::page_cache::resident_page(id, offset / PAGE).ok_or(KernelError::NotFound)?;
+            let data = page.as_slice();
+            inode.write(offset, &data[..len])?;
+            offset = offset
+                .checked_add(PAGE)
+                .ok_or(KernelError::InvalidArgument)?;
+        }
+        Ok(())
     }
 }
 
@@ -319,7 +398,7 @@ impl VmaTable {
     /// rejected with `InvalidArgument` because F2 enforces W^X. The pin state
     /// of every covered piece is preserved.
     pub fn protect_range(&mut self, start: u64, end: u64, prot: u8) -> KernelResult<()> {
-        self.protect_range_inner(start, end, prot, None)
+        self.protect_range_inner(start, end, prot, None, None)
     }
 
     /// Like [`Self::protect_range`] but also sets the pin state of the covered
@@ -331,7 +410,20 @@ impl VmaTable {
         prot: u8,
         pinned: bool,
     ) -> KernelResult<()> {
-        self.protect_range_inner(start, end, prot, Some(pinned))
+        self.protect_range_inner(start, end, prot, Some(pinned), None)
+    }
+
+    /// Like [`Self::protect_range_with_pinned`] but also sets whether the
+    /// covered pieces must be written back on teardown.
+    pub fn protect_range_with_state(
+        &mut self,
+        start: u64,
+        end: u64,
+        prot: u8,
+        pinned: bool,
+        shared_dirty: bool,
+    ) -> KernelResult<()> {
+        self.protect_range_inner(start, end, prot, Some(pinned), Some(shared_dirty))
     }
 
     fn protect_range_inner(
@@ -340,6 +432,7 @@ impl VmaTable {
         end: u64,
         prot: u8,
         pinned: Option<bool>,
+        shared_dirty: Option<bool>,
     ) -> KernelResult<()> {
         Self::validate_range(start, end)?;
         if prot & WX_BITS == WX_BITS {
@@ -367,6 +460,7 @@ impl VmaTable {
             let mut covered = sliced(vma, covered_start, covered_end);
             covered.prot = prot;
             covered.pinned = pinned.unwrap_or(vma.pinned);
+            covered.shared_dirty = shared_dirty.unwrap_or(vma.shared_dirty);
             if !out.push(covered) {
                 return Err(KernelError::NoMemory);
             }
@@ -485,7 +579,18 @@ pub(crate) fn release_vma(vma: &Vma) {
     match vma.kind {
         VmaKind::File if vma.pinned => {
             if let Some(id) = vma.file {
+                let shared_writable = vma.shared
+                    && crate::page_cache::inode(id).is_some_and(|inode| inode.shared_writable());
+                if shared_writable && vma.shared_dirty {
+                    let _ = vma.writeback_shared_range(vma.start, vma.end);
+                }
                 crate::page_cache::unpin_range(id, vma.file_offset / PAGE, pages);
+                if shared_writable {
+                    // The inode may have changed while the page was pinned
+                    // (invalidate skips pinned entries); drop any stale
+                    // unpinned entries once this VMA no longer pins them.
+                    crate::page_cache::invalidate(id);
+                }
             }
         }
         VmaKind::Device => {
@@ -508,12 +613,17 @@ pub(crate) fn release_vma(vma: &Vma) {
 /// the single place that guarantees an exec, exit or reap does not leak pins
 /// or device-mapping references.
 pub fn reset_slot(slot: usize) {
+    let mut released = Vec::new();
     let mut tables = VMA_TABLES.lock();
     if let Some(table) = tables.get_mut(slot) {
         for vma in table.as_slice().iter().flatten() {
-            release_vma(vma);
+            released.push(*vma);
         }
         table.reset();
+    }
+    drop(tables);
+    for vma in &released {
+        release_vma(vma);
     }
 }
 
@@ -552,7 +662,131 @@ pub fn with_table<R>(slot: usize, f: impl FnOnce(&mut VmaTable) -> R) -> Option<
     tables.get_mut(slot).map(f)
 }
 
+/// Decide how a file mapping interacts with the page cache.
+///
+/// Returns `(share_pages, shared_dirty)`. `MAP_SHARED` writable mappings are
+/// accepted only for inodes that opt into `Inode::shared_writable`, while
+/// read-only mappings of `cache_sharable` inodes keep their existing sharing.
+pub(super) fn file_sharing_policy(
+    inode: &InodeRef,
+    shared: bool,
+    protection: u64,
+) -> KernelResult<(bool, bool)> {
+    let shared_writable = inode.shared_writable();
+    if shared && protection & u64::from(PROT_WRITE_BIT) != 0 && !shared_writable {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    let writable = protection & u64::from(PROT_WRITE_BIT) != 0;
+    let share_pages =
+        protection != 0 && ((shared && shared_writable) || (!writable && inode.cache_sharable()));
+    let shared_dirty = shared && shared_writable && writable;
+    Ok((share_pages, shared_dirty))
+}
+
+/// Convert protection bits to page-table flags.
+pub(crate) fn page_flags(protection: u64) -> PageFlags {
+    let mut flags = PageFlags::USER;
+    if protection & u64::from(PROT_READ_BIT) != 0 {
+        flags = flags.union(PageFlags::READ);
+    }
+    if protection & u64::from(PROT_WRITE_BIT) != 0 {
+        flags = flags.union(PageFlags::WRITE);
+    }
+    if protection & u64::from(PROT_EXEC_BIT) != 0 {
+        flags = flags.union(PageFlags::EXEC);
+    }
+    flags
+}
+
+/// Materialize `[start, end)` from the page cache.
+///
+/// With `shared`, every page is pinned and mapped through a `SHARED` PTE; a
+/// failure releases the pins taken so far. Without `shared`, every page is
+/// copied into a private frame. The caller rolls back the page tables and the
+/// VMA on error.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn materialize_file(
+    root: Frame,
+    start: u64,
+    end: u64,
+    file_offset: u64,
+    id: (u64, u64),
+    inode: &InodeRef,
+    protection: u64,
+    shared: bool,
+) -> KernelResult<()> {
+    let flags = page_flags(protection);
+    let shared_flags = flags.union(PageFlags::SHARED);
+    let first_page = file_offset / PAGE;
+    let mut pinned = 0u64;
+    let mut page = start;
+    let mut offset = file_offset;
+    while page < end {
+        let file_page = offset / PAGE;
+        let outcome = if shared {
+            match crate::page_cache::pin_page(id, inode, file_page) {
+                Ok(data) => {
+                    pinned += 1;
+                    crate::user::map_page_phys(root, page, data.physical_address(), shared_flags)
+                        .ok_or(KernelError::NoMemory)
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            match crate::page_cache::read_page(id, inode, file_page) {
+                Ok(data) => crate::user::map_page_bytes(root, page, &data, flags)
+                    .ok_or(KernelError::NoMemory),
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = outcome {
+            if pinned > 0 {
+                crate::page_cache::unpin_range(id, first_page, pinned);
+            }
+            return Err(error);
+        }
+        page += PAGE;
+        offset = offset
+            .checked_add(PAGE)
+            .ok_or(KernelError::InvalidArgument)?;
+    }
+    Ok(())
+}
+
+/// Restore shared PTEs in `[start, end)` after a failed private conversion.
+pub(super) fn remap_shared_range(
+    root: Frame,
+    vma: Vma,
+    start: u64,
+    end: u64,
+    protection: u64,
+) -> bool {
+    let Some(id) = vma.file else {
+        return false;
+    };
+    let Some(inode) = crate::page_cache::inode(id) else {
+        return false;
+    };
+    let flags = page_flags(protection).union(PageFlags::SHARED);
+    let mut page = start;
+    while page < end {
+        let Ok(file_page) = vma.file_page_for(page) else {
+            return false;
+        };
+        let Ok(data) = crate::page_cache::read_page(id, &inode, file_page) else {
+            return false;
+        };
+        if crate::user::map_page_phys(root, page, data.physical_address(), flags).is_none() {
+            return false;
+        }
+        page += PAGE;
+    }
+    true
+}
+
 #[cfg(test)]
 mod device_tests;
+#[cfg(test)]
+mod shared_tests;
 #[cfg(test)]
 mod tests;

@@ -212,6 +212,11 @@ impl PtyPair {
         state.eof_pending = false;
     }
 
+    /// Drop buffered output waiting for the master to read it.
+    pub fn flush_output(&self) {
+        self.state.lock().to_master.clear();
+    }
+
     pub fn winsize(&self) -> WinSize {
         self.state.lock().winsize
     }
@@ -774,4 +779,62 @@ pub(crate) fn reset_for_test() {
         table.iter_mut().filter_map(Option::take).collect()
     };
     drop(removed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_input_drops_queued_bytes_and_pending_edit() {
+        let pair = Arc::new(PtyPair::new(0));
+        let master = PtyEnd::master(Arc::clone(&pair), OpenFlags::RDWR);
+        let slave = PtyEnd::slave(Arc::clone(&pair), OpenFlags::RDWR);
+
+        master.write(b"partial").expect("write partial");
+        master.write(b"\nline\n").expect("write line");
+        // The newline pushes both the partial edit and the complete line.
+        pair.flush_input();
+
+        let mut buffer = [0u8; 16];
+        assert_eq!(
+            slave.read(&mut buffer),
+            Err(KernelError::WouldBlock),
+            "input queues must be empty"
+        );
+        // Closing the master reports EIO after the flush instead of EOF/bytes.
+        drop(master);
+        assert_eq!(slave.read(&mut buffer), Err(KernelError::Abi(Errno::EIO)));
+    }
+
+    #[test]
+    fn flush_output_drops_master_output_queue() {
+        let pair = Arc::new(PtyPair::new(0));
+        let master = PtyEnd::master(Arc::clone(&pair), OpenFlags::RDWR);
+        let slave = PtyEnd::slave(Arc::clone(&pair), OpenFlags::RDWR);
+
+        slave.write(b"prompt").expect("write slave");
+        pair.flush_output();
+        assert_eq!(
+            master.read(&mut [0u8; 16]),
+            Err(KernelError::WouldBlock),
+            "master output queue must be empty"
+        );
+        slave.write(b"ok").expect("write after flush");
+        let mut buffer = [0u8; 8];
+        assert_eq!(master.read(&mut buffer), Ok(2));
+        assert_eq!(&buffer[..2], b"ok");
+    }
+
+    #[test]
+    fn controlling_terminal_roundtrip_and_clear() {
+        let pair = PtyPair::new(0);
+        assert_eq!(pair.sid(), 0);
+        pair.set_controlling_terminal(5, 7);
+        assert_eq!(pair.pgrp(), 5);
+        assert_eq!(pair.sid(), 7);
+        pair.clear_controlling_terminal();
+        assert_eq!(pair.pgrp(), 0);
+        assert_eq!(pair.sid(), 0);
+    }
 }

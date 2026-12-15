@@ -12,6 +12,7 @@
 //! follows the regular action table; therefore userspace must block the
 //! signals it manages through the signalfd mask, exactly like Linux.
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +27,36 @@ use super::table::{FD_TABLES, FdObject, fd_insert, fd_object};
 
 /// `struct signalfd_siginfo` size on x86_64.
 pub const SIGNALFD_SIGINFO_SIZE: usize = size_of::<SignalfdSiginfo>();
+
+/// Queued `siginfo` payload delivered with `rt_sigqueueinfo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueuedSiginfo {
+    pub code: i32,
+    pub pid: u32,
+    pub uid: u32,
+    pub value: u64,
+}
+
+/// Last queued payload per `(process slot, signal)`. The process pending set is
+/// a bitmask, so queued sends record the sender and value here until a
+/// `signalfd` read consumes that signal.
+static QUEUED_SIGINFO: SpinLock<BTreeMap<(usize, u64), QueuedSiginfo>> =
+    SpinLock::new(BTreeMap::new());
+
+pub(crate) fn store_queued_siginfo(slot: usize, signal: u64, info: QueuedSiginfo) {
+    QUEUED_SIGINFO.lock().insert((slot, signal), info);
+}
+
+fn take_queued_siginfo(slot: usize, signal: u64) -> Option<QueuedSiginfo> {
+    QUEUED_SIGINFO.lock().remove(&(slot, signal))
+}
+
+/// Drop queued payloads for a slot whose descriptor table is being reset.
+pub(crate) fn clear_queued_siginfo(slot: usize) {
+    QUEUED_SIGINFO
+        .lock()
+        .retain(|(entry_slot, _), _| *entry_slot != slot);
+}
 
 /// Install the descriptor close-on-exec.
 pub const SFD_CLOEXEC: u64 = kernel_abi::signal::sfd::CLOEXEC as u64;
@@ -109,7 +140,8 @@ impl Signalfd {
             self.set_ready(false);
             return Err(KernelError::WouldBlock);
         };
-        store_siginfo(&mut buffer[..SIGNALFD_SIGINFO_SIZE], signal);
+        let queued = take_queued_siginfo(slot, signal);
+        store_siginfo_with(&mut buffer[..SIGNALFD_SIGINFO_SIZE], signal, queued);
         self.set_ready(crate::process::pending_signal_for_slot(slot, mask).is_some());
         Ok(SIGNALFD_SIGINFO_SIZE)
     }
@@ -132,18 +164,35 @@ impl core::fmt::Debug for Signalfd {
 
 /// Serialize one queued signal as a `struct signalfd_siginfo`.
 pub(crate) fn store_siginfo(buffer: &mut [u8], signal: u64) {
+    store_siginfo_with(buffer, signal, None);
+}
+
+fn store_siginfo_with(buffer: &mut [u8], signal: u64, queued: Option<QueuedSiginfo>) {
     buffer.fill(0);
     put_u32(buffer, 0, signal.min(SIGRTMAX as u64) as u32);
     put_i32(buffer, 4, 0);
-    put_i32(buffer, 8, SI_USER);
-    put_u32(buffer, 12, 0);
-    put_u32(buffer, 16, 0);
-    put_i32(buffer, 20, -1);
-    put_u32(buffer, 24, 0);
+    match queued {
+        Some(info) => {
+            put_i32(buffer, 8, info.code);
+            put_u32(buffer, 12, info.pid);
+            put_u32(buffer, 16, info.uid);
+            put_i32(buffer, 20, -1);
+            put_i32(buffer, 44, info.value as i32);
+            put_u64(buffer, 48, info.value);
+        }
+        None => {
+            put_i32(buffer, 8, SI_USER);
+            put_i32(buffer, 20, -1);
+        }
+    }
 }
 
 fn put_u32(buffer: &mut [u8], offset: usize, value: u32) {
     buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(buffer: &mut [u8], offset: usize, value: u64) {
+    buffer[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
 fn put_i32(buffer: &mut [u8], offset: usize, value: i32) {
@@ -164,12 +213,12 @@ pub fn fd_signalfd(slot: usize, mask: u64, flags: u64) -> KernelResult<u64> {
     )
 }
 
-/// Update the cached readiness of every signalfd in `slot` after a signal is
-/// queued.
+/// Mark every signalfd in `slot` whose mask selects `pending` as readable.
 ///
-/// Called with `PROCESSES` held. Taking `FD_TABLES` below it follows the
-/// established `PROCESSES -> descriptors -> object` order.
-#[allow(dead_code)]
+/// `PROCESSES` must not be held here; pending completion polls signalfds with
+/// `PROCESSES` already locked and therefore relies on this cached readiness.
+/// Only a matching bit sets the cache: another signalfd may still have its own
+/// pending signal, and `read_without_wake` recomputes the cache after a read.
 pub(crate) fn signalfd_notify_slot(slot: usize, pending: u64) {
     let tables = FD_TABLES.lock();
     let Some(table) = tables.get(slot) else {
@@ -177,9 +226,18 @@ pub(crate) fn signalfd_notify_slot(slot: usize, pending: u64) {
     };
     for entry in table.slots.iter().flatten() {
         let object = entry.object.lock();
-        if let FdObject::Signalfd(signalfd) = &*object {
-            signalfd.set_ready(pending & signalfd.mask() != 0);
+        if let FdObject::Signalfd(signalfd) = &*object
+            && pending & signalfd.mask() != 0
+        {
+            signalfd.set_ready(true);
         }
+    }
+}
+
+/// Update signalfd readiness after `signal` is queued for process `slot`.
+pub(crate) fn notify_signalfd_signal(slot: usize, signal: u64) {
+    if crate::signals::valid_signal(signal) {
+        signalfd_notify_slot(slot, crate::signals::signal_bit(signal));
     }
 }
 

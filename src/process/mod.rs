@@ -26,6 +26,7 @@
 //! re-evaluates readiness. Blocking socket reads keep a `Pending::NetRead` and
 //! are woken when the timer or a syscall hook drains the NIC with activity.
 
+mod cred;
 mod exit;
 mod fork;
 mod fpu;
@@ -45,8 +46,15 @@ mod vma;
 mod wait;
 mod waitid;
 
+pub use cred::{
+    CapabilitySets, Credentials, MAX_GROUPS, SECBIT_KEEP_CAPS, SECBIT_KEEP_CAPS_LOCKED,
+    SECBIT_NO_CAP_AMBIENT_RAISE, SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED, SECBIT_NO_SETUID_FIXUP,
+    SECBIT_NO_SETUID_FIXUP_LOCKED, SECBIT_NOROOT, SECBIT_NOROOT_LOCKED, credentials_of,
+    current_credentials, current_egid, current_euid, current_fsgid, current_fsuid, current_gid,
+    current_uid, set_credentials_of, set_current_credentials,
+};
 pub use exit::{exit, exit_group};
-pub use fork::{clone_thread, fork};
+pub use fork::{clone_thread, fork, fork_with_stack};
 pub use fpu::reset_fpu_for_exec;
 pub use futex::FutexKey;
 pub(crate) use futex::{block_on_futex, wake_futex};
@@ -55,11 +63,12 @@ pub use mm::{brk, mmap, mprotect, munmap};
 pub(crate) use pending::PENDING_TEST_LOCK;
 pub use pending::{Pending, clear_pending, has_pending, pending, set_pending, take_pending};
 pub(crate) use pending::{
-    PipeWaiter, block_on_epoll, block_on_eventfd_read, block_on_flock, block_on_inotify_read,
-    block_on_net_accept, block_on_net_read, block_on_pipe_read, block_on_pipe_write, block_on_poll,
-    block_on_pty_read, block_on_pty_write, block_on_signalfd_read, block_on_timerfd_read,
-    completion_active, wake_eventfd_waiters, wake_flock_waiters, wake_inotify_waiters,
-    wake_net_waiters, wake_pipe_waiters, wake_poll_waiters, wake_pty_waiters,
+    PipeWaiter, block_on_console_read, block_on_epoll, block_on_eventfd_read, block_on_flock,
+    block_on_inotify_read, block_on_net_accept, block_on_net_read, block_on_pipe_read,
+    block_on_pipe_write, block_on_poll, block_on_pty_read, block_on_pty_write,
+    block_on_signalfd_read, block_on_timerfd_read, block_on_vfork, completion_active,
+    wake_eventfd_waiters, wake_flock_waiters, wake_inotify_waiters, wake_net_waiters,
+    wake_pipe_waiters, wake_poll_waiters, wake_pty_waiters, wake_vfork_waiters,
 };
 pub use robust::{ROBUST_LIST_HEAD_SIZE, RobustList, current_robust_list, set_current_robust_list};
 pub use sched::{on_page_fault, on_syscall_exit, on_timer, preemptions, yield_current};
@@ -82,12 +91,22 @@ pub(crate) use tty::{
 };
 pub use vma::{MAX_VMAS, Vma, VmaKind, VmaTable, copy_slot, reset_slot, with_table};
 pub use wait::wait4;
+pub(crate) use waitid::pidfd_exited;
 pub use waitid::{SIGINFO_SIZE, waitid};
 #[cfg(test)]
 pub(crate) use waitid::{WaitIdEvent, WaitIdOutcome, waitid_siginfo, waitid_test};
 
 /// Maximum number of processes, including PID 1.
-pub const MAX_PROCESSES: usize = 8;
+///
+/// 32 slots leave headroom for systemd, journald and udevd with its workers.
+/// PID 1 occupies slot 0; every slot owns a heap-backed kernel stack. The
+/// static pool in `kernel-core` has one stack per child slot, so its
+/// `CHILD_STACK_PROCESS_LIMIT` must match this constant.
+pub const MAX_PROCESSES: usize = 32;
+
+const _: () =
+    assert!(MAX_PROCESSES == kernel_core::arch::x86_64::syscall::CHILD_STACK_PROCESS_LIMIT);
+
 /// Size of each process kernel stack.
 ///
 /// The stack lives on the kernel heap and is leaked for the process lifetime.
@@ -125,6 +144,7 @@ pub(crate) mod test_support {
 
     use super::DEFAULT_UMASK;
     use super::MAX_PROCESSES;
+    use super::cred::Credentials;
     use super::pending::{PendingOutcome, complete_pending};
     use super::robust::RobustList;
     use super::signal::{
@@ -165,6 +185,7 @@ pub(crate) mod test_support {
             in_sigsuspend: false,
             sigsuspend_old_mask: 0,
             umask: DEFAULT_UMASK,
+            cred: Credentials::root(),
             robust_list: RobustList::EMPTY,
             exit_status: 0,
         }

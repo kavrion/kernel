@@ -17,13 +17,15 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use kernel_abi::flags::OpenFlags;
+use kernel_abi::types::seek;
 use kernel_core::arch::x86_64::timer;
 use kernel_core::mem::PAGE_SIZE;
 use kernel_core::sync::{Once, SpinLock};
 use kernel_core::task::TaskState;
 use kernel_fs::MountFlags;
 use kernel_fs::mount::MountPoint;
-use kernel_fs::procfs::{ProcBackend, ProcProcess, set_backend};
+use kernel_fs::procfs::{ProcBackend, ProcFdInfo, ProcProcess, set_backend};
 
 use crate::process::{self, ProcessInfo};
 
@@ -212,6 +214,9 @@ fn copy_into(destination: &mut [u8], source: &[u8]) -> usize {
     len
 }
 
+/// Pidfd marker: `ino == PIDFD_INO_BASE | pid` (mirrors `fd/pidfd.rs`).
+const PIDFD_INO_BASE: u64 = 1 << 63;
+
 impl ProcBackend for KernelProcBackend {
     fn uptime_ticks(&self) -> u64 {
         timer::ticks()
@@ -288,6 +293,42 @@ impl ProcBackend for KernelProcBackend {
         fds
     }
 
+    fn fdinfo(&self, pid: u64, fd: u64) -> Option<ProcFdInfo> {
+        let info = info_for(pid)?;
+        if !crate::fd::fd_is_open(info.slot, fd) {
+            return None;
+        }
+        let metadata = crate::fd::fd_stat(info.slot, fd).ok()?;
+        let pidfd = (metadata.ino & PIDFD_INO_BASE != 0).then_some(metadata.ino & !PIDFD_INO_BASE);
+        let mut flags = if pidfd.is_some() {
+            OpenFlags::RDWR.bits()
+        } else {
+            crate::fd::fd_status_flags(info.slot, fd).unwrap_or(0)
+        };
+        if crate::fd::fd_get_cloexec(info.slot, fd).unwrap_or(false) {
+            flags |= OpenFlags::CLOEXEC.bits();
+        }
+        let pos = crate::fd::fd_lseek(info.slot, fd, 0, seek::CUR).unwrap_or(0);
+        // Files use their recorded path; synthetic objects fall back to root.
+        let path = match crate::fd::fd_fs_class(info.slot, fd) {
+            Ok(crate::fd::FdFsClass::File(Some(path))) => path,
+            _ => String::from("/"),
+        };
+        // `fdinfo` is also called from the procfs lookup path while the VFS
+        // registry lock is held. Taking it here again would self-deadlock, so
+        // a reentrant call falls back to an empty table and reports mnt_id 0;
+        // the content read that runs outside the walk sees the live table.
+        let mounts = crate::vfs::mount_table_try().unwrap_or_default();
+        let mnt_id = kernel_fs::mount::mount_id_for_path(&mounts, &path).unwrap_or(0);
+        Some(ProcFdInfo {
+            pos,
+            flags,
+            mnt_id,
+            ino: metadata.ino,
+            pid: pidfd,
+        })
+    }
+
     fn self_pid(&self) -> u64 {
         crate::process::current_pid()
     }
@@ -316,8 +357,22 @@ impl ProcBackend for KernelProcBackend {
         if crate::fd::fd_epoll_state(info.slot, fd).is_ok() {
             return Some(b"anon_inode:[eventpoll]".to_vec());
         }
-        // The descriptor table does not retain the path used by `open`, so a
-        // regular file reports a synthetic target instead of a stale path.
+        // Regular files keep the path they were opened through; synthetic
+        // objects without one keep a placeholder target. The stored path is
+        // global to the VFS, so strip the caller's chroot root to report the
+        // target as that process sees it.
+        if let Ok(crate::fd::FdFsClass::File(Some(path))) = crate::fd::fd_fs_class(info.slot, fd) {
+            let root = crate::process::current_fs_root();
+            let root = root.as_str();
+            let visible = if root != "/" {
+                path.strip_prefix(root)
+                    .filter(|rest| rest.starts_with('/'))
+                    .unwrap_or(&path)
+            } else {
+                &path
+            };
+            return Some(visible.as_bytes().to_vec());
+        }
         Some(format!("file:[{fd}]").into_bytes())
     }
 }
@@ -460,24 +515,45 @@ fn format_mounts(mounts: &[MountPoint]) -> Vec<u8> {
 
 /// Build `/proc/self/mountinfo` from the live mount table.
 ///
-/// Mount IDs are assigned in table order and every entry reports the root
-/// mount as parent. The optional-fields section is empty and the separator is
-/// the usual `-`; this is enough for libmount/systemd to parse the list.
+/// The first field is [`MountPoint::id`], the same identity published by
+/// `statx(STATX_MNT_ID)`/`statx(STATX_MNT_ID_UNIQUE)` and `fdinfo`. Parent IDs
+/// point at the longest visible covering mount (or the mount itself for the
+/// visible root) so the tree matches the filtered order returned by
+/// `mount_table`/`mount_table_try`. The optional-fields section is empty and
+/// the separator is the usual `-`; this is enough for libmount/systemd to parse
+/// the list.
 fn format_mountinfo(mounts: &[MountPoint], root: &str) -> Vec<u8> {
     let mut text = String::new();
     for (index, mount) in mounts.iter().enumerate() {
         let Some(target) = mount_target_in_root(mount.target(), root) else {
             continue;
         };
-        let id = index + 1;
+        let id = mount.id();
+        let parent = parent_mount_id(mounts, root, mount);
         let filesystem = mount.fs_name();
         let options = mount_flags(mount.flags());
         let _ = writeln!(
             text,
-            "{id} 1 0:{index} / {target} {options} - {filesystem} {filesystem} {options}",
+            "{id} {parent} 0:{index} / {target} {options} - {filesystem} {filesystem} {options}",
         );
     }
     text.into_bytes()
+}
+
+/// ID of the longest visible mount that strictly covers `mount`.
+///
+/// The visible root mount reports itself as parent, matching Linux
+/// `/proc/self/mountinfo`. Candidates hidden by `root` are ignored so parent
+/// IDs stay inside the emitted list.
+fn parent_mount_id(mounts: &[MountPoint], root: &str, mount: &MountPoint) -> u64 {
+    mounts
+        .iter()
+        .filter(|candidate| mount_target_in_root(candidate.target(), root).is_some())
+        .filter(|candidate| {
+            candidate.target() != mount.target() && candidate.covers(mount.target())
+        })
+        .max_by_key(|candidate| candidate.target().len())
+        .map_or(mount.id(), MountPoint::id)
 }
 
 /// Translate a global mount target into the caller's logical root.
@@ -580,161 +656,5 @@ fn mount_flags(flags: MountFlags) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    static CMDLINE_TEST_LOCK: SpinLock<()> = SpinLock::new(());
-
-    #[test]
-    fn boot_cmdline_is_stored_and_bounded() {
-        let _guard = CMDLINE_TEST_LOCK.lock();
-        let previous = boot_cmdline();
-        set_boot_cmdline(b"root=/dev/vda1 rw init=/sbin/init");
-        assert_eq!(boot_cmdline(), b"root=/dev/vda1 rw init=/sbin/init");
-
-        let long = [b'x'; BOOT_CMDLINE_MAX + 16];
-        set_boot_cmdline(&long);
-        assert_eq!(boot_cmdline().len(), BOOT_CMDLINE_MAX);
-        set_boot_cmdline(&previous);
-    }
-
-    #[test]
-    fn filesystems_lists_builtins_and_mounted_drivers() {
-        let text = String::from_utf8(filesystems_text()).expect("utf8");
-        assert!(text.contains("nodev\tdevpts\n"));
-        assert!(text.contains("nodev\tproc\n"));
-        assert!(text.contains("nodev\tcgroup2\n"));
-        assert!(text.contains("ext4\n"));
-        assert!(!text.contains("nodev\text4"));
-    }
-
-    #[test]
-    fn cgroup_reports_the_unified_root() {
-        assert_eq!(BACKEND.cgroup(), b"0::/\n");
-    }
-
-    #[test]
-    fn mountinfo_reports_a_cgroup2_mount() {
-        let tmpfs = kernel_fs::Tmpfs::new();
-        let root = tmpfs.root();
-        let mounts = [
-            MountPoint::new("/", root, MountFlags::empty(), "tmpfs").expect("root mount"),
-            MountPoint::new(
-                "/sys/fs/cgroup",
-                tmpfs.root(),
-                MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-                "cgroup2",
-            )
-            .expect("cgroup2 mount"),
-        ];
-        let text = String::from_utf8(format_mountinfo(&mounts, "/")).expect("utf8");
-        assert!(text.contains(
-            "2 1 0:1 / /sys/fs/cgroup rw,nosuid,nodev,noexec - cgroup2 cgroup2 rw,nosuid,nodev,noexec\n"
-        ));
-    }
-
-    #[test]
-    fn mountinfo_uses_the_linux_field_layout() {
-        let tmpfs = kernel_fs::Tmpfs::new();
-        let root = tmpfs.root();
-        let mounts = [
-            MountPoint::new("/", root, MountFlags::empty(), "tmpfs").expect("root mount"),
-            MountPoint::new("/proc", tmpfs.root(), MountFlags::RDONLY, "proc").expect("proc mount"),
-        ];
-        let text = String::from_utf8(format_mountinfo(&mounts, "/")).expect("utf8");
-        assert!(text.contains("1 1 0:0 / / rw - tmpfs tmpfs rw\n"));
-        assert!(text.contains("2 1 0:1 / /proc ro - proc proc ro\n"));
-    }
-
-    #[test]
-    fn devices_reports_the_tty_aliases() {
-        let text = String::from_utf8(devices_text()).expect("utf8");
-        assert!(text.starts_with("Character devices:\n"));
-        assert!(text.contains("  4 ttyS0\n"));
-        assert!(text.contains("  5 console\n"));
-        assert!(text.contains("Block devices:\n"));
-    }
-
-    #[test]
-    fn partitions_reports_the_header() {
-        let text = String::from_utf8(partitions_text()).expect("utf8");
-        assert!(text.starts_with("major minor  #blocks  name\n"));
-    }
-
-    #[test]
-    fn cmdline_is_nul_separated_and_bounded() {
-        let argv = [
-            String::from("bash"),
-            String::from("-c"),
-            String::from("true"),
-        ];
-        let mut buffer = [0u8; 32];
-        let len = encode_cmdline(&argv, &mut buffer);
-        assert_eq!(&buffer[..len], b"bash\0-c\0true\0");
-
-        let long = [String::from("x"), String::from("y")];
-        let mut small = [0u8; 4];
-        let len = encode_cmdline(&long, &mut small);
-        assert_eq!(&small[..len], b"x\0y\0");
-    }
-
-    #[test]
-    fn state_letters_cover_every_scheduler_state() {
-        assert_eq!(state_letter(TaskState::Running), b'R');
-        assert_eq!(state_letter(TaskState::Runnable), b'R');
-        assert_eq!(state_letter(TaskState::Blocked), b'S');
-        assert_eq!(state_letter(TaskState::Sleeping), b'S');
-        assert_eq!(state_letter(TaskState::Zombie), b'Z');
-        assert_eq!(state_letter(TaskState::Dead), b'X');
-    }
-
-    #[test]
-    fn meminfo_has_linux_fields() {
-        let text = String::from_utf8(meminfo_text()).expect("utf8");
-        for key in [
-            "MemTotal:",
-            "MemFree:",
-            "MemAvailable:",
-            "Buffers:",
-            "Cached:",
-            "PageTables:",
-            "PageCachePages:",
-            "PageCachePinned:",
-            "PageCacheRefs:",
-        ] {
-            assert!(text.contains(key), "missing {key}");
-        }
-    }
-
-    #[test]
-    fn mounts_use_the_mounted_driver_names_and_flags() {
-        let tmpfs = kernel_fs::Tmpfs::new();
-        let root = tmpfs.root();
-        let mounts = [
-            MountPoint::new("/", root, MountFlags::empty(), "tmpfs").expect("root mount"),
-            MountPoint::new("/mnt", tmpfs.root(), MountFlags::RDONLY, "ext4").expect("ext4 mount"),
-        ];
-        let text = String::from_utf8(format_mounts(&mounts)).expect("utf8");
-        assert!(text.contains("tmpfs / tmpfs rw 0 0\n"));
-        assert!(text.contains("ext4 /mnt ext4 ro 0 0\n"));
-    }
-
-    #[test]
-    fn permissions_match_the_vma_protection_bits() {
-        assert_eq!(permissions(0b111), "rwxp");
-        assert_eq!(permissions(0b101), "r-xp");
-        assert_eq!(permissions(0), "---p");
-    }
-
-    #[test]
-    fn backend_reads_a_fake_process_table() {
-        let _lock = crate::process::test_support::TABLE_TEST_LOCK.lock();
-        crate::process::test_support::clear();
-        crate::process::test_support::install(1, 7, TaskState::Running);
-        let process = BACKEND.process(7).expect("fake process");
-        assert_eq!(process.pid, 7);
-        assert_eq!(process.ppid, 0);
-        assert_eq!(process.state, b'R');
-        crate::process::test_support::clear();
-    }
-}
+#[path = "proc_backend/tests.rs"]
+mod tests;

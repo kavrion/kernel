@@ -10,16 +10,20 @@ El detalle canónico del loader, la pila SysV y la memoria de usuario está en
 El initramfs contiene `init` (shell) en la raíz, el directorio `bin`,
 `bin/echo` (el binario de `echo`) y, cuando el fixture busybox está presente,
 `bin/busybox` más los symlinks de applets (`bin/ls`, `bin/sh`, ...). `execve(59)`
-copia `path` y los arrays `argv`/`envp` del usuario, normaliza la ruta quitando
-el `/` inicial y resuelve la entrada en el archivo cpio. Si la entrada es un
-symlink, su payload se decodifica como UTF-8 y se construye el siguiente nombre:
-un target absoluto se normaliza tal cual y uno relativo se une al directorio del
-link; en ambos casos `kernel_fs::path::normalize` trabaja sobre una ruta con `/`
-inicial, de modo que `..` se acota en la raíz del initramfs y nunca escapa de
-ella. El bucle sigue como máximo 8 links (`-ELOOP` al noveno). Una entrada
-inexistente devuelve `-ENOENT`, un directorio `-EACCES`, otra entrada no regular
-`-ENOEXEC`, un payload de symlink no UTF-8 `-EINVAL` y un `argv`/`envp` que no
-cabe en la pila `-E2BIG`.
+copia `path` (hasta 4096 bytes) y los arrays `argv` (hasta 128 entradas) y
+`envp` (hasta 256 entradas) del usuario, con cadenas de hasta 4096 bytes, a
+`Vec<String>` en heap con reserva fallible (`-E2BIG` al exceder un límite,
+`-ENOMEM` si falla la reserva, `-EFAULT`/`-EINVAL` en punteros/UTF-8); después
+normaliza la ruta quitando el `/` inicial y resuelve la entrada en el archivo
+cpio. Si la entrada es un symlink, su payload se decodifica como UTF-8 y se
+construye el siguiente nombre: un target absoluto se normaliza tal cual y uno
+relativo se une al directorio del link; en ambos casos
+`kernel_fs::path::normalize` trabaja sobre una ruta con `/` inicial, de modo que
+`..` se acota en la raíz del initramfs y nunca escapa de ella. El bucle sigue
+como máximo 8 links (`-ELOOP` al noveno). Una entrada inexistente devuelve
+`-ENOENT`, un directorio `-EACCES`, otra entrada no regular `-ENOEXEC`, un
+payload de symlink no UTF-8 `-EINVAL` y un `argv`/`envp` que no cabe en la pila
+(16 KiB estática o 8 MiB dinámica) `-E2BIG`.
 
 Flujo de una ejecución con éxito:
 
@@ -94,22 +98,34 @@ reservan el mismo hueco; la materialización posterior queda fuera del lock y
 revierte la VMA si falla.
 
 Para ficheros, `CpioFs` y ext4 read-only declaran `Inode::cache_sharable`:
-los mapeos RO/RX y `MAP_SHARED` RO comparten la página física del page cache y
-la fijan con un pin por PTE. `fork` duplica el pin de cada hoja `SHARED`; un
-`mprotect` a RW sobre un mapeo privado pinned copia la página a un frame
-privado y suelta el pin; `MAP_SHARED` escribible se rechaza con `-EINVAL`
-(no hay writeback). tmpfs, overlay, devtmpfs y procfs no son compartibles: sus
-mapeos RO usan copias privadas del page cache. No hay COW ni demand paging.
+los mapeos RO/RX comparten la página física del page cache y la fijan con un pin
+por PTE. tmpfs declara `Inode::shared_writable = true` (con `cache_sharable =
+false`): sus mapeos `MAP_SHARED` RO/RW comparten las páginas pinneadas y el
+kernel escribe de vuelta al inodo al desmapear, al reapear y en `msync`,
+recortando al tamaño actual. Los inodos sin `shared_writable` rechazan
+`MAP_SHARED|PROT_WRITE` con `-EINVAL`; los `MAP_PRIVATE` de tmpfs, overlay,
+devtmpfs y procfs usan copia privada del page cache. `fork` duplica el pin de
+cada hoja `SHARED`; un `mprotect` a RW sobre un mapeo privado pinned copia la
+página a un frame privado y suelta el pin, mientras que sobre un `MAP_SHARED`
+de tmpfs conserva el pin y el PTE `SHARED`. No hay COW ni demand paging.
 
 La page cache (`src/page_cache.rs`) indexa `PageBuf` de 4 KiB alineados por
 `(fs_id, ino, página)`, con capacidad de 2048 páginas y LRU que solo desaloja
-entradas sin pin. `pin_page` rellena y fija, `pin_existing` fija una página ya
-residente (fork), `unpin`/`unpin_range` sueltan referencias; la invalidación
-también respeta los pins. `/proc/meminfo` expone `PageCachePages`,
-`PageCachePinned` y `PageCacheRefs` además de `Cached`.
+entradas sin pin. `read_page` sirve tanto las copias privadas de mappings como
+las lecturas normales de ficheros regulares con `cache_id` (`fd_read`/
+`fd_pread` en `fd/ops.rs`, respetando EOF y el cursor); `pin_page` rellena y
+fija, `pin_existing` fija una página ya residente (fork), `unpin`/`unpin_range`
+sueltan referencias; la invalidación por `notify_modified` en `write`/`truncate`
+también respeta los pins. `read_page` no retiene el inodo en el registro de
+`CacheId -> InodeRef`, que `mmap` registra explícitamente con `register_inode`.
+`/proc/meminfo` expone `PageCachePages`, `PageCachePinned` y `PageCacheRefs`
+además de `Cached`.
 
-Límites: sin COW, sin writeback ni páginas sucias y sin `MAP_SHARED` escribible;
-la ventana baja es de 4 MiB, la región alta de 256 MiB, el intérprete tiene
+Límites: sin COW, sin páginas sucias por página y sin coherencia fuerte de
+`write(2)`/`truncate(2)` concurrentes con páginas pinneadas; el writeback de
+`MAP_SHARED` escribible existe para tmpfs vía `shared_writable` y se hace al
+desmapear/`exit` o en `msync`. La ventana baja es de 4 MiB, la región alta de
+256 MiB, el intérprete tiene
 8 MiB, el main alto 16 MiB y `mmap` crece desde `USER_HIGH_MMAP_FLOOR` hasta
 `USER_HIGH_MMAP_TOP` (~216 MiB menos una guard page), con una guard page bajo la
 pila dinámica. La tabla de VMAs es de 256 entradas (`MAX_VMAS`): los tests usan

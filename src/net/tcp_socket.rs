@@ -19,7 +19,8 @@ use kernel_core::{KernelError, KernelResult};
 
 use super::{
     ARP_POLL_LIMIT, Ipv4Addr, NetStack, STACK, SockOptValue, SockOptions, TCP_MAX_BACKLOG,
-    TcpAccepted, TcpState, arp_pending, is_up, local_ip, next_hop, poll, with_stack,
+    TcpAccepted, TcpState, TimestampState, arp_pending, is_up, local_ip, next_hop, poll,
+    with_stack,
 };
 
 /// Drenajes máximos esperando el SYN|ACK de un `connect` TCP.
@@ -476,6 +477,11 @@ impl TcpSocket {
     /// Answer one stored `getsockopt` value on this TCP socket.
     pub fn get_option(&self, level: u64, optname: u64) -> Result<SockOptValue, Errno> {
         self.options.lock().get(level, optname, true)
+    }
+
+    /// Receive timestamp configuration for `recvmsg(2)`.
+    pub fn timestamp_state(&self) -> TimestampState {
+        self.options.lock().timestamp_state()
     }
 
     /// Best-effort close: send FIN|ACK when the state allows it.

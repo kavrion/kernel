@@ -12,18 +12,35 @@ use kernel_core::task::TaskState;
 use kernel_core::user_space::{self, USER_HIGH_BASE, USER_HIGH_LIMIT, UserAccess};
 use kernel_core::{KernelError, KernelResult};
 
+use super::cred::Credentials;
 use super::pending::clear_pending;
 use super::robust::RobustList;
 use super::signal::{clear_actions_for_slot, copy_actions_for_slot, set_action_leader};
 use super::table::{
-    INIT_OK, PROCESSES, Process, current_process, free_slot, kernel_stack_top, resource_index,
+    INIT_OK, PROCESSES, Process, ProcessTable, current_process, free_slot, kernel_stack_top,
+    resource_index,
 };
 use super::vma::copy_slot;
 
+/// Reserve the lowest free child slot for `fork` or `clone_thread`.
+///
+/// A full process table reports `NoMemory` (`ENOMEM`); `WouldBlock` is only
+/// used for missing syscall/frame state, never for a full slot table.
+pub(super) fn reserve_child_slot(table: &ProcessTable) -> KernelResult<usize> {
+    free_slot(&table.slots)
+}
+
 /// Copy a parent context for the child, returning zero from the syscall.
-pub(super) fn child_context(parent: &InterruptFrame) -> InterruptFrame {
+///
+/// `stack` overrides the child user stack pointer, as `clone(2)` does for a
+/// non-thread child with an explicit child stack (`clone3` derives the top
+/// from `stack`/`stack_size`).
+pub(super) fn child_context(parent: &InterruptFrame, stack: Option<u64>) -> InterruptFrame {
     let mut child = *parent;
     child.set_result(0);
+    if let Some(stack) = stack {
+        child.rsp = stack;
+    }
     child
 }
 
@@ -37,19 +54,45 @@ pub(super) fn child_scheduling(parent: &Process) -> (u64, u32) {
     (parent.vruntime, parent.weight)
 }
 
+/// Credentials inherited by a new process or thread: the caller's snapshot.
+///
+/// Linux shares one credential struct across the threads of a group; this
+/// kernel keeps one copy per slot, so the child starts with a private copy of
+/// the caller's IDs, groups and capability sets.
+pub(super) fn child_credentials(parent: &Process) -> Credentials {
+    parent.cred
+}
+
 /// Clone the current address space into a new runnable child.
 ///
 /// The child resumes right after the `fork` syscall with `rax = 0`; the parent
 /// gets the new PID. The context is copied by value into the process table, so
 /// no per-child frame stack is needed. Resources are chosen before the slot is
-/// filled, so a failed fork never leaves a partial process behind.
+/// filled, so a failed fork never leaves a partial process behind. The child
+/// inherits the caller's credentials as a private copy (see `cred`).
 pub fn fork() -> KernelResult<u64> {
+    fork_with_stack(None)
+}
+
+/// Fork with an explicit child user stack, as `clone`/`clone3` request.
+///
+/// `stack` is the initial `rsp` of the child (`None` keeps the parent's
+/// stack). An address outside the user windows is rejected with `EINVAL`.
+pub fn fork_with_stack(stack: Option<u64>) -> KernelResult<u64> {
+    if let Some(stack) = stack {
+        let low = (USER_BASE..=USER_LIMIT).contains(&stack);
+        let high = (USER_HIGH_BASE..=USER_HIGH_LIMIT).contains(&stack);
+        if !low && !high {
+            return Err(KernelError::Abi(Errno::EINVAL));
+        }
+    }
     let frame = current_frame().ok_or(KernelError::WouldBlock)?;
     let parent_frame = read_frame(frame).ok_or(KernelError::WouldBlock)?;
-    let child_user = child_context(&parent_frame);
+    let child_user = child_context(&parent_frame, stack);
     // Copy only the small fields needed to build the child. Copying the whole
     // `Process` would put an extra 512-byte FPU image on a 64 KiB kernel stack.
     let (
+        parent_pid,
         parent_pgid,
         parent_sid,
         parent_ppid,
@@ -61,6 +104,7 @@ pub fn fork() -> KernelResult<u64> {
         parent_fs_root,
         parent_sig_blocked,
         parent_umask,
+        parent_cred,
         child_vruntime,
         child_weight,
         parent_slot,
@@ -80,9 +124,10 @@ pub fn fork() -> KernelResult<u64> {
             .get(parent_slot)
             .and_then(|slot| slot.as_ref())
             .ok_or(KernelError::WouldBlock)?;
-        let slot = free_slot(&table.slots).ok_or(KernelError::WouldBlock)?;
+        let slot = reserve_child_slot(&table)?;
         let (child_vruntime, child_weight) = child_scheduling(parent);
         (
+            parent.pid,
             leader.pgid,
             leader.sid,
             parent.tgid,
@@ -94,6 +139,7 @@ pub fn fork() -> KernelResult<u64> {
             leader.fs_root,
             parent.sig_blocked,
             leader.umask,
+            child_credentials(parent),
             child_vruntime,
             child_weight,
             parent_slot,
@@ -173,6 +219,7 @@ pub fn fork() -> KernelResult<u64> {
         in_sigsuspend: false,
         sigsuspend_old_mask: 0,
         umask: parent_umask,
+        cred: parent_cred,
         // The robust futex list belongs to the dead thread of the parent; the
         // child starts with none, matching Linux's per-task list.
         robust_list: RobustList::EMPTY,
@@ -193,6 +240,8 @@ pub fn fork() -> KernelResult<u64> {
     if let Some(child) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut()) {
         fpu::save_scratch_to(&mut child.fpu);
     }
+    drop(table);
+    crate::syscall::inherit_priority(parent_pid, pid);
     Ok(pid)
 }
 
@@ -200,7 +249,8 @@ pub fn fork() -> KernelResult<u64> {
 ///
 /// The new slot has its own PID, kernel stack, user stack (`child_stack`) and
 /// TLS (`tls` when `CLONE_SETTLS` was passed); root, VMAs, descriptors, signal
-/// actions, cwd, umask and the break are owned by the group leader. `ptid`
+/// actions, cwd, umask and the break are owned by the group leader. Credentials
+/// are copied per slot from the caller (see `cred`). `ptid`
 /// receives the child PID when `CLONE_PARENT_SETTID` was requested, `ctid`
 /// receives it when `CLONE_CHILD_SETTID` was requested and is remembered for
 /// `CLONE_CHILD_CLEARTID`. User pointers are validated against the leader root
@@ -219,10 +269,11 @@ pub fn clone_thread(
     if !low_stack && !high_stack {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
-    let mut child_user = child_context(&parent_frame);
+    let mut child_user = child_context(&parent_frame, None);
     child_user.rsp = child_stack;
 
     let (
+        parent_pid,
         leader_index,
         tgid,
         ppid,
@@ -236,6 +287,7 @@ pub fn clone_thread(
         leader_sig_blocked,
         leader_umask,
         parent_fs_base,
+        parent_cred,
         child_vruntime,
         child_weight,
         slot,
@@ -251,9 +303,10 @@ pub fn clone_thread(
             .get(leader_index)
             .and_then(|slot| slot.as_ref())
             .ok_or(KernelError::WouldBlock)?;
-        let slot = free_slot(&table.slots).ok_or(KernelError::WouldBlock)?;
+        let slot = reserve_child_slot(&table)?;
         let (child_vruntime, child_weight) = child_scheduling(parent);
         (
+            parent.pid,
             leader_index,
             leader.tgid,
             leader.ppid,
@@ -267,6 +320,7 @@ pub fn clone_thread(
             parent.sig_blocked,
             leader.umask,
             parent.fs_base,
+            child_credentials(parent),
             child_vruntime,
             child_weight,
             slot,
@@ -327,6 +381,7 @@ pub fn clone_thread(
         in_sigsuspend: false,
         sigsuspend_old_mask: 0,
         umask: leader_umask,
+        cred: parent_cred,
         robust_list: RobustList::EMPTY,
         exit_status: 0,
     });
@@ -336,6 +391,8 @@ pub fn clone_thread(
     clear_actions_for_slot(slot);
     clear_pending(slot);
     super::vma::reset_slot(slot);
+    drop(table);
+    crate::syscall::inherit_priority(parent_pid, pid);
     Ok(pid)
 }
 

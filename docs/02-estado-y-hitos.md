@@ -157,8 +157,9 @@ la época (limitación del VFS), `fsync`/`fdatasync` validan el fd y devuelven 0
 sin enviar `Tfsync` al servidor, y los wrappers creados antes de un rename
 quedan obsoletos. En la superficie local siguen `O_RDWR` de FIFO, `mknod` de
 char/block/socket, el rename de directorios overlay, la unificación de alias
-lower no copiados, el `dirfd` con ruta obsoleta tras rename de directorio, los
-locks POSIX de `fcntl` y `faccessat2`/`openat2`/`fchmodat2`.
+lower no copiados, el `dirfd` con ruta obsoleta tras rename de directorio, la
+tabla de conflictos de los locks POSIX de `fcntl` (la validación ya existe) y
+`faccessat2`/`openat2`/`fchmodat2`.
 
 ## Cierre de F2, F2.1 y F3
 
@@ -201,10 +202,12 @@ compartido o con copia privada, loader dinámico (`PT_INTERP`, `AT_PHDR`/
 `AT_BASE`, ventana alta de main y pila alta de 8 MiB), bash/coreutils
 dinámicos, `/proc` dinámico,
 PTY/`/dev/pts` con bloqueo de E/S, job control completo de PTY y pthreads
-básicos. Quedan `epoll` avanzado, `rseq`/`pselect` completos, robust list sin
-procesar y `clone3`. Límites de hilos: máximo 8 slots, exec solo desde el
-líder. Higher-half y SMP siguen pendientes; el heap tiene `alloc`/`free` reales
-y el reaping/exec liberan address spaces.
+básicos. `clone3` (435) cubre el subconjunto de systemd: `clone_args` de
+64/80/88 bytes, fork/hilo y `CLONE_PIDFD`. Quedan `epoll` avanzado,
+`rseq`/`pselect` completos, robust list sin procesar y los namespaces/
+`CLONE_INTO_CGROUP` de `clone3`. Límites de hilos: máximo 32 slots (PID 1 y 31
+hijos), exec solo desde el líder. Higher-half y SMP siguen pendientes; el heap tiene
+`alloc`/`free` reales y el reaping/exec liberan address spaces.
 
 
 ## F5 y F6 (2026-12-13)
@@ -215,17 +218,52 @@ remapping y dominios por BDF, AML/poweroff, APs online, KMA-M1/M2 y release
 
 F6 cierra el arranque de systemd 262 sobre el rootfs Arch: `chroot` y exec
 desde el VFS, `inotify`, `waitid`, `memfd_create` con `ftruncate` y
-`F_ADD_SEALS`, netlink `KOBJECT_UEVENT` con cola y snapshot de dispositivos,
-`recvfrom`/`recvmsg` de netlink, `epoll_ctl` que rechaza ficheros regulares con
+`F_ADD_SEALS`, netlink `KOBJECT_UEVENT` con cola, grupos 1/2/3, envio
+usuario-usuario unicast/multicast y snapshot de dispositivos, `recvfrom`/
+`recvmsg` de netlink con `sockaddr_nl` real y `SCM_CREDENTIALS`, `epoll_ctl`
+que rechaza ficheros regulares con
 `EPERM`, `mkdir` que devuelve `EEXIST` sobre la raíz de un montaje y cgroup2
-que acepta `chmod`/`chown`/`O_TRUNC`. Con ello systemd alcanza
-**Multi-User System** y completa el arranque (`Startup finished in ...`).
+que acepta `chmod`/`chown`/`O_TRUNC`. La cadena de ejecución ya funciona
+(capabilities/ambient caps, credenciales, `close_range`, `clone3` con pidfd y
+`vfork` con pila): los generadores salen con 0 y `systemd-executor` executa
+`/proc/self/fd/9`. El arranque multiusuario con udevd usa 32 slots de
+proceso/hilo (PID 1 + 31 hijos), `fork`/`clone` devuelven `-ENOMEM` solo con la
+tabla llena (nunca `-EAGAIN` por falta de hueco) y `execve` acepta hasta 128
+`argv` y 256 `envp` con cadenas de hasta 4096 B.
 
-El EIO intermitente de virtio-blk se atribuyó a una lectura no atómica de
-`used.idx` en `DmaBuffer::read_u16`; la corrección (carga alineada de 16 bits
-con fences) dejó 10 rondas de stress por virtio limpias y sin regresión NVMe.
+El cuelgue del executor/loader era un **auto-deadlock del VFS**: el backend de
+`fdinfo` consultaba la tabla de montajes durante el path walk, que ya tenía el
+lock, al resolver `/proc/self/fdinfo/N`. Se corrigió con una instantánea
+`mount_table_try` no bloqueante y el executor ya no se cuelga.
 
-Pendiente para servicios y login: capabilities/ambient caps, namespaces y
-mount API, seccomp, `/sys` real con device units, udev/logind y los atributos
-`memory.*`/`pids.*` de cgroup2. La deuda detallada está en
+La API nueva de montaje mínima para tmpfs (`fsopen`/`fsconfig`/`fsmount`/
+`move_mount`, con `open_tree`/`fspick`/`mount_setattr` en `-ENOSYS` a propósito
+para la sonda de systemd) ya está implementada en `syscall/mount_api.rs` y
+`fd/mount.rs`: `systemd-executor` monta el credentials fs de journald, udev y
+tmpfiles sin errores `CREDENTIALS`, abre el directorio con `openat(mount_fd,
+".")` antes de moverlo y aplica `ro` con `CMD_RECONFIGURE`. El `mount`/`umount2`
+clásicos resuelven rutas dentro del `chroot`, y `/proc/self/mountinfo` tiene
+notificación de cambios por generación para el monitor epoll edge-triggered de
+libmount. El primer campo de cada línea de `mountinfo` es el mismo
+`MountPoint::id()` que publica `statx(STX_MNT_ID)`, por lo que
+`dev_is_devtmpfs()` de systemd queda alineado tras remontar `/mnt`; los tests
+host de `proc_backend` comparan ambos valores para el mismo path y para el caso
+de `chroot`.
+
+El smoke **Multi-User System** está **verde en imagen release** (KVM):
+`Systemd 262` monta todo, `journald` y `udevd` arrancan, udev procesa el
+snapshot de uevents y crea `dev-ttyS0.device` (`Found device /dev/ttyS0`),
+`serial-getty@ttyS0.service` inicia sesión con autologin root y `/dev/ttyS0`
+da una shell interactiva (`uid=0`, `tty` = `/dev/ttyS0`, prompt
+`[root@kavrion ~]#`). Tiempos de referencia: ~42 s de pared en modo contenedor
+y ~60 s en `F6_SYSTEMD_NOCONTAINER=1` con login. `filemap-smoke.py` también es
+verde. La imagen debe compilarse con `cargo xtask image --release`: en debug el
+kernel es demasiado lento para el arranque completo.
+
+Quedan como deuda no bloqueante `dbus-broker.service` (status 1), los sockets
+`dm-event`/`systemd-coredump` (`EINVAL`), `ldconfig` (`203/EXEC`), el enlace
+`/dev/log` (`ENOSYS`) y el aviso de bloqueo de `/dev/console` del getty. El
+sandbox real de systemd sigue pendiente de namespaces (`unshare`/`setns`,
+tabla de montajes por proceso), `open_tree`/`fspick`/`mount_setattr`, seccomp,
+file capabilities y comprobación de permisos VFS. La deuda detallada está en
 [`11-deuda-y-limites.md`](11-deuda-y-limites.md).

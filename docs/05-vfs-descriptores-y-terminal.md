@@ -39,6 +39,20 @@ todavía. `statx_to_abi` aplica el mismo criterio a `stx_nlink`, `stx_uid`,
 `stx_gid`, `stx_atime`, `stx_mtime` y `stx_ctime`; `fstat` sobre consola, PTY,
 pipe y epoll mantiene la metadata sintética con esos defaults.
 
+`statx` añade la identidad del montaje: cada `MountPoint` recibe un `id`
+monotónico al montarse (nunca 0 y nunca reutilizado) y
+`kernel_fs::mount::covering_mount` elige el target más largo que cubre la ruta.
+Si el `mask` pide `STATX_MNT_ID` (0x1000) o `STATX_MNT_ID_UNIQUE` (0x4000),
+`stx_mnt_id` lleva ese ID y el bit correspondiente se añade a `stx_mask`; ambos
+bits comparten valor porque no hay reciclado. El primer campo de
+`/proc/self/mountinfo` publica exactamente ese mismo `MountPoint::id()` y el
+segundo el ID del montaje visible que lo cubre. `STATX_ATTR_MOUNT_ROOT` se marca
+cuando la ruta es el target del montaje, también para `AT_EMPTY_PATH` si el
+file descriptor conserva la ruta. Un `dirfd` sintético (pipe, socket, pidfd) no
+tiene ruta montada propia: como este kernel no modela `anon_inodefs`, `statx`
+usa el montaje raíz como sustituto para que un `STATX_MNT_ID` solicitado siga
+siendo distinto de cero.
+
 Cada proceso guarda su cwd en un `Cwd` inline de 256 bytes (`CWD_MAX`), sin
 allocación: PID 1 arranca en `/`, `fork` lo copia y `execve` lo conserva, como
 Linux. `chdir` resuelve la ruta contra el cwd con
@@ -98,26 +112,30 @@ comprueban `MountFlags::RDONLY` y devuelven `-EROFS`; `unlink`/`rmdir` siguen
 delegando en el driver. El `flock` es independiente del filesystem y se indexa
 por `cache_id`, así que overlay, devfs y procfs devuelven `-EOPNOTSUPP`.
 
-Cada proceso tiene su propia tabla de `FD_MAX = 64` descriptores; los hilos
+Cada proceso tiene su propia tabla de `FD_MAX = 512` descriptores; los hilos
 usan la tabla del líder del grupo (`current_resource_slot`), igual que sus VMAs
 y su root:
 
 | Rango | Uso |
 |---|---|
 | 0..=2 | consola inicial (0 lectura, 1/2 escritura), cerrables y duplicables |
-| 3..=63 | primer hueco libre para `open`/`dup`; el menor fd libre, incluidos 0..=2 |
-| >= 64 | inválido (`-EBADF`) |
+| 3..=511 | primer hueco libre para `open`/`dup`; el menor fd libre, incluidos 0..=2 |
+| >= 512 | inválido (`-EBADF`) |
 
-`FdSlot` guarda un `Arc<SpinLock<FdObject>>` y el bit close-on-exec.
-`FdObject` es `Console { read, write }`, `File(FileObject)`,
+`FdSlot` guarda un `Arc<SpinLock<FdObject>>`, el bit close-on-exec y un token
+`u32` de vida del slot (`next_slot_token`/`fd_slot_token`); `fd_copy` conserva
+los tokens heredados y `epoll` usa ese token para descartar intereses de un fd
+cerrado cuyo número se reutilizó. `FdObject` es `Console { read, write }`, `File(FileObject)`,
 `PipeRead(Arc<PipeReadEnd>)`, `PipeWrite(Arc<PipeWriteEnd>)`,
 `PtyMaster`/`PtySlave(PtyEnd)`, `Epoll(Arc<EpollState>)`,
-`Eventfd(Arc<Eventfd>)` o `Socket(Arc<NetSocket>)`. `FileObject` envuelve el
+`Eventfd(Arc<Eventfd>)`, `Socket(Arc<NetSocket>)`, `FsContext(FsContext)` o
+`Mount(MountFd)`. `FileObject` envuelve el
 `File` con su ruta absoluta (para `fd_dir_path`) y su owner de `flock`, de modo
 que `dup`/`fork` comparten ruta, offset y lock. El pipe usa un buffer de 4 KiB y
 extremos con contadores, `EpollState` guarda la lista de intereses compartida
 por los duplicados, `Eventfd` conserva el contador y los flags
-`EFD_SEMAPHORE`/`O_NONBLOCK` a través de `dup`/`fork` y `NetSocket` (UDP o TCP)
+`EFD_SEMAPHORE`/`O_NONBLOCK` a través de `dup`/`fork`, el pidfd comparte su
+identidad por `dup`/`fork` y `NetSocket` (UDP o TCP)
 conserva puerto y peer; su `Drop` libera el puerto cuando cae el último
 duplicado. `fork` clona los Arcs (padre e hijo comparten ficheros y offsets, no
 la tabla) y `exec` cierra solo los CLOEXEC. Un `read` de socket sin datos duerme
@@ -126,7 +144,10 @@ waiters con `wake_net_waiters`. Un eventfd (284/290) es un contador `u64` de
 8 bytes: `read` lo drena o consume 1 con `EFD_SEMAPHORE`, `write` lo incrementa
 y desbordar `u64::MAX - 1` devuelve `-EAGAIN`; un contador cero bloquea con
 `Pending::EventfdRead` salvo `EFD_NONBLOCK`, y `poll`/`epoll` informan
-`POLLIN`/`POLLOUT` según el contador.
+`POLLIN`/`POLLOUT` según el contador. El descriptor de `/proc/self/mountinfo`
+se acepta en `epoll_ctl` y solo marca `POLLIN` cuando avanza la generación de
+montajes (`vfs::mount_generation`), para el monitor de libmount; sus IDs de
+montaje son `MountPoint::id()` y coinciden con `statx(STX_MNT_ID)`.
 `dup`, `dup2` y `dup3` comparten el objeto y son la base de las redirecciones
 de ash (`echo hi > /tmp/x`, `echo x > /dev/null`). La tabla no se mantiene
 bloqueada durante la I/O bloqueante: se clona el Arc y se suelta el lock. La
@@ -135,8 +156,8 @@ se libera en el `Drop` del último `FileObject`.
 
 El heap es una arena estática de 64 MiB gestionada por `libs/free-list-alloc`
 (lista libre ordenada, first-fit, split y coalescing; `alloc`/`dealloc` reales).
-Debe caber el initramfs completo (~1.2 MiB), las pilas de kernel (8 × 64 KiB) y
-las estructuras del VFS; los bloques liberados se reutilizan.
+Debe caber el initramfs completo (~1.2 MiB), las pilas de kernel (32 × 128 KiB =
+4 MiB) y las estructuras del VFS; los bloques liberados se reutilizan.
 
 ## I/O vectorizado y terminal
 
@@ -156,7 +177,10 @@ mirar el número de fd.
 `fcntl` mantiene el bit `FD_CLOEXEC` (`F_GETFD`/`F_SETFD`), duplica con
 `F_DUPFD`/`F_DUPFD_CLOEXEC` desde `arg` y consulta o fija `O_NONBLOCK` en
 pipes/PTY; un fd cerrado devuelve `-EBADF` y el resto `-EINVAL`. Los locks
-POSIX (`F_SETLK`/`F_SETLKW`/`F_GETLK`) no están implementados; `flock` (73) es
+POSIX (`F_SETLK`/`F_SETLKW`/`F_GETLK`) ya se validan: el descriptor debe estar
+abierto, `struct flock` (32 bytes) se copia y valida (`l_type`/`l_whence`) y
+`F_GETLK` devuelve `F_UNLCK`; no hay tabla de conflictos entre procesos todavía,
+pero libc utmp/wtmp y `lckpwdf` dejan de recibir `-EINVAL`. `flock` (73) es
 una llamada aparte con su propia tabla.
 
 `ioctl` atiende los descriptores de consola (aunque 1/2 se hayan redirigido a
@@ -166,10 +190,15 @@ estado de la consola es global; cada par PTY tiene su propio `termios`,
 (24x80 por defecto) y un cambio real emite `SIGWINCH` al pgrp de primer plano.
 `TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF` usan el `termios` x86_64 de 60 bytes;
 `TCGETS2`/`TCSETS2`/`TCSETSW2`/`TCSETSF2` usan el `termios2` de 44 bytes
-(`c_cc[19]`), y `TCSETSF*` vacía la entrada. `TIOCGPGRP`/`TIOCSPGRP` leen o
-fijan el pgrp; en un PTY se exige que el llamador pertenezca a la sesión y que
-el pgrp exista en ella. `TIOCSCTTY`/`TIOCNOTTY` instalan o retiran el terminal
-de control de la sesión y `setsid` lo limpia; `/dev/tty` se resuelve por la
+(`c_cc[19]`), y `TCSETSF*` vacía la entrada. `TCFLSH` (0x540B) acepta los
+selectores 0/1/2 (`TCIFLUSH`/`TCOFLUSH`/`TCIOFLUSH`): en consola es no-op y en
+PTY vacía la cola de entrada, la de salida o ambas. `TIOCGPGRP`/`TIOCSPGRP`
+leen o fijan el pgrp; en un PTY se exige que el llamador pertenezca a la sesión
+y que el pgrp exista en ella. `TIOCSCTTY`/`TIOCNOTTY` instalan o retiran el
+terminal de control de la sesión y `setsid` lo limpia; en consola el estado
+global guarda `pgrp` y `sid` (`TIOCGSID` los consulta) y `TIOCSCTTY` exige
+líder de sesión o `arg == 1` con `CAP_SYS_ADMIN`; `TIOCVHANGUP` (0x5437) es un
+no-op aceptado para `TTYVHangup=` de systemd. `/dev/tty` se resuelve por la
 tabla de terminal de control (`src/process/tty.rs`) y cae al nodo de consola si
 no hay PTY. En el esclavo, una lectura de fondo genera `SIGTTIN` y una escritura
 `SIGTTOU` solo con `TOSTOP`; con la señal bloqueada o ignorada la lectura

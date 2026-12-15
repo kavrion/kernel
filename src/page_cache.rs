@@ -1,21 +1,24 @@
 //! Read-through page cache for file-backed mappings.
 //!
-//! Pages are keyed by `(fs_id, ino, page_index)` and stored in immutable,
-//! page-aligned 4 KiB buffers. Read-only mappings share the buffer physical
-//! page through a user PTE marked [`kernel_core::mem::PageFlags::SHARED`] and
-//! pin the cache entry for as long as that PTE exists. Pinned entries are
-//! never evicted or invalidated; writable mappings keep using private copies
-//! and do not pin.
+//! Pages are keyed by `(fs_id, ino, page_index)` and stored in page-aligned
+//! 4 KiB buffers. Read-only mappings share the buffer physical page through a
+//! user PTE marked [`kernel_core::mem::PageFlags::SHARED`] and pin the cache
+//! entry for as long as that PTE exists. Pinned entries are never evicted or
+//! invalidated; writable private mappings keep using private copies and do
+//! not pin.
 //!
-//! Dirty pages and writeback are still out of scope: only immutable
-//! filesystems advertise sharable inodes. There is no `Loading` state or wait
-//! queue yet because the kernel runs on a single CPU and a miss cannot race
-//! with another fill.
+//! Inodes that opt into [`crate::fs::Inode::shared_writable`] (currently
+//! `tmpfs`) also keep their `MAP_SHARED` writable mappings on the pinned page
+//! buffers. Teardown writes those buffers back to the inode before dropping
+//! the pins, so the page cache itself has no per-page dirty state; a VMA flag
+//! tracks whether the mapping was ever writable. There is no `Loading` state
+//! or wait queue yet because the kernel runs on a single CPU and a miss cannot
+//! race with another fill.
 //!
 //! Lock order is `PAGE_CACHE -> inode/FS -> block device`. The global lock is
-//! taken only to probe, pin and insert. Fills call [`crate::fs::Inode::read`]
-//! with the lock released, because the filesystem may take its own locks or
-//! poll virtio-blk.
+//! taken only to probe, pin, insert and look up resident pages. Fills and
+//! writeback call [`crate::fs::Inode::read`]/`write` with the lock released,
+//! because the filesystem may take its own locks or poll virtio-blk.
 
 use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::collections::BTreeMap;
@@ -223,6 +226,19 @@ impl PageCache {
         }
         let page = fill_page(inode, page_index)?;
         Ok(self.insert_filled(key, page, 1))
+    }
+
+    /// Return a resident page without filling it or changing its pin count.
+    ///
+    /// Shared writable writeback uses this to read the pinned page and then
+    /// call `Inode::write` with the cache lock released.
+    pub fn resident_page(&self, id: CacheId, page_index: u64) -> Option<Arc<PageBuf>> {
+        self.entries
+            .get(&Key {
+                id,
+                page: page_index,
+            })
+            .map(|entry| Arc::clone(&entry.page))
     }
 
     /// Pin an already cached page without filling it (used by `fork`).
@@ -480,6 +496,12 @@ static PAGE_CACHE: SpinLock<PageCache> = SpinLock::new(PageCache::new());
 /// The lock is released while [`crate::fs::Inode::read`] runs; a concurrent
 /// fill of the same key is impossible in F2, and SMP will need a `Loading`
 /// state plus a wait queue here.
+///
+/// Read-through callers (`read(2)`/`pread(2)` on regular files) already own an
+/// [`InodeRef`] and do not need the `CacheId -> InodeRef` registry used by
+/// mappings, so this entry point does not retain the inode in that map.
+/// File-backed `mmap` paths call [`register_inode`] explicitly when they
+/// create a VMA and then use this same cache.
 pub fn read_page(id: CacheId, inode: &InodeRef, page_index: u64) -> KernelResult<Arc<PageBuf>> {
     let key = Key {
         id,
@@ -487,7 +509,6 @@ pub fn read_page(id: CacheId, inode: &InodeRef, page_index: u64) -> KernelResult
     };
     {
         let mut cache = PAGE_CACHE.lock();
-        cache.register_inode(id, inode);
         if let Some(page) = cache.probe(key) {
             return Ok(page);
         }
@@ -511,6 +532,11 @@ pub fn pin_page(id: CacheId, inode: &InodeRef, page_index: u64) -> KernelResult<
     }
     let page = fill_page(inode, page_index)?;
     Ok(PAGE_CACHE.lock().insert_filled(key, page, 1))
+}
+
+/// Return a resident page without filling it or touching its pin count.
+pub fn resident_page(id: CacheId, page_index: u64) -> Option<Arc<PageBuf>> {
+    PAGE_CACHE.lock().resident_page(id, page_index)
 }
 
 /// Pin a page that must already be resident (used when duplicating pinned
@@ -1023,6 +1049,21 @@ mod tests {
     }
 
     #[test]
+    fn resident_page_lookup_does_not_fill_or_change_pins() {
+        let a = MockInode::new(1, PAGE, 1);
+        let mut cache = PageCache::with_capacity(2);
+
+        assert!(cache.resident_page(ID, 0).is_none());
+        let pinned = pin(&mut cache, &a, 0).unwrap();
+        let found = cache.resident_page(ID, 0).unwrap();
+        assert!(Arc::ptr_eq(&pinned, &found));
+        let stats = cache.stats();
+        assert_eq!((stats.pages, stats.fills, stats.misses), (1, 1, 1));
+        assert_eq!((stats.pinned_pages, stats.refs), (1, 1));
+        assert!(cache.resident_page(ID, 1).is_none());
+    }
+
+    #[test]
     fn pin_existing_requires_a_resident_page() {
         let a = MockInode::new(1, PAGE, 1);
         let mut cache = PageCache::with_capacity(1);
@@ -1078,5 +1119,62 @@ mod tests {
         let stats = cache.stats();
         assert_eq!((stats.pages, stats.pinned_pages, stats.refs), (0, 0, 0));
         assert_eq!(stats.pin_events, 0);
+    }
+
+    #[test]
+    fn fd_read_uses_pages_and_write_invalidates_them() {
+        use crate::fd::{fd_close, fd_init, fd_lseek, fd_open, fd_read, fd_write};
+        use kernel_abi::flags::OpenFlags;
+        use kernel_abi::types::seek;
+
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        crate::vfs::init().unwrap();
+        fd_init(0).unwrap();
+        let path = "/tmp/fd-read-page-cache";
+        let fd = fd_open(
+            0,
+            path,
+            OpenFlags::CREAT | OpenFlags::RDWR | OpenFlags::TRUNC,
+            Mode::new(0o600),
+        )
+        .unwrap();
+        let mut payload = Vec::new();
+        for index in 0..5000u32 {
+            payload.push((index % 251) as u8);
+        }
+        assert_eq!(fd_write(0, fd, &payload).unwrap(), payload.len());
+
+        // Read the first bytes twice; the second read is served from page 0.
+        assert_eq!(fd_lseek(0, fd, 0, seek::SET).unwrap(), 0);
+        let mut first = [0u8; 100];
+        assert_eq!(fd_read(0, fd, &mut first).unwrap(), first.len());
+        assert_eq!(&first[..], &payload[..100]);
+        assert_eq!(fd_lseek(0, fd, 0, seek::CUR).unwrap(), 100);
+        let hits_before = crate::page_cache::stats().hits;
+        assert_eq!(fd_lseek(0, fd, 0, seek::SET).unwrap(), 0);
+        let mut second = [0u8; 100];
+        assert_eq!(fd_read(0, fd, &mut second).unwrap(), second.len());
+        assert_eq!(&second[..], &payload[..100]);
+        assert!(crate::page_cache::stats().hits > hits_before);
+
+        // A read crossing the 4 KiB boundary fills page 1 and stops at EOF.
+        assert_eq!(fd_lseek(0, fd, 4080, seek::SET).unwrap(), 4080);
+        let mut tail = [0u8; 1024];
+        assert_eq!(fd_read(0, fd, &mut tail).unwrap(), 5000 - 4080);
+        assert_eq!(&tail[..5000 - 4080], &payload[4080..]);
+        assert_eq!(fd_lseek(0, fd, 0, seek::CUR).unwrap(), 5000);
+        let mut eof = [0u8; 16];
+        assert_eq!(fd_read(0, fd, &mut eof).unwrap(), 0);
+
+        // Writing through the descriptor invalidates the cached pages.
+        assert_eq!(fd_lseek(0, fd, 0, seek::SET).unwrap(), 0);
+        assert_eq!(fd_write(0, fd, b"Z").unwrap(), 1);
+        assert_eq!(fd_lseek(0, fd, 0, seek::SET).unwrap(), 0);
+        let mut changed = [0u8; 8];
+        assert_eq!(fd_read(0, fd, &mut changed).unwrap(), changed.len());
+        assert_eq!(changed[0], b'Z');
+        assert_eq!(&changed[1..], &payload[1..8]);
+
+        fd_close(0, fd).unwrap();
     }
 }

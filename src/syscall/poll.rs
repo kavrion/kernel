@@ -2,7 +2,8 @@
 //!
 //! Readiness lives in `fd::fd_poll`; this module only validates the user
 //! buffers, writes `revents`/`epoll_event` records and blocks through
-//! [`crate::process::Pending`] when nothing is ready.
+//! [`crate::process::Pending`] when nothing is ready. `epoll_pwait2` shares the
+//! `epoll_pwait` path with a `timespec` deadline instead of milliseconds.
 //!
 //! Timeouts are approximated by the uncalibrated LAPIC tick counter: one tick
 //! is nominally 10 ms (`TIMER_TICKS_PER_SEC = 100`), a positive timeout is
@@ -372,5 +373,29 @@ pub(super) fn sys_epoll_pwait(
     _sigsetsize: u64,
 ) -> i64 {
     let (immediate, deadline) = timeout_deadline(timeout as u32 as i32);
+    epoll_wait_common(epfd, events_ptr, maxevents, immediate, deadline)
+}
+
+/// `epoll_pwait2(epfd, events, maxevents, timeout, sigmask, sigsetsize)`.
+///
+/// `maxevents`, the event buffer and `epfd` are validated exactly like
+/// `epoll_pwait`. The timeout is a user `timespec` pointer: null waits forever,
+/// `tv_nsec` must fall in `0..1e9` and a zero interval only probes readiness.
+/// The signal mask is ignored.
+pub(super) fn sys_epoll_pwait2(
+    epfd: u64,
+    events_ptr: u64,
+    maxevents: u64,
+    timeout: u64,
+    _sigmask: u64,
+    _sigsetsize: u64,
+) -> i64 {
+    if maxevents == 0 || maxevents > MAX_EPOLL_EVENTS as u64 {
+        return Errno::EINVAL.as_i64();
+    }
+    let (immediate, deadline) = match timespec_deadline(timeout) {
+        Ok(timeout) => timeout,
+        Err(errno) => return errno.as_i64(),
+    };
     epoll_wait_common(epfd, events_ptr, maxevents, immediate, deadline)
 }

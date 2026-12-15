@@ -106,12 +106,17 @@ Ningún fallo bloquea el boot.
 `kernel: e1000e mac=... link=...`/`none`/`error` cuando aplica,
 `kernel: net device=virtio|e1000e`, `kernel: net ok`, `kernel: net none` o
 `kernel: net error`. Sobre esa pila, `kernel/src/net.rs` implementa
-`UdpSocket`/`TcpSocket`/`NetSocket`, las syscalls 41-53 y 55, los flags de
+`UdpSocket`/`TcpSocket`/`NetSocket`/`UnixSocket`, las syscalls 41-55, los flags de
 `socket` (`SOCK_CLOEXEC`/`SOCK_NONBLOCK`) e `IPPROTO_TCP`/`IPPROTO_UDP`;
-`getsockopt` cubre `SOL_SOCKET` y `sendto`/`recvfrom` sobre TCP con dirección
-nula usan el stream conectado. El bloqueo sigue siendo `Pending::NetRead` (ver
-`04-ipc-terminal-proc.md` y `05-vfs-y-descriptores.md`). El smoke `net-smoke.py`
-valida UDP echo, `tcp-smoke.py` el cliente TCP, `e1000e-smoke.py` el fallback
+`setsockopt`/`getsockopt` cubren timestamps OLD/NEW, `SO_PASSRIGHTS`,
+`SO_PASSPIDFD`, `SO_PEERCRED`, buffers duplicados y `*BUFFORCE`,
+`SO_ATTACH_FILTER`/`SO_DETACH_FILTER` y `SOL_NETLINK`; `sendmsg`/`recvmsg`
+están cableados para todas las familias, con `sendmsg` AF_UNIX a
+`sockaddr_un`/peer y `SCM_RIGHTS` en ambos sentidos; `sendto`/`recvfrom` sobre
+TCP con dirección nula usan el stream conectado. El bloqueo es `Pending::NetRead`/
+`NetAccept` (ver `04-ipc-terminal-proc.md` y `05-vfs-y-descriptores.md`). El
+smoke `net-smoke.py` valida UDP echo, `tcp-smoke.py` el cliente TCP,
+`e1000e-smoke.py` el fallback
 sin virtio-net (MAC/link/DHCP/resolv.conf/UDP) y `xpm-net-smoke.py` la
 sincronización/búsqueda HTTP de `xpm` con QEMU user-mode networking.
 

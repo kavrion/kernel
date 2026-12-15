@@ -97,9 +97,13 @@ pub(super) fn user_cstr(ptr: u64, max: usize) -> Result<String, Errno> {
             let Some(all) = user_slice_unchecked(ptr, length) else {
                 return Err(Errno::EFAULT);
             };
-            return core::str::from_utf8(all)
-                .map(String::from)
-                .map_err(|_| Errno::EINVAL);
+            let text = core::str::from_utf8(all).map_err(|_| Errno::EINVAL)?;
+            let mut value = String::new();
+            value
+                .try_reserve_exact(text.len())
+                .map_err(|_| Errno::ENOMEM)?;
+            value.push_str(text);
+            return Ok(value);
         }
         offset += chunk;
     }
@@ -115,7 +119,9 @@ pub(super) fn user_cstr(ptr: u64, max: usize) -> Result<String, Errno> {
 ///
 /// A null `ptr` is an empty array. Every non-null entry must point inside a
 /// user region; the referenced strings are copied with [`user_cstr`]. More
-/// than `max` entries return `E2BIG`.
+/// than `max` entries or a string longer than [`MAX_EXEC_STRING`] return
+/// `E2BIG`; allocation failure returns `ENOMEM`. The entries live in a
+/// heap-owned `Vec`, so the kernel stack only holds scalar loop state.
 pub(super) fn user_string_array(ptr: u64, max: usize) -> Result<Vec<String>, Errno> {
     if ptr == 0 {
         return Ok(Vec::new());
@@ -124,18 +130,47 @@ pub(super) fn user_string_array(ptr: u64, max: usize) -> Result<Vec<String>, Err
         return Err(Errno::EFAULT);
     }
 
-    let mut values = Vec::new();
     let mut cursor = ptr;
-    loop {
-        let raw = read_user_u64(cursor)?;
-        cursor = cursor.checked_add(8).ok_or(Errno::EFAULT)?;
-        if raw == 0 {
-            break;
-        }
+    read_string_array(
+        max,
+        || {
+            let raw = read_user_u64(cursor)?;
+            cursor = cursor.checked_add(8).ok_or(Errno::EFAULT)?;
+            Ok((raw != 0).then_some(raw))
+        },
+        |raw| user_cstr(raw, MAX_EXEC_STRING).map_err(exec_string_error),
+    )
+}
+
+/// Map a string-copy failure inside `execve` to the exec errno.
+///
+/// `execve(2)` reports an over-long argument or environment string as `E2BIG`,
+/// not as `ENAMETOOLONG`; all other copy errors keep their original errno.
+pub(super) fn exec_string_error(error: Errno) -> Errno {
+    match error {
+        Errno::ENAMETOOLONG => Errno::E2BIG,
+        other => other,
+    }
+}
+
+/// Collect up to `max` entries from a lazy string source.
+///
+/// The limit is checked before the next string is decoded or allocated, and
+/// fallible reservation maps out-of-memory to `ENOMEM` instead of aborting the
+/// kernel. Exposed to the syscall tests so host tests can exercise large
+/// `argv`/`envp` counts without mapping user pages.
+pub(super) fn read_string_array(
+    max: usize,
+    mut next: impl FnMut() -> Result<Option<u64>, Errno>,
+    mut decode: impl FnMut(u64) -> Result<String, Errno>,
+) -> Result<Vec<String>, Errno> {
+    let mut values = Vec::new();
+    while let Some(raw) = next()? {
         if values.len() >= max {
             return Err(Errno::E2BIG);
         }
-        values.push(user_cstr(raw, MAX_EXEC_STRING)?);
+        values.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+        values.push(decode(raw)?);
     }
     Ok(values)
 }

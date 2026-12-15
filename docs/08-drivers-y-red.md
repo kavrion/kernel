@@ -86,8 +86,9 @@ El driver:
   del dispositivo, negocia features de driver 0 y no usa `FEATURES_OK` (no
   existe en legacy);
 - selecciona la cola 0, lee su tamaño máximo y publica el PFN del `DmaBuffer`
-  de 4 páginas (`phys >> 12`); lee la capacidad en sectores de 512 bytes y
-  escribe `DRIVER_OK`;
+  de 4 páginas (`phys >> 12`), reserva además un búfer bulk opcional de 8
+  páginas para peticiones de hasta 32 KiB, lee la capacidad en sectores de 512
+  bytes y escribe `DRIVER_OK`;
 - usa un layout de cola dimensionado con el `Queue Size` del dispositivo. QEMU
   reporta 256 entradas para virtio-blk legacy y el transporte legacy no permite
   negociar un tamaño menor, así que las 4 páginas se reparten como descriptor
@@ -96,9 +97,10 @@ El driver:
   solapes (14.369 bytes para 256 descriptores);
 - por petición escribe la cadena `header -> data -> status`
   (`NEXT`, `NEXT|WRITE` solo en lectura, `WRITE`), el header
-  `{type, reserved=0, sector}`, copia los datos, publica `avail.idx`, hace
-  fence, notifica la cola 0 y hace polling del `used.idx` con un límite de
-  10M iteraciones (`spin_loop`), sin IRQ;
+  `{type, reserved=0, sector}`, copia los datos solo en escritura, publica
+  `avail.idx`, hace fence, notifica la cola 0 y hace polling del `used.idx`
+  con un límite de 200M iteraciones (`spin_loop`), sin IRQ; el descriptor de
+  datos apunta al área inline de 4 KiB o al búfer bulk de 32 KiB;
 - interpreta el status `0=OK`, `1=IOERR`, `2=UNSUPP`;
 - `register_block_devices(capacity)` publica `vda` y las particiones primarias
   `vdaN` en devfs, con `vda` primero para que un disco sin tabla siga visible.
@@ -107,18 +109,20 @@ API pública: `init() -> KernelResult<(bus, device, capacity_sectors)>`
 (idempotente), `read_sectors(sector, &mut [u8])`,
 `write_sectors(sector, &[u8])`, `capacity_sectors()` y
 `register_block_devices(capacity) -> KernelResult<Vec<String>>`, todas sobre
-`SpinLock<Option<VirtioBlk>>`. Las transferencias exigen múltiplos de 512 bytes,
-como máximo 8 sectores (4 KiB) y rango válido dentro de la capacidad. El
-self-test de `init` lee el sector 0 y registra
+`SpinLock<Option<VirtioBlk>>`. Las transferencias exigen múltiplos de 512 bytes
+y rango válido dentro de la capacidad; el máximo es 32 KiB (64 sectores) con el
+búfer bulk o 4 KiB (8 sectores) sin él, y `VirtioBlockDevice` trocea rangos
+mayores. El self-test de `init` lee el sector 0 y registra
 `kernel: virtio-blk sector0=<hex>` con sus primeros cuatro bytes; después el
 registro lee MBR/GPT y el driver no escribe nunca automáticamente.
 
 Limitaciones: sin IRQ (polling), protocolo legacy exclusivamente (no modern
-transport), solo LBA/sectores de 512, sin block layer genérico con buffer cache
-(ext4 usa el adaptador `VirtioBlockDevice`), sin flush/ro/segmentos, una
-petición en vuelo y el `DmaBuffer` no se libera (no hay API de free de frames
-todavía). Los nodos de bloque son de solo lectura, sin major/minor real ni
-eventos hotplug.
+transport), solo LBA/sectores de 512, sin block layer genérico (ext4 usa el
+adaptador `VirtioBlockDevice` y sus cachés propias), sin flush/ro/segmentos,
+una petición en vuelo y los `DmaBuffer` no se liberan (no hay API de free de
+frames todavía). El polling de `used.idx` usa una carga alineada de 16 bits y
+solo ejecuta el fence al observar el cambio, sin dos `mfence` por vuelta. Los
+nodos de bloque son de solo lectura, sin major/minor real ni eventos hotplug.
 
 ## NVMe (F5)
 
@@ -151,7 +155,15 @@ F3 integra `libs/ext4-ro` como filesystem real de solo lectura:
   `ext4-ro` se compila como miembro del workspace raíz.
 - `VirtioBlockDevice` implementa `BlockDevice` sobre el driver global: 512
   bytes por bloque, valida múltiplo/overflow y trocea la lectura en peticiones
-  de <= 8 sectores (4 KiB).
+  de hasta 32 KiB (64 sectores); el driver las reduce a 4 KiB si no pudo
+  reservar el búfer bulk.
+- El adaptador `Ext4Device` de `kernel-fs` mantiene una caché de bloques de
+  4 KiB por montaje (512 entradas, 2 MiB) con read-ahead de 8 bloques (32 KiB)
+  e invalidación en `write_blocks`; cada `Ext4Inode` cachea su inodo parseado
+  en un `InodeSlot` compartido por los handles vivos, actualizado tras
+  `write`/`truncate`. Las lecturas normales de ficheros regulares por
+  descriptor pasan por el page cache read-through de `kernel`
+  (`fd_read`/`fd_pread`).
 - `vfs::mount_ext4(device)` monta la raíz ext4 (`ino` 2) en `/mnt` con
   `MountFlags::RDONLY`; `mount_ext4_disk` escanea MBR/GPT y prueba cada
   partición antes de caer al disco completo. `vfs::mount` también acepta
@@ -165,12 +177,12 @@ F3 integra `libs/ext4-ro` como filesystem real de solo lectura:
 - `ls /mnt`, `cat`, `stat`, `getdents` y `open` funcionan por el VFS normal;
   `write`/`create`/`mkdir`/`unlink`/`rmdir`/`truncate` devuelven `-EROFS`.
 
-Limitaciones: sin escritura ni journal replay, sin caché de inodos/extents; el
-auto-mount usa un solo dispositivo y una sola imagen, aunque `mount -t ext4`
-puede montar otra fuente registrada. Las lecturas normales de ext4 no pasan por
-el page cache (solo los mappings file-backed lo usan). El overlay es un driver
-aparte (`kernel-fs/src/overlay.rs` y `overlay/{copy,links,xattr}.rs`), no una
-capa sobre ext4. El smoke
+Limitaciones: el ext4 RW de `kernel-fs` no tiene journal replay; la caché de
+bloques es directa y acotada a 2 MiB (read-ahead de 32 KiB) y la de inodos solo
+mantiene slots de handles vivos, sin dentry cache. El auto-mount usa un solo
+dispositivo y una sola imagen, aunque `mount -t ext4` puede montar otra fuente
+registrada. El overlay es un driver aparte (`kernel-fs/src/overlay.rs` y
+`overlay/{copy,links,xattr}.rs`), no una capa sobre ext4. El smoke
 `repos/kernel-tests/qemu/ext4-smoke.py` crea una imagen real de 16 MiB con
 `mkfs.ext4 -d` y verifica `hello.txt`/`subdir` y `cat /mnt/hello.txt`.
 
@@ -312,39 +324,82 @@ conexiones TCP activas y pasivas; `kernel/src/net.rs` añade `UdpSocket`/
 `TcpSocket`/`NetSocket`, puerto efímero, peer, listeners, handles aceptados y
 `Drop` que libera el puerto/handle.
 
-Las syscalls 41-53 y 55 cubren `socket` (`AF_INET` `SOCK_DGRAM`/`SOCK_STREAM`,
-`SOCK_CLOEXEC`/`SOCK_NONBLOCK` e `IPPROTO_TCP`/`IPPROTO_UDP`), `bind`,
-`connect`, `listen`, `accept`/`accept4`, `sendto`, `recvfrom`, `shutdown`,
-`getsockname`, `getpeername` y `getsockopt` (`SOL_SOCKET`); `sendmsg`/
-`recvmsg`/`socketpair` devuelven `EOPNOTSUPP`. Sobre TCP, `sendto`/`recvfrom`
-con dirección nula usan el stream conectado (`sendto` con dirección no nula da
-`EISCONN`). `recv`/`read` bloquean con `Pending::NetRead` y `accept` con
-`Pending::NetAccept`; `send`/`write` no bloquean y TCP acepta como mucho un MSS
-por llamada. `kernel::net::poll` drena la NIC desde el timer, la salida de
-syscall y el idle del scheduler, y `wake_net_waiters` despierta `NetRead`/
-`NetAccept`/`Poll`/`Epoll`.
+Las syscalls 41-55 cubren `socket`, `socketpair`, `bind`, `connect`, `listen`,
+`accept`/`accept4`, `sendto`, `recvfrom`, `sendmsg`/`recvmsg`, `shutdown`,
+`getsockname`, `getpeername`, `setsockopt` y `getsockopt` sobre `AF_INET`,
+`AF_UNIX` y `AF_NETLINK`; `sendmsg`/`recvmsg` están cableados en
+`syscall/mod.rs` y recorren iovecs/control en todas las familias, con
+`SCM_CREDENTIALS` (netlink/AF_UNIX con `SO_PASSCRED`), `SCM_RIGHTS` en `AF_UNIX`
+(fds duplicados/instalados con `MSG_CMSG_CLOEXEC` y cierre de los no entregados)
+y cmsgs de timestamp (`SO_TIMESTAMP*`, `SO_TIMESTAMPNS*`, `SO_TIMESTAMPING*`
+OLD/NEW). `sendmsg` AF_UNIX datagram acepta un `sockaddr_un` pathname/abstract o
+el peer conectado (errores `ENOENT`, `EDESTADDRREQ`, `ENOTCONN`, `EPROTOTYPE`,
+`EINVAL`/`EFAULT`) y stream encola al peer; `recvmsg` del stream entrega los
+derechos y las credenciales del primer byte. Las lecturas que drenan capacidad
+llaman a `wake_net_waiters` (fuera de la ruta de finalización) para despertar
+`poll`/`epoll` de escritura. `SO_PASSRIGHTS` y `SO_PASSPIDFD` se almacenan,
+`SO_PEERCRED` devuelve el peer `AF_UNIX`, `SO_RCVBUF`/`SO_SNDBUF` duplican el
+valor con topes Linux y `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` exigen
+`CAP_NET_ADMIN`; `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` validan la estructura del
+filtro y `SOL_NETLINK` implementa ADD/DROP/LIST_MEMBERSHIPS.
+Sobre TCP, `sendto`/`recvfrom` con dirección nula usan el stream conectado
+(`sendto` no nula da `EISCONN`). `recv`/`read` bloquean con `Pending::NetRead`
+y `accept` con `Pending::NetAccept`; `send`/`write` no bloquean y TCP acepta
+como mucho un MSS por llamada. `kernel::net::poll` drena la NIC desde el
+timer, la salida de syscall y el idle del scheduler, y `wake_net_waiters`
+despierta `NetRead`/`NetAccept`/`Poll`/`Epoll`; las escrituras y lecturas de
+streams `AF_UNIX` despiertan ambos extremos cuando cambian datos o capacidad.
 
 Limitaciones de red: una sola interfaz (virtio-net o e1000e, nunca ambas),
-sin `O_NONBLOCK`/`MSG_DONTWAIT` para sockets, sin
+sin `O_NONBLOCK`/`MSG_DONTWAIT` generales para sockets, sin
 retransmisión/RTO/ventana dinámica, TCP con un MSS por `send`, sin IPv6, sin
-`setsockopt` más allá de los valores guardados, `getsockopt` solo `SOL_SOCKET`
-y sin reensamblado de fragmentos IPv4. e1000e usa MSI-X (vector 0x50) con
-contador de IRQ; sin VLAN, offloads, EEPROM/PHY avanzado, jumbo ni varias
-colas, y su DMA pasa por el IOMMU. El `DmaBuffer` de 17 frames no se libera. La deuda detallada está en
-`docs/tecnica/08-proximos-pasos.md`.
+reensamblado de fragmentos IPv4 ni timestamps de hardware. `SCM_RIGHTS`,
+`SCM_PIDFD`, los filtros BPF reales y el proxy cross-slot de `SCM_RIGHTS` (que
+no conserva `fstat`/`lseek` de ficheros) siguen pendientes; `getsockopt` cubre
+`SOL_SOCKET` y `SOL_NETLINK`. e1000e usa MSI-X (vector 0x50) con contador de
+IRQ; sin VLAN, offloads, EEPROM/PHY avanzado, jumbo ni varias colas, y su DMA
+pasa por el IOMMU. El `DmaBuffer` de 17 frames no se libera. La deuda detallada
+está en `docs/tecnica/08-proximos-pasos.md`.
 
 
 ## F6: netlink de uevents y coherencia del used ring
 
 `kernel-net::netlink` mantiene una cola acotada por socket (64 mensajes/64 KiB),
-un registro de suscriptores `Weak` y `broadcast_uevent`; `KOBJECT_UEVENT` usa
-payloads crudos (sin `nlmsghdr`), grupo kernel 1 y `recv` no bloqueante. Al
-hacer bind del grupo 1, `kernel/src/net/uevent.rs` reproduce el inventario de
-devfs (block, char dinámicos, tty y red) como eventos `add` con DEVPATH
-`/devices/virtual/...`; `recvfrom` y `recvmsg` copian el datagrama y escriben un
-`sockaddr_nl` del kernel. `NETLINK_ROUTE` sigue discard-only.
+un registro global `Weak` por `(protocolo, pid)` con poda en `Drop`, autobind,
+`EADDRINUSE` y envío usuario-usuario no bloqueante (`send_message`): unicast por
+`nl_pid` (`-ECONNREFUSED` si el destino no existe o se cerró, `-EAGAIN` si su
+cola está llena) y multicast por `nl_groups` (excluye al emisor; colas llenas
+descartan el mensaje nuevo y cuentan overflow). `KOBJECT_UEVENT` acepta las
+máscaras 1 (kernel), 2 (udev) y 3, usa payloads crudos (sin `nlmsghdr`) y
+entrega los uevent del kernel **solo** al grupo 1 con `source_pid = 0`,
+`source_groups = 1` y credenciales 0/0/0; el grupo 2 transporta los eventos
+procesados que envían manager/worker y `libudev` (contrastado con systemd 262:
+manager en grupo 1, worker en grupo 0 para unicast, monitor libudev en grupo
+2). Al hacer bind con grupo 1, `kernel/src/net/uevent.rs` reproduce el
+inventario de devfs (block, char dinámicos, tty y red) como eventos `add` con
+DEVPATH `/devices/virtual/...`; `recvfrom`/`recvmsg` escriben el `sockaddr_nl`
+real de origen y `recvmsg` entrega `SCM_CREDENTIALS` (`struct ucred`
+pid/uid/gid del emisor; 0/0/0 para el kernel) cuando el socket tiene
+`SO_PASSCRED`, con validación del buffer de control (`EFAULT`/`EINVAL`,
+`MSG_CTRUNC`, `MSG_CMSG_CLOEXEC`). `recvmsg` añade también cmsgs de
+timestamp (`SCM_TIMESTAMP*`/`SCM_TIMESTAMPING*` OLD/NEW); los writes
+sintéticos a `/sys/.../uevent` se reenvían al grupo 1 mediante el hook
+instalado en `net::init`/creación del socket uevent. `sendmsg` está
+cableado en `syscall/mod.rs` (`nr::SENDMSG => sys_sendmsg(a1,a2,a3)`); además
+de netlink cubre `AF_UNIX` datagram/stream con destino `sockaddr_un`/peer y
+`SCM_RIGHTS`, y `recvmsg` instala fds con `MSG_CMSG_CLOEXEC`, marca
+`MSG_CTRUNC` y cierra los no entregados. Las opciones soportadas incluyen
+`SO_ATTACH_FILTER`/`SO_DETACH_FILTER`, `SO_PASSRIGHTS`, `SO_PASSPIDFD`,
+`SO_PEERCRED`, timestamps, `SO_RCVBUF`/`SO_SNDBUF` duplicados, `*BUFFORCE` con
+`CAP_NET_ADMIN` y `SOL_NETLINK` ADD/DROP/LIST_MEMBERSHIPS.
+`ROUTE` comparte bind/cola/entrega usuario-usuario y sigue sin kernel
+input ni atributos; `loopback_setup` falla al abrir `NETLINK_ROUTE`
+porque el kernel no responde a sus mensajes y no se desbloquea para no
+dejar a PID1 esperando un ack.
 
 La lectura de `used.idx` del virtqueue legacy pasó a ser una carga de 16 bits
 alineada en `kernel-core::dma`; la lectura byte a byte se conserva solo para
-offsets impares. Esto elimina el tear que corrompía ext4 y page cache bajo
-carga.
+offsets impares. La ruta alineada no emite fences por iteración: los llamadores
+ejecutan `fence(SeqCst)` al observar el cambio (o tras el bucle), de modo que el
+polling no paga dos `mfence` por vuelta. Esto elimina el tear que corrompía
+ext4 y page cache bajo carga.

@@ -37,7 +37,11 @@ pub(super) fn fd_dup_min(slot: usize, old: u64, min: u64, cloexec: bool) -> Kern
     else {
         return Err(KernelError::Abi(Errno::EMFILE));
     };
-    table.slots[index] = Some(FdSlot { object, cloexec });
+    table.slots[index] = Some(FdSlot {
+        object,
+        cloexec,
+        token: super::table::next_slot_token(),
+    });
     Ok(index as u64)
 }
 
@@ -77,7 +81,11 @@ fn fd_dup_to(
             };
         }
         let object = Arc::clone(&source.object);
-        table.slots[new_index].replace(FdSlot { object, cloexec })
+        table.slots[new_index].replace(FdSlot {
+            object,
+            cloexec,
+            token: super::table::next_slot_token(),
+        })
     };
     // Replacing the destination may drop the last pipe end reference.
     drop(removed);
