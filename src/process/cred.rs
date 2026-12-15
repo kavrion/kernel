@@ -563,6 +563,16 @@ impl Credentials {
     }
 }
 
+/// Credentials of the running slot, falling back to conventional root
+/// credentials when the table is not initialized or the current slot is empty.
+///
+/// VFS permission checks use this helper so early boot, initramfs callers and
+/// host tests without a live process table keep the historical root behavior.
+pub fn current_credentials_or_root() -> Credentials {
+    let table = PROCESSES.lock();
+    credentials_in(&table).unwrap_or_else(|_| Credentials::root())
+}
+
 /// Credentials of the running slot.
 ///
 /// Returns `WouldBlock` (`EAGAIN`) before the process table is initialized.

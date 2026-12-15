@@ -20,31 +20,38 @@
 //! returns those frames.
 
 use kernel_core::sync::SpinLock;
+
 use kernel_gfx::drm::{
     ConnectorInfo, CrtcState, DRM_CAP_ADDFB2_MODIFIERS, DRM_CAP_ASYNC_PAGE_FLIP,
     DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP, DRM_CAP_CRTC_IN_VBLANK_EVENT, DRM_CAP_CURSOR_HEIGHT,
     DRM_CAP_CURSOR_WIDTH, DRM_CAP_DUMB_BUFFER, DRM_CAP_DUMB_PREFER_SHADOW,
     DRM_CAP_DUMB_PREFERRED_DEPTH, DRM_CAP_PAGE_FLIP_TARGET, DRM_CAP_PRIME, DRM_CAP_SYNCOBJ,
     DRM_CAP_SYNCOBJ_TIMELINE, DRM_CAP_TIMESTAMP_MONOTONIC, DRM_CAP_VBLANK_HIGH_CRTC,
-    DRM_FORMAT_XRGB8888, DRM_MAX_DUMB_HEIGHT, DRM_MAX_DUMB_WIDTH, DRM_MODE_CONNECTED,
-    DRM_MODE_CONNECTOR_VIRTUAL, DRM_MODE_ENCODER_VIRTUAL, DRM_MODE_PAGE_FLIP_FLAGS,
-    DRM_VBLANK_ABSOLUTE, DRM_VBLANK_RELATIVE, DriverVersion, DrmDevice, DrmError, DrmModeFbCmd,
-    DrmModeFbCmd2, DrmModeModeInfo, DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer,
-    DumbLimits, EncoderInfo, MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID, MOCK_MAGIC,
-    PageFlip, ResourceInfo, ScanoutInfo, SetCrtcRequest,
+    DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_MAX_DUMB_HEIGHT, DRM_MAX_DUMB_WIDTH,
+    DRM_MODE_CONNECTED, DRM_MODE_CONNECTOR_VIRTUAL, DRM_MODE_ENCODER_VIRTUAL,
+    DRM_MODE_PAGE_FLIP_EVENT, DRM_MODE_PAGE_FLIP_FLAGS, DRM_VBLANK_ABSOLUTE, DRM_VBLANK_RELATIVE,
+    DriverVersion, DrmDevice, DrmError, DrmModeFbCmd, DrmModeFbCmd2, DrmModeModeInfo,
+    DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer, DumbLimits, EncoderInfo,
+    MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID, MOCK_MAGIC, PageFlip, ResourceInfo,
+    ScanoutInfo, SetCrtcRequest,
 };
 
 use super::memory::DumbMemory;
+use super::props::connector_properties;
 use state::{BackendState, validate_dumb};
 
+mod atomic;
 mod device;
+mod gem;
+mod ops;
+mod props;
+mod state;
 #[cfg(test)]
 mod tests_support;
 
+pub(crate) use atomic::{AtomicProp, AtomicResult};
 pub(crate) use ops::{BackendKind, DrmBackendOps};
-
-mod ops;
-mod state;
+pub(crate) use props::PlaneInfo;
 
 /// Size of one user/device page.
 const PAGE: u64 = kernel_core::mem::PAGE_SIZE as u64;
@@ -71,16 +78,19 @@ impl DrmBackend {
         match capability {
             DRM_CAP_DUMB_BUFFER => Ok(1),
             DRM_CAP_DUMB_PREFERRED_DEPTH => Ok(24),
+            // Flip/vblank events carry calibrated monotonic timestamps and the
+            // CRTC id in every event.
+            DRM_CAP_TIMESTAMP_MONOTONIC | DRM_CAP_CRTC_IN_VBLANK_EVENT => Ok(1),
+            // No dma-buf PRIME, async flips, cursor plane, modifiers, syncobj
+            // or targeted flips are implemented; report them as absent.
             DRM_CAP_VBLANK_HIGH_CRTC
             | DRM_CAP_DUMB_PREFER_SHADOW
             | DRM_CAP_PRIME
-            | DRM_CAP_TIMESTAMP_MONOTONIC
             | DRM_CAP_ASYNC_PAGE_FLIP
             | DRM_CAP_CURSOR_WIDTH
             | DRM_CAP_CURSOR_HEIGHT
             | DRM_CAP_ADDFB2_MODIFIERS
             | DRM_CAP_PAGE_FLIP_TARGET
-            | DRM_CAP_CRTC_IN_VBLANK_EVENT
             | DRM_CAP_SYNCOBJ
             | DRM_CAP_SYNCOBJ_TIMELINE
             | DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP => Ok(0),
@@ -88,8 +98,45 @@ impl DrmBackend {
         }
     }
 
-    pub(crate) fn set_master(&self, master: bool) {
-        self.state.lock().master = master;
+    /// Unique bus id string reported by `GET_UNIQUE`.
+    pub(crate) fn unique_id(&self) -> &'static str {
+        "kavrion:card0"
+    }
+
+    /// Claim DRM master for `owner`; fails with `EACCES` if another file holds it.
+    pub(crate) fn acquire_master(&self, owner: u64) -> Result<(), DrmError> {
+        let mut state = self.state.lock();
+        match state.master {
+            Some(current) if current == owner => Ok(()),
+            Some(_) => Err(DrmError::AccessDenied),
+            None => {
+                state.master = Some(owner);
+                Ok(())
+            }
+        }
+    }
+
+    /// Release DRM master held by `owner`.
+    pub(crate) fn release_master(&self, owner: u64) -> Result<(), DrmError> {
+        let mut state = self.state.lock();
+        match state.master {
+            Some(current) if current == owner => {
+                state.master = None;
+                Ok(())
+            }
+            _ => Err(DrmError::AccessDenied),
+        }
+    }
+
+    /// Whether `owner` currently holds DRM master.
+    pub(crate) fn is_master(&self, owner: u64) -> bool {
+        self.state.lock().master == Some(owner)
+    }
+
+    /// Current vblank sequence number.
+    pub(crate) fn vblank_sequence(&self) -> u32 {
+        let sequence = self.state.lock().vblank_sequence;
+        sequence.min(u64::from(u32::MAX)) as u32
     }
 
     pub(crate) fn get_magic(&self) -> u32 {
@@ -192,7 +239,7 @@ impl DrmBackend {
             subpixel: 0,
             encoder_count: 1,
             mode_count: 1,
-            props_count: 0,
+            props_count: connector_properties().len() as u32,
         })
     }
 
@@ -256,18 +303,11 @@ impl DrmBackend {
             return;
         };
         entry.mapping_pages = entry.mapping_pages.saturating_sub(pages);
-        if entry.mapping_pages != 0 || !entry.destroy_on_unmap {
-            return;
-        }
-        if state.fbs.values().any(|fb| fb.handle == handle) {
-            return;
-        }
-        if let Some(entry) = state.dumbs.remove(&handle) {
-            state.total_bytes = state.total_bytes.saturating_sub(entry.size);
-        }
+        state.cleanup_handle(handle);
     }
 
     /// Mark a buffer for release when its last VMA disappears (fd close).
+    #[allow(dead_code)]
     pub(crate) fn mark_destroy_on_unmap(&self, handle: u32) {
         let mut state = self.state.lock();
         if let Some(entry) = state.dumbs.get_mut(&handle) {
@@ -278,17 +318,29 @@ impl DrmBackend {
     pub(crate) fn destroy_dumb(&self, handle: u32) -> Result<(), DrmError> {
         let mut state = self.state.lock();
         let entry = state.dumbs.get(&handle).ok_or(DrmError::NotFound)?;
-        if entry.mapping_pages != 0 || state.fbs.values().any(|fb| fb.handle == handle) {
+        if entry.mapping_pages != 0
+            || entry.handle_refs > 1
+            || state.fbs.values().any(|fb| fb.handle == handle)
+        {
             return Err(DrmError::Busy);
         }
         if let Some(entry) = state.dumbs.remove(&handle) {
             state.total_bytes = state.total_bytes.saturating_sub(entry.size);
         }
+        if let Some(name) = state.flink_by_handle.remove(&handle) {
+            state.flink_names.remove(&name);
+        }
         Ok(())
     }
 
     pub(crate) fn add_fb2(&self, request: DrmModeFbCmd2) -> Result<u32, DrmError> {
-        if request.fb_id != 0 || request.flags != 0 || request.pixel_format != DRM_FORMAT_XRGB8888 {
+        if request.fb_id != 0
+            || request.flags != 0
+            || !matches!(
+                request.pixel_format,
+                DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888
+            )
+        {
             return Err(DrmError::InvalidArgument);
         }
         if request.handles[0] == 0
@@ -370,7 +422,9 @@ impl DrmBackend {
         if state.scanout.enabled && state.scanout.fb_id == fb_id {
             return Err(DrmError::Busy);
         }
-        state.fbs.remove(&fb_id);
+        if let Some(fb) = state.fbs.remove(&fb_id) {
+            state.cleanup_handle(fb.handle);
+        }
         Ok(())
     }
 
@@ -387,7 +441,7 @@ impl DrmBackend {
             {
                 return Err(DrmError::InvalidArgument);
             }
-            state.scanout = ScanoutInfo::default();
+            state.disable_scanout();
             return Ok(());
         }
         let mode = request.mode.ok_or(DrmError::InvalidArgument)?;
@@ -405,6 +459,8 @@ impl DrmBackend {
         if fb.width != mode.width || fb.height != mode.height {
             return Err(DrmError::InvalidArgument);
         }
+        let mode_info = DrmModeModeInfo::from(mode);
+        let blob_id = props::install_mode_blob(&mut state, &mode_info)?;
         state.scanout = ScanoutInfo {
             enabled: true,
             crtc_id: MOCK_CRTC_ID,
@@ -414,6 +470,8 @@ impl DrmBackend {
             y: 0,
             mode: Some(mode),
         };
+        state.attach_plane(fb);
+        state.set_mode_blob(blob_id);
         Ok(())
     }
 
@@ -424,8 +482,10 @@ impl DrmBackend {
         if flip.flags & !DRM_MODE_PAGE_FLIP_FLAGS != 0 {
             return Err(DrmError::InvalidArgument);
         }
-        if flip.flags != 0 {
-            return Err(DrmError::NotSupported);
+        // Flip completion is synchronous: only the event request flag is
+        // accepted; async and targeted flips are not implemented.
+        if flip.flags & !DRM_MODE_PAGE_FLIP_EVENT != 0 {
+            return Err(DrmError::InvalidArgument);
         }
         let mut state = self.state.lock();
         if !state.scanout.enabled {
@@ -441,6 +501,10 @@ impl DrmBackend {
             return Err(DrmError::InvalidArgument);
         }
         state.scanout.fb_id = fb.id;
+        state.plane.fb_id = fb.id;
+        if state.plane.crtc_id == 0 {
+            state.plane.crtc_id = MOCK_CRTC_ID;
+        }
         state.page_flip_fence = state.page_flip_fence.saturating_add(1);
         state.vblank_sequence = state.vblank_sequence.saturating_add(1);
         Ok(())
@@ -513,7 +577,10 @@ impl DrmBackend {
     pub(crate) fn can_destroy_dumb(&self, handle: u32) -> Result<(), DrmError> {
         let state = self.state.lock();
         let entry = state.dumbs.get(&handle).ok_or(DrmError::NotFound)?;
-        if entry.mapping_pages != 0 || state.fbs.values().any(|fb| fb.handle == handle) {
+        if entry.mapping_pages != 0
+            || entry.handle_refs > 1
+            || state.fbs.values().any(|fb| fb.handle == handle)
+        {
             return Err(DrmError::Busy);
         }
         Ok(())
@@ -522,3 +589,5 @@ impl DrmBackend {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_extended;

@@ -1,6 +1,7 @@
 # xHCI y teclado USB (F5)
 
-Volver al [índice](../tecnica.md).
+Volver al [índice](../tecnica.md) · Superficie evdev común:
+[11 — entrada evdev y xHCI](11-input-evdev.md).
 
 ## 1. Contrato
 
@@ -81,8 +82,9 @@ se registra como
   sin hot-unplug recovery;
 - contexto de 32 o 64 B, un segmento ERST, un interrupter; sin streams,
   isochronous, SGL ni IOMMU;
-- protocolo boot de 8 B (modificadores + 6 usages); sin LEDs, repeat timer ni
-  `EVIOCGRAB`;
+- protocolo boot de 8 B (modificadores + 6 usages); sin LEDs propios ni
+  repeat timer; el nodo evdev sí expone `EVIOCGRAB` y el resto de ioctls de la
+  superficie común descrita en [`11-input-evdev.md`](11-input-evdev.md);
 - el DMA se asigna en el kernel y no se libera (no hay free de frames).
 
 ## 5. Comandos

@@ -10,7 +10,7 @@ requisitos de QEMU/OVMF y los fixtures, en
 ```bash
 source scripts/env.sh
 
-# Host (lib + tests, 755 tests de host; 2077 en el workspace)
+# Host (lib + tests; el recuento vigente se obtiene con cargo test)
 cargo test -p kernel
 
 # Kernel bare-metal (librería)

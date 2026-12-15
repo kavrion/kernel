@@ -30,6 +30,7 @@ pub mod sched;
 pub mod signals;
 pub mod smp;
 pub mod syscall;
+pub mod tpm;
 pub mod user;
 pub mod vfs;
 pub mod virtio_9p;

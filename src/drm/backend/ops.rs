@@ -1,18 +1,23 @@
-//! Backend seam for `/dev/dri/card0`.
+//! Backend seam for `/dev/dri/card0` and `/dev/dri/renderD128`.
 //!
-//! `DrmFile` and the ioctl layer only depend on this trait. The F4.1 memory
-//! backend implements it unchanged; the virtio-gpu backend reuses the memory
-//! bookkeeping for handles, framebuffers, scans and guest frames and adds the
-//! device resource commands.
+//! `DrmFile` and the ioctl layer only depend on this trait. The memory
+//! backend implements it over shared dummy scanout state; the virtio-gpu
+//! backend reuses the memory bookkeeping for handles, framebuffers, properties,
+//! blobs and atomic checks while adding the device resource commands.
 //!
 //! Every method takes `&self`: implementations serialize their own state with
 //! a `SpinLock`, matching the descriptor layer's shared-open-file model.
 
+use alloc::vec::Vec;
+
 use kernel_gfx::drm::{
     ConnectorInfo, CrtcState, DriverVersion, DrmError, DrmModeFbCmd, DrmModeFbCmd2,
-    DrmModeModeInfo, DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer, EncoderInfo, PageFlip,
-    ResourceInfo, SetCrtcRequest,
+    DrmModeModeInfo, DrmModeSetPlane, DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer,
+    EncoderInfo, PageFlip, ResourceInfo, SetCrtcRequest,
 };
+
+use super::atomic::{AtomicProp, AtomicResult};
+use super::props::PlaneInfo;
 
 /// Which backend is serving the node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,9 +44,15 @@ pub(crate) trait DrmBackendOps: Send + Sync {
 
     fn version(&self) -> DriverVersion;
     fn get_cap(&self, capability: u64) -> Result<u64, DrmError>;
-    fn set_master(&self, master: bool);
+    fn unique_id(&self) -> &'static str;
+
+    fn acquire_master(&self, owner: u64) -> Result<(), DrmError>;
+    fn release_master(&self, owner: u64) -> Result<(), DrmError>;
+    fn is_master(&self, owner: u64) -> bool;
+
     fn get_magic(&self) -> u32;
     fn auth_magic(&self, magic: u32) -> Result<(), DrmError>;
+    fn vblank_sequence(&self) -> u32;
 
     fn get_resources(
         &self,
@@ -82,5 +93,44 @@ pub(crate) trait DrmBackendOps: Send + Sync {
     /// Drop `pages` references, freeing a close-pending buffer at zero.
     fn release_pages(&self, handle: u32, pages: u64);
     /// Mark a buffer for release when its last VMA disappears.
+    #[allow(dead_code)]
     fn mark_destroy_on_unmap(&self, handle: u32);
+
+    /// `GEM_FLINK`: return (or assign) the global name of a handle.
+    fn gem_flink(&self, handle: u32) -> Result<u32, DrmError>;
+    /// Resolve a flink name to `(handle, size)` without taking a reference.
+    fn gem_open_lookup(&self, name: u32) -> Result<(u32, u64), DrmError>;
+    /// Take one additional file reference to a GEM object; returns its size.
+    fn gem_retain(&self, handle: u32) -> Result<u64, DrmError>;
+    /// Drop one file reference; returns `true` when the object was freed.
+    fn gem_release(&self, handle: u32) -> Result<bool, DrmError>;
+
+    /// Live `(prop_id, value)` pairs attached to a KMS object.
+    fn object_properties(&self, obj_id: u32, obj_type: u32) -> Result<Vec<(u32, u64)>, DrmError>;
+    /// Metadata for the primary plane.
+    fn plane_info(&self, plane_id: u32) -> Result<PlaneInfo, DrmError>;
+    /// Create a property blob with one user reference.
+    fn create_blob(&self, data: Vec<u8>) -> Result<u32, DrmError>;
+    /// Drop one user reference to a property blob.
+    fn destroy_blob(&self, blob_id: u32) -> Result<(), DrmError>;
+    /// Copy blob data.
+    fn get_blob(&self, blob_id: u32) -> Result<Vec<u8>, DrmError>;
+    /// Apply one legacy object property coherently.
+    fn set_object_property(
+        &self,
+        obj_id: u32,
+        obj_type: u32,
+        prop_id: u32,
+        value: u64,
+    ) -> Result<(), DrmError>;
+    /// Validate/accept a dirty-framebuffer notification.
+    fn dirty_fb(&self, fb_id: u32, flags: u32, num_clips: u32) -> Result<(), DrmError>;
+    /// Legacy `MODE_SETPLANE`.
+    fn set_plane(&self, request: &DrmModeSetPlane) -> Result<(), DrmError>;
+    /// Validate and optionally apply an atomic property list.
+    fn atomic_commit(
+        &self,
+        props: &[AtomicProp],
+        test_only: bool,
+    ) -> Result<AtomicResult, DrmError>;
 }

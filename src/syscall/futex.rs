@@ -1,19 +1,28 @@
 //! Private futex and robust-list syscalls.
 //!
-//! Scope: only the private `FUTEX_WAIT`/`FUTEX_WAKE` pair is modelled. A waiter
-//! is keyed by `(tgid, uaddr)`, so all threads of a process share the futex
-//! domain; `fork` gives the child a new tgid and a copy of the pages, so
-//! parent/child continue as independent domains. Shared futexes (`MAP_SHARED`,
-//! one physical page in two address spaces), `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`, `FUTEX_WAKE_OP`,
-//! `FUTEX_FD`, `FUTEX_WAIT_BITSET`, `FUTEX_WAKE_BITSET`, priority inheritance
-//! and timeouts are `ENOSYS`. `a5`/`a6` (`uaddr2`/`val3`) are ignored and a
-//! non-zero timeout is rejected because there are no hrtimers yet.
+//! Scope: the private `FUTEX_WAIT`/`FUTEX_WAKE` pair, `FUTEX_WAIT_BITSET`/
+//! `FUTEX_WAKE_BITSET` (the bitset is accepted but wakes still match the whole
+//! key) and real timeouts. A waiter is keyed by `(tgid, uaddr)`, so all threads
+//! of a process share the futex domain; `fork` gives the child a new tgid and a
+//! copy of the pages, so parent/child continue as independent domains. Shared
+//! futexes across unrelated address spaces, `FUTEX_REQUEUE`,
+//! `FUTEX_CMP_REQUEUE`, `FUTEX_WAKE_OP`, `FUTEX_FD` and priority inheritance
+//! remain `ENOSYS`.
+//!
+//! Timeouts use absolute monotonic nanosecond deadlines stored in
+//! [`Pending::Futex`](crate::process::Pending::Futex): `FUTEX_WAIT` accepts a
+//! relative `timespec` and `FUTEX_WAIT_BITSET` an absolute `CLOCK_MONOTONIC`
+//! deadline (or `CLOCK_REALTIME` with `FUTEX_CLOCK_REALTIME`). Expiry wakes the
+//! slot through the timer deadline scanner and completion returns `ETIMEDOUT`;
+//! a wake that happened first wins over the deadline.
 //!
 //! `set_robust_list` stores the user `struct robust_list_head` pointer and its
 //! ABI length in the process; `get_robust_list` returns them. The list is not
 //! walked on exit yet, so robust mutexes are not released when a process dies.
 
 use kernel_abi::Errno;
+use kernel_abi::structs::Timespec;
+use kernel_core::arch::monotonic_nanos;
 
 use super::user::{read_user, user_slice, user_slice_mut, write_user_u64};
 use crate::process::ROBUST_LIST_HEAD_SIZE;
@@ -51,14 +60,62 @@ fn futex_wait_on(value: u32, expected: u32) -> WaitDecision {
     }
 }
 
-/// `futex(uaddr, op, val, timeout, uaddr2, val3)` with private wait/wake only.
+const NANOS_PER_SEC: i128 = 1_000_000_000;
+
+/// Convert one futex `timespec` into an absolute monotonic deadline.
+///
+/// `relative` selects the `FUTEX_WAIT` duration form; otherwise the value is
+/// absolute in `CLOCK_MONOTONIC` or, with `clock_realtime`, in
+/// `CLOCK_REALTIME` (mapped back onto the monotonic timeline with the boot
+/// epoch). Invalid or overflowing values return `EINVAL`.
+fn futex_deadline(
+    timespec: Timespec,
+    relative: bool,
+    clock_realtime: bool,
+    now_ns: u64,
+) -> Result<u64, Errno> {
+    let nanos = super::timespec_to_nanos(timespec)?;
+    if relative {
+        return now_ns.checked_add(nanos).ok_or(Errno::EINVAL);
+    }
+    if !clock_realtime {
+        return Ok(nanos);
+    }
+    let target = i128::from(nanos);
+    let epoch = i128::from(kernel_core::time::realtime_epoch());
+    let now_realtime = (epoch * NANOS_PER_SEC + i128::from(now_ns)).max(0);
+    if target <= now_realtime {
+        return Ok(now_ns);
+    }
+    let remaining = u64::try_from(target - now_realtime).map_err(|_| Errno::EINVAL)?;
+    Ok(now_ns.saturating_add(remaining))
+}
+
+/// Read and convert an optional user timeout pointer.
+fn read_futex_timeout(
+    timeout: u64,
+    relative: bool,
+    clock_realtime: bool,
+    now_ns: u64,
+) -> Result<Option<u64>, Errno> {
+    if timeout == 0 {
+        return Ok(None);
+    }
+    let timespec = read_user::<Timespec>(timeout)?;
+    futex_deadline(timespec, relative, clock_realtime, now_ns).map(Some)
+}
+
+/// `futex(uaddr, op, val, timeout, uaddr2, val3)`.
 ///
 /// `FUTEX_WAIT` reads the 32-bit word at `uaddr` (bad or unmapped-window
-/// pointers are `EFAULT`); a mismatch is `EAGAIN`, otherwise the process blocks
-/// with [`Pending::Futex`](crate::process::Pending::Futex) and the syscall
-/// returns 0 once a wake marks it runnable. `FUTEX_WAKE` never dereferences
-/// `uaddr`: it counts and wakes up to `val` blocked waiters of this address
-/// space (`val == 0` wakes none). Every other command is `ENOSYS`.
+/// pointers are `EFAULT`); a mismatch is `EAGAIN`, an expired relative timeout
+/// is `ETIMEDOUT`, otherwise the process blocks with
+/// [`Pending::Futex`](crate::process::Pending::Futex) and returns 0 once a wake
+/// marks it runnable or `ETIMEDOUT` when the deadline passes. `FUTEX_WAIT_BITSET`
+/// uses an absolute monotonic deadline (or realtime with
+/// `FUTEX_CLOCK_REALTIME`) and requires a non-zero bitset. `FUTEX_WAKE` never
+/// dereferences `uaddr`: it counts and wakes up to `val` blocked waiters of
+/// this address space (`val == 0` wakes none). Every other command is `ENOSYS`.
 pub(super) fn sys_futex(
     uaddr: u64,
     op: u64,
@@ -70,11 +127,17 @@ pub(super) fn sys_futex(
     if op & !(FUTEX_CMD_MASK | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME) != 0 {
         return Errno::ENOSYS.as_i64();
     }
+    let clock_realtime = op & FUTEX_CLOCK_REALTIME != 0;
     match op & FUTEX_CMD_MASK {
         FUTEX_WAIT => {
-            if timeout != 0 {
-                return Errno::ENOSYS.as_i64();
+            if clock_realtime {
+                return Errno::EINVAL.as_i64();
             }
+            let now_ns = monotonic_nanos();
+            let deadline = match read_futex_timeout(timeout, true, false, now_ns) {
+                Ok(deadline) => deadline,
+                Err(errno) => return errno.as_i64(),
+            };
             let value = match read_user::<u32>(uaddr) {
                 Ok(value) => value,
                 Err(errno) => return errno.as_i64(),
@@ -82,7 +145,10 @@ pub(super) fn sys_futex(
             if futex_wait_on(value, val as u32) == WaitDecision::Again {
                 return Errno::EAGAIN.as_i64();
             }
-            match crate::process::block_on_futex(uaddr) {
+            if deadline.is_some_and(|deadline| monotonic_nanos() >= deadline) {
+                return Errno::ETIMEDOUT.as_i64();
+            }
+            match crate::process::block_on_futex(uaddr, deadline) {
                 Ok(()) => 0,
                 Err(error) => error.as_errno().as_i64(),
             }
@@ -92,7 +158,11 @@ pub(super) fn sys_futex(
             if _val3 == 0 {
                 return Errno::EINVAL.as_i64();
             }
-            // No hrtimer yet: accept NULL/zero timeouts and ignore a deadline.
+            let now_ns = monotonic_nanos();
+            let deadline = match read_futex_timeout(timeout, false, clock_realtime, now_ns) {
+                Ok(deadline) => deadline,
+                Err(errno) => return errno.as_i64(),
+            };
             let value = match read_user::<u32>(uaddr) {
                 Ok(value) => value,
                 Err(errno) => return errno.as_i64(),
@@ -100,7 +170,10 @@ pub(super) fn sys_futex(
             if futex_wait_on(value, val as u32) == WaitDecision::Again {
                 return Errno::EAGAIN.as_i64();
             }
-            match crate::process::block_on_futex(uaddr) {
+            if deadline.is_some_and(|deadline| monotonic_nanos() >= deadline) {
+                return Errno::ETIMEDOUT.as_i64();
+            }
+            match crate::process::block_on_futex(uaddr, deadline) {
                 Ok(()) => 0,
                 Err(error) => error.as_errno().as_i64(),
             }
@@ -167,7 +240,7 @@ mod tests {
     use crate::process::test_support::{self, TABLE_TEST_LOCK};
     use crate::process::{
         FutexKey, MAX_PROCESSES, PENDING_TEST_LOCK, Pending, RobustList, clear_pending,
-        has_pending, pending, set_pending,
+        has_pending, pending, set_pending, take_pending,
     };
     use crate::signals::{SIGKILL_BIT, SIGTERM, signal_bit};
     use crate::syscall::dispatch;
@@ -190,7 +263,14 @@ mod tests {
 
     fn install_waiter(slot: usize, pid: u64, key: FutexKey) {
         test_support::install(slot, pid, TaskState::Blocked);
-        assert!(set_pending(slot, Pending::Futex { key }));
+        assert!(set_pending(
+            slot,
+            Pending::Futex {
+                key,
+                deadline_ns: None,
+                woken: false,
+            }
+        ));
     }
 
     #[test]
@@ -207,12 +287,14 @@ mod tests {
         test_support::install(0, 1, TaskState::Running);
         test_support::set_current(0);
 
-        assert_eq!(crate::process::block_on_futex(0x1000), Ok(()));
+        assert_eq!(crate::process::block_on_futex(0x1000, None), Ok(()));
         assert_eq!(test_support::state(0), Some(TaskState::Blocked));
         assert_eq!(
             pending(0),
             Some(Pending::Futex {
-                key: FutexKey::new(1, 0x1000)
+                key: FutexKey::new(1, 0x1000),
+                deadline_ns: None,
+                woken: false,
             })
         );
         reset_table();
@@ -223,7 +305,7 @@ mod tests {
         let _guards = lock_tests();
         reset_table();
         assert_eq!(
-            crate::process::block_on_futex(0x1000),
+            crate::process::block_on_futex(0x1000, None),
             Err(kernel_core::KernelError::WouldBlock)
         );
         assert!(!has_pending(0));
@@ -293,11 +375,13 @@ mod tests {
         test_support::install_thread(1, 11, 10, 0, TaskState::Blocked);
         test_support::set_current(1);
 
-        assert_eq!(crate::process::block_on_futex(0x2000), Ok(()));
+        assert_eq!(crate::process::block_on_futex(0x2000, None), Ok(()));
         assert_eq!(
             pending(1),
             Some(Pending::Futex {
-                key: FutexKey::new(10, 0x2000)
+                key: FutexKey::new(10, 0x2000),
+                deadline_ns: None,
+                woken: false,
             })
         );
 
@@ -315,6 +399,15 @@ mod tests {
         test_support::install(0, 1, TaskState::Blocked);
         test_support::set_current(0);
         install_waiter(0, 1, FutexKey::new(1, 0x1000));
+        let _ = take_pending(0);
+        assert!(set_pending(
+            0,
+            Pending::Futex {
+                key: FutexKey::new(1, 0x1000),
+                deadline_ns: None,
+                woken: true,
+            }
+        ));
         let mut frame = InterruptFrame::zeroed();
 
         assert!(test_support::complete(0, &mut frame));
@@ -410,6 +503,107 @@ mod tests {
     }
 
     #[test]
+    fn futex_deadline_conversion_handles_relative_absolute_and_realtime() {
+        use kernel_abi::structs::Timespec;
+        let one_second = Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        assert_eq!(
+            futex_deadline(one_second, true, false, 500),
+            Ok(500 + 1_000_000_000)
+        );
+        assert_eq!(
+            futex_deadline(one_second, false, false, 500),
+            Ok(1_000_000_000)
+        );
+        // Realtime absolute deadlines are mapped through the boot epoch.
+        let now_ns = 5_000_000_000u64;
+        let epoch = kernel_core::time::realtime_epoch();
+        let current_sec = epoch.saturating_add(5);
+        let target = Timespec {
+            tv_sec: current_sec.saturating_add(2),
+            tv_nsec: 0,
+        };
+        assert_eq!(
+            futex_deadline(target, false, true, now_ns),
+            Ok(now_ns + 2_000_000_000)
+        );
+        let past = Timespec {
+            tv_sec: current_sec.saturating_sub(10),
+            tv_nsec: 0,
+        };
+        assert_eq!(futex_deadline(past, false, true, now_ns), Ok(now_ns));
+        assert_eq!(
+            futex_deadline(
+                Timespec {
+                    tv_sec: -1,
+                    tv_nsec: 0
+                },
+                true,
+                false,
+                now_ns
+            ),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            futex_deadline(
+                Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 1_000_000_000
+                },
+                false,
+                true,
+                now_ns
+            ),
+            Err(Errno::EINVAL)
+        );
+    }
+
+    #[test]
+    fn futex_timeout_completion_returns_etimedout_and_wake_wins() {
+        let _guards = lock_tests();
+        reset_table();
+        test_support::install(0, 1, TaskState::Blocked);
+        test_support::set_current(0);
+        assert!(set_pending(
+            0,
+            Pending::Futex {
+                key: FutexKey::new(1, 0x1000),
+                deadline_ns: Some(0),
+                woken: false,
+            }
+        ));
+        let mut frame = InterruptFrame::zeroed();
+        assert!(test_support::complete(0, &mut frame));
+        assert_eq!(frame.rax as i64, Errno::ETIMEDOUT.as_i64());
+        assert_eq!(test_support::state(0), Some(TaskState::Running));
+        assert!(!has_pending(0));
+
+        // A wake that arrives before completion is authoritative even when the
+        // deadline has already passed.
+        test_support::install(0, 1, TaskState::Blocked);
+        assert!(set_pending(
+            0,
+            Pending::Futex {
+                key: FutexKey::new(1, 0x2000),
+                deadline_ns: Some(0),
+                woken: false,
+            }
+        ));
+        assert_eq!(crate::process::wake_futex(0x2000, 1), 1);
+        assert_eq!(test_support::state(0), Some(TaskState::Runnable));
+        match pending(0) {
+            Some(Pending::Futex { woken, .. }) => assert!(woken),
+            other => panic!("unexpected pending: {other:?}"),
+        }
+        assert!(test_support::complete(0, &mut frame));
+        assert_eq!(frame.rax, 0);
+        assert_eq!(test_support::state(0), Some(TaskState::Running));
+        reset_table();
+    }
+
+    #[test]
     fn futex_rejects_bad_pointers_timeouts_and_unsupported_ops() {
         // Null and out-of-window futex words are EFAULT.
         assert_eq!(
@@ -420,10 +614,23 @@ mod tests {
             dispatch(nr::FUTEX, USER_LIMIT - 3, FUTEX_WAIT, 0, 0, 0, 0),
             Errno::EFAULT.as_i64()
         );
-        // No hrtimers: a non-zero timeout is ENOSYS before touching the word.
+        // A timeout pointer outside the user window is EFAULT before the word
+        // is read; the realtime flag is not valid for FUTEX_WAIT.
         assert_eq!(
             dispatch(nr::FUTEX, USER_BASE, FUTEX_WAIT, 0, 1, 0, 0),
-            Errno::ENOSYS.as_i64()
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(
+            dispatch(
+                nr::FUTEX,
+                USER_BASE,
+                FUTEX_WAIT | FUTEX_CLOCK_REALTIME,
+                0,
+                0,
+                0,
+                0
+            ),
+            Errno::EINVAL.as_i64()
         );
         for op in [2u64, 3, 4, 5, 6, 7, 8, 42] {
             assert_eq!(

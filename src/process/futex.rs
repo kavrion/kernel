@@ -39,17 +39,26 @@ impl FutexKey {
 /// Block the current process on a private futex word at `uaddr`.
 ///
 /// The caller already read the word and verified that it still holds the
-/// expected value. The key pairs the current tgid with `uaddr`, so every
-/// thread of the process shares the wait queue. A later `FUTEX_WAKE` marks the
-/// waiting slot `Runnable`; completion then returns zero from the syscall.
-pub(crate) fn block_on_futex(uaddr: u64) -> KernelResult<()> {
+/// expected value. `deadline_ns` is an absolute monotonic nanosecond deadline
+/// or `None` for an infinite wait. The key pairs the current tgid with
+/// `uaddr`, so every thread of the process shares the wait queue. A later
+/// `FUTEX_WAKE` marks the waiting slot `Runnable` and sets `woken`; completion
+/// then returns zero instead of `ETIMEDOUT`.
+pub(crate) fn block_on_futex(uaddr: u64, deadline_ns: Option<u64>) -> KernelResult<()> {
     let mut table = PROCESSES.lock();
     let slot = table.current;
     let Some(process) = table.slots.get(slot).and_then(|slot| slot.as_ref()) else {
         return Err(KernelError::WouldBlock);
     };
     let key = FutexKey::new(process.tgid, uaddr);
-    if !set_pending(slot, Pending::Futex { key }) {
+    if !set_pending(
+        slot,
+        Pending::Futex {
+            key,
+            deadline_ns,
+            woken: false,
+        },
+    ) {
         return Err(KernelError::WouldBlock);
     }
     let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut()) else {
@@ -99,8 +108,15 @@ pub(crate) fn wake_futex_in_tgid(tgid: u64, uaddr: u64, count: u32) -> u32 {
     let mut woken = 0;
     let mut pending = PENDING.lock();
     for (index, entry) in pending.iter_mut().enumerate() {
-        let matches = matches!(entry, Some(Pending::Futex { key: candidate }) if *candidate == key);
-        if !matches {
+        let Some(Pending::Futex {
+            key: candidate,
+            woken: entry_woken,
+            ..
+        }) = entry
+        else {
+            continue;
+        };
+        if *candidate != key {
             continue;
         }
         let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) else {
@@ -109,6 +125,7 @@ pub(crate) fn wake_futex_in_tgid(tgid: u64, uaddr: u64, count: u32) -> u32 {
         if process.state != TaskState::Blocked {
             continue;
         }
+        *entry_woken = true;
         process.state = TaskState::Runnable;
         woken += 1;
         if woken == count {

@@ -1,7 +1,7 @@
 //! Host tests for the process domain.
 
 use super::fork::{child_context, child_scheduling, reserve_child_slot};
-use super::mm::{brk_limit, mmap_placement};
+use super::mm::{brk_limit, brk_shrink_range_for_test, mmap_placement};
 use super::robust::RobustList;
 use super::sched::{
     TimerDecision, advance_for_yield, next_runnable, note_preemption, timer_select,
@@ -77,6 +77,7 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: i32) -> Proc
         sig_pending: 0,
         in_sigsuspend: false,
         sigsuspend_old_mask: 0,
+        altstack: AltStack::disabled(),
         umask: DEFAULT_UMASK,
         cred: Credentials::root(),
         robust_list: RobustList::EMPTY,
@@ -1039,6 +1040,27 @@ fn brk_and_mmap_before_init_fall_back_or_fail() {
 }
 
 #[test]
+fn brk_shrink_releases_only_fully_unused_pages() {
+    let page = PAGE_SIZE as u64;
+    let base = USER_BASE + 4 * page;
+    assert_eq!(brk_shrink_range_for_test(base, base), None);
+    assert_eq!(brk_shrink_range_for_test(base, base + 1), None);
+    assert_eq!(
+        brk_shrink_range_for_test(base + 2 * page, base),
+        Some((base, base + 2 * page))
+    );
+    // The partial page that still contains bytes below the new break stays.
+    assert_eq!(
+        brk_shrink_range_for_test(base + 2 * page, base + page / 2),
+        Some((base + page, base + 2 * page))
+    );
+    assert_eq!(
+        brk_shrink_range_for_test(base + page, base + page - 1),
+        None
+    );
+}
+
+#[test]
 fn brk_limit_reserves_one_guard_page() {
     assert_eq!(
         brk_limit(USER_STACK_BOTTOM),
@@ -1163,13 +1185,14 @@ fn process_tables_fit_the_documented_static_footprint() {
 
     // Measured with the pinned Rust 1.100.0 toolchain for MAX_PROCESSES = 32.
     let process_slot = size_of::<Option<Process>>();
-    assert_eq!(process_slot, 1600);
+    assert_eq!(process_slot, 1632);
     let process_table = MAX_PROCESSES * process_slot;
-    assert_eq!(process_table, 51_200);
+    assert_eq!(process_table, 52_224);
 
     assert_eq!(size_of::<Vma>(), 56);
+    assert_eq!(size_of::<Option<Vma>>(), 56);
     let vma_table = MAX_PROCESSES * size_of::<VmaTable>();
-    assert_eq!(vma_table, 458_752);
+    assert_eq!(vma_table, 1_835_008);
 
     assert_eq!(size_of::<Option<Pending>>(), 48);
     let pending_table = MAX_PROCESSES * size_of::<Option<Pending>>();
@@ -1191,8 +1214,9 @@ fn process_tables_fit_the_documented_static_footprint() {
     let syscall_stack = kernel_core::arch::x86_64::syscall::SYSCALL_STACK_SIZE;
 
     // FD_TABLES is 32 * 512 * 16 = 256 KiB (asserted in fd/table.rs). The
-    // selected static tables stay around 1.3 MiB, a tiny fraction of the
-    // 2 GiB QEMU guest even with the 64 MiB bootstrap heap.
+    // selected static tables stay around 2.6 MiB with 1024 VMAs per slot, a
+    // tiny fraction of the 2 GiB QEMU guest even with the 64 MiB bootstrap
+    // heap.
     let total = process_table
         + 256 * 1024
         + vma_table
@@ -1201,7 +1225,7 @@ fn process_tables_fit_the_documented_static_footprint() {
         + stack_tops
         + child_stacks
         + syscall_stack;
-    assert_eq!(total, 1_363_712);
+    assert_eq!(total, 2_740_992);
 }
 
 #[test]

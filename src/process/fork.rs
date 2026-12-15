@@ -17,8 +17,8 @@ use super::pending::clear_pending;
 use super::robust::RobustList;
 use super::signal::{clear_actions_for_slot, copy_actions_for_slot, set_action_leader};
 use super::table::{
-    INIT_OK, PROCESSES, Process, ProcessTable, current_process, free_slot, kernel_stack_top,
-    resource_index,
+    AltStack, INIT_OK, PROCESSES, Process, ProcessTable, current_process, free_slot,
+    kernel_stack_top, resource_index,
 };
 use super::vma::copy_slot;
 
@@ -79,6 +79,7 @@ pub fn fork() -> KernelResult<u64> {
 /// `stack` is the initial `rsp` of the child (`None` keeps the parent's
 /// stack). An address outside the user windows is rejected with `EINVAL`.
 pub fn fork_with_stack(stack: Option<u64>) -> KernelResult<u64> {
+    let caller_seccomp_slot = crate::process::current_slot_lenient();
     if let Some(stack) = stack {
         let low = (USER_BASE..=USER_LIMIT).contains(&stack);
         let high = (USER_HIGH_BASE..=USER_HIGH_LIMIT).contains(&stack);
@@ -218,6 +219,7 @@ pub fn fork_with_stack(stack: Option<u64>) -> KernelResult<u64> {
         sig_pending: 0,
         in_sigsuspend: false,
         sigsuspend_old_mask: 0,
+        altstack: AltStack::disabled(),
         umask: parent_umask,
         cred: parent_cred,
         // The robust futex list belongs to the dead thread of the parent; the
@@ -240,6 +242,8 @@ pub fn fork_with_stack(stack: Option<u64>) -> KernelResult<u64> {
     if let Some(child) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut()) {
         fpu::save_scratch_to(&mut child.fpu);
     }
+    crate::vfs::namespace_inherit(parent_slot, slot);
+    crate::process::seccomp_inherit(caller_seccomp_slot, slot);
     drop(table);
     crate::syscall::inherit_priority(parent_pid, pid);
     Ok(pid)
@@ -262,6 +266,7 @@ pub fn clone_thread(
     child_tid: Option<u64>,
     clear_child_tid: Option<u64>,
 ) -> KernelResult<u64> {
+    let caller_seccomp_slot = crate::process::current_slot_lenient();
     let frame = current_frame().ok_or(KernelError::WouldBlock)?;
     let parent_frame = read_frame(frame).ok_or(KernelError::WouldBlock)?;
     let low_stack = (USER_BASE..=USER_LIMIT).contains(&child_stack);
@@ -380,6 +385,7 @@ pub fn clone_thread(
         sig_pending: 0,
         in_sigsuspend: false,
         sigsuspend_old_mask: 0,
+        altstack: AltStack::disabled(),
         umask: leader_umask,
         cred: parent_cred,
         robust_list: RobustList::EMPTY,
@@ -391,6 +397,8 @@ pub fn clone_thread(
     clear_actions_for_slot(slot);
     clear_pending(slot);
     super::vma::reset_slot(slot);
+    crate::vfs::namespace_inherit(leader_index, slot);
+    crate::process::seccomp_inherit(caller_seccomp_slot, slot);
     drop(table);
     crate::syscall::inherit_priority(parent_pid, pid);
     Ok(pid)

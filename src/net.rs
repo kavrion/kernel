@@ -78,6 +78,11 @@ pub use kernel_net::*;
 // `TCP_MAX_BACKLOG` lives in `kernel_net::stack`, not at the crate root.
 pub use kernel_net::stack::TCP_MAX_BACKLOG;
 
+/// Remove a pathname from the `AF_UNIX` registry after a VFS `unlink`.
+pub(crate) fn forget_unix_path(path: &str) {
+    kernel_net::unix::remove_registered_path(path);
+}
+
 use crate::e1000e::E1000eNet;
 use crate::virtio_net::VirtioNet;
 
@@ -87,6 +92,7 @@ mod net_socket;
 mod netlink_socket;
 #[doc(hidden)]
 pub mod rights;
+mod route;
 mod sockopt;
 mod tcp_socket;
 mod uevent;
@@ -222,6 +228,7 @@ pub(crate) fn current_ucred() -> Ucred {
 /// [`crate::e1000e::init`] and leaves the stack unpublished.
 pub fn init() -> KernelResult<()> {
     uevent::init();
+    route::install_provider();
     let mut slot = STACK.lock();
     if slot.is_some() {
         return Ok(());
@@ -252,6 +259,7 @@ pub fn init() -> KernelResult<()> {
     *BOOT.lock() = Some(boot);
     *slot = Some(NetStack::new(device, boot.config));
     drop(slot);
+    route::broadcast_inventory();
     preload_arp(boot.config);
     Ok(())
 }

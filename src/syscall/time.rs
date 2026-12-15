@@ -148,7 +148,8 @@ pub(crate) fn next_alarm_deadline() -> Option<u64> {
 ///
 /// `now_ticks` and the result use the scheduler tick counter; the remaining
 /// nanoseconds are rounded up to the nominal `TIMER_TICKS_PER_SEC` grid.
-fn tick_deadline_for(now_ns: u64, deadline_ns: u64, now_ticks: u64) -> u64 {
+/// Shared with the pending deadline scanner for futex/signal timeouts.
+pub(crate) fn tick_deadline_for(now_ns: u64, deadline_ns: u64, now_ticks: u64) -> u64 {
     let remaining_ns = deadline_ns.saturating_sub(now_ns);
     if remaining_ns == 0 {
         return now_ticks;
@@ -162,7 +163,7 @@ fn tick_deadline_for(now_ns: u64, deadline_ns: u64, now_ticks: u64) -> u64 {
 }
 
 /// Validate a `timespec` and convert it to nanoseconds.
-fn timespec_to_nanos(timespec: Timespec) -> Result<u64, Errno> {
+pub(crate) fn timespec_to_nanos(timespec: Timespec) -> Result<u64, Errno> {
     if timespec.tv_sec < 0 || !(0..NSEC_PER_SEC).contains(&timespec.tv_nsec) {
         return Err(Errno::EINVAL);
     }

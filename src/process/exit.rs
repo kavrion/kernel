@@ -87,6 +87,8 @@ pub fn exit(status: i32) -> i32 {
             // resource. Clearing its action slot cannot erase the group's
             // actions because clear_actions_for_slot is deliberately physical.
             table.slots[index] = None;
+            crate::vfs::namespace_forget(index);
+            crate::process::seccomp_reset(index);
             clear_pending(index);
             clear_actions_for_slot(index);
             super::signal::reset_action_leader(index);
@@ -207,6 +209,8 @@ pub fn exit_group(status: i32) -> i32 {
             group_member.in_sigsuspend = false;
         } else {
             *slot = None;
+            crate::vfs::namespace_forget(slot_index);
+            crate::process::seccomp_reset(slot_index);
             clear_pending(slot_index);
             clear_actions_for_slot(slot_index);
             super::signal::reset_action_leader(slot_index);
@@ -348,6 +352,8 @@ pub(super) fn terminate_slot(table: &mut ProcessTable, index: usize, signal: u64
         // A thread never owns the shared descriptors or address space: free
         // only its slot and leave the leader untouched.
         table.slots[index] = None;
+        crate::vfs::namespace_forget(index);
+        crate::process::seccomp_reset(index);
         free_thread = true;
     } else if live_others {
         // The leader died while threads remain. Keep the slot as a zombie so

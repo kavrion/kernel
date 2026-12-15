@@ -127,6 +127,34 @@ fn insert_rejects_empty_and_misaligned_ranges() {
 }
 
 #[test]
+fn table_tracks_more_than_256_vmas_and_places_new_gaps() {
+    let mut table = VmaTable::new();
+    for index in 0..600u64 {
+        let start = 0x100_0000 + index * 2 * PAGE;
+        assert_eq!(table.insert(anon(start, start + PAGE, READ)), Ok(()));
+    }
+    assert_eq!(table.len(), 600);
+    let placed = table
+        .place_top_down(0x200_0000, 0x1000, PAGE, PAGE)
+        .expect("gap above 600 VMAs");
+    assert_eq!(placed, 0x200_0000 - PAGE);
+    assert_eq!(table.insert(anon(placed, placed + PAGE, READ)), Ok(()));
+    assert_eq!(table.len(), 601);
+
+    // Splitting a multi-page VMA while the table is large still succeeds.
+    let split_start = 0x300_0000;
+    assert_eq!(
+        table.insert(anon(split_start, split_start + 4 * PAGE, READ)),
+        Ok(())
+    );
+    assert_eq!(
+        table.remove_range(split_start + PAGE, split_start + 2 * PAGE),
+        Ok(())
+    );
+    assert_eq!(table.len(), 603);
+}
+
+#[test]
 fn insert_accepts_valid_file_mapping() {
     let mut table = VmaTable::new();
     let vma = file(0x1000, 0x5000, READ | EXEC, 0x4000);

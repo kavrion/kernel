@@ -719,14 +719,11 @@ fn collect_send_payload(iov_ptr: u64, iov_len: u64) -> Result<alloc::vec::Vec<u8
 /// receive. `MSG_CMSG_CLOEXEC` is accepted and ignored for the credential
 /// cmsg. `MSG_PEEK` is intentionally still `EINVAL`: the receive queues do
 /// not expose a non-destructive peek yet.
-fn recv_flags(flags: u64) -> Result<bool, Errno> {
-    if flags & MSG_PEEK != 0 {
+fn recv_flags(flags: u64) -> Result<(bool, bool), Errno> {
+    if flags & !(RECV_FLAGS | MSG_PEEK) != 0 {
         return Err(Errno::EINVAL);
     }
-    if flags & !RECV_FLAGS != 0 {
-        return Err(Errno::EINVAL);
-    }
-    Ok(flags & MSG_DONTWAIT != 0)
+    Ok((flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0))
 }
 
 /// Validate `accept4` flags and return `(cloexec, nonblock)`.
@@ -852,7 +849,20 @@ pub(super) fn sys_bind(fd: u64, addr: u64, len: u64) -> i64 {
     let result = match (&*socket, address) {
         (NetSocket::Udp(socket), SocketAddress::Inet(ip, port)) => socket.bind(ip, port),
         (NetSocket::Tcp(socket), SocketAddress::Inet(ip, port)) => socket.bind(ip, port),
-        (NetSocket::Unix(socket), SocketAddress::Unix(address)) => socket.bind(address),
+        (NetSocket::Unix(socket), SocketAddress::Unix(address)) => match &address {
+            UnixAddr::Path(path) => {
+                let node_path = match super::fs::resolve_user_path_nofollow(path) {
+                    Ok(node_path) => node_path,
+                    Err(errno) => return errno.as_i64(),
+                };
+                let result = socket.bind_path(address, &node_path);
+                return match result {
+                    Ok(()) => 0,
+                    Err(error) => error.as_errno().as_i64(),
+                };
+            }
+            UnixAddr::Abstract(_) => socket.bind(address),
+        },
         (NetSocket::Netlink(socket), SocketAddress::Netlink { pid, groups }) => {
             socket.bind(pid, groups)
         }
@@ -1040,8 +1050,8 @@ pub(super) fn sys_recvfrom(
             None => Errno::EAGAIN.as_i64(),
         };
     }
-    let nonblock = match recv_flags(flags) {
-        Ok(nonblock) => nonblock,
+    let (nonblock, peek) = match recv_flags(flags) {
+        Ok(flags) => flags,
         Err(errno) => return errno.as_i64(),
     };
     let socket = match socket_for(fd) {
@@ -1063,6 +1073,22 @@ pub(super) fn sys_recvfrom(
         let nonblocking = nonblock || unix.nonblock();
         if let Err(errno) = prepare_unix_sockaddr_out(addr, addrlen_ptr, true) {
             return errno.as_i64();
+        }
+        if peek {
+            return match unix.peek(buffer) {
+                Ok(Some(read)) => {
+                    if let Err(errno) = store_unix_sockaddr(addr, addrlen_ptr, None) {
+                        return errno.as_i64();
+                    }
+                    match i64::try_from(read) {
+                        Ok(read) => read,
+                        Err(_) => Errno::EOVERFLOW.as_i64(),
+                    }
+                }
+                Ok(None) if nonblocking => Errno::EAGAIN.as_i64(),
+                Ok(None) => Errno::EAGAIN.as_i64(),
+                Err(error) => error.as_errno().as_i64(),
+            };
         }
         return match unix.recv_from(buffer) {
             Ok(Some((source, read))) => {
@@ -1088,6 +1114,9 @@ pub(super) fn sys_recvfrom(
             }
             Err(error) => error.as_errno().as_i64(),
         };
+    }
+    if peek {
+        return Errno::EINVAL.as_i64();
     }
     if let NetSocket::Netlink(netlink) = &*socket {
         if let Err(errno) = prepare_sockaddr_nl_out(addr, addrlen_ptr, true) {
@@ -1986,10 +2015,13 @@ fn write_recvmsg_control(control_msg: RecvmsgControl<'_>) -> Result<(), Errno> {
 /// `MSG_TRUNC`; a short control buffer sets `MSG_CTRUNC`. Non-blocking sockets
 /// return `EAGAIN` on an empty queue.
 pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
-    let nonblock = match recv_flags(flags) {
-        Ok(nonblock) => nonblock,
+    let (nonblock, peek) = match recv_flags(flags) {
+        Ok(flags) => flags,
         Err(errno) => return errno.as_i64(),
     };
+    if peek {
+        return Errno::EINVAL.as_i64();
+    }
     let socket = match socket_for(fd) {
         Ok(socket) => socket,
         Err(errno) => return errno.as_i64(),
@@ -2908,6 +2940,7 @@ mod unix_tests {
     fn unix_sendmsg_dgram_notify_pathname_abstract_and_errors() {
         let _guard = crate::vfs::TEST_LOCK.lock();
         let page = setup();
+        let _ = crate::vfs::mkdir("/run/systemd", kernel_abi::types::Mode::new(0o755));
         put(page, PAYLOAD, b"READY=1");
         put_iovec(page, 0, page + PAYLOAD as u64, 7);
 

@@ -97,7 +97,8 @@ registra los `PT_LOAD` del main alto, el intérprete opcional y la pila para que
 main bajo no se aplica porque `mprotect` bajo sigue siendo no-op).
 
 `brk(12)` mantiene el comportamiento Linux: `0` consulta, crecer mapea páginas
-zeroed RW|USER|NX, decrecer solo mueve el puntero y una petición que no cabe
+zeroed RW|USER|NX, decrecer desmapea y libera las páginas por encima del nuevo
+break y una petición que no cabe
 devuelve el break actual. `mmap(9)` admite anónimo privado y fichero en la
 región alta, con `MAP_FIXED` y offset alineado; `munmap` y `mprotect` son reales
 allí y los rangos bajos siguen siendo no-op. W^X se rechaza en `mmap` y

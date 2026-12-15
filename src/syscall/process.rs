@@ -112,10 +112,14 @@ fn set_nice_for_pid(pid: u64, nice: i8) {
     entries[index] = PriorityEntry { pid, nice };
 }
 
-/// Inherit the parent's stored nice value for a newly forked/cloned PID.
+/// Inherit the parent's stored nice value and I/O priority for a new PID.
 pub(crate) fn inherit_priority(parent_pid: u64, child_pid: u64) {
     let nice = nice_for_pid(parent_pid);
     set_nice_for_pid(child_pid, nice);
+    let ioprio = crate::process::ProcessInfo::ioprio_of(parent_pid);
+    if ioprio != 0 {
+        crate::process::ProcessInfo::set_ioprio_of(child_pid, ioprio);
+    }
 }
 
 /// Current real UID, or zero before the process table exists.
@@ -401,13 +405,13 @@ pub(super) fn sys_umask(mask: u64) -> i64 {
 /// (impossible on the live path, which needs `current_root`) cannot be turned
 /// into an `execve` failure; the refresh is best-effort and the syscall still
 /// reports success.
-fn after_exec_credentials() {
+fn after_exec_credentials(image: &crate::process::ExecImage) {
     let Ok(mut creds) = crate::process::current_credentials() else {
         return;
     };
-    creds.after_exec();
+    crate::process::apply_exec_credentials_current(&mut creds, image);
     // The store can only fail with `EAGAIN`/`EINVAL`; the process table is
-    // already live and `after_exec` keeps `ngroups` valid.
+    // already live and the transformation keeps `ngroups` valid.
     let _ = crate::process::set_current_credentials(creds);
 }
 
@@ -438,10 +442,10 @@ pub(super) fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
         Ok(envp) => envp,
         Err(errno) => return errno.as_i64(),
     };
-    match crate::exec::execve(&absolute, &argv, &envp) {
-        Ok(()) => {
+    match crate::exec::execve_with_meta(&absolute, &argv, &envp) {
+        Ok(image) => {
             crate::process::wake_vfork_waiters(crate::process::current_pid());
-            after_exec_credentials();
+            after_exec_credentials(&image);
             0
         }
         Err(error) => error.as_errno().as_i64(),

@@ -187,7 +187,7 @@ fn prctl_value(option: u64, arg2: u64, arg3: u64, creds: &mut Credentials) -> Re
 fn prctl_accepts_only_the_noop_subset() {
     assert_eq!(dispatch(nr::PRCTL, PR_SET_NAME, 0, 0, 0, 0, 0), 0);
     assert_eq!(dispatch(nr::PRCTL, PR_SET_DUMPABLE, 0, 0, 0, 0, 0), 0);
-    assert_eq!(dispatch(nr::PRCTL, PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0), 0);
     assert_eq!(dispatch(nr::PRCTL, PR_SET_PDEATHSIG, 0, 0, 0, 0, 0), 0);
     assert_eq!(
         dispatch(nr::PRCTL, PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0, 0),
@@ -1709,7 +1709,7 @@ fn ioctl_console_requests_validate_fd_and_pointers() {
             Errno::EFAULT.as_i64()
         );
         assert_eq!(
-            dispatch(nr::IOCTL, fd, TCGETS, USER_LIMIT - 59, 0, 0, 0),
+            dispatch(nr::IOCTL, fd, TCGETS, USER_LIMIT - 35, 0, 0, 0),
             Errno::EFAULT.as_i64()
         );
         for request in [TCSETS, TCSETSW, TCSETSF] {
@@ -1718,7 +1718,7 @@ fn ioctl_console_requests_validate_fd_and_pointers() {
                 Errno::EFAULT.as_i64()
             );
             assert_eq!(
-                dispatch(nr::IOCTL, fd, request, USER_LIMIT - 59, 0, 0, 0),
+                dispatch(nr::IOCTL, fd, request, USER_LIMIT - 35, 0, 0, 0),
                 Errno::EFAULT.as_i64()
             );
         }
@@ -2561,11 +2561,12 @@ fn mknod_syscalls_are_dispatched_and_create_fifos() {
     assert_eq!(metadata.size, 0);
     crate::vfs::unlink(path).unwrap();
 
-    // Los dispositivos todavía no están soportados.
-    assert_eq!(
-        crate::vfs::mknod(path, Mode::new(S_IFCHR | 0o600), 0).unwrap_err(),
-        KernelError::Abi(Errno::EOPNOTSUPP)
-    );
+    // Los nodos de dispositivo se materializan con sus números `rdev`.
+    crate::vfs::mknod(path, Mode::new(S_IFCHR | 0o600), 0x103).unwrap();
+    let device = crate::vfs::stat_path(path).unwrap();
+    assert_eq!(device.mode & S_IFMT, S_IFCHR);
+    assert_eq!(device.rdev, 0x103);
+    crate::vfs::unlink(path).unwrap();
     setup_vfs();
 }
 

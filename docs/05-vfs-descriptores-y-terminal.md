@@ -60,7 +60,9 @@ Linux. `chdir` resuelve la ruta contra el cwd con
 `vfs::stat_path` la vea como directorio (`S_IFMT == S_IFDIR`) y la guarda;
 `getcwd` escribe el cwd absoluto más NUL, devuelve el puntero y falla con
 `-ERANGE` si `size < len+1` o `-EFAULT` si el buffer no es válido. `fchdir`
-sigue en `-ENOSYS`.
+(81) está implementado: exige un descriptor de directorio (`EBADF`/`ENOTDIR`/
+`EINVAL`), valida que la ruta caiga dentro del `chroot` (`ENOENT` fuera) y fija
+el cwd con la ruta global canónica.
 
 Las rutas de usuario sin `dirfd` pasan por `resolve_user_path`:
 `stat`/`lstat`/`access`, `unlink`/`mkdir`/`rmdir`, `chmod`/`chown`, `execve` y
@@ -76,10 +78,10 @@ contra `/` para llamadas directas y tests. El path vacío solo se resuelve con
 La ruta del `FileObject` se captura al abrir: si el directorio se renombra o se
 mueve el montaje después, la resolución relativa puede quedar obsoleta. Es la
 limitación conocida del `dirfd` actual; no hay `openat2` ni resolución por
-`dentry`. El VFS no sigue symlinks al recorrer un path: `stat` y `lstat`
-reportan el inodo del enlace, `open` abre ese inodo y solo `readlink` lee su
-payload; `execve` sigue resolviendo los symlinks del initramfs. Tampoco hay
-`fchdir` ni `statfs` todavía.
+`dentry`. El path walk de `kernel-fs` sigue symlinks (`MAX_SYMLINKS = 40`,
+`ELOOP`) y tiene variantes `nofollow`; `stat`/`open` resuelven el enlace final,
+`lstat`/`readlink`/`O_NOFOLLOW` no, y `execve` usa el mismo walk del VFS.
+Tampoco hay `statfs` todavía.
 
 Los relojes visibles usan el reloj monótono calibrado de `kernel-core`
 (`monotonic_nanos`, TSC calibrado contra el PIT; fallback a ticks nominales si

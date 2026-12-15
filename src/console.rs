@@ -73,9 +73,7 @@ pub const fn default_termios() -> Termios {
         c_cflag: 0,
         c_lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN,
         c_line: 0,
-        c_cc: [0; 32],
-        c_ispeed: B38400,
-        c_ospeed: B38400,
+        c_cc: [0; 19],
     };
     termios.c_cc[VMIN] = 1;
     termios.c_cc[VTIME] = 0;
@@ -299,7 +297,6 @@ mod tests {
         );
         assert_eq!(termios.c_cc[VMIN], 1);
         assert_eq!(termios.c_cc[VTIME], 0);
-        assert_eq!(termios.c_ispeed, B38400);
         assert_eq!(console_winsize(), DEFAULT_WINSIZE);
         assert_eq!(console_pgrp(), INITIAL_CONSOLE_PGRP);
         assert_eq!(console_sid(), INITIAL_CONSOLE_SID);

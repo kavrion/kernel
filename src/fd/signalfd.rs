@@ -47,7 +47,7 @@ pub(crate) fn store_queued_siginfo(slot: usize, signal: u64, info: QueuedSiginfo
     QUEUED_SIGINFO.lock().insert((slot, signal), info);
 }
 
-fn take_queued_siginfo(slot: usize, signal: u64) -> Option<QueuedSiginfo> {
+pub(crate) fn take_queued_siginfo(slot: usize, signal: u64) -> Option<QueuedSiginfo> {
     QUEUED_SIGINFO.lock().remove(&(slot, signal))
 }
 

@@ -72,6 +72,42 @@ impl Default for Cwd {
     }
 }
 
+/// `SS_DISABLE` value of `stack_t.ss_flags` on x86_64 Linux.
+pub const ALTSTACK_SS_DISABLE: u32 = 2;
+
+/// Per-process alternate signal stack saved by `sigaltstack(2)`.
+///
+/// Signal delivery still uses the current user stack (the kernel does not
+/// switch to `sp` yet); this records the Linux-visible state so programs such
+/// as systemd and libgcc can query and reconfigure it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AltStack {
+    pub sp: u64,
+    pub size: u64,
+    pub flags: u32,
+}
+
+impl AltStack {
+    /// Disabled alternate stack, the Linux default.
+    pub const fn disabled() -> Self {
+        Self {
+            sp: 0,
+            size: 0,
+            flags: ALTSTACK_SS_DISABLE,
+        }
+    }
+
+    pub const fn is_disabled(&self) -> bool {
+        self.flags & ALTSTACK_SS_DISABLE != 0
+    }
+}
+
+impl Default for AltStack {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Process {
     pub(super) pid: u64,
@@ -128,6 +164,8 @@ pub(super) struct Process {
     pub(super) in_sigsuspend: bool,
     /// Mask saved by `rt_sigsuspend`, restored when the handler returns.
     pub(super) sigsuspend_old_mask: u64,
+    /// Alternate signal stack configured by `sigaltstack(2)`.
+    pub(super) altstack: AltStack,
     /// File-creation mask.
     pub(super) umask: u32,
     /// POSIX identity, supplementary groups and capability sets.
@@ -181,6 +219,77 @@ pub(super) static INIT_OK: AtomicBool = AtomicBool::new(false);
 /// `PROCESSES -> SIG_ACTIONS`; nothing takes them in the opposite order.
 pub(super) static SIG_ACTIONS: SpinLock<[[SigAction; SIGNAL_COUNT]; MAX_PROCESSES]> =
     SpinLock::new([[SigAction::DEFAULT; SIGNAL_COUNT]; MAX_PROCESSES]);
+
+/// Side table of per-process I/O priorities (Linux `ioprio` words).
+///
+/// `Process` is copied by value in many tests outside this module, so the
+/// priority lives in a bounded table keyed by PID like the nice-value table.
+/// The default is zero (`IOPRIO_CLASS_NONE`, data 0); the syscall layer
+/// validates class and level before storing. Fork inheritance is not wired
+/// here yet (it belongs in `fork.rs`).
+#[derive(Clone, Copy)]
+struct IoprioEntry {
+    pid: u64,
+    value: u16,
+}
+
+const EMPTY_IOPRIO: IoprioEntry = IoprioEntry { pid: 0, value: 0 };
+static IOPRIOS: SpinLock<[IoprioEntry; MAX_PROCESSES]> =
+    SpinLock::new([EMPTY_IOPRIO; MAX_PROCESSES]);
+
+impl ProcessInfo {
+    /// Stored I/O priority word of `pid`, or `0` when none was set.
+    pub fn ioprio_of(pid: u64) -> u16 {
+        if pid == 0 {
+            return 0;
+        }
+        IOPRIOS
+            .lock()
+            .iter()
+            .find(|entry| entry.pid == pid)
+            .map_or(0, |entry| entry.value)
+    }
+
+    /// Store the I/O priority word of `pid` in the bounded side table.
+    ///
+    /// Live PIDs are unique, so an entry is updated in place, a free slot is
+    /// used next and a full table falls back to overwriting a hashed slot
+    /// (which can only discard an entry of a PID that no longer has a slot).
+    pub fn set_ioprio_of(pid: u64, value: u16) {
+        if pid == 0 {
+            return;
+        }
+        let mut entries = IOPRIOS.lock();
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.pid == pid) {
+            entry.value = value;
+            return;
+        }
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.pid == 0) {
+            *entry = IoprioEntry { pid, value };
+            return;
+        }
+        drop(entries);
+        let snapshot = process_snapshot();
+        let mut entries = IOPRIOS.lock();
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.pid == pid) {
+            entry.value = value;
+            return;
+        }
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| entry.pid != 0 && !snapshot.iter().flatten().any(|p| p.pid == entry.pid))
+        {
+            *entry = IoprioEntry { pid, value };
+            return;
+        }
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.pid == 0) {
+            *entry = IoprioEntry { pid, value };
+            return;
+        }
+        let index = usize::try_from(pid).unwrap_or(0) % MAX_PROCESSES;
+        entries[index] = IoprioEntry { pid, value };
+    }
+}
 
 /// Heap-backed kernel stack tops, indexed by process slot. PID 1 also uses a
 /// heap stack; the passed bootstrap stack is only a fallback.
@@ -237,6 +346,7 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
                 sig_pending: 0,
                 in_sigsuspend: false,
                 sigsuspend_old_mask: 0,
+                altstack: AltStack::disabled(),
                 umask: DEFAULT_UMASK,
                 cred: Credentials::root(),
                 robust_list: RobustList::EMPTY,

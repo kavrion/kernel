@@ -20,6 +20,7 @@ use crate::acpi::phys_slice;
 
 static FRAME_ALLOCATOR: SpinLock<BitmapFrameAllocator> = SpinLock::new(BitmapFrameAllocator::new());
 static INITRAMFS: SpinLock<Option<&'static [u8]>> = SpinLock::new(None);
+static KERNEL_IMAGE: SpinLock<Option<&'static [u8]>> = SpinLock::new(None);
 
 const PAGE_BYTES: u64 = PAGE_SIZE as u64;
 
@@ -81,6 +82,7 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
             console.write_str(" frames=");
             console.write_u64(allocator.free_frames() as u64);
             console.write_str("\n");
+            kernel_fs::tmpfs::set_total_memory_bytes(allocator.usable_bytes());
         }
         Err(_) => console.write_str("kernel: memory error\n"),
     }
@@ -107,6 +109,19 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
         // Keep the image reachable after boot: `execve` resolves programs from
         // this same stable, identity-mapped copy.
         *INITRAMFS.lock() = Some(bytes);
+    }
+    if let Some(range) = boot.kernel_image
+        && range.len > 0
+        && range.len <= 64 * 1024 * 1024
+        && let Ok(len) = usize::try_from(range.len)
+    {
+        // Capture the loaded kernel image for boot measurement (SHA-256 into
+        // TPM PCR 16) when no initramfs is present.
+        // SAFETY: the image range comes from UEFI LoadedImage and is
+        // identity-mapped for the kernel lifetime.
+        if let Some(bytes) = unsafe { phys_slice(range.start, len) } {
+            *KERNEL_IMAGE.lock() = Some(bytes);
+        }
     }
 
     // Build page tables, load `init` from the initramfs and prepare user pages.
@@ -179,6 +194,10 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
                 console.write_str("kernel: ap online=0\n");
             }
         }
+        // TPM 2.0 CRB: probe, report capabilities, read/extend PCR 16 and
+        // publish /dev/tpm0. Missing/failed hardware never blocks boot.
+        let tpm2 = crate::acpi::platform().and_then(|platform| platform.tpm2);
+        crate::tpm::init(console, tpm2);
         // KMA-M0: run the embedded demo module in a private W^X window. The
         // loader validates the ELF, rejects imports, applies local
         // relocations, calls init/exit and releases the window. A failure is
@@ -385,6 +404,11 @@ pub(crate) fn with_frames<R>(f: impl FnOnce(&mut BitmapFrameAllocator) -> R) -> 
 /// valid for the whole kernel lifetime.
 pub(crate) fn initramfs() -> Option<&'static [u8]> {
     *INITRAMFS.lock()
+}
+
+/// The loaded kernel image, once [`kernel_main`] has captured it.
+pub(crate) fn kernel_image() -> Option<&'static [u8]> {
+    *KERNEL_IMAGE.lock()
 }
 
 /// Clone both user regions of `parent_root` into a fresh address space.

@@ -1118,4 +1118,6 @@ fn positional_pwrite_preserves_cursor_and_extends_regular_files() {
 mod dup_across;
 mod fifo_rdwr;
 mod flock;
+mod inotify;
+mod inotify_events;
 mod read_bypass;

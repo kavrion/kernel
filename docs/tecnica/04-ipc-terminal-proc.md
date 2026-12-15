@@ -29,6 +29,9 @@ Readiness por objeto:
 Un `read` de eventfd con contador cero usa `Pending::EventfdRead` (o `-EAGAIN`
 con `EFD_NONBLOCK`); un `write` despierta a los lectores bloqueados y a los
 waiters de `poll`/`epoll`. `POLLERR`/`POLLHUP` se reportan aunque no se pidieran.
+`fd_poll_state` devuelve además un `counter` opcional (bytes de pipe o contador
+de eventfd) que `epoll` usa para detectar actividad nueva sin una época global;
+el resto de descriptores usa `None` y se apoya en transiciones de readiness.
 Un `poll`/`ppoll` sin descriptores listos valida el deadline y bloquea el proceso
 con
 `Pending::Poll`; `ppoll` ignora la máscara de señales. Un `epoll_create1` crea
@@ -43,9 +46,13 @@ procfs pollables que usa systemd: `/proc/self/mountinfo` (aristas por cambio de
 montaje) y `/proc/sys/kernel/hostname` (journald lo registra con `EPOLLPRI`;
 de momento no emite eventos espurios). `epoll_event` está packed de 12 bytes; un
 eventfd se registra como cualquier pipe/PTY y sus writes despiertan a los
-waiters. `epoll_wait`/`epoll_pwait` recogen hasta `maxevents` (1..=1024),
-descartan los fds cerrados o con token obsoleto y escriben los eventos; si no
-hay eventos duermen con `Pending::Epoll`. `epoll_pwait2` (441) usa la misma recogida y
+waiters. `EPOLLET` y `EPOLLONESHOT` viven en cada interés: `EPOLLET` entrega un borde por
+transición/contador nuevo y se rearma al desaparecer la readiness o con
+`EPOLL_CTL_MOD`; `EPOLLONESHOT` desarma tras una entrega y solo se rearma con
+`EPOLL_CTL_MOD`. El estado es por registro (sin época global) y una actividad
+en otro fd no rearma un interés ya listo. `epoll_wait`/`epoll_pwait` recogen
+hasta `maxevents` (1..=1024), descartan los fds cerrados o con token obsoleto y
+escriben los eventos; si no hay eventos duermen con `Pending::Epoll`. `epoll_pwait2` (441) usa la misma recogida y
 bloqueo, pero el timeout es un `timespec` de usuario: NULL espera para siempre,
 `tv_nsec` fuera de `0..1e9` o `tv_sec` negativo da `EINVAL` y un intervalo cero
 solo sondea. La máscara de señales sigue ignorándose.
@@ -340,11 +347,11 @@ externo modifica el framebuffer.
   retraso); los `timerfd` usan el reloj monótono calibrado para sus
   expiraciones y convierten el restante a ticks para despertar. No hay `poll`
   con `POLLPRI`; `ppoll`/`epoll_pwait` ignoran la máscara de señales. La
-  familia `epoll` es básica: `EPOLLET` está soportado (un borde por
-  transición), pero faltan `epoll_create` (213), `EPOLLONESHOT`, `EPOLLEXCLUSIVE`
-  y anidamiento; `eventfd` y
-  `pidfd` ya se pueden observar, y solo existen `epoll_create1`, `epoll_ctl` y
-  `epoll_wait`/`epoll_pwait`/`epoll_pwait2`.
+  familia `epoll` soporta `EPOLLET` (estado por registro y contador de
+  pipe/eventfd) y `EPOLLONESHOT` (rearme por `EPOLL_CTL_MOD`); faltan
+  `epoll_create` (213), `EPOLLEXCLUSIVE` y anidamiento; `eventfd`, `timerfd`,
+  sockets, `pidfd` e inotify se pueden observar, y solo existen
+  `epoll_create1`, `epoll_ctl` y `epoll_wait`/`epoll_pwait`/`epoll_pwait2`.
 - La red está limitada a una interfaz virtio-net legacy con configuración
   estática de QEMU. `recv`/`read` bloquean con `Pending::NetRead` sin
   `O_NONBLOCK` ni `MSG_DONTWAIT`; `send`/`write` no duermen y TCP acepta como
@@ -359,8 +366,10 @@ externo modifica el framebuffer.
 - Los pipes usan un buffer único de 4 KiB (no `PIPE_BUF` atómico por
   escritor), contadores de extremos, `Pending::PipeRead`/`PipeWrite` y
   escrituras parciales; `readv`/`writev` no duermen sobre pipes, mientras que
-  `poll`/`epoll` sí informan de datos y espacio libre. No hay `splice`/`tee`
-  ni `F_SETPIPE_SZ`; los FIFOs con nombre reutilizan el mismo `Pipe` por inodo
+  `poll`/`epoll` sí informan de datos y espacio libre. `splice` (275) existe
+  para `pipe <-> fichero` y `pipe <-> pipe` (4 KiB, offsets y flags) pero sin
+  `Pending` propio: sin progreso devuelve `EAGAIN`; `tee`, `vmsplice` y
+  `F_SETPIPE_SZ` siguen fuera. Los FIFOs con nombre reutilizan el mismo `Pipe` por inodo
   y admiten `O_RDWR` mediante `PipeDual` sin bloquear en `open`. La tabla de 512 descriptores
   (`FD_MAX`, sin fds >= 512) y los objetos de descriptor se detallan en
   `05-vfs-y-descriptores.md`.

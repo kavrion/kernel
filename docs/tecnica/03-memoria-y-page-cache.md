@@ -39,8 +39,9 @@ que `malloc`/`brk` sigan creciendo abajo.
 ## brk, mmap, munmap y mprotect
 
 `brk(12)` mantiene el comportamiento Linux: `0` consulta, crecer mapea páginas
-zeroed RW|USER|NX, decrecer solo mueve el puntero y una petición que no cabe
-devuelve el break actual. `brk` sigue en la ventana baja y no devuelve error al
+zeroed RW|USER|NX, decrecer desmapea y libera las páginas completamente por
+encima del nuevo break (conservando la página parcial) y una petición que no
+cabe devuelve el break actual. `brk` sigue en la ventana baja y no devuelve error al
 crecer: si no cabe responde con el break anterior. El rango bajo de `mmap`,
 `munmap` y `mprotect` conserva el comportamiento no-op anterior para no romper
 ash/busybox.
@@ -121,6 +122,42 @@ materializa `PROT_NONE` y conserva `kind/file/file_offset/pinned/shared/
 shared_dirty` al dividir. `reset_slot` (reaping/exec/fin de hilo) copia las VMAs,
 vacía la tabla, suelta el lock y llama a `release_vma`, de modo que el writeback
 y el unpin no corren con `VMA_TABLES` tomado.
+
+## mremap
+
+`mremap` (25) opera sobre la región alta y la tabla de VMAs
+(`src/process/mm/mremap.rs`, entrada `VmaTable::mremap`) y mueve PTE hoja
+reales, así que conserva contenido, permisos y pins del page cache sin copiar
+páginas:
+
+- Valida alineación de `old_address` (y `new_address` con `MREMAP_FIXED`),
+  `old_size != 0`, `new_size != 0`, `DONTUNMAP` solo con `MAYMOVE` y sin
+  `FIXED`, `new_len == old_len` bajo `DONTUNMAP`; rango antiguo fuera de la
+  región alta `EFAULT`, `new_len` mayor que la ventana `ENOMEM`, `FIXED` que
+  solapa el origen `EINVAL`. El rango debe estar cubierto por una única VMA
+  (`EFAULT` si no).
+- Sin cambio de tamaño y sin `FIXED` devuelve la misma dirección. Encoge en
+  sitio la VMA, desmapea y libera los frames/pins de la cola. Crece en sitio si
+  la VMA termina en `old_end` y el hueco `[old_end, new_end)` está libre dentro
+  de `USER_HIGH_LIMIT`; materializa la extensión según el tipo
+  (`map_zero_page` para anónimo, page cache para fichero, `map_page_phys` para
+  dispositivo) y revierte si falla la publicación en la tabla.
+- Si no cabe en sitio, con `MREMAP_MAYMOVE` busca hueco top-down en
+  `[USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP]`; con `MREMAP_FIXED` usa
+  `new_address`, reemplaza las VMAs destino (suelta pins/frames) y desmapea ese
+  rango. Mueve los PTE presentes y libera el resto del origen; si el nuevo
+  tamaño es menor que el origen, desmapea la cola y suelta su backing.
+- `MREMAP_DONTUNMAP` (solo anónimo privado; compartido o no-anónimo `EINVAL`,
+  `FIXED` prohibido) coloca una VMA nueva con `place_top_down`, copia las
+  páginas a frames frescos (`copy_anon_pages`) y **mantiene el mapeo origen**
+  apuntando a sus páginas (sin userfaultfd no hay forma de retirarlo con la
+  semántica Linux de fallo hasta tocar).
+- Todas las rutas hacen `flush_user_tlb` y liberan backing con `release_vma`
+  (writeback/unpin de `MAP_SHARED` incluido). Devuelven la dirección nueva o
+  `ENOMEM` si no hay hueco/PTE. El movimiento reubica las PTE hoja existentes
+  sin volver a validar permisos; las extensiones usan la política `prot` de la
+  VMA (`page_flags`/`materialize_file`) y no crean páginas ejecutables si el
+  mapeo original no lo era.
 
 `user::map_anon`/`map_zero_page`/`map_page_bytes` asignan un frame por página,
 lo zeroan o copian el contenido, y lo mapean con los flags pedidos;
@@ -282,8 +319,9 @@ en el mismo frame la desbordaban.
 
 ## Límites de memoria
 
-- `munmap`/`mprotect` son reales en la región alta; `brk` al decrecer no libera
-  frames. Sin COW y sin page faults de demanda; el writeback de `MAP_SHARED`
+- `munmap`/`mprotect` son reales en la región alta; `brk` al decrecer también
+  desmapea y libera frames de las páginas completamente por encima del break.
+  Sin COW y sin page faults de demanda; el writeback de `MAP_SHARED`
   escribible se limita a tmpfs (`shared_writable`) y se hace al desmapear/`exit`
   o en `msync`.
 - `execve` carga ELF `ET_EXEC` estáticos, dinámicos con `PT_INTERP` y static

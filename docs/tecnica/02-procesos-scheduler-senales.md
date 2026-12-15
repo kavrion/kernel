@@ -340,7 +340,7 @@ ruta absoluta, sin NUL y de longitud `<= CWD_MAX` (`ENAMETOOLONG` si no cabe) y
   `EFAULT` y `ENAMETOOLONG` se propagan.
 - `getcwd` exige `size >= len + 1` (`ERANGE`), valida el buffer (`EFAULT`) y
   escribe el cwd y un NUL; devuelve el puntero `buf` como Linux.
-- `fchdir` (81) sigue devolviendo `-ENOSYS`.
+- `fchdir` (81) resuelve un `dirfd` real (directorio obligatorio, `EBADF`/`ENOTDIR`/`EINVAL`, prefijo de chroot validado con `ENOENT`) y fija el cwd canónico; ver `05-vfs-y-descriptores.md`.
 
 ## Señales, umask y grupos
 

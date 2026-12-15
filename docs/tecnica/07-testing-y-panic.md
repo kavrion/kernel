@@ -10,7 +10,9 @@ no se compila el handler (evita conflicto con `std`).
 
 ## Tests de host
 
-**757 tests de host en este crate** (2091 en el workspace a fecha de
+**El recuento exacto cambia con cada bloque**: ejecuta `cargo test -p kernel`
+para el número vigente de este crate. En la última revisión documentada había
+757 tests de host en este crate (2091 en el workspace a fecha de
 2026-12-14). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
 eventfd, red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
@@ -20,13 +22,10 @@ punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 de punteros inválidos de `stat`/`fstat`/`newfstatat`/`access`/`faccessat`,
 los valores de los relojes (monótono calibrado o fallback nominal) y sus
 errores (`-EINVAL`/`-EFAULT`), y
-número desconocido (`-ENOSYS`). El total de 2091 incluye 757 tests en `kernel`,
-280 en `kernel-fs`, 279 en `kernel-drivers`, 149 en `kernel-net`, 103 en
-`kernel-gfx`, 185 en `kernel-core`, 108 en `ext4-ro`, 61 en `kernel-libs`, 86 en
-`kma`, 39 en `kernel-abi`, 23 en `kernel-user`, 12 en `free-list-alloc`, 6 en
-`kernel-tools` y 3 en `kernel-boot`.
-Los tests de los demás crates se ejecutan aparte y no forman parte de los de
-este crate.
+número desconocido (`-ENOSYS`). El total de 2091 corresponde al corte
+2026-12-14; en este corte `kernel-fs` suma 330 tests, `kernel-gfx` 106 y
+`kernel-abi` 40. Los tests de los demás crates se ejecutan aparte y no forman
+parte de los de este crate.
 
 ### Scheduler y procesos
 
@@ -234,13 +233,15 @@ este crate.
   liberación al cerrar y `dup` compartido. Los tests de tmpfs cubren
   `mknod_creates_regular_files_and_fifos` y el rechazo de duplicados, tipos no
   soportados e I/O directo al inodo (`ENXIO`).
-- Tests de readiness y epoll (`fd/poll.rs`, `fd/epoll.rs`): consola, ficheros
-  (incluido `EPOLLET`: un borde por transición y rearme tras vaciar el pipe o
-  con `EPOLL_CTL_MOD`),
-  y PTY en su dirección, `POLLNVAL` para fd cerrado, pipe vacío/lleno/EOF/peer
-  cerrado (`POLLIN`/`POLLOUT`/`POLLHUP`/`POLLERR`), `epoll_ctl`
-  `ADD`/`MOD`/`DEL` con `EEXIST`/`ENOENT`/`EBADF`/`EINVAL`, `epoll_collect`
-  con datos y `data`, y descarte de un fd cerrado de la lista de intereses.
+- Tests de readiness y epoll (`fd/poll.rs`, `fd/epoll.rs`, `syscall/f6*_tests.rs`):
+  `PollState` con contador de pipe/eventfd, consola, ficheros, PTY y
+  `POLLNVAL` para fd cerrado, pipe vacío/lleno/EOF/peer cerrado
+  (`POLLIN`/`POLLOUT`/`POLLHUP`/`POLLERR`), `epoll_ctl`
+  `ADD`/`MOD`/`DEL` con `EEXIST`/`ENOENT`/`EBADF`/`EINVAL`, `EPOLLET` por
+  registro (un borde por transición/contador, rearme al vaciar o con `MOD`,
+  actividad ajena que no rearma), `EPOLLONESHOT` que desarma hasta `MOD`,
+  `epoll_collect` con datos y `data`, descarte de fd cerrado/token reciclado y
+  aceptación de timerfd/sockets/eventfd.
 - Tests de `process::pending`: `set`/`take`/`clear` por slot, slots fuera de
   rango, wake de `PipeRead`/`PipeWrite`, de `EventfdRead` al escribir el
   contador y de `Poll`/`Epoll` cuando cambia un pipe o un eventfd, y deadlines
@@ -474,9 +475,11 @@ este crate.
   payload y repite con `epoll_create1`/`epoll_ctl(ADD)`/`epoll_wait(-1)`
   comprobando `events` y `data`. Exige `poll ok`, `epoll ok` y
   `poll: status=0`; no necesita busybox. Limitaciones: timeout en ticks sin
-  calibrar, sin `epoll_create`, `EPOLLET`, `EPOLLONESHOT` ni anidamiento, y
-  `ppoll` ignora la máscara de señales (las señales cancelan con `EINTR`).
-  Eventfd tiene tests de host propios y no se añade al fixture `polltest`.
+  calibrar, sin `epoll_create`, `EPOLLEXCLUSIVE` ni anidamiento; `EPOLLET` y
+  `EPOLLONESHOT` están cubiertos por tests host (`fd/epoll.rs`,
+  `syscall/f6_tests.rs`, `syscall/f6_epoll_tests.rs`), y `ppoll` ignora la
+  máscara de señales (las señales cancelan con `EINTR`). Eventfd tiene tests de
+  host propios y no se añade al fixture `polltest`.
 - Smoke `filemap` en QEMU/OVMF (`filemap-smoke.py`): mapea `/hello.txt`
   (tmpfs) y `/usr/bin/hello-dyn` (`CpioFs`) con `mmap` file-backed; exige
   `filemap: ok`, `filemap: status=0` y, cuando el `CpioFs` está presente,

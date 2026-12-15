@@ -41,6 +41,7 @@ use kernel_libs::cpio::CpioArchive;
 use kernel_libs::elf::{ET_DYN, Elf64Header};
 
 use crate::dynamic::{self, AuxvValues, InterpPlan, MainPlan};
+use crate::process::{ExecImage, FileCapability};
 use crate::user::{self, LoadedUser};
 
 /// Maximum number of initramfs symlinks followed by one `execve`.
@@ -60,6 +61,12 @@ const MAX_EXECUTABLE_BYTES: u64 = 64 * 1024 * 1024;
 /// `ENOEXEC` when the ELF cannot be loaded. All error paths keep the old
 /// address space active.
 pub fn execve(path: &str, argv: &[String], envp: &[String]) -> KernelResult<()> {
+    execve_with_meta(path, argv, envp).map(|_| ())
+}
+
+/// Like [`execve`] but returns the executable's credential metadata for the
+/// post-exec capabilities/setuid update.
+pub fn execve_with_meta(path: &str, argv: &[String], envp: &[String]) -> KernelResult<ExecImage> {
     let frame = current_frame().ok_or(KernelError::InvalidArgument)?;
     let old_root = crate::process::current_root().ok_or(KernelError::InvalidArgument)?;
     let fs_root = crate::process::current_fs_root();
@@ -81,6 +88,12 @@ pub fn execve(path: &str, argv: &[String], envp: &[String]) -> KernelResult<()> 
         Some(resolve_executable(&archive, name)?)
     } else {
         None
+    };
+    let vfs_selected = vfs_image.as_deref().is_some_and(|data| !data.is_empty());
+    let credential_source = if vfs_selected {
+        load_exec_image(path)?
+    } else {
+        ExecImage::default()
     };
     let data = select_executable_image(vfs_image.as_deref(), cpio_image)?;
 
@@ -210,7 +223,25 @@ pub fn execve(path: &str, argv: &[String], envp: &[String]) -> KernelResult<()> 
     if !reset_frame_for_exec(frame, loaded.entry, loaded.stack_top) {
         halt();
     }
-    Ok(())
+    Ok(credential_source)
+}
+
+/// Collect capability and setuid/setgid metadata of the VFS executable.
+pub(crate) fn load_exec_image(path: &str) -> KernelResult<ExecImage> {
+    let inode = crate::vfs::inode_at(path)?;
+    let mode = inode.mode().get();
+    let file_caps = match crate::vfs::read_capability_inode(inode.as_ref(), Some(path)) {
+        Some(bytes) => Some(FileCapability::parse(&bytes)?),
+        None => None,
+    };
+    Ok(ExecImage {
+        file_caps,
+        setuid: mode & 0o4000 != 0,
+        setgid: mode & 0o2000 != 0,
+        uid: inode.uid(),
+        gid: inode.gid(),
+        nosuid: crate::vfs::mount_nosuid_for_path(path),
+    })
 }
 
 /// Whether `elf` needs the bias-aware loader instead of the fixed low loader.

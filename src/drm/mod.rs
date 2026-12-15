@@ -19,9 +19,11 @@
 //! and releases it on `munmap`, `exec` and `exit`.
 
 pub(crate) mod backend;
+pub(crate) mod events;
 pub(crate) mod file;
 pub(crate) mod ioctl;
 mod memory;
+pub(crate) mod props;
 mod virtio;
 
 #[cfg(test)]
@@ -41,10 +43,14 @@ use virtio::VirtioGpuBackend;
 
 /// Devtmpfs path published by [`init`].
 pub const DRM_CARD_PATH: &str = "/dev/dri/card0";
-/// DRM major used by `card0` (Linux `drm` major).
+/// Devtmpfs render-node path published by [`init`].
+pub const DRM_RENDER_PATH: &str = "/dev/dri/renderD128";
+/// DRM major used by `card0`/`renderD128` (Linux `drm` major).
 pub const DRM_MAJOR: u32 = 226;
 /// `card0` minor.
 pub const DRM_MINOR: u32 = 0;
+/// First render-node minor (`128` for `renderD128`).
+pub const DRM_RENDER_MINOR: u32 = 128;
 
 /// Publish `/dev/dri/card0` behind the selected backend.
 ///
@@ -57,8 +63,16 @@ pub const DRM_MINOR: u32 = 0;
 pub fn init() -> KernelResult<()> {
     let backend = select_backend();
     log_kind(backend.kind());
-    let node: Arc<dyn CharDevice> = Arc::new(DrmNode::new(backend));
-    devfs::register_char_device("dri/card0", DRM_MAJOR, DRM_MINOR, node)
+    let node: Arc<dyn CharDevice> = Arc::new(DrmNode::new(Arc::clone(&backend)));
+    devfs::register_char_device("dri/card0", DRM_MAJOR, DRM_MINOR, node)?;
+    let render: Arc<dyn CharDevice> = Arc::new(DrmNode::new_render(backend));
+    if let Err(error) =
+        devfs::register_char_device("dri/renderD128", DRM_MAJOR, DRM_RENDER_MINOR, render)
+    {
+        let _ = devfs::unregister_char_device("dri/card0");
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Selection result independent from the probe: a missing device keeps the
@@ -124,5 +138,7 @@ pub(crate) fn kernel_error(error: DrmError) -> KernelError {
         DrmError::InvalidArgument => Errno::EINVAL,
         DrmError::NotSupported => Errno::ENOTTY,
         DrmError::NoSpace => Errno::ENOSPC,
+        DrmError::AccessDenied => Errno::EACCES,
+        DrmError::OperationNotSupported => Errno::EOPNOTSUPP,
     })
 }

@@ -6,9 +6,11 @@
 //! visible VFS by `move_mount(2)`.
 //!
 //! Only tmpfs is accepted. Options are validated by name and their user
-//! pointers are copied by the syscall layer, but only the mount-flag options
-//! (`ro`, `rw`, `nosuid`, `nodev`, `noexec`, atime variants) are applied; size
-//! and inode limits remain ignored like the classic `mount(2)` path.
+//! pointers are copied by the syscall layer. Mount-flag options (`ro`, `rw`,
+//! `nosuid`, `nodev`, `noexec`, atime variants) and the tmpfs data options
+//! (`mode=`, `size=`, `uid=`, `gid=`, `nr_inodes=`) are forwarded and applied
+//! on `CMD_CREATE` and `CMD_RECONFIGURE`; unknown recognized names stay
+//! validated no-ops as before.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -16,32 +18,108 @@ use alloc::vec::Vec;
 
 use kernel_abi::Errno;
 use kernel_core::{KernelError, KernelResult};
-use kernel_fs::mount::MountFlags;
+use kernel_fs::ProcFs;
+use kernel_fs::mount::{DetachedMountTree, MountFlags, MountPoint};
 use kernel_fs::tmpfs::Tmpfs;
+use kernel_fs::vfs::FileSystem;
 use kernel_fs::vfs::InodeRef;
 
 use crate::vfs;
+use crate::vfs::permissions;
 
 use super::table::{FdObject, fd_insert, fd_object};
 
+/// Filesystem type realized by an [`FsContext`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FsKind {
+    Tmpfs,
+    Proc,
+}
+
 /// A pending or realized mount context behind an `fsopen(2)` descriptor.
 pub struct FsContext {
+    kind: FsKind,
     ready: bool,
     root: Option<InodeRef>,
     flags: MountFlags,
     /// Detached mount targets created by `fsmount(2)` on this context, with
     /// the per-mount attributes they were created with.
     mounts: Vec<(String, MountFlags)>,
+    /// Pending `mode=` option collected from `fsconfig(SET_STRING)`.
+    mode: Option<String>,
+    /// Pending `size=` option collected from `fsconfig(SET_STRING)`.
+    size: Option<String>,
+    /// Pending `uid=`/`gid=`/`nr_inodes=` options collected as strings and
+    /// validated when the tmpfs instance is realized or reconfigured.
+    uid: Option<String>,
+    gid: Option<String>,
+    nr_inodes: Option<String>,
+    /// Realized tmpfs instance so reconfiguration can update its root options.
+    tmpfs: Option<Tmpfs>,
 }
 
 impl FsContext {
-    fn new() -> Self {
+    fn new(kind: FsKind) -> Self {
         Self {
+            kind,
             ready: false,
             root: None,
             flags: MountFlags::empty(),
             mounts: Vec::new(),
+            mode: None,
+            size: None,
+            uid: None,
+            gid: None,
+            nr_inodes: None,
+            tmpfs: None,
         }
+    }
+
+    fn mount_data(&self) -> String {
+        let mut data = String::new();
+        for (key, value) in [
+            ("mode", &self.mode),
+            ("size", &self.size),
+            ("uid", &self.uid),
+            ("gid", &self.gid),
+            ("nr_inodes", &self.nr_inodes),
+        ] {
+            let Some(value) = value else {
+                continue;
+            };
+            if !data.is_empty() {
+                data.push(',');
+            }
+            data.push_str(key);
+            data.push('=');
+            data.push_str(value);
+        }
+        data
+    }
+
+    fn realize(&mut self) -> KernelResult<InodeRef> {
+        match self.kind {
+            FsKind::Tmpfs => {
+                let filesystem = Tmpfs::with_mount_data(&self.mount_data())?;
+                let root = filesystem.root();
+                self.tmpfs = Some(filesystem);
+                Ok(root)
+            }
+            FsKind::Proc => {
+                crate::proc_backend::install();
+                let root = ProcFs::new().mount("", MountFlags::empty())?;
+                Ok(root)
+            }
+        }
+    }
+
+    fn reapply_options(&self) -> KernelResult<()> {
+        if self.kind == FsKind::Tmpfs
+            && let Some(tmpfs) = &self.tmpfs
+        {
+            tmpfs.apply_mount_data(&self.mount_data())?;
+        }
+        Ok(())
     }
 }
 
@@ -51,13 +129,55 @@ impl FsContext {
 /// hidden target in the VFS; dropping the last descriptor removes it. Once
 /// moved, `moved` is set and the descriptor cannot be moved a second time, but
 /// it keeps working as a directory reference for `openat(mfd, ".", ...)`.
+enum MountSource {
+    /// Single mount attached at a hidden target until `move_mount`.
+    Hidden(String),
+    /// Detached tree cloned by `open_tree(OPEN_TREE_CLONE)`.
+    Tree(DetachedMountTree),
+    /// Reference to the existing mount at a path (`open_tree` without clone).
+    Reference(String),
+}
+
 pub struct MountFd {
     path: String,
     root: InodeRef,
+    source: MountSource,
     moved: bool,
+    /// `mount_setattr` updates queued before a detached tree is attached.
+    pending_attrs: Vec<(u32, u32, bool)>,
 }
 
 impl MountFd {
+    fn new_hidden(path: String, root: InodeRef) -> Self {
+        Self {
+            path: path.clone(),
+            root,
+            source: MountSource::Hidden(path),
+            moved: false,
+            pending_attrs: Vec::new(),
+        }
+    }
+
+    fn new_tree(tree: DetachedMountTree, root: InodeRef) -> Self {
+        Self {
+            path: String::new(),
+            root,
+            source: MountSource::Tree(tree),
+            moved: false,
+            pending_attrs: Vec::new(),
+        }
+    }
+
+    fn new_reference(target: String, root: InodeRef) -> Self {
+        Self {
+            path: target.clone(),
+            root,
+            source: MountSource::Reference(target),
+            moved: false,
+            pending_attrs: Vec::new(),
+        }
+    }
+
     pub(super) fn root(&self) -> &InodeRef {
         &self.root
     }
@@ -73,8 +193,10 @@ impl MountFd {
 
 impl Drop for MountFd {
     fn drop(&mut self) {
-        if !self.moved {
-            vfs::remove_detached_mount(&self.path);
+        if !self.moved
+            && let MountSource::Hidden(path) = &self.source
+        {
+            vfs::remove_detached_mount(path);
         }
     }
 }
@@ -93,12 +215,17 @@ pub enum FsConfigCommand<'a> {
 
 /// Create an `fsopen(2)` descriptor for `fs_name`.
 ///
-/// Only `"tmpfs"` is supported; any other filesystem type returns `ENODEV`.
+/// `"tmpfs"` and `"proc"` are supported; any other filesystem type returns
+/// `ENODEV`. Procfs accepts the mount options used by systemd namespace setup
+/// (`hidepid=`, `gid=`, `subset=`) and the generic VFS flag options.
 pub fn fd_fsopen(slot: usize, fs_name: &str, cloexec: bool) -> KernelResult<u64> {
-    if fs_name != "tmpfs" {
-        return Err(KernelError::Abi(Errno::ENODEV));
-    }
-    fd_insert(slot, FdObject::FsContext(FsContext::new()), cloexec)
+    permissions::require_sys_admin()?;
+    let kind = match fs_name {
+        "tmpfs" => FsKind::Tmpfs,
+        "proc" => FsKind::Proc,
+        _ => return Err(KernelError::Abi(Errno::ENODEV)),
+    };
+    fd_insert(slot, FdObject::FsContext(FsContext::new(kind)), cloexec)
 }
 
 /// Validate that `fd` is an open filesystem-context descriptor.
@@ -109,6 +236,35 @@ pub fn fd_fs_check_context(slot: usize, fd: u64) -> KernelResult<()> {
         FdObject::FsContext(_) => Ok(()),
         _ => Err(KernelError::Abi(Errno::EINVAL)),
     }
+}
+
+/// True for option names accepted by procfs on the new mount API.
+fn is_proc_option(key: &str) -> bool {
+    matches!(
+        key,
+        "hidepid"
+            | "gid"
+            | "subset"
+            | "source"
+            | "ro"
+            | "rw"
+            | "relatime"
+            | "noatime"
+            | "nodiratime"
+            | "strictatime"
+            | "lazytime"
+            | "nosuid"
+            | "suid"
+            | "nodev"
+            | "dev"
+            | "noexec"
+            | "exec"
+            | "nosymfollow"
+            | "sync"
+            | "dirsync"
+            | "silent"
+            | "loud"
+    )
 }
 
 /// True for option names accepted by tmpfs on the new mount API.
@@ -192,15 +348,45 @@ fn apply_flag_option(flags: &mut MountFlags, key: &str) {
     }
 }
 
-fn validate_option_key(key: &str) -> KernelResult<()> {
-    if key.is_empty() || !is_tmpfs_option(key) {
+fn validate_option_key(kind: FsKind, key: &str) -> KernelResult<()> {
+    let accepted = match kind {
+        FsKind::Tmpfs => is_tmpfs_option(key),
+        FsKind::Proc => is_proc_option(key),
+    };
+    if key.is_empty() || !accepted {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
     Ok(())
 }
 
+/// Validate a procfs string option value.
+fn validate_proc_value(key: &str, value: &str) -> KernelResult<()> {
+    match key {
+        "hidepid" => {
+            if matches!(value, "0" | "1" | "2" | "invisible" | "off") {
+                Ok(())
+            } else {
+                Err(KernelError::Abi(Errno::EINVAL))
+            }
+        }
+        "gid" => value
+            .parse::<u32>()
+            .map(|_| ())
+            .map_err(|_| KernelError::Abi(Errno::EINVAL)),
+        "subset" => {
+            if value == "pid" {
+                Ok(())
+            } else {
+                Err(KernelError::Abi(Errno::EINVAL))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Apply a `fsconfig(2)` operation to `fd`.
 pub fn fd_fsconfig(slot: usize, fd: u64, command: FsConfigCommand<'_>) -> KernelResult<()> {
+    permissions::require_sys_admin()?;
     let object = fd_object(slot, fd)?;
     let mut reconfigure: Option<(MountFlags, Vec<(String, MountFlags)>)> = None;
     {
@@ -210,36 +396,49 @@ pub fn fd_fsconfig(slot: usize, fd: u64, command: FsConfigCommand<'_>) -> Kernel
         };
         match command {
             FsConfigCommand::SetFlag { key } => {
-                validate_option_key(key)?;
+                validate_option_key(context.kind, key)?;
                 apply_flag_option(&mut context.flags, key);
             }
             FsConfigCommand::SetString { key, value } => {
-                validate_option_key(key)?;
+                validate_option_key(context.kind, key)?;
                 if value.len() > 4096 {
                     return Err(KernelError::Abi(Errno::EINVAL));
                 }
+                if context.kind == FsKind::Proc {
+                    validate_proc_value(key, value)?;
+                } else {
+                    match key {
+                        "mode" => context.mode = Some(String::from(value)),
+                        "size" => context.size = Some(String::from(value)),
+                        "uid" => context.uid = Some(String::from(value)),
+                        "gid" => context.gid = Some(String::from(value)),
+                        "nr_inodes" => context.nr_inodes = Some(String::from(value)),
+                        _ => {}
+                    }
+                }
             }
             FsConfigCommand::SetBinary { key } => {
-                validate_option_key(key)?;
+                validate_option_key(context.kind, key)?;
             }
             FsConfigCommand::SetPath { key, value } => {
-                validate_option_key(key)?;
+                validate_option_key(context.kind, key)?;
                 if value.len() > 4096 {
                     return Err(KernelError::Abi(Errno::EINVAL));
                 }
             }
             FsConfigCommand::SetFd { key } => {
-                validate_option_key(key)?;
+                validate_option_key(context.kind, key)?;
             }
             FsConfigCommand::Create => {
                 if !context.ready {
-                    let filesystem = Tmpfs::new();
-                    context.root = Some(filesystem.root());
+                    let root = context.realize()?;
+                    context.root = Some(root);
                     context.ready = true;
                 } else {
                     // A repeated `CMD_CREATE` also re-applies the pending
                     // flags, which doubles as the compatibility path for
                     // callers using the compressed legacy command number.
+                    context.reapply_options()?;
                     reconfigure = Some((context.flags, context.mounts.clone()));
                 }
             }
@@ -247,14 +446,15 @@ pub fn fd_fsconfig(slot: usize, fd: u64, command: FsConfigCommand<'_>) -> Kernel
                 if context.ready {
                     return Err(KernelError::Abi(Errno::EINVAL));
                 }
-                let filesystem = Tmpfs::new();
-                context.root = Some(filesystem.root());
+                let root = context.realize()?;
+                context.root = Some(root);
                 context.ready = true;
             }
             FsConfigCommand::Reconfigure => {
                 if !context.ready {
                     return Err(KernelError::Abi(Errno::EINVAL));
                 }
+                context.reapply_options()?;
                 reconfigure = Some((context.flags, context.mounts.clone()));
             }
         }
@@ -277,6 +477,7 @@ pub fn fd_fsconfig(slot: usize, fd: u64, command: FsConfigCommand<'_>) -> Kernel
 /// hidden target and owned by the returned descriptor until `move_mount(2)`
 /// consumes it.
 pub fn fd_fsmount(slot: usize, fs_fd: u64, cloexec: bool, ms_flags: u32) -> KernelResult<u64> {
+    permissions::require_sys_admin()?;
     let object = fd_object(slot, fs_fd)?;
     let (root, base_flags) = {
         let entry = object.lock();
@@ -294,11 +495,7 @@ pub fn fd_fsmount(slot: usize, fs_fd: u64, cloexec: bool, ms_flags: u32) -> Kern
     let attrs = vfs::mount_flags_from_attr(ms_flags)?;
     let flags = base_flags | attrs;
     let hidden = vfs::attach_detached_mount(Arc::clone(&root), flags)?;
-    let mount = MountFd {
-        path: hidden.clone(),
-        root,
-        moved: false,
-    };
+    let mount = MountFd::new_hidden(hidden.clone(), root);
     let fd = match fd_insert(slot, FdObject::Mount(mount), cloexec) {
         Ok(fd) => fd,
         Err(error) => {
@@ -315,6 +512,78 @@ pub fn fd_fsmount(slot: usize, fs_fd: u64, cloexec: bool, ms_flags: u32) -> Kern
         }
     }
     Ok(fd)
+}
+
+/// Install a detached tree from `open_tree(OPEN_TREE_CLONE)` as a mount fd.
+pub fn fd_open_tree_detached(
+    slot: usize,
+    tree: DetachedMountTree,
+    cloexec: bool,
+) -> KernelResult<u64> {
+    let root = tree.root_inode().ok_or(KernelError::NotFound)?;
+    fd_insert(
+        slot,
+        FdObject::Mount(MountFd::new_tree(tree, root)),
+        cloexec,
+    )
+}
+
+/// Install a reference mount fd from `open_tree` without `OPEN_TREE_CLONE`.
+pub fn fd_open_tree_reference(
+    slot: usize,
+    mount: MountPoint,
+    target: String,
+    cloexec: bool,
+) -> KernelResult<u64> {
+    let root = Arc::clone(mount.root());
+    fd_insert(
+        slot,
+        FdObject::Mount(MountFd::new_reference(target, root)),
+        cloexec,
+    )
+}
+
+/// Whether `fd` is a mount descriptor (`fsmount`/`open_tree`), open or moved.
+pub fn fd_is_mount_object(slot: usize, fd: u64) -> KernelResult<bool> {
+    let object = fd_object(slot, fd)?;
+    let entry = object.lock();
+    Ok(matches!(&*entry, FdObject::Mount(_)))
+}
+
+/// Apply `mount_setattr(2)` attributes through a mount descriptor.
+///
+/// Hidden single mounts and moved mounts update their namespace entry
+/// immediately; detached trees from `open_tree(OPEN_TREE_CLONE)` queue the
+/// validated update and apply it once `move_mount` attaches the tree.
+pub fn fd_mount_setattr(
+    slot: usize,
+    fd: u64,
+    attr_set: u32,
+    attr_clr: u32,
+    recursive: bool,
+) -> KernelResult<()> {
+    permissions::require_sys_admin()?;
+    kernel_fs::mount::MountAttrUpdate::new(attr_set, attr_clr).validate()?;
+    let object = fd_object(slot, fd)?;
+    let target = {
+        let mut entry = object.lock();
+        match &mut *entry {
+            FdObject::Mount(mount) if mount.is_moved() => Some(String::from(mount.path())),
+            FdObject::Mount(mount) => match &mount.source {
+                MountSource::Hidden(path) => Some(path.clone()),
+                MountSource::Reference(path) => Some(path.clone()),
+                MountSource::Tree(_) => {
+                    mount.pending_attrs.push((attr_set, attr_clr, recursive));
+                    None
+                }
+            },
+            _ => return Err(KernelError::Abi(Errno::EINVAL)),
+        }
+    };
+    match target {
+        Some(path) => vfs::set_mount_attrs(&path, attr_set, attr_clr, recursive),
+        None => Ok(()),
+    }
 }
 
 /// Path of an unmoved/attached mount descriptor, used as the source of
@@ -337,251 +606,49 @@ pub fn fd_mount_fd_path(slot: usize, fd: u64) -> KernelResult<String> {
 /// moves. On success the mount is marked moved so a second call fails with
 /// `EINVAL`; on error the mount remains detached for a retry.
 pub fn fd_move_mount_to(slot: usize, mount_fd: u64, target: &str) -> KernelResult<()> {
+    permissions::require_sys_admin()?;
     let object = fd_object(slot, mount_fd)?;
-    let hidden = {
+    enum Source {
+        Hidden(String),
+        Tree(DetachedMountTree),
+        Reference(String),
+    }
+    let source = {
         let entry = object.lock();
         match &*entry {
-            FdObject::Mount(mount) if !mount.is_moved() => String::from(mount.path()),
+            FdObject::Mount(mount) if !mount.is_moved() => match &mount.source {
+                MountSource::Hidden(path) => Source::Hidden(path.clone()),
+                MountSource::Tree(tree) => Source::Tree(tree.clone()),
+                MountSource::Reference(path) => Source::Reference(path.clone()),
+            },
             _ => return Err(KernelError::Abi(Errno::EINVAL)),
         }
     };
-    vfs::move_detached_mount(&hidden, target)?;
-    let mut entry = object.lock();
-    if let FdObject::Mount(mount) = &mut *entry {
-        mount.moved = true;
-        mount.path = String::from(target);
+    match source {
+        Source::Hidden(path) => vfs::move_detached_mount(&path, target)?,
+        Source::Tree(tree) => vfs::attach_detached_tree(&tree, target)?,
+        Source::Reference(path) => {
+            if path == target {
+                return Err(KernelError::InvalidArgument);
+            }
+            vfs::move_mount_path(&path, target)?;
+        }
+    }
+    let pending = {
+        let mut entry = object.lock();
+        if let FdObject::Mount(mount) = &mut *entry {
+            mount.moved = true;
+            mount.path = String::from(target);
+            core::mem::take(&mut mount.pending_attrs)
+        } else {
+            Vec::new()
+        }
+    };
+    for (attr_set, attr_clr, recursive) in pending {
+        crate::vfs::set_mount_attrs(target, attr_set, attr_clr, recursive)?;
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fd::ops::{fd_close, fd_close_all, fd_init};
-    use crate::fd::{fd_dir_path, fd_dup, fd_get_cloexec, fd_stat};
-
-    const SLOT: usize = 0;
-
-    fn setup() {
-        crate::vfs::init().unwrap();
-        fd_init(SLOT).unwrap();
-    }
-
-    fn cleanup() {
-        fd_close_all(SLOT);
-        fd_init(SLOT).unwrap();
-    }
-
-    #[test]
-    fn mount_api_roundtrip_attaches_tmpfs_at_target() {
-        let _guard = crate::vfs::TEST_LOCK.lock();
-        setup();
-
-        let fs_fd = fd_fsopen(SLOT, "tmpfs", true).unwrap();
-        assert!(fd_get_cloexec(SLOT, fs_fd).unwrap());
-        fd_fsconfig(
-            SLOT,
-            fs_fd,
-            FsConfigCommand::SetString {
-                key: "mode",
-                value: "0700",
-            },
-        )
-        .unwrap();
-        fd_fsconfig(SLOT, fs_fd, FsConfigCommand::SetFlag { key: "noswap" }).unwrap();
-        fd_fsconfig(SLOT, fs_fd, FsConfigCommand::Create).unwrap();
-
-        let mfd = fd_fsmount(
-            SLOT,
-            fs_fd,
-            true,
-            kernel_abi::mount::MOUNT_ATTR_NOSUID
-                | kernel_abi::mount::MOUNT_ATTR_NODEV
-                | kernel_abi::mount::MOUNT_ATTR_NOEXEC,
-        )
-        .unwrap();
-        assert!(fd_get_cloexec(SLOT, mfd).unwrap());
-        assert_eq!(
-            fd_stat(SLOT, mfd).unwrap().mode & kernel_fs::vfs::S_IFMT,
-            kernel_fs::vfs::S_IFDIR
-        );
-        // The mount descriptor works as a directory before being attached.
-        let hidden = fd_dir_path(SLOT, mfd).unwrap().unwrap();
-        assert!(vfs::is_detached_mount_path(&hidden));
-        assert!(!vfs::mount_table().iter().any(|m| m.target() == hidden));
-
-        // Reconfigure to read-only before moving it into the visible tree.
-        fd_fsconfig(SLOT, fs_fd, FsConfigCommand::SetFlag { key: "ro" }).unwrap();
-        fd_fsconfig(SLOT, fs_fd, FsConfigCommand::Reconfigure).unwrap();
-
-        fd_move_mount_to(SLOT, mfd, "/mnt").unwrap();
-        assert_eq!(
-            fd_dir_path(SLOT, mfd).unwrap().unwrap(),
-            String::from("/mnt")
-        );
-
-        let mounts = vfs::mount_table();
-        let mount = mounts
-            .iter()
-            .find(|mount| mount.target() == "/mnt")
-            .expect("tmpfs mounted at /mnt");
-        assert!(mount.flags().contains(MountFlags::RDONLY));
-        assert!(mount.flags().contains(MountFlags::NOSUID));
-        assert!(mount.flags().contains(MountFlags::NODEV));
-        assert!(mount.flags().contains(MountFlags::NOEXEC));
-
-        // The attached tree is writable only if not read-only; this one is RO.
-        assert_eq!(
-            crate::vfs::open(
-                "/mnt/file",
-                kernel_abi::flags::OpenFlags::CREAT | kernel_abi::flags::OpenFlags::WRONLY,
-                kernel_abi::types::Mode::new(0o600),
-            )
-            .unwrap_err(),
-            KernelError::Abi(Errno::EROFS)
-        );
-
-        // A second move on the same descriptor must fail.
-        assert_eq!(
-            fd_move_mount_to(SLOT, mfd, "/tmp").unwrap_err(),
-            KernelError::Abi(Errno::EINVAL)
-        );
-
-        let _ = crate::vfs::umount("/mnt");
-        fd_close(SLOT, mfd).unwrap();
-        fd_close(SLOT, fs_fd).unwrap();
-        cleanup();
-    }
-
-    #[test]
-    fn move_mount_validates_target_exists_and_is_a_directory() {
-        let _guard = crate::vfs::TEST_LOCK.lock();
-        setup();
-        let fs_fd = fd_fsopen(SLOT, "tmpfs", false).unwrap();
-        fd_fsconfig(SLOT, fs_fd, FsConfigCommand::Create).unwrap();
-        let mfd = fd_fsmount(SLOT, fs_fd, false, 0).unwrap();
-
-        assert_eq!(
-            fd_move_mount_to(SLOT, mfd, "/does-not-exist").unwrap_err(),
-            KernelError::NotFound
-        );
-        assert_eq!(
-            fd_move_mount_to(SLOT, mfd, "/hello.txt").unwrap_err(),
-            KernelError::Abi(Errno::ENOTDIR)
-        );
-        // A failed move leaves the mount detached and retryable.
-        fd_move_mount_to(SLOT, mfd, "/mnt").unwrap();
-        assert!(vfs::mount_table().iter().any(|m| m.target() == "/mnt"));
-        let _ = vfs::umount("/mnt");
-
-        fd_close(SLOT, mfd).unwrap();
-        fd_close(SLOT, fs_fd).unwrap();
-        cleanup();
-    }
-
-    #[test]
-    fn closed_context_and_mount_cleanup_the_hidden_mount() {
-        let _guard = crate::vfs::TEST_LOCK.lock();
-        setup();
-
-        let fs_fd = fd_fsopen(SLOT, "tmpfs", false).unwrap();
-        assert_eq!(
-            fd_fsmount(SLOT, fs_fd, false, 0).unwrap_err(),
-            KernelError::Abi(Errno::EINVAL)
-        );
-        fd_fsconfig(SLOT, fs_fd, FsConfigCommand::Create).unwrap();
-        let mfd = fd_fsmount(SLOT, fs_fd, false, 0).unwrap();
-        let hidden = fd_dir_path(SLOT, mfd).unwrap().unwrap();
-        fd_close(SLOT, mfd).unwrap();
-        assert!(!vfs::mount_table().iter().any(|m| m.target() == hidden));
-        // The internal entry is gone from the registry too.
-        assert_eq!(vfs::stat_path(&hidden).unwrap_err(), KernelError::NotFound);
-        fd_close(SLOT, fs_fd).unwrap();
-        cleanup();
-    }
-
-    #[test]
-    fn fsopen_rejects_unknown_filesystems_and_flags() {
-        let _guard = crate::vfs::TEST_LOCK.lock();
-        setup();
-        assert_eq!(
-            fd_fsopen(SLOT, "proc", false).unwrap_err(),
-            KernelError::Abi(Errno::ENODEV)
-        );
-        assert_eq!(
-            fd_fsopen(SLOT, "ramfs", false).unwrap_err(),
-            KernelError::Abi(Errno::ENODEV)
-        );
-        cleanup();
-    }
-
-    #[test]
-    fn invalid_fsconfig_options_and_mount_attrs_are_rejected() {
-        let _guard = crate::vfs::TEST_LOCK.lock();
-        setup();
-        let fs_fd = fd_fsopen(SLOT, "tmpfs", false).unwrap();
-        assert_eq!(
-            fd_fsconfig(
-                SLOT,
-                fs_fd,
-                FsConfigCommand::SetFd {
-                    key: "adefinitelynotexistingmountoption",
-                },
-            )
-            .unwrap_err(),
-            KernelError::Abi(Errno::EINVAL)
-        );
-        assert_eq!(
-            fd_fsconfig(SLOT, fs_fd, FsConfigCommand::Reconfigure).unwrap_err(),
-            KernelError::Abi(Errno::EINVAL)
-        );
-        fd_fsconfig(SLOT, fs_fd, FsConfigCommand::Create).unwrap();
-        assert_eq!(
-            fd_fsmount(SLOT, fs_fd, false, 0x100).unwrap_err(),
-            KernelError::Abi(Errno::EINVAL)
-        );
-        assert_eq!(
-            fd_fsmount(
-                SLOT,
-                fs_fd,
-                false,
-                kernel_abi::mount::MOUNT_ATTR_NOATIME | kernel_abi::mount::MOUNT_ATTR_STRICTATIME,
-            )
-            .unwrap_err(),
-            KernelError::Abi(Errno::EINVAL)
-        );
-        fd_close(SLOT, fs_fd).unwrap();
-        // Closed context: EBADF.
-        assert_eq!(
-            fd_fsconfig(SLOT, fs_fd, FsConfigCommand::Create).unwrap_err(),
-            KernelError::Abi(Errno::EBADF)
-        );
-        cleanup();
-    }
-
-    #[test]
-    fn dup_shares_context_and_mount_state() {
-        let _guard = crate::vfs::TEST_LOCK.lock();
-        setup();
-        let fs_fd = fd_fsopen(SLOT, "tmpfs", false).unwrap();
-        let dup_fs = fd_dup(SLOT, fs_fd, 0).unwrap();
-        fd_fsconfig(SLOT, dup_fs, FsConfigCommand::Create).unwrap();
-        let mfd = fd_fsmount(SLOT, fs_fd, false, 0).unwrap();
-        let dup_mfd = fd_dup(SLOT, mfd, 0).unwrap();
-
-        // Closing the original mount descriptor keeps the hidden mount alive
-        // through the duplicate.
-        fd_close(SLOT, mfd).unwrap();
-        assert!(fd_mount_fd_path(SLOT, dup_mfd).is_ok());
-        fd_move_mount_to(SLOT, dup_mfd, "/mnt").unwrap();
-        assert_eq!(
-            fd_move_mount_to(SLOT, dup_mfd, "/tmp").unwrap_err(),
-            KernelError::Abi(Errno::EINVAL)
-        );
-        let _ = vfs::umount("/mnt");
-        fd_close(SLOT, dup_mfd).unwrap();
-        fd_close(SLOT, dup_fs).unwrap();
-        fd_close(SLOT, fs_fd).unwrap();
-        cleanup();
-    }
-}
+mod tests;

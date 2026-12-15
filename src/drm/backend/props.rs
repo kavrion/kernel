@@ -1,0 +1,204 @@
+//! KMS object properties, plane info and property blobs.
+//!
+//! Properties are exposed through the standard `GETPROPERTY`,
+//! `OBJ_GETPROPERTIES`, `OBJ_SETPROPERTY`, `GETPROPBLOB` and
+//! `CREATE/DESTROYPROPBLOB` ioctls. Static property metadata lives in
+//! [`crate::drm::props`]; this module reads the live values from the shared
+//! backend state and manages the blob table.
+
+use alloc::vec::Vec;
+
+use kernel_gfx::drm::{DrmError, MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID};
+
+use crate::drm::props::{
+    PRIMARY_PLANE_ID, PROP_ACTIVE, PROP_CRTC_H, PROP_CRTC_ID, PROP_CRTC_W, PROP_CRTC_X,
+    PROP_CRTC_Y, PROP_DPMS, PROP_FB_ID, PROP_MODE_ID, PROP_SRC_H, PROP_SRC_W, PROP_SRC_X,
+    PROP_SRC_Y, PROP_TYPE, connector_properties, crtc_properties,
+};
+
+use super::state::BlobEntry;
+use super::{AtomicProp, DrmBackend};
+
+/// Plane metadata returned by `MODE_GETPLANE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlaneInfo {
+    pub(crate) id: u32,
+    pub(crate) crtc_id: u32,
+    pub(crate) fb_id: u32,
+    pub(crate) possible_crtcs: u32,
+    pub(crate) gamma_size: u32,
+}
+
+impl DrmBackend {
+    /// Live `(prop_id, value)` pairs attached to a KMS object.
+    pub(crate) fn object_properties(
+        &self,
+        obj_id: u32,
+        obj_type: u32,
+    ) -> Result<Vec<(u32, u64)>, DrmError> {
+        let state = self.state.lock();
+        match obj_type {
+            kernel_gfx::drm::DRM_MODE_OBJECT_CRTC => {
+                if obj_id != MOCK_CRTC_ID {
+                    return Err(DrmError::NotFound);
+                }
+                let active = u64::from(state.scanout.enabled);
+                let mode_blob = u64::from(state.crtc_mode_blob);
+                let mut out = Vec::with_capacity(crtc_properties().len());
+                for id in crtc_properties() {
+                    let value = match *id {
+                        PROP_ACTIVE => active,
+                        PROP_MODE_ID => mode_blob,
+                        _ => 0,
+                    };
+                    out.push((*id, value));
+                }
+                Ok(out)
+            }
+            kernel_gfx::drm::DRM_MODE_OBJECT_CONNECTOR => {
+                if obj_id != MOCK_CONNECTOR_ID {
+                    return Err(DrmError::NotFound);
+                }
+                let crtc_id =
+                    if state.scanout.enabled && state.scanout.connector_id == MOCK_CONNECTOR_ID {
+                        u64::from(MOCK_CRTC_ID)
+                    } else {
+                        0
+                    };
+                let mut out = Vec::with_capacity(connector_properties().len());
+                for id in connector_properties() {
+                    let value = match *id {
+                        PROP_DPMS => u64::from(state.connector_dpms),
+                        PROP_CRTC_ID => crtc_id,
+                        _ => 0,
+                    };
+                    out.push((*id, value));
+                }
+                Ok(out)
+            }
+            kernel_gfx::drm::DRM_MODE_OBJECT_PLANE => {
+                if obj_id != PRIMARY_PLANE_ID {
+                    return Err(DrmError::NotFound);
+                }
+                let plane = state.plane;
+                let mut out = Vec::with_capacity(crate::drm::props::plane_properties().len());
+                for id in crate::drm::props::plane_properties() {
+                    let value = match *id {
+                        PROP_TYPE => 1,
+                        PROP_CRTC_ID => u64::from(plane.crtc_id),
+                        PROP_FB_ID => u64::from(plane.fb_id),
+                        PROP_CRTC_X => (i64::from(plane.crtc_x)) as u64,
+                        PROP_CRTC_Y => (i64::from(plane.crtc_y)) as u64,
+                        PROP_CRTC_W => u64::from(plane.crtc_w),
+                        PROP_CRTC_H => u64::from(plane.crtc_h),
+                        PROP_SRC_X => u64::from(plane.src_x),
+                        PROP_SRC_Y => u64::from(plane.src_y),
+                        PROP_SRC_W => u64::from(plane.src_w),
+                        PROP_SRC_H => u64::from(plane.src_h),
+                        _ => 0,
+                    };
+                    out.push((*id, value));
+                }
+                Ok(out)
+            }
+            kernel_gfx::drm::DRM_MODE_OBJECT_ENCODER => {
+                if obj_id != MOCK_ENCODER_ID {
+                    return Err(DrmError::NotFound);
+                }
+                Ok(Vec::new())
+            }
+            _ => Err(DrmError::InvalidArgument),
+        }
+    }
+
+    /// Information for the single primary plane.
+    pub(crate) fn plane_info(&self, plane_id: u32) -> Result<PlaneInfo, DrmError> {
+        if plane_id != PRIMARY_PLANE_ID {
+            return Err(DrmError::NotFound);
+        }
+        let state = self.state.lock();
+        Ok(PlaneInfo {
+            id: PRIMARY_PLANE_ID,
+            crtc_id: state.plane.crtc_id,
+            fb_id: state.plane.fb_id,
+            possible_crtcs: 1,
+            gamma_size: 0,
+        })
+    }
+
+    /// Create a user-visible property blob with one user reference.
+    pub(crate) fn create_blob(&self, data: Vec<u8>) -> Result<u32, DrmError> {
+        let mut state = self.state.lock();
+        let id = state.allocate_blob().ok_or(DrmError::NoSpace)?;
+        state.blobs.insert(id, BlobEntry { data, refs: 1 });
+        Ok(id)
+    }
+
+    /// Drop one user reference to a property blob.
+    pub(crate) fn destroy_blob(&self, blob_id: u32) -> Result<(), DrmError> {
+        if blob_id == 0 {
+            return Err(DrmError::InvalidArgument);
+        }
+        let mut state = self.state.lock();
+        if !state.blobs.contains_key(&blob_id) {
+            return Err(DrmError::NotFound);
+        }
+        state.blob_put(blob_id);
+        Ok(())
+    }
+
+    /// Copy a property blob's data.
+    pub(crate) fn get_blob(&self, blob_id: u32) -> Result<Vec<u8>, DrmError> {
+        let state = self.state.lock();
+        let blob = state.blobs.get(&blob_id).ok_or(DrmError::NotFound)?;
+        Ok(blob.data.clone())
+    }
+
+    /// Set one legacy object property coherently through the atomic state
+    /// machine.
+    pub(crate) fn set_object_property(
+        &self,
+        obj_id: u32,
+        obj_type: u32,
+        prop_id: u32,
+        value: u64,
+    ) -> Result<(), DrmError> {
+        let prop = AtomicProp {
+            obj_id,
+            obj_type,
+            prop_id,
+            value,
+        };
+        self.atomic_commit(core::slice::from_ref(&prop), false)
+            .map(|_| ())
+    }
+
+    /// `DRM_IOCTL_MODE_DIRTYFB`: validate and accept a damage notification.
+    ///
+    /// Dumb buffers are CPU-coherent and the virtio-gpu transfer is issued by
+    /// page flip/atomic flushes, so there is no cached shadow to refresh; the
+    /// request is validated and completes without further work.
+    pub(crate) fn dirty_fb(&self, fb_id: u32, flags: u32, num_clips: u32) -> Result<(), DrmError> {
+        if flags & !kernel_gfx::drm::DRM_MODE_FB_DIRTY_FLAGS != 0
+            || num_clips > kernel_gfx::drm::DRM_MODE_FB_DIRTY_MAX_CLIPS
+        {
+            return Err(DrmError::InvalidArgument);
+        }
+        let state = self.state.lock();
+        if !state.fbs.contains_key(&fb_id) {
+            return Err(DrmError::NotFound);
+        }
+        Ok(())
+    }
+}
+
+/// Allocate an internal mode blob with a single device-state reference.
+pub(super) fn install_mode_blob(
+    state: &mut super::state::BackendState,
+    mode: &kernel_gfx::drm::DrmModeModeInfo,
+) -> Result<u32, DrmError> {
+    let id = state.allocate_blob().ok_or(DrmError::NoSpace)?;
+    let data = crate::drm::props::encode_mode_info(mode);
+    state.blobs.insert(id, BlobEntry { data, refs: 0 });
+    Ok(id)
+}

@@ -9,6 +9,7 @@ use alloc::sync::Arc;
 
 use kernel_abi::Errno;
 use kernel_core::KernelError;
+use kernel_core::arch::monotonic_nanos;
 use kernel_core::arch::x86_64::exceptions::InterruptFrame;
 use kernel_core::arch::x86_64::syscall::set_frame_result;
 use kernel_core::arch::x86_64::timer;
@@ -46,7 +47,14 @@ pub(crate) fn complete_pending(
         } => crate::process::wait::complete_wait(table, slot, frame, status_ptr, pid, options),
         Pending::Vfork { child, released } => complete_vfork(table, slot, frame, child, released),
         Pending::ConsoleRead { ptr, len } => complete_console_read(table, slot, frame, ptr, len),
-        Pending::Futex { .. } => complete_futex(table, slot, frame),
+        Pending::Futex {
+            deadline_ns, woken, ..
+        } => complete_futex(table, slot, frame, deadline_ns, woken),
+        Pending::SignalWait {
+            mask,
+            info_ptr,
+            deadline_ns,
+        } => super::complete_signal_wait(table, slot, frame, mask, info_ptr, deadline_ns),
         Pending::PipeRead { end, ptr, len } => {
             complete_pipe_read(table, slot, frame, &end, ptr, len)
         }
@@ -258,15 +266,26 @@ fn complete_futex(
     table: &mut ProcessTable,
     slot: usize,
     frame: *mut InterruptFrame,
+    deadline_ns: Option<u64>,
+    woken: bool,
 ) -> PendingOutcome {
-    let result = if pending_deliverable(table, slot) {
-        Errno::EINTR.as_i64()
-    } else {
-        0
-    };
-    set_frame_result(frame, result);
-    set_slot_state(table, slot, TaskState::Running);
-    PendingOutcome::Ready
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    if woken {
+        set_frame_result(frame, 0);
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    if deadline_ns.is_some_and(|deadline| monotonic_nanos() >= deadline) {
+        set_frame_result(frame, Errno::ETIMEDOUT.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    set_slot_state(table, slot, TaskState::Blocked);
+    PendingOutcome::Blocked
 }
 
 /// Retry a blocked pipe read in the target address space.

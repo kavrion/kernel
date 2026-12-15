@@ -1,0 +1,122 @@
+//! Per-file KMS modeset, page flip, vblank and atomic operations.
+
+use kernel_gfx::drm::{
+    DRM_EVENT_FLIP_COMPLETE, DRM_EVENT_VBLANK, DRM_MODE_PAGE_FLIP_EVENT, DRM_VBLANK_EVENT,
+    DrmError, DrmEventVblank, DrmModeSetPlane, DrmWaitVblankReply, DrmWaitVblankRequest,
+    MOCK_CRTC_ID, PageFlip, SetCrtcRequest,
+};
+
+use super::super::backend::AtomicProp;
+use super::super::events::{monotonic_timestamp_u32, vblank_event};
+use super::DrmFile;
+
+impl DrmFile {
+    fn push_event(&self, event: DrmEventVblank) {
+        let _ = self.events.lock().push(event);
+        crate::process::wake_poll_waiters();
+    }
+
+    fn now_timestamp() -> (u32, u32) {
+        monotonic_timestamp_u32(kernel_core::arch::monotonic_nanos())
+    }
+
+    /// `MODE_SETCRTC`.
+    pub(crate) fn set_crtc(&self, request: &SetCrtcRequest<'_>) -> Result<(), DrmError> {
+        if request.fb_id != 0 && !self.owned.lock().fbs.contains(&request.fb_id) {
+            return Err(DrmError::NotFound);
+        }
+        self.backend.set_crtc(request)
+    }
+
+    /// `MODE_PAGE_FLIP`; an `EVENT` flag queues a synchronous flip-complete
+    /// event for `read()` and `poll(POLLIN)`.
+    pub(crate) fn page_flip(&self, flip: PageFlip) -> Result<(), DrmError> {
+        if !self.owned.lock().fbs.contains(&flip.fb_id) {
+            return Err(DrmError::NotFound);
+        }
+        self.backend.page_flip(flip)?;
+        if flip.flags & DRM_MODE_PAGE_FLIP_EVENT != 0 {
+            let sequence = self.backend.vblank_sequence();
+            let (tv_sec, tv_usec) = Self::now_timestamp();
+            self.push_event(vblank_event(
+                DRM_EVENT_FLIP_COMPLETE,
+                flip.user_data,
+                tv_sec,
+                tv_usec,
+                sequence,
+                flip.crtc_id,
+            ));
+        }
+        Ok(())
+    }
+
+    /// `WAIT_VBLANK`; synchronous or event-queued when `DRM_VBLANK_EVENT` is
+    /// set in the request type.
+    pub(crate) fn wait_vblank(
+        &self,
+        request: DrmWaitVblankRequest,
+    ) -> Result<DrmWaitVblankReply, DrmError> {
+        let kind = request.type_ & 1;
+        let flags = request.type_ & !1;
+        if flags & !DRM_VBLANK_EVENT != 0 {
+            return Err(DrmError::InvalidArgument);
+        }
+        let masked = DrmWaitVblankRequest {
+            type_: kind,
+            sequence: request.sequence,
+            signal: request.signal,
+        };
+        let mut reply = self.backend.wait_vblank(masked)?;
+        reply.type_ = request.type_;
+        if flags & DRM_VBLANK_EVENT != 0 {
+            let (tv_sec, tv_usec) = Self::now_timestamp();
+            self.push_event(vblank_event(
+                DRM_EVENT_VBLANK,
+                request.signal,
+                tv_sec,
+                tv_usec,
+                reply.sequence,
+                MOCK_CRTC_ID,
+            ));
+        }
+        Ok(reply)
+    }
+
+    /// `MODE_SETPLANE` for the primary plane.
+    pub(crate) fn set_plane(&self, request: &DrmModeSetPlane) -> Result<(), DrmError> {
+        if request.fb_id != 0 && !self.owned.lock().fbs.contains(&request.fb_id) {
+            return Err(DrmError::NotFound);
+        }
+        if request.fb_id == 0 && request.crtc_id != 0 {
+            return Err(DrmError::InvalidArgument);
+        }
+        self.backend.set_plane(request)
+    }
+
+    /// `MODE_ATOMIC`: validate ownership, run the backend commit and queue a
+    /// flip-complete event when requested.
+    pub(crate) fn atomic_commit(
+        &self,
+        props: &[AtomicProp],
+        test_only: bool,
+        page_flip_event: bool,
+        user_data: u64,
+    ) -> Result<(), DrmError> {
+        self.check_atomic_ownership(props)?;
+        let result = self.backend.atomic_commit(props, test_only)?;
+        if !test_only && page_flip_event {
+            let sequence = self.backend.vblank_sequence();
+            let (tv_sec, tv_usec) = Self::now_timestamp();
+            self.push_event(vblank_event(
+                DRM_EVENT_FLIP_COMPLETE,
+                user_data,
+                tv_sec,
+                tv_usec,
+                sequence,
+                MOCK_CRTC_ID,
+            ));
+        }
+        let _ = result;
+        Ok(())
+    }
+}

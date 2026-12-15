@@ -24,6 +24,7 @@ use super::epoll::EpollState;
 use super::eventfd::Eventfd;
 use super::inotify::Inotify;
 use super::mount::{FsContext, MountFd};
+use super::namespace::NamespaceFd;
 use super::pipe::{PipeDualEnd, PipeReadEnd, PipeWriteEnd};
 use super::signalfd::Signalfd;
 use super::timerfd::Timerfd;
@@ -250,8 +251,10 @@ pub enum FdObject {
     Socket(Arc<NetSocket>),
     /// Filesystem context created by `fsopen(2)`.
     FsContext(FsContext),
-    /// Detached mount created by `fsmount(2)`.
+    /// Detached mount created by `fsmount(2)` or `open_tree(2)`.
     Mount(MountFd),
+    /// Mount namespace descriptor from `/proc/.../ns/mnt`.
+    Namespace(NamespaceFd),
 }
 
 impl Drop for FdObject {
@@ -365,6 +368,17 @@ pub(super) fn fd_object(slot: usize, fd: u64) -> KernelResult<Arc<SpinLock<FdObj
         .and_then(|entry| entry.as_ref())
         .map(|entry| Arc::clone(&entry.object))
         .ok_or(KernelError::Abi(Errno::EBADF))
+}
+
+/// Whether `fd_a` and `fd_b` name the same open-file description in `slot`.
+///
+/// Duplicates, `fork` copies and `SCM_RIGHTS` deliveries share the same
+/// `Arc<SpinLock<FdObject>>`, so pointer equality matches Linux's
+/// open-file-description comparison used by `kcmp(KCMP_FILE)`.
+pub(crate) fn same_open_file(slot: usize, fd_a: u64, fd_b: u64) -> KernelResult<bool> {
+    let first = fd_object(slot, fd_a)?;
+    let second = fd_object(slot, fd_b)?;
+    Ok(Arc::ptr_eq(&first, &second))
 }
 
 /// Lifetime token of the descriptor currently installed at `fd`.

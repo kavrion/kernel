@@ -1,12 +1,13 @@
-//! Virtio-input / xHCI keyboards and the `/dev/input/event0` evdev subset.
+//! Virtio-input / xHCI keyboard and the `/dev/input/event0` evdev node.
 //!
 //! [`init`] probes the modern virtio-pci function `1af4:1052`, programs the
 //! event split queue over a contiguous DMA window, negotiates
-//! `VIRTIO_F_VERSION_1`, and reads the device name, `EV_BITS` and device ids
-//! from the device-configuration capability. When no virtio-input device is
-//! found (or its probe fails), the xHCI boot-keyboard fallback in [`xhci`]
-//! enumerates `qemu-xhci`/`usb-kbd` or a real xHCI controller and publishes the
-//! same node. A device that is present is published as `/dev/input/event0`
+//! `VIRTIO_F_VERSION_1`, and reads the device name, serial/unique id,
+//! properties, `EV_BITS`, `ABS_INFO` and device ids from the device
+//! configuration capability. When no virtio-input device is found (or its
+//! probe fails), the xHCI boot-keyboard fallback in [`xhci`] enumerates
+//! `qemu-xhci`/`usb-kbd` or a real xHCI controller and publishes the same
+//! node. A device that is present is published as `/dev/input/event0`
 //! (major 13, minor 64, mode `0600`); a missing or broken device leaves the
 //! node absent and the boot path intact.
 //!
@@ -14,73 +15,56 @@
 //! buffers into a shared [`kernel_gfx::input::EventQueue`] and is called from
 //! the timer hook, the syscall-exit hook, `read` and `poll`. Each event is
 //! timestamped from the calibrated monotonic clock (readable with `IF=0`) and
-//! tagged with source id zero before it is queued.
+//! tagged with source id zero before it is queued; `EVIOCSCLOCKID` can select
+//! monotonic or realtime rendering per open file.
 //!
-//! The character node implements `read`, `poll` and the minimal evdev ioctl
-//! set: `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME(256)`, `EVIOCGBIT(0,4)` and
-//! `EVIOCGBIT(EV_KEY,96)`. Reads return whole 24-byte `input_event` records;
-//! the descriptor layer turns an empty blocking read into a bounded wait and a
-//! non-blocking descriptor into `EAGAIN`.
+//! Each open descriptor gets its own [`InputFile`] with a unique id for
+//! exclusive grab/ungrab and timestamp clock selection, while the device,
+//! event queue and metadata remain shared. The evdev ioctl surface supports
+//! version/ids/name/phys/uniq/properties, per-type bitmaps, ABS info,
+//! key/LED/switch state, grab/ungrab and clock selection.
 //!
-//! Limits: one keyboard event node only, no mouse/absolute axes, no repeat
-//! timer, no LED/status queue, no `EVIOCGRAB`/`EVIOCSCLOCKID`, no multi-node
-//! evdev enumeration, and no MSI-X/IRQ (polling only). The xHCI fallback adds
+//! Limits: one input node and one probed device only (single `/dev/input/event0`
+//! namespace), no repeat timer, no LED output queue, no force feedback, no
+//! multi-touch slots and no MSI-X/IRQ (polling only). The xHCI fallback adds
 //! its own limits: one boot-protocol keyboard on a root port, no hubs, no
 //! streams/isochronous transfers and no hot-unplug recovery.
 
 #![cfg_attr(not(all(target_arch = "x86_64", not(test))), allow(dead_code))]
 
-#[cfg(all(target_arch = "x86_64", not(test)))]
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use kernel_abi::Errno;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
-use kernel_drivers::virtio_input::{self, VirtioInput, VirtioInputDevIds};
+use kernel_drivers::virtio_input::{self, VirtioInput};
 use kernel_fs::char::CharDevice;
 #[cfg(all(target_arch = "x86_64", not(test)))]
 use kernel_fs::devfs;
 use kernel_gfx::input::{EventQueue, InputEvent, PushOutcome};
 
+mod evdev;
+mod ioctl;
 mod probe;
 mod queue;
 mod xhci;
 
+#[cfg(test)]
+pub(super) use evdev::KEY_BITS_BYTES;
+pub(super) use evdev::{EV_BITS_BYTES, InputInfo, MAX_NAME_BYTES};
+use evdev::{EvdevState, observe_event, public_event};
+use ioctl::DEFAULT_CLOCK;
 use queue::ModernInputQueue;
 
 /// Linux input major.
 pub(crate) const INPUT_MAJOR: u32 = 13;
 /// `event0` minor.
 pub(crate) const INPUT_MINOR: u32 = 64;
-
 /// Size of one Linux `input_event` on x86_64.
-pub(crate) const INPUT_EVENT_BYTES: usize = 24;
-/// `EV_VERSION` reported by `EVIOCGVERSION`.
-const EV_VERSION: i32 = 0x0001_0001;
-/// `EVIOCGVERSION`: _IOR('E', 0x01, int).
-const EVIOCGVERSION: u32 = 0x8004_4501;
-/// `EVIOCGID`: _IOR('E', 0x02, struct input_id).
-const EVIOCGID: u32 = 0x8008_4502;
-/// `EVIOCGNAME(256)`: _IOC(_IOC_READ, 'E', 0x06, 256).
-const EVIOCGNAME_256: u32 = 0x8100_4506;
-/// `EVIOCGBIT(EV_SYN, 4)`: event-type bitmap.
-const EVIOCGBIT_EV: u32 = 0x8004_4520;
-/// `EVIOCGBIT(EV_KEY, 96)`: key bitmap (`KEY_MAX` = 0x2ff).
-const EVIOCGBIT_KEY: u32 = 0x8060_4521;
-
-/// Bytes accepted from `VIRTIO_INPUT_CFG_ID_NAME`.
-const MAX_NAME_BYTES: usize = 128;
-/// Bytes in the `EV_BITS(EV_SYN)` bitmap.
-const EV_BITS_BYTES: usize = 4;
-/// Bytes in the `EV_BITS(EV_KEY)` bitmap.
-const KEY_BITS_BYTES: usize = 96;
-/// Size of the user `EVIOCGNAME` buffer in the supported request.
-const NAME_IOCTL_BYTES: usize = 256;
-
+pub(crate) const INPUT_EVENT_BYTES: usize = evdev::INPUT_EVENT_BYTES;
 /// POLLIN readiness bit used by the event node.
 const POLLIN: i16 = 0x0001;
-
 /// Source id stored in every queued [`kernel_gfx::input::EventRecord`].
 const INPUT_WHO: u32 = 0;
 
@@ -88,30 +72,12 @@ const INPUT_WHO: u32 = 0;
 static INPUT: SpinLock<Option<Input>> = SpinLock::new(None);
 /// Fast path for the timer/syscall hooks when no device was found.
 static PRESENT: AtomicBool = AtomicBool::new(false);
+/// Unique per-open file id used for grab ownership.
+static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Validated metadata read from the virtio-input device configuration.
-struct InputInfo {
-    name: [u8; MAX_NAME_BYTES],
-    name_len: usize,
-    ev_bits: [u8; MAX_NAME_BYTES],
-    ev_bits_len: usize,
-    key_bits: [u8; MAX_NAME_BYTES],
-    key_bits_len: usize,
-    ids: VirtioInputDevIds,
-}
-
-impl InputInfo {
-    fn new() -> Self {
-        Self {
-            name: [0; MAX_NAME_BYTES],
-            name_len: 0,
-            ev_bits: [0; MAX_NAME_BYTES],
-            ev_bits_len: 0,
-            key_bits: [0; MAX_NAME_BYTES],
-            key_bits_len: 0,
-            ids: VirtioInputDevIds::default(),
-        }
-    }
+fn allocate_file_id() -> u64 {
+    let id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+    if id == 0 { 1 } else { id }
 }
 
 /// One probed virtio-input device plus its event ring.
@@ -127,11 +93,13 @@ enum Backend {
     Xhci(xhci::XhciInput),
 }
 
-/// Global input state: the optional backend and the kernel-gfx queue.
+/// Global input state: optional backend, shared queue, metadata and evdev state.
 struct Input {
     backend: Option<Backend>,
     queue: EventQueue,
     info: InputInfo,
+    state: EvdevState,
+    grab: Option<u64>,
 }
 
 impl Input {
@@ -140,6 +108,8 @@ impl Input {
             backend: Some(backend),
             queue: EventQueue::with_who(INPUT_WHO),
             info,
+            state: EvdevState::new(),
+            grab: None,
         }
     }
 
@@ -153,7 +123,9 @@ impl Input {
         let Input {
             backend,
             queue,
-            info: _,
+            info,
+            state,
+            grab: _,
         } = self;
         let Some(backend) = backend.as_mut() else {
             return false;
@@ -162,7 +134,11 @@ impl Input {
         queue.set_now(sec, usec);
         match backend {
             Backend::Virtio(device) => {
-                let mut sink = QueueSink { queue };
+                let mut sink = QueueSink {
+                    queue,
+                    state,
+                    abs_info: &mut info.abs_info,
+                };
                 let InputDevice { virtio, ring } = device;
                 let queued = match virtio.poll_events(ring, &mut sink) {
                     Ok(report) => report.events != 0,
@@ -172,7 +148,11 @@ impl Input {
                 queued
             }
             Backend::Xhci(device) => {
-                let mut sink = XhciQueueSink { queue };
+                let mut sink = XhciQueueSink {
+                    queue,
+                    state,
+                    abs_info: &mut info.abs_info,
+                };
                 match device.poll(&mut sink) {
                     Ok(report) => report.events != 0,
                     Err(_) => false,
@@ -182,27 +162,46 @@ impl Input {
     }
 }
 
-/// [`xhci::HostEventSink`] adapter feeding the shared queue.
+/// [`xhci::HostEventSink`] adapter feeding the shared queue and state.
 struct XhciQueueSink<'a> {
     queue: &'a mut EventQueue,
+    state: &'a mut EvdevState,
+    abs_info: &'a mut [evdev::InputAbsInfo; evdev::ABS_CNT],
 }
 
 impl kernel_drivers::xhci::HostEventSink for XhciQueueSink<'_> {
     fn push_event(&mut self, type_: u16, code: u16, value: i32) -> bool {
-        let input = InputEvent::raw(type_, code, value);
-        matches!(self.queue.push_now(input), PushOutcome::Queued)
+        let wire = virtio_input::VirtioInputEvent { type_, code, value };
+        observe_event(&wire, self.state, self.abs_info);
+        let input = public_event(wire);
+        match self.queue.push_now(input) {
+            PushOutcome::Queued => true,
+            PushOutcome::Dropped => {
+                self.state.dropped = self.state.dropped.saturating_add(1);
+                false
+            }
+        }
     }
 }
 
-/// [`virtio_input::EventSink`] adapter feeding the shared queue.
+/// [`virtio_input::EventSink`] adapter feeding the shared queue and state.
 struct QueueSink<'a> {
     queue: &'a mut EventQueue,
+    state: &'a mut EvdevState,
+    abs_info: &'a mut [evdev::InputAbsInfo; evdev::ABS_CNT],
 }
 
 impl virtio_input::EventSink for QueueSink<'_> {
     fn push_event(&mut self, event: virtio_input::VirtioInputEvent) -> bool {
-        let input = InputEvent::raw(event.type_, event.code, event.value);
-        matches!(self.queue.push_now(input), PushOutcome::Queued)
+        observe_event(&event, self.state, self.abs_info);
+        let input = public_event(event);
+        match self.queue.push_now(input) {
+            PushOutcome::Queued => true,
+            PushOutcome::Dropped => {
+                self.state.dropped = self.state.dropped.saturating_add(1);
+                false
+            }
+        }
     }
 }
 
@@ -310,22 +309,35 @@ pub(crate) fn poll() -> bool {
 
 /// Read queued events into `buffer` as 24-byte `input_event` records.
 ///
-/// The device is drained first. `WouldBlock` means the queue is empty; the
-/// descriptor layer decides between `EAGAIN` and a bounded blocking wait.
+/// Legacy helper using the default monotonic clock and no grab ownership.
+#[cfg(test)]
 pub(crate) fn read_events(buffer: &mut [u8]) -> KernelResult<usize> {
+    read_events_for(None, DEFAULT_CLOCK, buffer)
+}
+
+fn read_events_for(file_id: Option<u64>, clock_id: i32, buffer: &mut [u8]) -> KernelResult<usize> {
     if buffer.len() < INPUT_EVENT_BYTES {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
     let mut guard = INPUT.lock();
     let input = guard.as_mut().ok_or(KernelError::Abi(Errno::ENODEV))?;
     input.drain();
+    if let (Some(id), Some(owner)) = (file_id, input.grab)
+        && owner != id
+    {
+        return Err(KernelError::WouldBlock);
+    }
     let mut count = 0;
     while (count + 1) * INPUT_EVENT_BYTES <= buffer.len() {
         let Some(record) = input.queue.pop() else {
             break;
         };
         let start = count * INPUT_EVENT_BYTES;
-        encode_event(&record.event, &mut buffer[start..start + INPUT_EVENT_BYTES]);
+        encode_event_clock(
+            &record.event,
+            clock_id,
+            &mut buffer[start..start + INPUT_EVENT_BYTES],
+        );
         count += 1;
     }
     if count == 0 {
@@ -335,13 +347,23 @@ pub(crate) fn read_events(buffer: &mut [u8]) -> KernelResult<usize> {
     }
 }
 
-/// Readiness of the event node for `poll`.
+/// Readiness of the event node for `poll` (legacy no-owner helper).
+#[cfg(test)]
 pub(crate) fn poll_ready(events: i16) -> i16 {
+    poll_ready_for(None, events)
+}
+
+fn poll_ready_for(file_id: Option<u64>, events: i16) -> i16 {
     let mut guard = INPUT.lock();
     let Some(input) = guard.as_mut() else {
         return 0;
     };
     input.drain();
+    if let (Some(id), Some(owner)) = (file_id, input.grab)
+        && owner != id
+    {
+        return 0;
+    }
     if events & POLLIN != 0 && !input.queue.is_empty() {
         POLLIN
     } else {
@@ -349,12 +371,26 @@ pub(crate) fn poll_ready(events: i16) -> i16 {
     }
 }
 
-/// Encode one queued event in the Linux x86_64 `input_event` layout.
+/// Encode one queued event with the default monotonic clock.
+#[cfg(test)]
 fn encode_event(event: &InputEvent, out: &mut [u8]) {
+    encode_event_clock(event, DEFAULT_CLOCK, out);
+}
+
+/// Encode one event in the Linux x86_64 `input_event` layout, converting the
+/// stored monotonic timestamp to the selected clock.
+fn encode_event_clock(event: &InputEvent, clock_id: i32, out: &mut [u8]) {
     let Some(slot) = out.get_mut(..INPUT_EVENT_BYTES) else {
         return;
     };
-    slot[0..8].copy_from_slice(&event.sec.to_le_bytes());
+    let seconds = if clock_id == ioctl::CLOCK_REALTIME {
+        event
+            .sec
+            .saturating_add(kernel_core::time::realtime_epoch())
+    } else {
+        event.sec
+    };
+    slot[0..8].copy_from_slice(&seconds.to_le_bytes());
     slot[8..16].copy_from_slice(&event.usec.to_le_bytes());
     slot[16..18].copy_from_slice(&event.type_.to_le_bytes());
     slot[18..20].copy_from_slice(&event.code.to_le_bytes());
@@ -369,110 +405,98 @@ fn split_monotonic_nanos(nanos: u64) -> (i64, i64) {
     (seconds, micros)
 }
 
-/// Linux `struct input_id` returned by `EVIOCGID`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct InputId {
-    bustype: u16,
-    vendor: u16,
-    product: u16,
-    version: u16,
-}
-
-/// Write a plain-old-data value to a user buffer, reporting `EFAULT`.
-fn write_arg<T>(arg: u64, value: T) -> KernelResult<i64> {
-    if crate::syscall::user::write_user(arg, value) == 0 {
-        Ok(0)
-    } else {
-        Err(KernelError::Abi(Errno::EFAULT))
-    }
-}
-
-/// Device-specific ioctl dispatcher.
+/// Device-specific ioctl dispatcher (legacy no-owner wrapper for tests).
+#[cfg(test)]
 fn ioctl(request: u32, arg: u64) -> KernelResult<i64> {
-    match request {
-        EVIOCGVERSION => write_arg(arg, EV_VERSION),
-        EVIOCGID => {
-            let ids = with_input(|input| InputId {
-                bustype: input.info.ids.bustype,
-                vendor: input.info.ids.vendor,
-                product: input.info.ids.product,
-                version: input.info.ids.version,
-            })?;
-            write_arg(arg, ids)
+    let mut clock = DEFAULT_CLOCK;
+    ioctl::dispatch(0, &mut clock, request, arg)
+}
+
+/// Release `file_id`'s exclusive grab when its descriptor closes.
+fn release_grab(file_id: u64) {
+    let mut guard = INPUT.lock();
+    if let Some(input) = guard.as_mut()
+        && input.grab == Some(file_id)
+    {
+        input.grab = None;
+    }
+}
+
+/// Per-open evdev file state: unique id, timestamp clock.
+pub(crate) struct InputFile {
+    id: u64,
+    clock_id: AtomicI32,
+}
+
+impl InputFile {
+    fn new() -> Self {
+        Self {
+            id: allocate_file_id(),
+            clock_id: AtomicI32::new(DEFAULT_CLOCK),
         }
-        EVIOCGNAME_256 => copy_name(arg),
-        EVIOCGBIT_EV => copy_bits(arg, false),
-        EVIOCGBIT_KEY => copy_bits(arg, true),
-        _ => Err(KernelError::Abi(Errno::ENOTTY)),
+    }
+
+    #[cfg(test)]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn clock_id(&self) -> i32 {
+        self.clock_id.load(Ordering::Relaxed)
     }
 }
 
-/// Copy the device name and its NUL terminator into a 256-byte user buffer.
-fn copy_name(arg: u64) -> KernelResult<i64> {
-    let target = crate::syscall::user::user_slice_mut(arg, NAME_IOCTL_BYTES)
-        .ok_or(KernelError::Abi(Errno::EFAULT))?;
-    with_input(|input| fill_name(&input.info, target))?;
-    Ok(0)
-}
-
-/// Copy an evdev bitmap into the user buffer, zero-padding short sources.
-fn copy_bits(arg: u64, keys: bool) -> KernelResult<i64> {
-    let len = if keys { KEY_BITS_BYTES } else { EV_BITS_BYTES };
-    let target =
-        crate::syscall::user::user_slice_mut(arg, len).ok_or(KernelError::Abi(Errno::EFAULT))?;
-    with_input(|input| {
-        let (source, source_len) = if keys {
-            (&input.info.key_bits[..], input.info.key_bits_len)
-        } else {
-            (&input.info.ev_bits[..], input.info.ev_bits_len)
-        };
-        fill_bits(source, source_len, target);
-    })?;
-    Ok(0)
-}
-
-/// Fill a user-sized name buffer with the configured name plus a NUL.
-fn fill_name(info: &InputInfo, target: &mut [u8]) {
-    target.fill(0);
-    if target.is_empty() {
-        return;
-    }
-    let len = info.name_len.min(target.len() - 1).min(info.name.len());
-    target[..len].copy_from_slice(&info.name[..len]);
-}
-
-/// Fill a user-sized bitmap buffer, zero-padding a shorter device bitmap.
-fn fill_bits(source: &[u8], source_len: usize, target: &mut [u8]) {
-    target.fill(0);
-    let copy = source_len.min(target.len()).min(source.len());
-    target[..copy].copy_from_slice(&source[..copy]);
-}
-
-/// Run `f` with the installed input metadata.
-fn with_input<R>(f: impl FnOnce(&Input) -> R) -> KernelResult<R> {
-    let guard = INPUT.lock();
-    let input = guard.as_ref().ok_or(KernelError::Abi(Errno::ENODEV))?;
-    Ok(f(input))
-}
-
-/// Registered devtmpfs node. All descriptors share the single queue.
-struct InputNode;
-
-impl CharDevice for InputNode {
+impl CharDevice for InputFile {
     fn read(&self, _offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
-        read_events(buffer)
+        read_events_for(Some(self.id), self.clock_id(), buffer)
     }
 
     fn poll(&self, events: i16) -> i16 {
-        poll_ready(events)
+        poll_ready_for(Some(self.id), events)
     }
 
     fn ioctl(&self, request: u32, arg: u64) -> KernelResult<i64> {
-        ioctl(request, arg)
+        let mut clock = self.clock_id();
+        let result = ioctl::dispatch(self.id, &mut clock, request, arg);
+        if result.is_ok() && clock != self.clock_id() {
+            self.clock_id.store(clock, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl Drop for InputFile {
+    fn drop(&mut self) {
+        release_grab(self.id);
+    }
+}
+
+/// Registered devtmpfs node. Opens create per-file state; the device queue and
+/// metadata stay shared.
+struct InputNode;
+
+impl CharDevice for InputNode {
+    fn open(&self) -> KernelResult<Option<Arc<dyn CharDevice>>> {
+        Ok(Some(Arc::new(InputFile::new())))
+    }
+
+    fn read(&self, _offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
+        read_events_for(None, DEFAULT_CLOCK, buffer)
+    }
+
+    fn poll(&self, events: i16) -> i16 {
+        poll_ready_for(None, events)
+    }
+
+    fn ioctl(&self, request: u32, arg: u64) -> KernelResult<i64> {
+        let mut clock = DEFAULT_CLOCK;
+        ioctl::dispatch(0, &mut clock, request, arg)
     }
 }
 
 #[cfg(test)]
 #[path = "input/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "input/tests_ioctl.rs"]
+mod tests_ioctl;

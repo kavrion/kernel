@@ -1,5 +1,11 @@
-//! `DrmDevice` compatibility adapter for the memory backend.
+//! `DrmDevice` and `DrmBackendOps` adapters for the memory backend.
 
+use alloc::vec::Vec;
+
+use kernel_gfx::drm::DrmModeSetPlane;
+
+use super::atomic::{AtomicProp, AtomicResult};
+use super::props::PlaneInfo;
 use super::*;
 
 /// `DrmDevice` adapter over the memory backend.
@@ -18,13 +24,11 @@ impl DrmDevice for DrmBackend {
     }
 
     fn set_master(&mut self) -> Result<(), DrmError> {
-        DrmBackend::set_master(self, true);
-        Ok(())
+        DrmBackend::acquire_master(self, 0)
     }
 
     fn drop_master(&mut self) -> Result<(), DrmError> {
-        DrmBackend::set_master(self, false);
-        Ok(())
+        DrmBackend::release_master(self, 0)
     }
 
     fn get_magic(&self) -> u32 {
@@ -129,8 +133,20 @@ impl DrmBackendOps for DrmBackend {
         DrmBackend::get_cap(self, capability)
     }
 
-    fn set_master(&self, master: bool) {
-        DrmBackend::set_master(self, master);
+    fn unique_id(&self) -> &'static str {
+        DrmBackend::unique_id(self)
+    }
+
+    fn acquire_master(&self, owner: u64) -> Result<(), DrmError> {
+        DrmBackend::acquire_master(self, owner)
+    }
+
+    fn release_master(&self, owner: u64) -> Result<(), DrmError> {
+        DrmBackend::release_master(self, owner)
+    }
+
+    fn is_master(&self, owner: u64) -> bool {
+        DrmBackend::is_master(self, owner)
     }
 
     fn get_magic(&self) -> u32 {
@@ -139,6 +155,10 @@ impl DrmBackendOps for DrmBackend {
 
     fn auth_magic(&self, magic: u32) -> Result<(), DrmError> {
         DrmBackend::auth_magic(self, magic)
+    }
+
+    fn vblank_sequence(&self) -> u32 {
+        DrmBackend::vblank_sequence(self)
     }
 
     fn get_resources(
@@ -226,5 +246,67 @@ impl DrmBackendOps for DrmBackend {
 
     fn mark_destroy_on_unmap(&self, handle: u32) {
         DrmBackend::mark_destroy_on_unmap(self, handle);
+    }
+
+    fn gem_flink(&self, handle: u32) -> Result<u32, DrmError> {
+        DrmBackend::gem_flink(self, handle)
+    }
+
+    fn gem_open_lookup(&self, name: u32) -> Result<(u32, u64), DrmError> {
+        DrmBackend::gem_open_lookup(self, name)
+    }
+
+    fn gem_retain(&self, handle: u32) -> Result<u64, DrmError> {
+        DrmBackend::gem_retain(self, handle)
+    }
+
+    fn gem_release(&self, handle: u32) -> Result<bool, DrmError> {
+        DrmBackend::gem_release(self, handle)
+    }
+
+    fn object_properties(&self, obj_id: u32, obj_type: u32) -> Result<Vec<(u32, u64)>, DrmError> {
+        DrmBackend::object_properties(self, obj_id, obj_type)
+    }
+
+    fn plane_info(&self, plane_id: u32) -> Result<PlaneInfo, DrmError> {
+        DrmBackend::plane_info(self, plane_id)
+    }
+
+    fn create_blob(&self, data: Vec<u8>) -> Result<u32, DrmError> {
+        DrmBackend::create_blob(self, data)
+    }
+
+    fn destroy_blob(&self, blob_id: u32) -> Result<(), DrmError> {
+        DrmBackend::destroy_blob(self, blob_id)
+    }
+
+    fn get_blob(&self, blob_id: u32) -> Result<Vec<u8>, DrmError> {
+        DrmBackend::get_blob(self, blob_id)
+    }
+
+    fn set_object_property(
+        &self,
+        obj_id: u32,
+        obj_type: u32,
+        prop_id: u32,
+        value: u64,
+    ) -> Result<(), DrmError> {
+        DrmBackend::set_object_property(self, obj_id, obj_type, prop_id, value)
+    }
+
+    fn dirty_fb(&self, fb_id: u32, flags: u32, num_clips: u32) -> Result<(), DrmError> {
+        DrmBackend::dirty_fb(self, fb_id, flags, num_clips)
+    }
+
+    fn set_plane(&self, request: &DrmModeSetPlane) -> Result<(), DrmError> {
+        DrmBackend::set_plane(self, request)
+    }
+
+    fn atomic_commit(
+        &self,
+        props: &[AtomicProp],
+        test_only: bool,
+    ) -> Result<AtomicResult, DrmError> {
+        DrmBackend::atomic_commit(self, props, test_only)
     }
 }

@@ -14,14 +14,14 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use kernel_abi::Errno;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use super::ops::fd_is_open;
-use super::poll::{POLLNVAL, fd_poll, is_hostname_sysctl_path, is_mountinfo_path};
+use super::poll::{
+    POLLIN, POLLNVAL, POLLOUT, fd_poll_state, is_hostname_sysctl_path, is_mountinfo_path,
+};
 use super::table::{FdObject, fd_insert, fd_object, fd_slot_token};
 
 /// Maximum number of events returned by one `epoll_wait`.
@@ -34,8 +34,10 @@ pub const EPOLL_CTL_MOD: u64 = 3;
 
 /// Edge-triggered mode (`EPOLLET`) in the user `events` word.
 pub const EPOLLET: u32 = 0x8000_0000;
+/// One-shot mode (`EPOLLONESHOT`): disarm after one delivery until `MOD`.
+pub const EPOLLONESHOT: u32 = 0x4000_0000;
 
-/// One registered descriptor and its edge-triggered arming state.
+/// One registered descriptor and its per-registration edge state.
 #[derive(Clone, Copy)]
 struct Interest {
     fd: u64,
@@ -45,27 +47,18 @@ struct Interest {
     /// Set once an `EPOLLET` event has been reported; cleared when the
     /// descriptor stops being ready or the interest is re-armed.
     edge_seen: bool,
-    /// Readiness activity epoch observed when the last edge was reported.
-    last_epoch: u64,
+    /// Readiness observed on the last collection for this registration.
+    last_revents: i16,
+    /// Descriptor counter (pipe bytes/eventfd count) observed last.
+    last_counter: Option<u64>,
+    /// Disarmed by an `EPOLLONESHOT` delivery until `EPOLL_CTL_MOD`.
+    oneshot_disabled: bool,
 }
 
-/// Monotonic counter bumped by every I/O wakeup that can change readiness.
-///
-/// Linux edge-triggered epoll re-reports an interest when the underlying
-/// object notifies a new event, even if the descriptor stayed readable (new
-/// data arrived before the previous bytes were consumed). Remembering the
-/// epoch observed on delivery lets an `EPOLLET` interest fire again for a
-/// fresh wakeup without degrading to constant level-triggered reports.
-static IO_ACTIVITY: AtomicU64 = AtomicU64::new(1);
-
-/// Record a readiness-relevant I/O wakeup for edge-triggered epoll.
-pub(crate) fn note_activity() {
-    IO_ACTIVITY.fetch_add(1, Ordering::Release);
-}
-
-fn activity_epoch() -> u64 {
-    IO_ACTIVITY.load(Ordering::Acquire)
-}
+/// Retained wake notification hook for callers that only know a wakeup
+/// happened. Edge-triggered freshness is tracked per registration in
+/// [`epoll_collect`], so unrelated descriptor activity never re-arms it.
+pub(crate) fn note_activity() {}
 
 /// A user `struct epoll_event` (packed, 12 bytes on x86_64).
 #[repr(C, packed)]
@@ -209,7 +202,9 @@ pub fn fd_epoll_ctl(
                 data,
                 token,
                 edge_seen: false,
-                last_epoch: 0,
+                last_revents: 0,
+                last_counter: None,
+                oneshot_disabled: false,
             });
             Ok(())
         }
@@ -228,7 +223,9 @@ pub fn fd_epoll_ctl(
                     data,
                     token,
                     edge_seen: false,
-                    last_epoch: 0,
+                    last_revents: 0,
+                    last_counter: None,
+                    oneshot_disabled: false,
                 };
                 Ok(())
             }
@@ -245,7 +242,6 @@ pub fn fd_epoll_ctl(
 /// descriptor is never reported to userspace (Linux also drops it).
 pub(crate) fn epoll_collect(slot: usize, state: &EpollState, maxevents: usize) -> Vec<(u32, u64)> {
     let mut ready = Vec::new();
-    let epoch = activity_epoch();
     let mut interests = state.interests.lock();
     let mut index = 0;
     while index < interests.len() {
@@ -254,30 +250,62 @@ pub(crate) fn epoll_collect(slot: usize, state: &EpollState, maxevents: usize) -
             interests.swap_remove(index);
             continue;
         }
-        let revents = fd_poll(slot, entry.fd, entry.events as i16);
+        if entry.oneshot_disabled {
+            index += 1;
+            continue;
+        }
+        let polled = fd_poll_state(slot, entry.fd, entry.events as i16);
+        let revents = polled.revents;
         if revents & POLLNVAL != 0 {
             interests.swap_remove(index);
             continue;
         }
         let edge = entry.events & EPOLLET != 0;
+        let oneshot = entry.events & EPOLLONESHOT != 0;
         if revents == 0 {
             // Readiness went away: re-arm an edge-triggered interest so the
-            // next transition is reported again.
+            // next transition is reported again. EPOLLONESHOT stays disarmed
+            // until EPOLL_CTL_MOD even if readiness cycles.
             if edge {
                 interests[index].edge_seen = false;
             }
+            interests[index].last_revents = 0;
+            interests[index].last_counter = polled.counter;
             index += 1;
             continue;
         }
-        if ready.len() < maxevents {
-            if edge {
-                let fresh = !entry.edge_seen || entry.last_epoch != epoch;
-                if !fresh {
-                    index += 1;
-                    continue;
+        if ready.len() >= maxevents {
+            index += 1;
+            continue;
+        }
+        if edge {
+            let revents_changed = revents != entry.last_revents;
+            let counter_fresh = match (entry.last_counter, polled.counter) {
+                (Some(previous), Some(current)) => {
+                    let grew = current > previous;
+                    let shrank = current < previous;
+                    (grew && revents & POLLIN != 0) || (shrank && revents & POLLOUT != 0)
                 }
-                interests[index].edge_seen = true;
-                interests[index].last_epoch = epoch;
+                _ => false,
+            };
+            let fresh = !entry.edge_seen || revents_changed || counter_fresh;
+            // Always record what this registration observed so a counter that
+            // only decreased (for example a pipe read that left bytes behind)
+            // does not look like new data later.
+            interests[index].last_revents = revents;
+            interests[index].last_counter = polled.counter;
+            if !fresh {
+                index += 1;
+                continue;
+            }
+            interests[index].edge_seen = true;
+            if oneshot {
+                interests[index].oneshot_disabled = true;
+            }
+            ready.push((revents as u32, entry.data));
+        } else {
+            if oneshot {
+                interests[index].oneshot_disabled = true;
             }
             ready.push((revents as u32, entry.data));
         }
@@ -526,6 +554,151 @@ mod tests {
         fd_close(SLOT, mountinfo).unwrap();
         fd_close(SLOT, epfd).unwrap();
         crate::vfs::umount("/proc").unwrap();
+        fd_close_all(SLOT);
+        fd_init(SLOT).unwrap();
+    }
+
+    #[test]
+    fn epoll_et_ignores_unrelated_descriptor_activity() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+        let epfd = fd_epoll_create(SLOT, true).unwrap();
+        let (read_a, write_a) = fd_pipe(SLOT, false, false).unwrap();
+        let (read_b, write_b) = fd_pipe(SLOT, false, false).unwrap();
+        let state = fd_epoll_state(SLOT, epfd).unwrap();
+        fd_epoll_ctl(
+            SLOT,
+            epfd,
+            EPOLL_CTL_ADD,
+            read_a,
+            POLLIN as u32 | EPOLLET,
+            0xa,
+        )
+        .unwrap();
+        fd_epoll_ctl(
+            SLOT,
+            epfd,
+            EPOLL_CTL_ADD,
+            read_b,
+            POLLIN as u32 | EPOLLET,
+            0xb,
+        )
+        .unwrap();
+
+        fd_write(SLOT, write_a, b"one").unwrap();
+        assert_eq!(epoll_collect(SLOT, &state, 8), [(POLLIN as u32, 0xa)]);
+        // Activity on B must not re-arm the still-ready A.
+        fd_write(SLOT, write_b, b"two").unwrap();
+        assert_eq!(epoll_collect(SLOT, &state, 8), [(POLLIN as u32, 0xb)]);
+        assert!(epoll_collect(SLOT, &state, 8).is_empty());
+
+        // A partial read on A leaves it ready with fewer bytes: that is not
+        // new data and must not produce an edge on its own.
+        let mut byte = [0u8; 1];
+        assert_eq!(fd_read(SLOT, read_a, &mut byte).unwrap(), 1);
+        assert!(epoll_collect(SLOT, &state, 8).is_empty());
+        // New bytes arriving while A stays readable do form a new edge.
+        fd_write(SLOT, write_a, b"more").unwrap();
+        assert_eq!(epoll_collect(SLOT, &state, 8), [(POLLIN as u32, 0xa)]);
+
+        fd_close(SLOT, read_a).unwrap();
+        fd_close(SLOT, write_a).unwrap();
+        fd_close(SLOT, read_b).unwrap();
+        fd_close(SLOT, write_b).unwrap();
+        fd_close(SLOT, epfd).unwrap();
+        fd_close_all(SLOT);
+        fd_init(SLOT).unwrap();
+    }
+
+    #[test]
+    fn epoll_oneshot_disarms_until_mod() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+        let epfd = fd_epoll_create(SLOT, true).unwrap();
+        let (read_fd, write_fd) = fd_pipe(SLOT, false, false).unwrap();
+        let state = fd_epoll_state(SLOT, epfd).unwrap();
+        fd_epoll_ctl(
+            SLOT,
+            epfd,
+            EPOLL_CTL_ADD,
+            read_fd,
+            POLLIN as u32 | EPOLLONESHOT,
+            0x55,
+        )
+        .unwrap();
+
+        assert!(epoll_collect(SLOT, &state, 8).is_empty());
+        fd_write(SLOT, write_fd, b"x").unwrap();
+        assert_eq!(epoll_collect(SLOT, &state, 8), [(POLLIN as u32, 0x55)]);
+        // Still readable, but disarmed after the one-shot delivery.
+        assert!(epoll_collect(SLOT, &state, 8).is_empty());
+
+        // A readiness cycle does not rearm a one-shot registration.
+        let mut byte = [0u8; 1];
+        assert_eq!(fd_read(SLOT, read_fd, &mut byte).unwrap(), 1);
+        fd_write(SLOT, write_fd, b"y").unwrap();
+        assert!(epoll_collect(SLOT, &state, 8).is_empty());
+
+        // MOD rearms it and reports the current readiness once.
+        fd_epoll_ctl(
+            SLOT,
+            epfd,
+            EPOLL_CTL_MOD,
+            read_fd,
+            POLLIN as u32 | EPOLLONESHOT,
+            0x66,
+        )
+        .unwrap();
+        assert_eq!(epoll_collect(SLOT, &state, 8), [(POLLIN as u32, 0x66)]);
+        assert!(epoll_collect(SLOT, &state, 8).is_empty());
+
+        fd_close(SLOT, read_fd).unwrap();
+        fd_close(SLOT, write_fd).unwrap();
+        fd_close(SLOT, epfd).unwrap();
+        fd_close_all(SLOT);
+        fd_init(SLOT).unwrap();
+    }
+
+    #[test]
+    fn epoll_eventfd_counter_edges_are_per_registration() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+        let epfd = fd_epoll_create(SLOT, true).unwrap();
+        let first = crate::fd::fd_eventfd(SLOT, 0, 0).unwrap();
+        let second = crate::fd::fd_eventfd(SLOT, 0, 0).unwrap();
+        let state = fd_epoll_state(SLOT, epfd).unwrap();
+        fd_epoll_ctl(
+            SLOT,
+            epfd,
+            EPOLL_CTL_ADD,
+            first,
+            POLLIN as u32 | EPOLLET,
+            0x1,
+        )
+        .unwrap();
+        fd_epoll_ctl(
+            SLOT,
+            epfd,
+            EPOLL_CTL_ADD,
+            second,
+            POLLIN as u32 | EPOLLET,
+            0x2,
+        )
+        .unwrap();
+        let one = 1u64.to_le_bytes();
+        fd_write(SLOT, first, &one).unwrap();
+        assert_eq!(epoll_collect(SLOT, &state, 8), [(POLLIN as u32, 0x1)]);
+        let two = 2u64.to_le_bytes();
+        fd_write(SLOT, second, &two).unwrap();
+        assert_eq!(epoll_collect(SLOT, &state, 8), [(POLLIN as u32, 0x2)]);
+        // More counter data on the first eventfd is a fresh edge.
+        fd_write(SLOT, first, &one).unwrap();
+        assert_eq!(epoll_collect(SLOT, &state, 8), [(POLLIN as u32, 0x1)]);
+        assert!(epoll_collect(SLOT, &state, 8).is_empty());
+
+        fd_close(SLOT, first).unwrap();
+        fd_close(SLOT, second).unwrap();
+        fd_close(SLOT, epfd).unwrap();
         fd_close_all(SLOT);
         fd_init(SLOT).unwrap();
     }

@@ -1,14 +1,16 @@
-//! Shared dumb-buffer/framebuffer bookkeeping.
+//! Shared dumb-buffer/framebuffer/property bookkeeping.
 //!
-//! Both backends use the same handle ids, limits, framebuffer validation and
-//! scanout state. Only the memory backend is defined here; the virtio-gpu
-//! backend wraps this state and adds device resources around it.
+//! Both backends use the same handle ids, limits, framebuffer validation,
+//! scanout state, KMS properties, blobs and GEM name tables. Only the memory
+//! backend is defined here; the virtio-gpu backend wraps this state and adds
+//! device resources around it.
 
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 use kernel_gfx::drm::{
-    DRM_MAX_DUMB_HANDLES, DRM_MAX_DUMB_HEIGHT, DRM_MAX_DUMB_WIDTH, DRM_MAX_FRAMEBUFFERS, DrmError,
-    DrmModeModeInfo, DumbBuffer, ScanoutInfo, dumb_pitch,
+    DRM_MAX_DUMB_HANDLES, DRM_MAX_DUMB_HEIGHT, DRM_MAX_DUMB_WIDTH, DRM_MAX_FRAMEBUFFERS,
+    DRM_MODE_DPMS_ON, DrmError, DrmModeModeInfo, DumbBuffer, ScanoutInfo, dumb_pitch,
 };
 
 use super::super::memory::DumbMemory;
@@ -27,8 +29,10 @@ pub(super) struct DumbEntry {
     pub(super) memory: DumbMemory,
     /// Pages currently referenced by process VMAs, including fork copies.
     pub(super) mapping_pages: u64,
-    /// A closing descriptor asked to free the buffer once mappings drain.
+    /// No file owns a handle to this object; free it when idle.
     pub(super) destroy_on_unmap: bool,
+    /// Number of DRM files holding a GEM handle for this object.
+    pub(super) handle_refs: u32,
 }
 
 /// One framebuffer object.
@@ -42,6 +46,28 @@ pub(super) struct FbEntry {
     pub(super) handle: u32,
 }
 
+/// One property blob (mode blob or user-created property blob).
+pub(super) struct BlobEntry {
+    pub(super) data: Vec<u8>,
+    /// Reference count: user handle plus current KMS state references.
+    pub(super) refs: u32,
+}
+
+/// State of the single primary plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PlaneState {
+    pub(super) crtc_id: u32,
+    pub(super) fb_id: u32,
+    pub(super) crtc_x: i32,
+    pub(super) crtc_y: i32,
+    pub(super) crtc_w: u32,
+    pub(super) crtc_h: u32,
+    pub(super) src_x: u32,
+    pub(super) src_y: u32,
+    pub(super) src_w: u32,
+    pub(super) src_h: u32,
+}
+
 pub(super) struct BackendState {
     pub(super) mode: DrmModeModeInfo,
     pub(super) dumbs: BTreeMap<u32, DumbEntry>,
@@ -52,7 +78,17 @@ pub(super) struct BackendState {
     pub(super) total_bytes: u64,
     pub(super) page_flip_fence: u64,
     pub(super) vblank_sequence: u64,
-    pub(super) master: bool,
+    /// Owner file id of the current DRM master, if any.
+    pub(super) master: Option<u64>,
+    pub(super) connector_dpms: u32,
+    pub(super) plane: PlaneState,
+    pub(super) blobs: BTreeMap<u32, BlobEntry>,
+    pub(super) next_blob: u32,
+    pub(super) flink_names: BTreeMap<u32, u32>,
+    pub(super) flink_by_handle: BTreeMap<u32, u32>,
+    pub(super) next_flink: u32,
+    /// Current CRTC `MODE_ID` blob id (0 when no mode is active).
+    pub(super) crtc_mode_blob: u32,
 }
 
 impl BackendState {
@@ -67,7 +103,26 @@ impl BackendState {
             total_bytes: 0,
             page_flip_fence: 0,
             vblank_sequence: 0,
-            master: false,
+            master: None,
+            connector_dpms: DRM_MODE_DPMS_ON,
+            plane: PlaneState {
+                crtc_id: 0,
+                fb_id: 0,
+                crtc_x: 0,
+                crtc_y: 0,
+                crtc_w: 0,
+                crtc_h: 0,
+                src_x: 0,
+                src_y: 0,
+                src_w: 0,
+                src_h: 0,
+            },
+            blobs: BTreeMap::new(),
+            next_blob: 1,
+            flink_names: BTreeMap::new(),
+            flink_by_handle: BTreeMap::new(),
+            next_flink: 1,
+            crtc_mode_blob: 0,
         }
     }
 
@@ -88,6 +143,28 @@ impl BackendState {
             self.next_fb = id.checked_add(1).unwrap_or(1);
             if !self.fbs.contains_key(&id) {
                 return Some(id);
+            }
+        }
+        None
+    }
+
+    pub(super) fn allocate_blob(&mut self) -> Option<u32> {
+        for _ in 0..=1024 {
+            let id = self.next_blob.max(1);
+            self.next_blob = id.checked_add(1).unwrap_or(1);
+            if !self.blobs.contains_key(&id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    pub(super) fn allocate_flink(&mut self) -> Option<u32> {
+        for _ in 0..=u32::MAX {
+            let name = self.next_flink.max(1);
+            self.next_flink = name.checked_add(1).unwrap_or(1);
+            if !self.flink_names.contains_key(&name) {
+                return Some(name);
             }
         }
         None
@@ -155,6 +232,7 @@ impl BackendState {
                 memory,
                 mapping_pages: 0,
                 destroy_on_unmap: false,
+                handle_refs: 1,
             },
         );
         self.total_bytes = self.total_bytes.saturating_add(size);
@@ -167,6 +245,86 @@ impl BackendState {
             pitch,
             size,
         })
+    }
+
+    /// Attach the primary plane state to a framebuffer at `(0, 0)` full size.
+    pub(super) fn attach_plane(&mut self, fb: FbEntry) {
+        let source_w = fb.width.saturating_mul(1 << 16);
+        let source_h = fb.height.saturating_mul(1 << 16);
+        self.plane = PlaneState {
+            crtc_id: kernel_gfx::drm::MOCK_CRTC_ID,
+            fb_id: fb.id,
+            crtc_x: 0,
+            crtc_y: 0,
+            crtc_w: fb.width,
+            crtc_h: fb.height,
+            src_x: 0,
+            src_y: 0,
+            src_w: source_w,
+            src_h: source_h,
+        };
+    }
+
+    /// Detach the primary plane and clear the scanout.
+    pub(super) fn disable_scanout(&mut self) {
+        self.scanout = ScanoutInfo::default();
+        self.plane = PlaneState::default();
+        self.set_mode_blob(0);
+    }
+
+    /// Replace the current `MODE_ID` blob reference.
+    pub(super) fn set_mode_blob(&mut self, blob_id: u32) {
+        if self.crtc_mode_blob == blob_id {
+            return;
+        }
+        let previous = self.crtc_mode_blob;
+        self.crtc_mode_blob = blob_id;
+        if previous != 0 {
+            self.blob_put(previous);
+        }
+        if blob_id != 0 {
+            if let Some(blob) = self.blobs.get_mut(&blob_id) {
+                blob.refs = blob.refs.saturating_add(1);
+            } else {
+                self.crtc_mode_blob = 0;
+            }
+        }
+    }
+
+    /// Drop one reference to a blob, removing it at zero.
+    pub(super) fn blob_put(&mut self, blob_id: u32) {
+        let remove = match self.blobs.get_mut(&blob_id) {
+            Some(blob) => {
+                blob.refs = blob.refs.saturating_sub(1);
+                blob.refs == 0
+            }
+            None => false,
+        };
+        if remove {
+            self.blobs.remove(&blob_id);
+        }
+    }
+
+    /// Remove a GEM object once it has no handles, mappings or framebuffers.
+    pub(super) fn cleanup_handle(&mut self, handle: u32) -> bool {
+        let removable = match self.dumbs.get(&handle) {
+            Some(entry) => {
+                entry.destroy_on_unmap
+                    && entry.mapping_pages == 0
+                    && !self.fbs.values().any(|fb| fb.handle == handle)
+            }
+            None => false,
+        };
+        if !removable {
+            return false;
+        }
+        if let Some(entry) = self.dumbs.remove(&handle) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.size);
+        }
+        if let Some(name) = self.flink_by_handle.remove(&handle) {
+            self.flink_names.remove(&name);
+        }
+        true
     }
 }
 

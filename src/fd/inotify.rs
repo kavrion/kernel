@@ -7,12 +7,12 @@
 //! returns `EAGAIN` for `O_NONBLOCK` descriptors and otherwise blocks through
 //! `Pending::InotifyRead`.
 //!
-//! Watches are keyed by the canonical VFS path of the watched object because
-//! the mutation hooks in [`crate::vfs`] know paths, not inodes. A directory
-//! watch reports events for direct children with the child basename; an inode
-//! watch reports the same event without a name. The path is the canonical
-//! (chroot-aware) path returned by the `*at` resolver, so it stays consistent
-//! with the hooks.
+//! Watches are keyed by the stable inode identity `(filesystem_key, ino)`
+//! resolved by [`crate::vfs`], not by path strings. A directory watch reports
+//! events for direct children by matching the parent directory identity, so a
+//! renamed directory keeps receiving child events; an object watch reports
+//! events for the inode itself without a name. `IN_EXCL_UNLINK` suppresses
+//! child events for entries that were already removed from the directory.
 //!
 //! Lock order: [`FD_TABLES`] is taken to collect the live instances, then each
 //! per-file object lock; both are released before the watch/queue locks are
@@ -26,13 +26,16 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use kernel_abi::Errno;
 use kernel_abi::syscall::inotify::{
-    ALL_EVENTS, CREATE, DELETE, IGNORED, ISDIR, MASK_ADD, MASK_CREATE, MODIFY, MOVED_FROM,
-    MOVED_TO, ONESHOT, ONLYDIR, Q_OVERFLOW, UNMOUNT,
+    ALL_EVENTS, ATTRIB, CLOSE_WRITE, CREATE, DELETE, DELETE_SELF, DONT_FOLLOW, EXCL_UNLINK,
+    IGNORED, ISDIR, MASK_ADD, MASK_CREATE, MODIFY, MOVE_SELF, MOVED_FROM, MOVED_TO, ONESHOT,
+    ONLYDIR, Q_OVERFLOW, UNMOUNT,
 };
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::vfs::S_IFDIR;
 use kernel_fs::vfs::S_IFMT as MODE_TYPE_MASK;
+
+use crate::vfs::{InodeIdentity, InodeKey};
 
 use super::table::{FD_TABLES, FdObject, fd_insert, fd_object};
 
@@ -40,14 +43,18 @@ use super::table::{FD_TABLES, FdObject, fd_insert, fd_object};
 pub const INOTIFY_EVENT_HEADER: usize = 16;
 /// Maximum number of queued events per descriptor.
 pub const INOTIFY_QUEUE_CAPACITY: usize = 256;
+/// Event and control bits stored in a watch mask.
+const WATCH_EVENT_MASK: u32 = ALL_EVENTS | UNMOUNT | Q_OVERFLOW | IGNORED;
 
 /// One registered watch.
 #[derive(Clone, Debug)]
 struct InotifyWatch {
     wd: i32,
-    path: String,
+    key: InodeKey,
+    mount_id: u64,
     mask: u32,
     is_dir: bool,
+    excl_unlink: bool,
     oneshot: bool,
 }
 
@@ -98,6 +105,17 @@ impl EventQueue {
     }
 }
 
+/// Relation between a stored descriptor path and the inode it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkState {
+    /// The path still resolves to the same inode.
+    Linked,
+    /// The path no longer exists but its parent directory does.
+    Unlinked,
+    /// The path was reused by another inode or the parent disappeared.
+    Detached,
+}
+
 /// Shared inotify state.
 pub struct Inotify {
     watches: SpinLock<BTreeMap<i32, InotifyWatch>>,
@@ -137,23 +155,36 @@ impl Inotify {
         (!self.queue.lock().events.is_empty(), false)
     }
 
-    fn allocate_wd(&self) -> i32 {
-        let raw = self.next_wd.fetch_add(1, Ordering::Relaxed);
-        if raw == 0 || raw > i32::MAX as u32 {
-            self.next_wd.store(2, Ordering::Relaxed);
-            1
-        } else {
-            raw as i32
+    fn allocate_wd(&self, watches: &BTreeMap<i32, InotifyWatch>) -> i32 {
+        loop {
+            let raw = self.next_wd.fetch_add(1, Ordering::Relaxed);
+            if raw == 0 || raw > i32::MAX as u32 {
+                self.next_wd.store(2, Ordering::Relaxed);
+                continue;
+            }
+            let wd = raw as i32;
+            if !watches.contains_key(&wd) {
+                return wd;
+            }
         }
     }
 
-    /// Register or update a watch for `path`.
+    /// Register or update a watch for `key`.
     ///
     /// `mask` must select at least one event. An existing watch is merged with
     /// `IN_MASK_ADD`, replaced otherwise and reported as `EEXIST` under
     /// `IN_MASK_CREATE`; in every case the original `wd` is returned.
-    fn add_watch(&self, path: String, is_dir: bool, mask: u32) -> KernelResult<i32> {
-        let event_mask = mask & (ALL_EVENTS | UNMOUNT | Q_OVERFLOW | IGNORED);
+    fn add_watch(
+        &self,
+        key: InodeKey,
+        mount_id: u64,
+        is_dir: bool,
+        mask: u32,
+    ) -> KernelResult<i32> {
+        if mask & MASK_ADD != 0 && mask & MASK_CREATE != 0 {
+            return Err(KernelError::Abi(Errno::EINVAL));
+        }
+        let event_mask = mask & WATCH_EVENT_MASK;
         if event_mask & ALL_EVENTS == 0 {
             return Err(KernelError::Abi(Errno::EINVAL));
         }
@@ -161,7 +192,7 @@ impl Inotify {
             return Err(KernelError::Abi(Errno::ENOTDIR));
         }
         let mut watches = self.watches.lock();
-        if let Some(watch) = watches.values_mut().find(|watch| watch.path == path) {
+        if let Some(watch) = watches.values_mut().find(|watch| watch.key == key) {
             if mask & MASK_CREATE != 0 {
                 return Err(KernelError::AlreadyExists);
             }
@@ -169,19 +200,23 @@ impl Inotify {
                 watch.mask |= event_mask;
             } else {
                 watch.mask = event_mask;
-                watch.is_dir = is_dir;
             }
+            watch.is_dir = is_dir;
+            watch.mount_id = mount_id;
             watch.oneshot = mask & ONESHOT != 0;
+            watch.excl_unlink = mask & EXCL_UNLINK != 0;
             return Ok(watch.wd);
         }
-        let wd = self.allocate_wd();
+        let wd = self.allocate_wd(&watches);
         watches.insert(
             wd,
             InotifyWatch {
                 wd,
-                path,
+                key,
+                mount_id,
                 mask: event_mask,
                 is_dir,
+                excl_unlink: mask & EXCL_UNLINK != 0,
                 oneshot: mask & ONESHOT != 0,
             },
         );
@@ -195,13 +230,206 @@ impl Inotify {
             .lock()
             .remove(&wd)
             .ok_or(KernelError::Abi(Errno::EINVAL))?;
-        self.queue.lock().push(InotifyEvent {
+        let events = alloc::vec![InotifyEvent {
             wd: removed.wd,
             mask: IGNORED,
             cookie: 0,
             name: None,
-        });
+        }];
+        self.push_events(events);
         Ok(())
+    }
+
+    fn push_events(&self, events: Vec<InotifyEvent>) -> bool {
+        if events.is_empty() {
+            return false;
+        }
+        let mut queue = self.queue.lock();
+        for event in events {
+            queue.push(event);
+        }
+        true
+    }
+
+    /// Deliver a child event to directory watches keyed by `parent`.
+    fn deliver_child(
+        &self,
+        parent: InodeKey,
+        name: &str,
+        mask: u32,
+        cookie: u32,
+        is_dir: bool,
+        unlinked: bool,
+    ) -> bool {
+        let mut pending = Vec::new();
+        let mut removed = Vec::new();
+        {
+            let mut watches = self.watches.lock();
+            for watch in watches.values() {
+                if !watch.is_dir || watch.key != parent || (unlinked && watch.excl_unlink) {
+                    continue;
+                }
+                let mut event_mask = mask & watch.mask & ALL_EVENTS;
+                if event_mask == 0 {
+                    continue;
+                }
+                if is_dir {
+                    event_mask |= ISDIR;
+                }
+                pending.push(InotifyEvent {
+                    wd: watch.wd,
+                    mask: event_mask,
+                    cookie,
+                    name: Some(String::from(name)),
+                });
+                if watch.oneshot {
+                    removed.push(watch.wd);
+                }
+            }
+            for wd in &removed {
+                watches.remove(wd);
+            }
+        }
+        for wd in removed {
+            pending.push(InotifyEvent {
+                wd,
+                mask: IGNORED,
+                cookie: 0,
+                name: None,
+            });
+        }
+        self.push_events(pending)
+    }
+
+    /// Deliver an event about the watched inode itself (no name).
+    fn deliver_object(&self, key: InodeKey, mask: u32, cookie: u32, is_dir: bool) -> bool {
+        let mut pending = Vec::new();
+        let mut removed = Vec::new();
+        {
+            let mut watches = self.watches.lock();
+            for watch in watches.values() {
+                if watch.key != key {
+                    continue;
+                }
+                let mut event_mask = mask & watch.mask & ALL_EVENTS;
+                if event_mask == 0 {
+                    continue;
+                }
+                if is_dir {
+                    event_mask |= ISDIR;
+                }
+                pending.push(InotifyEvent {
+                    wd: watch.wd,
+                    mask: event_mask,
+                    cookie,
+                    name: None,
+                });
+                if watch.oneshot {
+                    removed.push(watch.wd);
+                }
+            }
+            for wd in &removed {
+                watches.remove(wd);
+            }
+        }
+        for wd in removed {
+            pending.push(InotifyEvent {
+                wd,
+                mask: IGNORED,
+                cookie: 0,
+                name: None,
+            });
+        }
+        self.push_events(pending)
+    }
+
+    /// Destroy every watch on `key` after the object was unlinked/removed.
+    ///
+    /// The watch receives `IN_DELETE_SELF` when requested and always its final
+    /// `IN_IGNORED`.
+    fn remove_for_key(&self, key: InodeKey, is_dir: bool) -> bool {
+        let mut pending = Vec::new();
+        {
+            let mut watches = self.watches.lock();
+            let wds: Vec<i32> = watches
+                .values()
+                .filter(|watch| watch.key == key)
+                .map(|watch| watch.wd)
+                .collect();
+            for wd in wds {
+                let Some(watch) = watches.remove(&wd) else {
+                    continue;
+                };
+                let mut mask = DELETE_SELF & watch.mask;
+                if mask != 0 {
+                    if is_dir {
+                        mask |= ISDIR;
+                    }
+                    pending.push(InotifyEvent {
+                        wd,
+                        mask,
+                        cookie: 0,
+                        name: None,
+                    });
+                }
+                pending.push(InotifyEvent {
+                    wd,
+                    mask: IGNORED,
+                    cookie: 0,
+                    name: None,
+                });
+            }
+        }
+        self.push_events(pending)
+    }
+
+    /// Remove watches on a filesystem that was unmounted.
+    fn handle_unmount(&self, mount_ids: &[u64]) -> bool {
+        let mut pending = Vec::new();
+        {
+            let mut watches = self.watches.lock();
+            let wds: Vec<i32> = watches
+                .values()
+                .filter(|watch| mount_ids.contains(&watch.mount_id))
+                .map(|watch| watch.wd)
+                .collect();
+            for wd in wds {
+                let Some(watch) = watches.remove(&wd) else {
+                    continue;
+                };
+                let mut mask = UNMOUNT;
+                if watch.is_dir {
+                    mask |= ISDIR;
+                }
+                pending.push(InotifyEvent {
+                    wd,
+                    mask,
+                    cookie: 0,
+                    name: None,
+                });
+                pending.push(InotifyEvent {
+                    wd,
+                    mask: IGNORED,
+                    cookie: 0,
+                    name: None,
+                });
+            }
+        }
+        self.push_events(pending)
+    }
+
+    /// Queue `IN_UNMOUNT`/`IN_IGNORED` for every watch on `mount_ids`.
+    pub(crate) fn notify_unmount(mount_ids: &[u64]) {
+        if mount_ids.is_empty() {
+            return;
+        }
+        let mut queued = false;
+        for object in live_objects() {
+            queued |= object.handle_unmount(mount_ids);
+        }
+        if queued {
+            crate::process::wake_inotify_waiters();
+        }
     }
 
     /// Serialize as many complete records as fit in `buffer`.
@@ -234,58 +462,6 @@ impl Inotify {
         }
         queue.drained();
         Ok(written)
-    }
-
-    /// Deliver one mutation to every watch that selects it.
-    fn deliver(&self, path: &str, parent: &str, name: &str, mask: u32, cookie: u32) -> bool {
-        let mut pending: Vec<InotifyEvent> = Vec::new();
-        let mut remove: Vec<i32> = Vec::new();
-        {
-            let mut watches = self.watches.lock();
-            for watch in watches.values() {
-                let event_name = if watch.path == path {
-                    None
-                } else if watch.is_dir && watch.path == parent {
-                    Some(name)
-                } else {
-                    continue;
-                };
-                let mut event_mask = mask & watch.mask;
-                if event_mask & ALL_EVENTS == 0 {
-                    continue;
-                }
-                if mask & ISDIR != 0 {
-                    event_mask |= ISDIR;
-                }
-                pending.push(InotifyEvent {
-                    wd: watch.wd,
-                    mask: event_mask,
-                    cookie,
-                    name: event_name.map(String::from),
-                });
-                if watch.oneshot {
-                    remove.push(watch.wd);
-                }
-            }
-            for wd in &remove {
-                watches.remove(wd);
-            }
-        }
-        let mut queue = self.queue.lock();
-        let queued = !pending.is_empty() || !remove.is_empty();
-        for event in pending {
-            queue.push(event);
-        }
-        for wd in remove {
-            queue.push(InotifyEvent {
-                wd,
-                mask: IGNORED,
-                cookie: 0,
-                name: None,
-            });
-        }
-        drop(queue);
-        queued
     }
 }
 
@@ -343,28 +519,70 @@ fn live_objects() -> Vec<Arc<Inotify>> {
     objects
 }
 
-/// Emit one event for the object at `path`.
-///
-/// `path` is normalized against `/`; the chroot-aware `*at` resolver already
-/// returns canonical absolute paths, so this is a no-op for syscall callers
-/// and keeps direct VFS callers coherent. A directory watch of the parent
-/// receives the event with the child basename, and a watch on the object
-/// itself receives it without a name.
-pub(crate) fn notify_path(path: &str, mask: u32, cookie: u32) {
+fn absolute_path(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    kernel_fs::path::resolve_at("/", path).ok()
+}
+
+fn normalized_path(path: &str) -> String {
+    match absolute_path(path) {
+        Some(absolute) => absolute,
+        None => String::from(path),
+    }
+}
+
+/// Emit a deferred `cgroup.events` change queued while a descriptor lock was
+/// held, then clear the queue. The caller must not hold descriptor or VFS
+/// locks.
+fn flush_pending_paths() {
+    loop {
+        let pending = crate::vfs::take_pending_notify_paths();
+        if pending.is_empty() {
+            return;
+        }
+        for path in pending {
+            if let Ok(identity) = crate::vfs::identity_at(&path, true) {
+                send_inode_event(&path, identity, MODIFY);
+            }
+        }
+    }
+}
+
+/// Emit `mask` for the inode `identity` at `path`, matching object watches by
+/// inode identity and directory watches by the parent directory identity.
+fn send_inode_event(path: &str, identity: InodeIdentity, mask: u32) {
     if mask == 0 {
         return;
     }
-    let absolute = kernel_fs::path::resolve_at("/", path).unwrap_or_else(|_| String::from(path));
-    let (parent, name) = match kernel_fs::path::split_parent(&absolute) {
-        Ok((parent, name)) => (parent, name),
-        Err(_) => ("/", absolute.trim_start_matches('/')),
+    let absolute = normalized_path(path);
+    let is_dir = identity.mode & MODE_TYPE_MASK == S_IFDIR;
+    let parent = crate::vfs::parent_identity(&absolute).ok();
+    let state = match &parent {
+        Some((_, _)) => match crate::vfs::identity_at(&absolute, true) {
+            Ok(current) if current.key == identity.key => LinkState::Linked,
+            Ok(_) => LinkState::Detached,
+            Err(KernelError::NotFound) => LinkState::Unlinked,
+            Err(_) => LinkState::Detached,
+        },
+        None => LinkState::Detached,
     };
-    if name.is_empty() {
-        return;
-    }
     let mut queued = false;
     for object in live_objects() {
-        queued |= object.deliver(&absolute, parent, name, mask, cookie);
+        queued |= object.deliver_object(identity.key, mask, 0, is_dir);
+        if let Some((parent, name)) = &parent
+            && state != LinkState::Detached
+        {
+            queued |= object.deliver_child(
+                parent.key,
+                name,
+                mask,
+                0,
+                is_dir,
+                state == LinkState::Unlinked,
+            );
+        }
     }
     if queued {
         crate::process::wake_inotify_waiters();
@@ -372,43 +590,140 @@ pub(crate) fn notify_path(path: &str, mask: u32, cookie: u32) {
 }
 
 /// Emit `IN_CREATE` for a new child, plus `IN_ISDIR` for directories.
+///
+/// Resolved after the object exists; only directory watches on the parent
+/// receive the event, with the child basename in `name`.
 pub(crate) fn notify_create(path: &str, is_dir: bool) {
-    let mask = if is_dir { CREATE | ISDIR } else { CREATE };
-    notify_path(path, mask, 0);
+    flush_pending_paths();
+    let Some(absolute) = absolute_path(path) else {
+        return;
+    };
+    let Ok((parent, name)) = crate::vfs::parent_identity(&absolute) else {
+        return;
+    };
+    let child_is_dir = is_dir
+        || crate::vfs::identity_at(&absolute, false)
+            .map(|identity| identity.mode & MODE_TYPE_MASK == S_IFDIR)
+            .unwrap_or(false);
+    let mut queued = false;
+    for object in live_objects() {
+        queued |= object.deliver_child(parent.key, &name, CREATE, 0, child_is_dir, false);
+    }
+    if queued {
+        crate::process::wake_inotify_waiters();
+    }
 }
 
-/// Emit `IN_DELETE` for a removed child, plus `IN_ISDIR` for directories.
-pub(crate) fn notify_delete(path: &str, is_dir: bool) {
-    let mask = if is_dir { DELETE | ISDIR } else { DELETE };
-    notify_path(path, mask, 0);
-}
-
-/// Emit `IN_MODIFY` for a data change.
-pub(crate) fn notify_modify(path: &str) {
-    notify_path(path, MODIFY, 0);
-}
-
-/// Emit `IN_ATTRIB` for a metadata change.
-pub(crate) fn notify_attrib(path: &str) {
-    notify_path(path, kernel_abi::syscall::inotify::ATTRIB, 0);
-}
-
-/// Emit `IN_CLOSE_WRITE` when the last writable description is closed.
-pub(crate) fn notify_close_write(path: &str) {
-    notify_path(path, kernel_abi::syscall::inotify::CLOSE_WRITE, 0);
+/// Emit `IN_DELETE` for a removed child and `IN_DELETE_SELF`/`IN_IGNORED` for
+/// watches on the removed object.
+///
+/// Both identities are captured before the namespace mutation because the path
+/// no longer resolves once the entry is gone.
+pub(crate) fn notify_delete(
+    parent: Option<InodeIdentity>,
+    target: Option<InodeIdentity>,
+    name: &str,
+) {
+    flush_pending_paths();
+    if name.is_empty() {
+        return;
+    }
+    let is_dir = target.is_some_and(|identity| identity.mode & MODE_TYPE_MASK == S_IFDIR);
+    let mut queued = false;
+    for object in live_objects() {
+        if let Some(parent) = parent {
+            queued |= object.deliver_child(parent.key, name, DELETE, 0, is_dir, false);
+        }
+        if let Some(target) = target {
+            if is_dir || target.nlink <= 1 {
+                queued |= object.remove_for_key(target.key, is_dir);
+            } else {
+                queued |= object.deliver_object(target.key, ATTRIB, 0, is_dir);
+            }
+        }
+    }
+    if queued {
+        crate::process::wake_inotify_waiters();
+    }
 }
 
 /// Emit a matched `IN_MOVED_FROM`/`IN_MOVED_TO` pair with one cookie.
-pub(crate) fn notify_move(old_path: &str, new_path: &str, is_dir: bool) {
+///
+/// Parent watches receive the named child events; a watch on the moved inode
+/// receives `IN_MOVE_SELF` and keeps following the inode. An overwritten
+/// destination inode receives `IN_DELETE_SELF`/`IN_IGNORED` when it differs
+/// from the moved inode.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn notify_move(
+    old_parent: Option<InodeIdentity>,
+    new_parent: Option<InodeIdentity>,
+    old_target: Option<InodeIdentity>,
+    old_name: &str,
+    new_name: &str,
+    replaced: Option<InodeIdentity>,
+) {
+    flush_pending_paths();
+    if let (Some(old), Some(new)) = (old_target, replaced)
+        && old.key == new.key
+    {
+        return;
+    }
+    let is_dir = old_target.is_some_and(|identity| identity.mode & MODE_TYPE_MASK == S_IFDIR);
     let cookie = next_cookie();
-    let from = if is_dir {
-        MOVED_FROM | ISDIR
-    } else {
-        MOVED_FROM
-    };
-    let to = if is_dir { MOVED_TO | ISDIR } else { MOVED_TO };
-    notify_path(old_path, from, cookie);
-    notify_path(new_path, to, cookie);
+    let mut queued = false;
+    for object in live_objects() {
+        if let Some(parent) = old_parent
+            && !old_name.is_empty()
+        {
+            queued |= object.deliver_child(parent.key, old_name, MOVED_FROM, cookie, is_dir, false);
+        }
+        if let Some(parent) = new_parent
+            && !new_name.is_empty()
+        {
+            queued |= object.deliver_child(parent.key, new_name, MOVED_TO, cookie, is_dir, false);
+        }
+        if let Some(target) = old_target {
+            queued |= object.deliver_object(target.key, MOVE_SELF, cookie, is_dir);
+        }
+        if let Some(replaced) = replaced {
+            let replaced_dir = replaced.mode & MODE_TYPE_MASK == S_IFDIR;
+            queued |= object.remove_for_key(replaced.key, replaced_dir);
+        }
+    }
+    if queued {
+        crate::process::wake_inotify_waiters();
+    }
+}
+
+/// Emit `IN_MODIFY` for a data change at `path`.
+pub(crate) fn notify_modify(path: &str) {
+    flush_pending_paths();
+    let absolute = normalized_path(path);
+    if let Ok(identity) = crate::vfs::identity_at(&absolute, true) {
+        send_inode_event(&absolute, identity, MODIFY);
+    }
+}
+
+/// Emit `IN_MODIFY` using an inode identity captured from an open descriptor.
+pub(crate) fn notify_modify_inode(path: &str, identity: InodeIdentity) {
+    flush_pending_paths();
+    send_inode_event(path, identity, MODIFY);
+}
+
+/// Emit `IN_ATTRIB` for a metadata change at `path`.
+pub(crate) fn notify_attrib(path: &str) {
+    flush_pending_paths();
+    let absolute = normalized_path(path);
+    if let Ok(identity) = crate::vfs::identity_at(&absolute, true) {
+        send_inode_event(&absolute, identity, ATTRIB);
+    }
+}
+
+/// Emit `IN_CLOSE_WRITE` when the last description of a writable open file
+/// closes, using the identity captured from the descriptor.
+pub(crate) fn notify_close_write_inode(path: &str, identity: InodeIdentity) {
+    flush_pending_paths();
+    send_inode_event(path, identity, CLOSE_WRITE);
 }
 
 /// Install a new inotify descriptor in `slot`.
@@ -443,24 +758,23 @@ pub fn fd_inotify_state(slot: usize, fd: u64) -> KernelResult<Arc<Inotify>> {
     }
 }
 
-/// Add or update a watch on the canonical `path`.
+/// Add or update a watch on `path`.
 ///
-/// The path is resolved by the syscall layer with the `*at` rules (cwd,
-/// `AT_FDCWD` and chroot). The VFS stat decides whether it is a directory and
-/// supplies `ENOENT`; `IN_ONLYDIR` is enforced by [`Inotify::add_watch`].
+/// The path is resolved with the `*at` rules (cwd, `AT_FDCWD` and chroot) by
+/// the syscall layer. The watch identity comes from the VFS metadata lookup,
+/// following a final symlink unless `IN_DONT_FOLLOW` is set. `IN_ONLYDIR`
+/// requires a directory and `IN_MASK_ADD`/`IN_MASK_CREATE` control merging with
+/// existing watches for the same inode.
 pub fn fd_inotify_add_watch(slot: usize, fd: u64, path: &str, mask: u32) -> KernelResult<i32> {
     if mask & ALL_EVENTS == 0 {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
     let inotify = fd_inotify_state(slot, fd)?;
     let absolute = kernel_fs::path::resolve_at("/", path)?;
-    let metadata = if mask & kernel_abi::syscall::inotify::DONT_FOLLOW != 0 {
-        crate::vfs::lstat_path(&absolute)?
-    } else {
-        crate::vfs::stat_path(&absolute)?
-    };
-    let is_dir = metadata.mode & MODE_TYPE_MASK == S_IFDIR;
-    inotify.add_watch(absolute, is_dir, mask)
+    let follow = mask & DONT_FOLLOW == 0;
+    let identity = crate::vfs::identity_at(&absolute, follow)?;
+    let is_dir = identity.mode & MODE_TYPE_MASK == S_IFDIR;
+    inotify.add_watch(identity.key, identity.mount_id, is_dir, mask)
 }
 
 /// Remove `wd` and queue `IN_IGNORED`.
@@ -469,332 +783,4 @@ pub fn fd_inotify_rm_watch(slot: usize, fd: u64, wd: i32) -> KernelResult<()> {
     inotify.rm_watch(wd)?;
     crate::process::wake_inotify_waiters();
     Ok(())
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fd::{
-        POLLIN, POLLOUT, fd_close, fd_close_all, fd_get_cloexec, fd_init, fd_lseek, fd_poll,
-        fd_read, fd_stat, fd_status_flags, fd_write,
-    };
-    use kernel_abi::flags::OpenFlags;
-    use kernel_abi::types::Mode;
-    use kernel_core::task::TaskState;
-    use kernel_fs::vfs::S_IFREG;
-
-    const SLOT: usize = 0;
-
-    fn setup() {
-        crate::vfs::init().unwrap();
-        fd_init(SLOT).unwrap();
-    }
-
-    fn cleanup() {
-        fd_close_all(SLOT);
-        fd_init(SLOT).unwrap();
-    }
-
-    fn fresh_dir(path: &str) {
-        let _ = crate::vfs::rmdir(path);
-        crate::vfs::mkdir(path, Mode::new(0o755)).unwrap();
-    }
-
-    fn drain(fd: u64) -> Vec<(i32, u32, u32, Option<String>)> {
-        let mut events = Vec::new();
-        loop {
-            let mut buffer = [0u8; 512];
-            let read = match fd_read(SLOT, fd, &mut buffer) {
-                Ok(read) => read,
-                Err(KernelError::WouldBlock) => break,
-                Err(error) => panic!("read failed: {error:?}"),
-            };
-            let mut offset = 0;
-            while offset < read {
-                let wd = i32::from_le_bytes(buffer[offset..offset + 4].try_into().unwrap());
-                let mask = u32::from_le_bytes(buffer[offset + 4..offset + 8].try_into().unwrap());
-                let cookie =
-                    u32::from_le_bytes(buffer[offset + 8..offset + 12].try_into().unwrap());
-                let len = u32::from_le_bytes(buffer[offset + 12..offset + 16].try_into().unwrap())
-                    as usize;
-                let name = if len == 0 {
-                    None
-                } else {
-                    let bytes = &buffer[offset + 16..offset + 16 + len];
-                    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(len);
-                    Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
-                };
-                events.push((wd, mask, cookie, name));
-                offset += INOTIFY_EVENT_HEADER + len;
-            }
-        }
-        events
-    }
-
-    #[test]
-    fn init_flags_and_descriptor_behavior() {
-        let _guard = crate::vfs::TEST_LOCK.lock();
-        setup();
-
-        let blocking = fd_inotify_init(SLOT, false, false).unwrap();
-        assert_eq!(fd_status_flags(SLOT, blocking).unwrap(), 0);
-        assert!(!fd_get_cloexec(SLOT, blocking).unwrap());
-        assert_eq!(fd_stat(SLOT, blocking).unwrap().mode, S_IFREG | 0o600);
-
-        let nonblock = fd_inotify_init(SLOT, true, true).unwrap();
-        assert_ne!(
-            fd_status_flags(SLOT, nonblock).unwrap() & OpenFlags::NONBLOCK.bits(),
-            0
-        );
-        assert!(fd_get_cloexec(SLOT, nonblock).unwrap());
-        assert_eq!(
-            fd_lseek(SLOT, nonblock, 0, 0).unwrap_err(),
-            KernelError::Abi(Errno::ESPIPE)
-        );
-        assert_eq!(
-            fd_write(SLOT, nonblock, b"x").unwrap_err(),
-            KernelError::Abi(Errno::EINVAL)
-        );
-        assert_eq!(fd_poll(SLOT, nonblock, POLLIN | POLLOUT), 0);
-
-        fd_close(SLOT, blocking).unwrap();
-        fd_close(SLOT, nonblock).unwrap();
-        cleanup();
-    }
-
-    #[test]
-    fn watch_add_merge_and_remove() {
-        let _guard = crate::vfs::TEST_LOCK.lock();
-        setup();
-        fresh_dir("/ino-merge");
-
-        let fd = fd_inotify_init(SLOT, true, false).unwrap();
-        let wd = fd_inotify_add_watch(SLOT, fd, "/ino-merge", CREATE | DELETE).unwrap();
-        assert!(wd > 0);
-        assert_eq!(
-            fd_inotify_add_watch(SLOT, fd, "/ino-merge", CREATE).unwrap(),
-            wd
-        );
-        assert_eq!(
-            fd_inotify_add_watch(SLOT, fd, "/ino-merge", MASK_CREATE | CREATE).unwrap_err(),
-            KernelError::AlreadyExists
-        );
-        // The second call without IN_MASK_ADD replaced the mask with CREATE.
-        fd_inotify_add_watch(SLOT, fd, "/ino-merge", MASK_ADD | MODIFY).unwrap();
-        let inotify = fd_inotify_object(SLOT, fd).unwrap();
-        assert_eq!(inotify.watch_mask(wd), Some(CREATE | MODIFY));
-
-        // Replacement drops the previous mask.
-        fd_inotify_add_watch(SLOT, fd, "/ino-merge", MODIFY).unwrap();
-        assert_eq!(inotify.watch_mask(wd), Some(MODIFY));
-
-        assert_eq!(
-            fd_inotify_add_watch(SLOT, fd, "/ino-merge", 0).unwrap_err(),
-            KernelError::Abi(Errno::EINVAL)
-        );
-        assert_eq!(
-            fd_inotify_add_watch(SLOT, fd, "/ino-missing", CREATE).unwrap_err(),
-            KernelError::NotFound
-        );
-
-        let file = crate::vfs::open(
-            "/ino-merge/file",
-            OpenFlags::CREAT | OpenFlags::WRONLY,
-            Mode::new(0o644),
-        )
-        .unwrap();
-        crate::vfs::close(file).unwrap();
-        assert_eq!(
-            fd_inotify_add_watch(SLOT, fd, "/ino-merge/file", ONLYDIR | CREATE).unwrap_err(),
-            KernelError::Abi(Errno::ENOTDIR)
-        );
-
-        fd_inotify_rm_watch(SLOT, fd, wd).unwrap();
-        let events = drain(fd);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].0, wd);
-        assert_eq!(events[0].1, IGNORED);
-        assert_eq!(
-            fd_inotify_rm_watch(SLOT, fd, wd).unwrap_err(),
-            KernelError::Abi(Errno::EINVAL)
-        );
-        fd_close(SLOT, fd).unwrap();
-        cleanup();
-    }
-
-    #[test]
-    fn reads_serialize_padded_events_and_honor_nonblock() {
-        let _guard = crate::vfs::TEST_LOCK.lock();
-        setup();
-        fresh_dir("/ino-read");
-
-        let fd = fd_inotify_init(SLOT, true, false).unwrap();
-        let wd = fd_inotify_add_watch(SLOT, fd, "/ino-read", ALL_EVENTS).unwrap();
-        assert_eq!(
-            fd_read(SLOT, fd, &mut [0u8; INOTIFY_EVENT_HEADER - 1]).unwrap_err(),
-            KernelError::Abi(Errno::EINVAL)
-        );
-        assert_eq!(
-            fd_read(SLOT, fd, &mut [0u8; 64]).unwrap_err(),
-            KernelError::WouldBlock
-        );
-
-        let file = crate::vfs::open(
-            "/ino-read/g",
-            OpenFlags::CREAT | OpenFlags::WRONLY,
-            Mode::new(0o644),
-        )
-        .unwrap();
-        crate::vfs::close(file).unwrap();
-        assert_eq!(fd_poll(SLOT, fd, POLLIN | POLLOUT), POLLIN);
-
-        let mut buffer = [0xffu8; 32];
-        let read = fd_read(SLOT, fd, &mut buffer).unwrap();
-        assert_eq!(read, INOTIFY_EVENT_HEADER + 4);
-        assert_eq!(i32::from_le_bytes(buffer[0..4].try_into().unwrap()), wd);
-        assert_eq!(u32::from_le_bytes(buffer[4..8].try_into().unwrap()), CREATE);
-        assert_eq!(u32::from_le_bytes(buffer[8..12].try_into().unwrap()), 0);
-        assert_eq!(u32::from_le_bytes(buffer[12..16].try_into().unwrap()), 4);
-        assert_eq!(&buffer[16..20], b"g\0\0\0");
-
-        // Closing the writable description queued IN_CLOSE_WRITE after the
-        // create, so the queue still has one record.
-        assert_eq!(fd_poll(SLOT, fd, POLLIN), POLLIN);
-        let closing = drain(fd);
-        assert_eq!(closing.len(), 1);
-        assert_eq!(closing[0].1, kernel_abi::syscall::inotify::CLOSE_WRITE);
-        assert_eq!(fd_poll(SLOT, fd, POLLIN), 0);
-
-        crate::vfs::mkdir("/ino-read/sub", Mode::new(0o755)).unwrap();
-        let events = drain(fd);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].1, CREATE | ISDIR);
-        assert_eq!(events[0].3.as_deref(), Some("sub"));
-
-        assert_eq!(
-            fd_read(SLOT, fd, &mut [0u8; 20]).unwrap_err(),
-            KernelError::WouldBlock
-        );
-        fd_close(SLOT, fd).unwrap();
-        cleanup();
-    }
-
-    #[test]
-    fn mutations_emit_create_modify_attrib_move_and_delete() {
-        let _guard = crate::vfs::TEST_LOCK.lock();
-        setup();
-        fresh_dir("/ino-events");
-
-        let fd = fd_inotify_init(SLOT, true, false).unwrap();
-        let wd = fd_inotify_add_watch(SLOT, fd, "/ino-events", ALL_EVENTS).unwrap();
-        let file = crate::vfs::open(
-            "/ino-events/a",
-            OpenFlags::CREAT | OpenFlags::WRONLY,
-            Mode::new(0o644),
-        )
-        .unwrap();
-        assert_eq!(crate::vfs::write(file, b"data").unwrap(), 4);
-        crate::vfs::chmod("/ino-events/a", Mode::new(0o600)).unwrap();
-        crate::vfs::rename("/ino-events/a", "/ino-events/b").unwrap();
-        crate::vfs::close(file).unwrap();
-        crate::vfs::unlink("/ino-events/b").unwrap();
-
-        let events = drain(fd);
-        let mut masks = Vec::new();
-        let mut cookies = Vec::new();
-        for (event_wd, mask, cookie, name) in &events {
-            assert_eq!(*event_wd, wd);
-            masks.push(*mask);
-            if *mask & (MOVED_FROM | MOVED_TO) != 0 {
-                cookies.push((*mask & ALL_EVENTS, *cookie));
-            }
-            if *mask & (MODIFY | kernel_abi::syscall::inotify::ATTRIB | CREATE | DELETE) != 0 {
-                let expected = if *mask & (DELETE | MOVED_TO) != 0 {
-                    "b"
-                } else {
-                    "a"
-                };
-                assert_eq!(name.as_deref(), Some(expected));
-            }
-        }
-        assert!(masks.contains(&CREATE));
-        assert!(masks.contains(&MODIFY));
-        assert!(masks.contains(&kernel_abi::syscall::inotify::ATTRIB));
-        assert!(masks.contains(&MOVED_FROM));
-        assert!(masks.contains(&MOVED_TO));
-        assert!(masks.contains(&DELETE));
-        assert_eq!(cookies.len(), 2);
-        assert_eq!(cookies[0].0, MOVED_FROM);
-        assert_eq!(cookies[1].0, MOVED_TO);
-        assert_eq!(cookies[0].1, cookies[1].1);
-        assert_ne!(cookies[0].1, 0);
-
-        fd_close(SLOT, fd).unwrap();
-        cleanup();
-    }
-
-    #[test]
-    fn file_watch_reports_without_name_and_close_clears_state() {
-        let _guard = crate::vfs::TEST_LOCK.lock();
-        setup();
-        fresh_dir("/ino-file");
-
-        let file = crate::vfs::open(
-            "/ino-file/a",
-            OpenFlags::CREAT | OpenFlags::WRONLY,
-            Mode::new(0o644),
-        )
-        .unwrap();
-        crate::vfs::close(file).unwrap();
-        let fd = fd_inotify_init(SLOT, true, false).unwrap();
-        let wd = fd_inotify_add_watch(SLOT, fd, "/ino-file/a", ALL_EVENTS).unwrap();
-        let file = crate::vfs::open("/ino-file/a", OpenFlags::WRONLY, Mode::new(0)).unwrap();
-        crate::vfs::write(file, b"x").unwrap();
-        crate::vfs::close(file).unwrap();
-
-        let events = drain(fd);
-        assert!(events.iter().any(|(event_wd, mask, _, name)| {
-            *event_wd == wd && *mask == MODIFY && name.is_none()
-        }));
-
-        fd_close(SLOT, fd).unwrap();
-        assert!(fd_inotify_object(SLOT, fd).is_none());
-        let fresh = fd_inotify_init(SLOT, false, false).unwrap();
-        let wd = fd_inotify_add_watch(SLOT, fresh, "/ino-file", CREATE).unwrap();
-        assert_eq!(wd, 1);
-        fd_close(SLOT, fresh).unwrap();
-        cleanup();
-    }
-
-    #[test]
-    fn blocking_read_installs_pending_and_event_wakes_it() {
-        let _vfs_guard = crate::vfs::TEST_LOCK.lock();
-        let _table_guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
-        crate::process::test_support::clear();
-        crate::process::test_support::install(1, 80, TaskState::Running);
-        crate::process::test_support::set_current(1);
-        setup();
-        crate::process::clear_pending(1);
-        fresh_dir("/ino-block");
-
-        let fd = fd_inotify_init(1, false, true).unwrap();
-        fd_inotify_add_watch(1, fd, "/ino-block", CREATE).unwrap();
-        let inotify = fd_inotify_object(1, fd).unwrap();
-        crate::process::block_on_inotify_read(inotify, 0x1000, 128).unwrap();
-        assert_eq!(
-            crate::process::test_support::state(1),
-            Some(TaskState::Blocked)
-        );
-        assert!(crate::process::has_pending(1));
-
-        crate::vfs::mkdir("/ino-block/x", Mode::new(0o755)).unwrap();
-        assert_eq!(
-            crate::process::test_support::state(1),
-            Some(TaskState::Runnable)
-        );
-
-        crate::process::clear_pending(1);
-        fd_close(1, fd).unwrap();
-        crate::process::test_support::clear();
-        cleanup();
-    }
 }

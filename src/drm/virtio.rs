@@ -22,6 +22,7 @@
 //! padding pixels on the right), no 3D/virgl, no cursor queue and no IRQ.
 
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 use kernel_core::sync::SpinLock;
 use kernel_drivers::virtio_gpu::{
@@ -29,20 +30,26 @@ use kernel_drivers::virtio_gpu::{
 };
 use kernel_gfx::drm::{
     ConnectorInfo, CrtcState, DriverVersion, DrmError, DrmModeFbCmd, DrmModeFbCmd2,
-    DrmModeModeInfo, DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer, EncoderInfo, PageFlip,
-    ResourceInfo, SetCrtcRequest,
+    DrmModeModeInfo, DrmModeSetPlane, DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer,
+    EncoderInfo, MOCK_CRTC_ID, PageFlip, ResourceInfo, SetCrtcRequest,
 };
 
-use super::backend::{BackendKind, DrmBackend, DrmBackendOps};
+use super::backend::{AtomicProp, AtomicResult, BackendKind, DrmBackend, DrmBackendOps, PlaneInfo};
 use crate::virtio_gpu::ModernGpuQueue;
 
 /// Virtio-gpu scanout used by the single CRTC.
 const SCANOUT_ID: u32 = 0;
 
+#[derive(Clone, Copy)]
+struct ResourceEntry {
+    resource: u32,
+    format: u32,
+}
+
 struct VirtioState<Q: GpuQueue + Send> {
     gpu: VirtioGpu2D<Q>,
-    /// Dumb-buffer handle to live virtio-gpu resource id.
-    resources: BTreeMap<u32, u32>,
+    /// Dumb-buffer handle to live virtio-gpu resource and DRM pixel format.
+    resources: BTreeMap<u32, ResourceEntry>,
 }
 
 /// DRM backend that programs a virtio-gpu 2D device.
@@ -109,14 +116,21 @@ impl<Q: GpuQueue + Send> VirtioGpuBackend<Q> {
         }
     }
 
-    /// Create and attach the 2D resource for `handle` if it is not live.
+    /// Create and attach the 2D resource for `handle` if it is not live for
+    /// `format`, replacing a stale resource created for another format.
     fn ensure_resource(
         state: &mut VirtioState<Q>,
         inner: &DrmBackend,
         handle: u32,
+        format: u32,
     ) -> Result<u32, DrmError> {
-        if let Some(resource) = state.resources.get(&handle) {
-            return Ok(*resource);
+        if let Some(entry) = state.resources.get(&handle) {
+            if entry.format == format {
+                return Ok(entry.resource);
+            }
+            let old = entry.resource;
+            state.resources.remove(&handle);
+            let _ = state.gpu.destroy_resource(old);
         }
         let (_width, height, pitch, base) = inner.dumb_info(handle).ok_or(DrmError::NotFound)?;
         if pitch == 0 || !pitch.is_multiple_of(GpuFormat::BYTES_PER_PIXEL) {
@@ -125,9 +139,14 @@ impl<Q: GpuQueue + Send> VirtioGpuBackend<Q> {
         // Virtio-gpu 2D resources have no explicit stride: the host derives it
         // from the resource width, so the resource is as wide as the aligned
         // dumb pitch. The visible rectangle is still the logical framebuffer.
+        let gpu_format = match format {
+            kernel_gfx::drm::DRM_FORMAT_ARGB8888 => GpuFormat::B8G8R8A8Unorm,
+            kernel_gfx::drm::DRM_FORMAT_XRGB8888 => GpuFormat::B8G8R8X8Unorm,
+            _ => return Err(DrmError::InvalidArgument),
+        };
         let resource_width = pitch / GpuFormat::BYTES_PER_PIXEL;
-        let spec = ResourceSpec::new(resource_width, height, GpuFormat::B8G8R8X8Unorm)
-            .map_err(Self::drm_error)?;
+        let spec =
+            ResourceSpec::new(resource_width, height, gpu_format).map_err(Self::drm_error)?;
         let length = u64::from(pitch)
             .checked_mul(u64::from(height))
             .ok_or(DrmError::InvalidArgument)?;
@@ -139,18 +158,20 @@ impl<Q: GpuQueue + Send> VirtioGpuBackend<Q> {
             let _ = state.gpu.destroy_resource(resource);
             return Err(Self::drm_error(error));
         }
-        state.resources.insert(handle, resource);
+        state
+            .resources
+            .insert(handle, ResourceEntry { resource, format });
         Ok(resource)
     }
 
     /// Unref the resource associated with `handle`, if any.
     fn release_resource(state: &mut VirtioState<Q>, handle: u32) -> Result<(), DrmError> {
-        let Some(resource) = state.resources.get(&handle).copied() else {
+        let Some(entry) = state.resources.get(&handle).copied() else {
             return Ok(());
         };
         state
             .gpu
-            .destroy_resource(resource)
+            .destroy_resource(entry.resource)
             .map_err(Self::drm_error)?;
         state.resources.remove(&handle);
         Ok(())
@@ -159,8 +180,9 @@ impl<Q: GpuQueue + Send> VirtioGpuBackend<Q> {
     /// Ensure the resource exists and bind it to the single scanout.
     fn program_scanout(&self, state: &mut VirtioState<Q>, fb_id: u32) -> Result<(), DrmError> {
         let handle = self.inner.fb_handle(fb_id).ok_or(DrmError::NotFound)?;
+        let format = self.inner.get_fb2(fb_id)?.pixel_format;
         let (width, height, _, _) = self.inner.dumb_info(handle).ok_or(DrmError::NotFound)?;
-        let resource = Self::ensure_resource(state, &self.inner, handle)?;
+        let resource = Self::ensure_resource(state, &self.inner, handle, format)?;
         state
             .gpu
             .set_scanout(SCANOUT_ID, resource)
@@ -174,12 +196,27 @@ impl<Q: GpuQueue + Send> VirtioGpuBackend<Q> {
     /// Flush the full visible rectangle of a framebuffer.
     fn flush_fb(&self, state: &mut VirtioState<Q>, fb_id: u32) -> Result<(), DrmError> {
         let handle = self.inner.fb_handle(fb_id).ok_or(DrmError::NotFound)?;
+        let format = self.inner.get_fb2(fb_id)?.pixel_format;
         let (width, height, _, _) = self.inner.dumb_info(handle).ok_or(DrmError::NotFound)?;
-        let resource = Self::ensure_resource(state, &self.inner, handle)?;
+        let resource = Self::ensure_resource(state, &self.inner, handle, format)?;
         state
             .gpu
             .flush(resource, Rect::new(0, 0, width, height))
             .map_err(Self::drm_error)
+    }
+
+    /// Mirror the inner scanout state onto the virtio-gpu scanout.
+    fn sync_scanout(&self) -> Result<(), DrmError> {
+        let crtc = self.inner.get_crtc(MOCK_CRTC_ID)?;
+        let mut state = self.state.lock();
+        if crtc.fb_id != 0 && crtc.mode.is_some() {
+            self.program_scanout(&mut state, crtc.fb_id)
+        } else {
+            state
+                .gpu
+                .set_scanout(SCANOUT_ID, 0)
+                .map_err(Self::drm_error)
+        }
     }
 }
 
@@ -196,8 +233,20 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         self.inner.get_cap(capability)
     }
 
-    fn set_master(&self, master: bool) {
-        self.inner.set_master(master);
+    fn unique_id(&self) -> &'static str {
+        self.inner.unique_id()
+    }
+
+    fn acquire_master(&self, owner: u64) -> Result<(), DrmError> {
+        self.inner.acquire_master(owner)
+    }
+
+    fn release_master(&self, owner: u64) -> Result<(), DrmError> {
+        self.inner.release_master(owner)
+    }
+
+    fn is_master(&self, owner: u64) -> bool {
+        self.inner.is_master(owner)
     }
 
     fn get_magic(&self) -> u32 {
@@ -206,6 +255,10 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
 
     fn auth_magic(&self, magic: u32) -> Result<(), DrmError> {
         self.inner.auth_magic(magic)
+    }
+
+    fn vblank_sequence(&self) -> u32 {
+        self.inner.vblank_sequence()
     }
 
     fn get_resources(
@@ -236,14 +289,7 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
     }
 
     fn create_dumb(&self, request: DumbBuffer) -> Result<DumbBuffer, DrmError> {
-        let dumb = self.inner.create_dumb(request)?;
-        let mut state = self.state.lock();
-        if let Err(error) = Self::ensure_resource(&mut state, &self.inner, dumb.handle) {
-            drop(state);
-            let _ = self.inner.destroy_dumb(dumb.handle);
-            return Err(error);
-        }
-        Ok(dumb)
+        self.inner.create_dumb(request)
     }
 
     fn map_offset(&self, handle: u32) -> Result<u64, DrmError> {
@@ -261,9 +307,10 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
 
     fn add_fb2(&self, request: DrmModeFbCmd2) -> Result<u32, DrmError> {
         let handle = request.handles[0];
+        let format = request.pixel_format;
         let fb = self.inner.add_fb2(request)?;
         let mut state = self.state.lock();
-        if let Err(error) = Self::ensure_resource(&mut state, &self.inner, handle) {
+        if let Err(error) = Self::ensure_resource(&mut state, &self.inner, handle, format) {
             drop(state);
             let _ = self.inner.remove_fb(fb);
             return Err(error);
@@ -279,7 +326,12 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         let handle = request.handle;
         let fb = self.inner.add_fb(request)?;
         let mut state = self.state.lock();
-        if let Err(error) = Self::ensure_resource(&mut state, &self.inner, handle) {
+        if let Err(error) = Self::ensure_resource(
+            &mut state,
+            &self.inner,
+            handle,
+            kernel_gfx::drm::DRM_FORMAT_XRGB8888,
+        ) {
             drop(state);
             let _ = self.inner.remove_fb(fb);
             return Err(error);
@@ -351,143 +403,81 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
     fn mark_destroy_on_unmap(&self, handle: u32) {
         self.inner.mark_destroy_on_unmap(handle);
     }
+
+    fn gem_flink(&self, handle: u32) -> Result<u32, DrmError> {
+        self.inner.gem_flink(handle)
+    }
+
+    fn gem_open_lookup(&self, name: u32) -> Result<(u32, u64), DrmError> {
+        self.inner.gem_open_lookup(name)
+    }
+
+    fn gem_retain(&self, handle: u32) -> Result<u64, DrmError> {
+        self.inner.gem_retain(handle)
+    }
+
+    fn gem_release(&self, handle: u32) -> Result<bool, DrmError> {
+        let freed = self.inner.gem_release(handle)?;
+        if freed {
+            let mut state = self.state.lock();
+            Self::release_resource(&mut state, handle)?;
+        }
+        Ok(freed)
+    }
+
+    fn object_properties(&self, obj_id: u32, obj_type: u32) -> Result<Vec<(u32, u64)>, DrmError> {
+        self.inner.object_properties(obj_id, obj_type)
+    }
+
+    fn plane_info(&self, plane_id: u32) -> Result<PlaneInfo, DrmError> {
+        self.inner.plane_info(plane_id)
+    }
+
+    fn create_blob(&self, data: Vec<u8>) -> Result<u32, DrmError> {
+        self.inner.create_blob(data)
+    }
+
+    fn destroy_blob(&self, blob_id: u32) -> Result<(), DrmError> {
+        self.inner.destroy_blob(blob_id)
+    }
+
+    fn get_blob(&self, blob_id: u32) -> Result<Vec<u8>, DrmError> {
+        self.inner.get_blob(blob_id)
+    }
+
+    fn set_object_property(
+        &self,
+        obj_id: u32,
+        obj_type: u32,
+        prop_id: u32,
+        value: u64,
+    ) -> Result<(), DrmError> {
+        self.inner
+            .set_object_property(obj_id, obj_type, prop_id, value)?;
+        self.sync_scanout()
+    }
+
+    fn dirty_fb(&self, fb_id: u32, flags: u32, num_clips: u32) -> Result<(), DrmError> {
+        self.inner.dirty_fb(fb_id, flags, num_clips)
+    }
+
+    fn set_plane(&self, request: &DrmModeSetPlane) -> Result<(), DrmError> {
+        self.inner.set_plane(request)?;
+        self.sync_scanout()
+    }
+
+    fn atomic_commit(
+        &self,
+        props: &[AtomicProp],
+        test_only: bool,
+    ) -> Result<AtomicResult, DrmError> {
+        let result = self.inner.atomic_commit(props, test_only)?;
+        if !test_only && result.changed {
+            self.sync_scanout()?;
+        }
+        Ok(result)
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use kernel_drivers::virtio_gpu::MockGpu;
-    use kernel_gfx::drm::{DRM_FORMAT_XRGB8888, KmsMode, MOCK_CONNECTOR_ID, MOCK_CRTC_ID};
-
-    fn backend() -> VirtioGpuBackend<MockGpu> {
-        let gpu = VirtioGpu2D::new(MockGpu::new(), 1).expect("mock gpu");
-        VirtioGpuBackend::new(gpu, 1024, 768)
-    }
-
-    fn fb_request(handle: u32, width: u32, height: u32, pitch: u32) -> DrmModeFbCmd2 {
-        DrmModeFbCmd2 {
-            width,
-            height,
-            pixel_format: DRM_FORMAT_XRGB8888,
-            handles: [handle, 0, 0, 0],
-            pitches: [pitch, 0, 0, 0],
-            ..DrmModeFbCmd2::default()
-        }
-    }
-
-    #[test]
-    fn create_scanout_flip_and_destroy_use_the_device() {
-        let device = backend();
-        assert_eq!(device.kind(), BackendKind::VirtioGpu);
-
-        let dumb = device.create_dumb(DumbBuffer::new(256, 128, 32)).unwrap();
-        assert_eq!(device.inner.dumb_count(), 1);
-        assert_eq!(device.state.lock().gpu.queue().resource_count(), 1);
-
-        let fb = device
-            .add_fb2(fb_request(dumb.handle, 256, 128, dumb.pitch))
-            .unwrap();
-        let connectors = [MOCK_CONNECTOR_ID];
-        let mode = KmsMode::new(256, 128, 60);
-        let set = SetCrtcRequest::new(MOCK_CRTC_ID, fb, Some(mode), &connectors);
-        device.set_crtc(&set).unwrap();
-        let scanout = device.state.lock().gpu.scanout(SCANOUT_ID);
-        assert!(scanout.is_some());
-        assert_eq!(
-            device.state.lock().gpu.queue().scanout_resource(SCANOUT_ID),
-            scanout
-        );
-
-        device
-            .page_flip(PageFlip::new(MOCK_CRTC_ID, fb, 0))
-            .unwrap();
-
-        let disable = SetCrtcRequest::new(MOCK_CRTC_ID, 0, None, &[]);
-        device.set_crtc(&disable).unwrap();
-        assert_eq!(device.state.lock().gpu.scanout(SCANOUT_ID), None);
-
-        device.remove_fb(fb).unwrap();
-        assert_eq!(device.state.lock().gpu.queue().resource_count(), 0);
-        device.destroy_dumb(dumb.handle).unwrap();
-        assert_eq!(device.inner.dumb_count(), 0);
-    }
-
-    #[test]
-    fn add_fb_recreates_a_released_resource() {
-        let device = backend();
-        let dumb = device.create_dumb(DumbBuffer::new(64, 64, 32)).unwrap();
-        let fb = device
-            .add_fb2(fb_request(dumb.handle, 64, 64, dumb.pitch))
-            .unwrap();
-        device.remove_fb(fb).unwrap();
-        assert_eq!(device.state.lock().gpu.queue().resource_count(), 0);
-
-        let add = DrmModeFbCmd {
-            width: 64,
-            height: 64,
-            pitch: dumb.pitch,
-            bpp: 32,
-            depth: 24,
-            handle: dumb.handle,
-            fb_id: 0,
-        };
-        let fb = device.add_fb(add).unwrap();
-        assert_eq!(device.state.lock().gpu.queue().resource_count(), 1);
-        device.remove_fb(fb).unwrap();
-        device.destroy_dumb(dumb.handle).unwrap();
-    }
-
-    #[test]
-    fn mapping_hooks_delegate_to_the_guest_frames() {
-        let device = backend();
-        let dumb = device.create_dumb(DumbBuffer::new(256, 128, 32)).unwrap();
-        let (base, length) = device.acquire_pages(dumb.handle, 32).unwrap();
-        assert_eq!(length, 131_072);
-        assert_ne!(base, 0);
-        device.retain_pages(dumb.handle, 1);
-        device.release_pages(dumb.handle, 33);
-        device.mark_destroy_on_unmap(dumb.handle);
-        device.destroy_dumb(dumb.handle).unwrap();
-        assert_eq!(device.inner.dumb_count(), 0);
-    }
-
-    #[test]
-    fn destroy_is_busy_while_mapped_or_scanned_out() {
-        let device = backend();
-        let dumb = device.create_dumb(DumbBuffer::new(64, 64, 32)).unwrap();
-        let fb = device
-            .add_fb2(fb_request(dumb.handle, 64, 64, dumb.pitch))
-            .unwrap();
-        assert_eq!(device.destroy_dumb(dumb.handle), Err(DrmError::Busy));
-        device.remove_fb(fb).unwrap();
-        device.destroy_dumb(dumb.handle).unwrap();
-    }
-
-    #[test]
-    fn error_mapping_is_stable() {
-        assert_eq!(
-            VirtioGpuBackend::<MockGpu>::drm_error(GpuError::Busy),
-            DrmError::Busy
-        );
-        assert_eq!(
-            VirtioGpuBackend::<MockGpu>::drm_error(GpuError::NoFreeResource),
-            DrmError::NoSpace
-        );
-        assert_eq!(
-            VirtioGpuBackend::<MockGpu>::drm_error(GpuError::Timeout),
-            DrmError::NotSupported
-        );
-        assert_eq!(
-            VirtioGpuBackend::<MockGpu>::drm_error(GpuError::Device(ResponseError::OutOfMemory)),
-            DrmError::OutOfMemory
-        );
-        assert_eq!(
-            VirtioGpuBackend::<MockGpu>::drm_error(GpuError::InvalidRect),
-            DrmError::InvalidArgument
-        );
-        assert_eq!(
-            VirtioGpuBackend::<MockGpu>::drm_error(GpuError::ResourceNotFound(7)),
-            DrmError::NotFound
-        );
-    }
-}
+mod tests;

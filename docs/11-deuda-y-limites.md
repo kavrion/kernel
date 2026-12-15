@@ -17,8 +17,10 @@ estado verificado, en [docs/README.md](README.md).
   compartido entre procesos, `REQUEUE`, `WAKE_OP`, prioridad heredada ni
   timeouts (no hay hrtimers). La robust list se guarda pero no se procesa en
   `exit`; los robust mutexes no se liberan todavía.
-- `vfork`/`clone` se sirven como `fork`: no comparten address space ni
-  suspenden al padre; los hilos usan `clone(CLONE_THREAD|CLONE_VM)`.
+- `clone`/`clone3` con `CLONE_VFORK` suspenden al padre en `Pending::Vfork`
+  hasta el `execve`/exit del hijo; sin `CLONE_VFORK` el hijo es un fork normal
+  (no comparte address space). La syscall `vfork` (58) sigue sirviéndose como
+  `fork` normal. Los hilos usan `clone(CLONE_THREAD|CLONE_VM)`.
 - Las señales 1..=64 tienen acciones, pending, entrega real y stop/reanudación
   por grupo, pero el modelo es un subconjunto: no hay `siginfo`, `sigaltstack`,
   señales síncronas de hardware ni `SA_RESTART`. El `sa_mask` del handler es
@@ -30,10 +32,11 @@ estado verificado, en [docs/README.md](README.md).
   redondeo hacia arriba); `timerfd` e `ITIMER_REAL` calculan el vencimiento con
   el reloj monótono calibrado y solo convierten el restante a ticks para
   despertar. `ppoll`/`epoll_pwait`/`epoll_pwait2` ignoran la máscara de señales. La
-  familia `epoll` es
-  básica: sin `epoll_create` (213), `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE`
-  ni anidamiento de epoll; `eventfd` y `pidfd` ya se pueden observar con
-  `epoll_ctl` y `epoll_wait`, y solo existen `epoll_create1`, `epoll_ctl` y
+  familia `epoll` soporta `EPOLLET` (estado por registro con contador de
+  pipe/eventfd) y `EPOLLONESHOT` (rearme con `EPOLL_CTL_MOD`), pero faltan
+  `epoll_create` (213), `EPOLLEXCLUSIVE` y anidamiento; `eventfd`, `timerfd`,
+  sockets, `pidfd` e inotify se pueden observar con `epoll_ctl` y `epoll_wait`,
+  y solo existen `epoll_create1`, `epoll_ctl` y
   `epoll_wait`/`epoll_pwait`/`epoll_pwait2`.
 - La red usa una sola interfaz (virtio-net legacy o el fallback e1000e) con
   configuración de QEMU user-mode (`10.0.2.15/24`, gw `10.0.2.2`, DNS
@@ -59,12 +62,11 @@ estado verificado, en [docs/README.md](README.md).
   temporizadores ni reensamblado fuera de orden, y `send` acepta como mucho un
   MSS. La pila descarta fragmentos IPv4 y no implementa checksum UDP de salida;
   `SCM_PIDFD`, filtros BPF reales y timestamps de hardware siguen pendientes.
-- Cierre masivo de descriptores (`repos/kernel/src/fd/ops.rs:89` `fd_close_all` y
-  `:107` `fd_close_cloexec`) no llama a `wake_net_waiters`; si un proceso sale
-  con un peer bloqueado en `poll`/`epoll`/`NetRead` sobre su socket, el peer no
-  se despierta hasta el siguiente timeout o evento. Cambio mínimo propuesto:
-  llamar a `wake_net_waiters()` tras soltar `removed` si había algún
-  `FdObject::Socket`; no se editó por estar `fd/**` fuera del alcance.
+- El cierre masivo de descriptores (`fd_close_all`/`fd_close_cloexec` en
+  `repos/kernel/src/fd/ops.rs`) ya llama a `wake_net_waiters` si había algún
+  `FdObject::Socket` y emite `IN_CLOSE_WRITE` para ficheros escribibles;
+  `close_range` y `dup2`/`dup3` sobre un destino abierto siguen sin emitir
+  `IN_CLOSE_WRITE` y `close_range` no despierta waiters de red por sí mismo.
 - `execve` soporta ELF `ET_EXEC` estáticos, dinámicos (`PT_INTERP`) y static
   PIE (`ET_DYN` sin `PT_INTERP`, con bias, W^X, pila alta y auxv con
   `AT_BASE = 0`/`AT_PHDR`/`AT_ENTRY` para que glibc se auto-relocalice); un
@@ -88,7 +90,9 @@ estado verificado, en [docs/README.md](README.md).
   contadores de readers/writers y `Pending::PipeRead`/`PipeWrite` para el
   bloqueo. `readv`/`writev` sobre un pipe no duermen (devuelven `-EAGAIN` si no
   hay progreso); `poll`/`epoll` sí informan de datos disponibles y del espacio
-  libre. No hay `splice`/`tee`; los FIFOs con nombre existen en tmpfs y
+  libre. `splice` (275) existe para `pipe <-> fichero` y `pipe <-> pipe` en
+  trozos de 4 KiB con offsets y flags, pero sin `Pending` propio (sin progreso
+  devuelve `EAGAIN`); `tee`, `vmsplice` y `F_SETPIPE_SZ` no existen. Los FIFOs con nombre existen en tmpfs y
   comparten un `Pipe` por inodo; `O_RDWR` usa `PipeDual` (lector y escritor del
   mismo `Pipe`, mantiene ambos extremos vivos y respeta `O_NONBLOCK`), y
   `open` no bloquea esperando al otro extremo.
@@ -135,24 +139,29 @@ estado verificado, en [docs/README.md](README.md).
 - Las APs están online con IPIs y TLB shootdown, pero el scheduler y las
   runqueues siguen en el BSP, sin timer ni TSS/GS por CPU y con el root clonado
   de arranque (los mapeos nuevos no se propagan a las APs).
-- `munmap`/`mprotect` son reales en la región alta y `brk` al decrecer sigue sin
-  liberar frames. La ventana baja es de 4 MiB, la región alta de 256 MiB, el
+- `munmap`/`mprotect` son reales en la región alta y `brk` al decrecer
+  desmapea y libera las páginas completamente por encima del nuevo break. La
+  ventana baja es de 4 MiB (los documentos de tamaño de la región alta están
+  pendientes de sincronizar con 1 GiB), el
   intérprete de 8 MiB, el main alto de 16 MiB y `mmap` cubre el tramo hasta
   `USER_HIGH_MMAP_TOP` (~216 MiB menos una guard page); la tabla de VMAs es de
   256 entradas (`MAX_VMAS`), sin COW ni demanda de páginas. Los mapeos
   `MAP_SHARED` escribibles existen solo para tmpfs (`shared_writable`) y hacen
   writeback al inodo al desmapear, al reapear o en `msync`, sin páginas sucias
   por página ni coherencia fuerte con `write(2)`/`truncate(2)` concurrentes.
-- `fchdir` (81), `statfs` (137), `faccessat2` (439), `openat2` (437) y
-  `fchmodat2` (452) siguen devolviendo `-ENOSYS`.
+- `statfs` (137), `faccessat2` (439), `openat2` (437), `fchmodat2` (452),
+  `rt_sigtimedwait` (128), `kcmp` (312) y `rseq` (334) siguen devolviendo
+  `-ENOSYS`; `fchdir` (81), `mremap` (25) y `splice` (275) ya están
+  implementados (con los límites de arriba).
   `statx` (332), `readlink`/`readlinkat` (89/267), `mkdir`/`rmdir`,
   `mknod`/`mknodat` (133/259), `symlink`/`link`/`rename`, `chmod`/`chown`,
   `utimensat`, `flock` y las syscalls de xattrs ya están implementados. El VFS
-  no sigue symlinks: los crea y `readlink` lee el payload, pero
-  `stat`/`lstat`/`open` operan sobre el inodo del enlace; `execve` solo resuelve
-  los `S_IFLNK` del initramfs (máximo 8 saltos, `..` acotado en `/`). Overlay
-  implementa symlink, `hard_link`, `take_child`/`put_child` (rename de ficheros,
-  `-EXDEV` en directorios) y xattrs con copy-up; ext4 sigue read-only. Un
+  sigue symlinks en el path walk (`kernel-fs::vfs::walk_mount` y variantes
+  `nofollow`) con `MAX_SYMLINKS = 40` y `ELOOP`; `stat`/`open` siguen el enlace
+  final, `lstat`/`readlink`/`O_NOFOLLOW` no, y `execve` usa el mismo walk del
+  VFS. Overlay implementa symlink, `hard_link`, `take_child`/`put_child`
+  (rename de ficheros, `-EXDEV` en directorios) y xattrs con copy-up; ext4 es
+  RO/RW acotado (sin journal). Un
   montaje `RDONLY` corta las mutaciones de ruta con `-EROFS`; `unlink`/`rmdir`
   no usan ese guard y dependen del driver. El `dirfd` real guarda la ruta del
   `FileObject` y puede quedar obsoleto si el directorio se renombra o cambia el
@@ -244,22 +253,42 @@ Pendiente (no bloqueante para multi-user/login):
 - **Sandbox real de systemd:** la semantica clasica de `mount(2)`/`umount2(2)`
   cubre `MS_BIND`/`MS_REC`/`MS_REMOUNT`/`MS_MOVE`/sobremontaje/`MNT_DETACH`, y
   la API nueva minima para tmpfs (`fsopen`/`fsconfig`/`fsmount`/`move_mount`)
-  esta implementada. Faltan namespaces de montaje por proceso (tabla global y
-  plana), `open_tree`/`fspick`/`mount_setattr` (de momento `-ENOSYS` a
-  proposito), seccomp, file capabilities y permisos VFS, y aplicar `data`
-  (`tmpfs mode=`/`size=`).
-- **cgroup2:** `memory.*`/`pids.*` basicos existen, pero `cgroup.events` no
-  sintetiza `IN_MODIFY` al cambiar la poblacion y `rmdir` no emite
-  `DELETE_SELF`/`IGNORED`.
-- **inotify:** watches por ruta (no por `(fs_id, ino)`), faltan
-  `DELETE_SELF`/`MOVE_SELF`, `IN_CLOSE_WRITE` en cierres masivos, `ftruncate`
-  no notifica `IN_MODIFY`, y el shim de laboratorio sigue sustituyendo inotify
-  por eventfd y falseando `sysconf`.
+  esta implementada. `kernel-fs` ya tiene VFS con permisos POSIX DAC
+  (`Credentials`/`AccessMode`/`InodeMeta`), `MountNamespace` clonable con
+  registro/initial/unshare, propagación validada no-op, `MountAttrUpdate`,
+  `DetachedMountTree`/`OpenTree` y parseo `tmpfs mode=`/`size=`. En `kernel`
+  ya hay glue DAC (`vfs/permissions.rs`) y el montaje clásico reenvía `data` a
+  tmpfs; faltan namespaces por proceso (`unshare`/`setns`), `open_tree`/`fspick`/
+  `mount_setattr` (siguen en `-ENOSYS` a propósito), las opciones de cadena de
+  `fsconfig`, seccomp y file capabilities.
+- **cgroup2:** `memory.*`/`pids.*`/`cpu.*` basicos existen; `cgroup.events`
+  emite transiciones `populated`/`frozen` por hook (`set_event_hook`) y `rmdir`
+  avisa `Removed` antes de soltar el nodo (el VFS de `kernel` sintetiza
+  `IN_MODIFY` sobre `cgroup.events` y los eventos de directorio); los límites
+  no se aplican y `cpu.stat` solo refleja contadores de `CgroupHandle` o el hook
+  de CPU.
+- **inotify:** watches por identidad `(fs_key, ino)` con
+  `DELETE_SELF`/`MOVE_SELF`/`IGNORED`/`UNMOUNT`/`Q_OVERFLOW`, `ONESHOT`/
+  `EXCL_UNLINK`/`MASK_ADD`/`MASK_CREATE`/`ONLYDIR`/`DONT_FOLLOW`,
+  `CLOSE_WRITE` en cierres (incluidos `close_all`/`close_cloexec`) y
+  `ftruncate` como `MODIFY`. Faltan `IN_OPEN`/`IN_ACCESS`/`IN_CLOSE_NOWRITE`,
+  `CLOSE_WRITE` en `close_range` y `dup2`/`dup3` sobre destino abierto, y
+  `fchmod`/`fchown`/`futimens`/`fsetxattr` por fd no emiten `IN_ATTRIB` de
+  ruta. El shim de laboratorio ya no es necesario.
 - **Netlink:** sin productor hotplug real (replay al bind), `NETLINK_ROUTE`
   sin atributos/respuestas, cola que descarta el mensaje nuevo al llenarse,
   faltan `NETLINK_PKTINFO` y fuzzers.
-- **Resto:** memfd sin hugetlb/`MFD_EXEC` real; KMA-M3, hardware real, Secure
-  Boot/TPM, scheduler SMP real, aislamiento DMA estricto y CI del workspace.
+- **DRM/KMS:** `/dev/dri/card0` y `/dev/dri/renderD128` (no master) con GEM,
+  propiedades/blobs, plano primario, `MODE_ATOMIC` y eventos vblank; sin cursor,
+  flip asíncrono, modifiers, PRIME (cap 0, `EOPNOTSUPP`), syncobj, leases ni más
+  de un plano primario a pantalla completa.
+- **Entrada:** un solo `/dev/input/event0`, polling sin IRQ; evdev cubre
+  `EVIOCGNAME/PHYS/UNIQ`, `PROP`, `GBIT` por tipo, estado key/LED/SW/SND/ABS,
+  grab/ungrab y `EVIOCSCLOCKID`; sin repeat timer, LED output ni multitouch.
+- **Resto:** memfd sin hugetlb/`MFD_EXEC` real; KMA-M3, hardware real, scheduler
+  SMP real, aislamiento DMA estricto y CI del workspace. Secure Boot y TPM
+  tienen smokes de firmware (OVMF secboot + claves locales; ACPI TPM2 con
+  `swtpm`) pero el driver TPM del kernel sigue pendiente.
 
 ## Login serie (`serial-getty@ttyS0`): hallazgos y estado (2026-12-14)
 

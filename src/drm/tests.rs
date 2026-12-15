@@ -5,7 +5,9 @@ use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::Mode;
 use kernel_core::KernelError;
 use kernel_fs::vfs::S_IFCHR;
-use kernel_gfx::drm::{DRM_IOCTL_MODE_ATOMIC, DrmError};
+use kernel_gfx::drm::{
+    DRM_IOCTL_MODE_ATOMIC, DRM_IOCTL_MODE_GETRESOURCES, DRM_IOCTL_SET_MASTER, DrmError,
+};
 
 use super::*;
 
@@ -44,6 +46,14 @@ fn kernel_error_maps_every_drm_error() {
         kernel_error(DrmError::NoSpace),
         KernelError::Abi(Errno::ENOSPC)
     );
+    assert_eq!(
+        kernel_error(DrmError::AccessDenied),
+        KernelError::Abi(Errno::EACCES)
+    );
+    assert_eq!(
+        kernel_error(DrmError::OperationNotSupported),
+        KernelError::Abi(Errno::EOPNOTSUPP)
+    );
 }
 
 #[test]
@@ -70,8 +80,26 @@ fn init_publishes_a_root_only_card_node() {
 
     assert_eq!(
         crate::fd::fd_char_ioctl(0, fd, DRM_IOCTL_MODE_ATOMIC, 0),
+        Err(KernelError::Abi(Errno::EFAULT))
+    );
+    assert_eq!(
+        crate::fd::fd_char_ioctl(0, fd, 0xdead_beef, 0),
         Err(KernelError::Abi(Errno::ENOTTY))
     );
+    assert!(devfs::char_device("dri/renderD128").is_ok());
+    let render_meta = crate::vfs::stat_path(DRM_RENDER_PATH).unwrap();
+    assert_eq!(render_meta.mode, S_IFCHR | 0o600);
+    let render_fd =
+        crate::fd::fd_open(0, DRM_RENDER_PATH, OpenFlags::RDWR, Mode::new(0o600)).unwrap();
+    assert_eq!(
+        crate::fd::fd_char_ioctl(0, render_fd, DRM_IOCTL_SET_MASTER, 0),
+        Err(KernelError::Abi(Errno::EACCES))
+    );
+    assert_eq!(
+        crate::fd::fd_char_ioctl(0, render_fd, DRM_IOCTL_MODE_GETRESOURCES, 0),
+        Err(KernelError::Abi(Errno::EACCES))
+    );
+    crate::fd::fd_close(0, render_fd).unwrap();
     assert!(matches!(
         crate::fd::fd_char_mmap(0, fd, 0, 4096),
         Err(KernelError::Abi(Errno::ENOENT))
@@ -92,6 +120,7 @@ fn init_is_idempotent_only_until_unregister() {
     init().unwrap();
     assert_eq!(init().err(), Some(KernelError::AlreadyExists));
     devfs::unregister_char_device("dri/card0").unwrap();
+    devfs::unregister_char_device("dri/renderD128").unwrap();
     assert_eq!(
         devfs::char_device("dri/card0").err(),
         Some(KernelError::NotFound)

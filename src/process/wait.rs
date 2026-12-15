@@ -543,6 +543,8 @@ pub(super) fn wait_child_with_pgid(
                 *reaped_root = Some(process.root);
             }
             slots[index] = None;
+            crate::vfs::namespace_forget(index);
+            crate::process::seccomp_reset(index);
             if session_leader {
                 super::tty::clear_slot(index);
             }

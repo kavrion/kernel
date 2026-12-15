@@ -72,33 +72,27 @@ struct Termios2 {
 }
 
 fn termios_from_2(source: Termios2) -> Termios {
-    let mut termios = Termios {
+    Termios {
         c_iflag: source.c_iflag,
         c_oflag: source.c_oflag,
         c_cflag: source.c_cflag,
         c_lflag: source.c_lflag,
         c_line: source.c_line,
-        c_cc: [0u8; 32],
-        c_ispeed: source.c_ispeed,
-        c_ospeed: source.c_ospeed,
-    };
-    termios.c_cc[..19].copy_from_slice(&source.c_cc);
-    termios
+        c_cc: source.c_cc,
+    }
 }
 
 fn termios_to_2(source: Termios) -> Termios2 {
-    let mut target = Termios2 {
+    Termios2 {
         c_iflag: source.c_iflag,
         c_oflag: source.c_oflag,
         c_cflag: source.c_cflag,
         c_lflag: source.c_lflag,
         c_line: source.c_line,
-        c_cc: [0u8; 19],
-        c_ispeed: source.c_ispeed,
-        c_ospeed: source.c_ospeed,
-    };
-    target.c_cc.copy_from_slice(&source.c_cc[..19]);
-    target
+        c_cc: source.c_cc,
+        c_ispeed: crate::console::B38400,
+        c_ospeed: crate::console::B38400,
+    }
 }
 
 /// Wake PTY readers, writers and pollers after a readiness transition.

@@ -2388,6 +2388,7 @@ mod netlink {
             page + MSG_CONTROL as u64,
             256,
         );
+        scratch::write_bytes(page + MSG_NAME as u64, &[0u8; 16]);
         assert_eq!(recvmsg_direct(receiver, MSGHDR, MSG_DONTWAIT), 4);
         let mut data = [0u8; 4];
         scratch::read_bytes(page + PAYLOAD as u64, &mut data);

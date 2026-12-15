@@ -31,7 +31,6 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use kernel_core::arch::x86_64::timer;
 use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};
@@ -47,11 +46,15 @@ use super::table::{PROCESSES, ProcessTable};
 
 mod accept;
 mod complete;
+mod deadline;
+mod signal_wait;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use accept::block_on_net_accept;
 pub(crate) use complete::complete_pending;
+pub(crate) use deadline::{next_io_deadline, wake_expired_io};
+pub(crate) use signal_wait::{complete_signal_wait, signal_wait_siginfo};
 
 /// A syscall waiting for an external event before it can return.
 ///
@@ -78,8 +81,25 @@ pub enum Pending {
     Vfork { child: u64, released: bool },
     /// Blocking `read` of the serial console with no byte ready yet.
     ConsoleRead { ptr: u64, len: u64 },
-    /// A private `FUTEX_WAIT` blocked on the 32-bit word at `key.uaddr`.
-    Futex { key: FutexKey },
+    /// A private `FUTEX_WAIT`/`FUTEX_WAIT_BITSET` blocked on `key.uaddr`.
+    ///
+    /// `deadline_ns` is an absolute monotonic nanosecond deadline derived by
+    /// the syscall layer, or `None` for an infinite wait. `woken` is set by
+    /// `FUTEX_WAKE` so completion can distinguish a wake from timer expiry.
+    Futex {
+        key: FutexKey,
+        deadline_ns: Option<u64>,
+        woken: bool,
+    },
+    /// `rt_sigtimedwait` blocked waiting for one signal from `mask`.
+    ///
+    /// `deadline_ns` is an absolute monotonic nanosecond deadline or `None`
+    /// for an infinite wait; `info_ptr` is an optional user `siginfo_t *`.
+    SignalWait {
+        mask: u64,
+        info_ptr: u64,
+        deadline_ns: Option<u64>,
+    },
     /// A pipe read blocked because the buffer was empty and a writer existed.
     PipeRead {
         end: Arc<PipeReadEnd>,
@@ -206,7 +226,38 @@ impl PartialEq for Pending {
                     && left_id == right_id
                     && left_options == right_options
             }
-            (Self::Futex { key: left }, Self::Futex { key: right }) => left == right,
+            (
+                Self::Futex {
+                    key: left_key,
+                    deadline_ns: left_deadline,
+                    woken: left_woken,
+                },
+                Self::Futex {
+                    key: right_key,
+                    deadline_ns: right_deadline,
+                    woken: right_woken,
+                },
+            ) => {
+                left_key == right_key
+                    && left_deadline == right_deadline
+                    && left_woken == right_woken
+            }
+            (
+                Self::SignalWait {
+                    mask: left_mask,
+                    info_ptr: left_info,
+                    deadline_ns: left_deadline,
+                },
+                Self::SignalWait {
+                    mask: right_mask,
+                    info_ptr: right_info,
+                    deadline_ns: right_deadline,
+                },
+            ) => {
+                left_mask == right_mask
+                    && left_info == right_info
+                    && left_deadline == right_deadline
+            }
             (
                 Self::Vfork {
                     child: left_child,
@@ -1061,118 +1112,13 @@ pub(super) fn wake_pty_waiters_locked(table: &mut ProcessTable, pair: &Arc<PtyPa
     }
 }
 
-/// Earliest tick deadline among blocked `Poll`/`Epoll`/`TimerfdRead` waiters.
-///
-/// The syscall-exit hook uses this when no task is runnable: instead of
-/// halting forever it idles with interrupts enabled until the first timeout
-/// and then re-runs completion, so a lone process can still time out. Timerfd
-/// descriptors watched by `poll`/`epoll` contribute their next expiration even
-/// when the caller asked for an infinite wait.
-pub(crate) fn next_io_deadline(table: &ProcessTable) -> Option<u64> {
+/// Whether `slot` is blocked in `SignalWait` for the signal whose bit is `bit`.
+pub(super) fn signal_wait_matches(slot: usize, bit: u64) -> bool {
     let pending = PENDING.lock();
-    let mut earliest = None;
-    for (slot, entry) in pending.iter().enumerate() {
-        let deadline = match entry {
-            Some(Pending::Poll {
-                fds_ptr,
-                nfds,
-                deadline,
-            }) => {
-                let timerfd = table
-                    .slots
-                    .get(slot)
-                    .and_then(|slot| slot.as_ref())
-                    .and_then(|process| {
-                        crate::syscall::poll_timerfd_deadline_for(
-                            process.root,
-                            slot,
-                            *fds_ptr,
-                            *nfds,
-                        )
-                    });
-                min_deadline(*deadline, timerfd)
-            }
-            Some(Pending::Epoll {
-                state, deadline, ..
-            }) => min_deadline(
-                *deadline,
-                crate::fd::timerfd_epoll_next_deadline(slot, state),
-            ),
-            Some(Pending::TimerfdRead { timerfd, .. }) => timerfd.next_tick_deadline(),
-            _ => continue,
-        };
-        let Some(deadline) = deadline else {
-            continue;
-        };
-        let blocked = table
-            .slots
-            .get(slot)
-            .and_then(|slot| slot.as_ref())
-            .is_some_and(|process| process.state == TaskState::Blocked);
-        if blocked {
-            earliest = Some(earliest.map_or(deadline, |current: u64| current.min(deadline)));
-        }
-    }
-    earliest
-}
-
-fn min_deadline(left: Option<u64>, right: Option<u64>) -> Option<u64> {
-    match (left, right) {
-        (Some(left), Some(right)) => Some(left.min(right)),
-        (left, right) => left.or(right),
-    }
-}
-
-/// Wake `Poll`/`Epoll`/`TimerfdRead` waiters whose deadline has expired.
-///
-/// Called from the timer hook with `PROCESSES` held. Completion sees the same
-/// deadline and returns 0 (or the ready events) if no descriptor became ready
-/// in the meantime.
-pub(crate) fn wake_expired_io(table: &mut ProcessTable) {
-    crate::fd::note_activity();
-    let now = timer::ticks();
-    let pending = PENDING.lock();
-    for (slot, entry) in pending.iter().enumerate() {
-        let expired = match entry {
-            Some(Pending::Poll {
-                fds_ptr,
-                nfds,
-                deadline,
-            }) => {
-                let timerfd = table
-                    .slots
-                    .get(slot)
-                    .and_then(|slot| slot.as_ref())
-                    .and_then(|process| {
-                        crate::syscall::poll_timerfd_deadline_for(
-                            process.root,
-                            slot,
-                            *fds_ptr,
-                            *nfds,
-                        )
-                    });
-                min_deadline(*deadline, timerfd).is_some_and(|deadline| deadline <= now)
-            }
-            Some(Pending::Epoll {
-                state, deadline, ..
-            }) => {
-                let timerfd = crate::fd::timerfd_epoll_next_deadline(slot, state);
-                min_deadline(*deadline, timerfd).is_some_and(|deadline| deadline <= now)
-            }
-            Some(Pending::TimerfdRead { timerfd, .. }) => timerfd
-                .next_tick_deadline()
-                .is_some_and(|deadline| deadline <= now),
-            _ => false,
-        };
-        if !expired {
-            continue;
-        }
-        if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
-            && process.state == TaskState::Blocked
-        {
-            process.state = TaskState::Runnable;
-        }
-    }
+    matches!(
+        pending.get(slot).and_then(Option::as_ref),
+        Some(Pending::SignalWait { mask, .. }) if mask & bit != 0
+    )
 }
 
 #[cfg(test)]

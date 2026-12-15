@@ -8,7 +8,7 @@ y la deuda viva en [tecnica/08-proximos-pasos.md](tecnica/08-proximos-pasos.md).
 **F0 completo; F1 funcionalmente cerrado; F2 y F2.1 cerrados; F3.1-a/b/c,
 F3.2 (red virtual), F3.2-a/b (sincronización, búsqueda e instalación HTTP de
 `xpm`), F3.3-a/b/c y F3.4 (xpm local y `/persist`) cerrados. F4.1 en curso:
-`/dev/dri/card0` con backend DRM de memoria, ioctl dumb-scanout y mmap
+`/dev/dri/card0` (y desde wave-1 `/dev/dri/renderD128`) con backend DRM de memoria, ioctl dumb-scanout y mmap
 `MAP_SHARED` de frames ya funciona en QEMU; virtio-gpu queda como siguiente
 backend detrás del mismo nodo.** El camino local
 de `xpm` quedó cerrado: el binario 0.1.1 (8.5 MiB, `ET_DYN` PIE) carga en la
@@ -260,6 +260,19 @@ da una shell interactiva (`uid=0`, `tty` = `/dev/ttyS0`, prompt
 y ~60 s en `F6_SYSTEMD_NOCONTAINER=1` con login. `filemap-smoke.py` también es
 verde. La imagen debe compilarse con `cargo xtask image --release`: en debug el
 kernel es demasiado lento para el arranque completo.
+
+Bloque wave-1 (2026-12-15): `mremap`, `fchdir`, `splice`, `ioprio_set`/
+`ioprio_get`, `EPOLLET` por registro y `EPOLLONESHOT` con rearme por `MOD`,
+inotify real por identidad `(fs_key, ino)` (sin shim), hook de `cgroup.events`,
+DRM/KMS extendido con `/dev/dri/renderD128`, plano primario, propiedades/blob,
+`MODE_ATOMIC` y eventos vblank, y evdev extendido con grab por open y reloj.
+`kernel-fs` añadió permisos POSIX DAC, namespaces de montaje clonables,
+atributos/árboles de montaje y tmpfs `mode=`/`size=`; en `kernel` ya hay glue
+DAC (`vfs/permissions.rs`) y el montaje clásico reenvía `data` a tmpfs, mientras
+`fsconfig` (API nueva) aún no aplica las opciones de cadena. Los smokes de
+laboratorio `mesa`/`wayland` siguen bloqueados por la ventana de VA de 256 MiB,
+`MAX_VMAS = 256`, `rt_sigtimedwait`/`kcmp`, las opciones tmpfs de `fsconfig` y
+el nodo pathname de `AF_UNIX`.
 
 Quedan como deuda no bloqueante `dbus-broker.service` (status 1), el socket
 `systemd-coredump` (`EINVAL`) y el enlace `/dev/log` (`ENOSYS`); el soporte de

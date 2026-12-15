@@ -43,9 +43,11 @@ archivos 01 a 07.
    F3.3-b cerró el 9P2000.L de solo lectura con transporte virtio-9p legacy y
    montaje en `/host`; F3.3-c lo amplió a read-write con
    `Tlcreate`/`Twrite`/`Trenameat`/`Tsetattr`/`Tlink`/`Tmkdir`/`Tmknod`/
-   `Tunlinkat` y `NinePInode` implementando las mutaciones. Quedan `fchdir`
-   (81), `statfs` (137), `faccessat2` (439), `openat2` (437) y `fchmodat2`
-   (452); la tabla real de conflictos de los locks POSIX de `fcntl`
+   `Tunlinkat` y `NinePInode` implementando las mutaciones. `fchdir` (81),
+   `mremap` (25), `splice` (275) e `ioprio_set`/`ioprio_get` (251/252) quedaron
+   cubiertos en wave-1; quedan `statfs` (137), `faccessat2` (439), `openat2`
+   (437), `fchmodat2` (452), `rt_sigtimedwait` (128), `kcmp` (312) y `rseq`
+   (334); la tabla real de conflictos de los locks POSIX de `fcntl`
    (`F_SETLK`/`F_SETLKW`/`F_GETLK`, hoy validados como no-op);
    `mknod` de char/block/socket; el rename de directorios en
    overlay, la unificación de los alias lower no copiados y el workdir
@@ -61,13 +63,19 @@ archivos 01 a 07.
    con el smoke `xpm-net`; quedan la descarga/instalación de paquetes por HTTP
    (falla después de la extracción), TLS/GPG y `xpm-aur`.
 4. `fcntl` completo (tabla de conflictos de locks POSIX, flags) y pipes
-   avanzados (`splice`/`tee`, `F_SETPIPE_SZ`); la tabla por proceso, los pipes
-   básicos, los FIFOs con nombre, `flock`, la validación de
-   `F_SETLK`/`F_SETLKW`/`F_GETLK` y los sockets ya están.
-5. Resolución de symlinks en el path walk (`MAX_SYMLINKS`), permisos POSIX
-   reales, aplicación del `umask`, `siginfo`/`sigaltstack` y señales síncronas
-   de hardware. En overlay faltan ACLs/opaque dirs/redirect, rename de
-   directorios y workdir transaccional.
+   avanzados (`tee`, `vmsplice`, `F_SETPIPE_SZ`, `Pending::Splice` para pipes
+   bloqueantes); `splice` ya cubre `pipe <-> fichero` y `pipe <-> pipe` (sin
+   dormir: `EAGAIN`), y la tabla por proceso, los pipes básicos, los FIFOs con
+   nombre, `flock`, la validación de `F_SETLK`/`F_SETLKW`/`F_GETLK` y los
+   sockets ya están.
+5. Resolución de symlinks en el path walk (`MAX_SYMLINKS`), conectar los
+   permisos POSIX de `kernel-fs` en `kernel`, aplicación del `umask`,
+   `siginfo`/`sigaltstack` y señales síncronas de hardware. En overlay faltan
+   ACLs/opaque dirs/redirect, rename de directorios y workdir transaccional.
+   En `kernel-fs` ya están `Credentials`/`AccessMode`/`InodeMeta`,
+   `MountNamespace` clonable, `MountAttrUpdate`, `DetachedMountTree` y tmpfs
+   `mode=`/`size=`; falta cablearlos en `kernel` (`unshare`, `open_tree`,
+   `mount_setattr`, pasar `data` al driver).
 6. `copy_from_user`/`copy_to_user` con tratamiento de fallos de página.
 7. Inicialización ordenada de servicios (initcalls).
 
@@ -116,10 +124,11 @@ archivos 01 a 07.
 
 - Futex compartido, `REQUEUE`/`WAKE_OP`/timeouts y procesamiento de la robust
   list en `exit`.
-- `epoll` avanzado (`EPOLLONESHOT`, anidamiento), `rseq`/`pselect`
-  completos y calibración del tick para timeouts reales. `EPOLLET` ya está
-  soportado (necesario para `dbus-broker`). `eventfd` ya está
-  implementado con `Pending::EventfdRead` y readiness en `poll`/`epoll`.
+- `epoll` anidado y `EPOLLEXCLUSIVE`, `rseq`/`pselect` completos y calibración
+  del tick para timeouts reales. `EPOLLET` y `EPOLLONESHOT` ya están
+  soportados por registro (con contador de pipe/eventfd y rearme por
+  `EPOLL_CTL_MOD`). `eventfd` ya está implementado con
+  `Pending::EventfdRead` y readiness en `poll`/`epoll`.
 - El bloqueo de `wait4`, pipes, PTY, eventfd, futex privado, `poll`/`epoll`,
   `flock` y `NetRead` ya está implementado; `flock` usa `Pending::Flock` y
   libera el owner al cerrar el último duplicado.
@@ -247,9 +256,15 @@ Pendiente:
    `/dev/log`. `dm-event.socket` (FIFOs `O_RDWR`) y el lock de `/dev/console` ya
    tienen soporte en host y quedan por validar en QEMU. El loader ya soporta
    static PIE (`ldconfig`); queda validar `ldconfig.service` en QEMU.
-2. Sandbox real: namespaces de montaje por proceso, `open_tree`/`fspick`/
-   `mount_setattr`, seccomp, file capabilities y permisos VFS.
-3. cgroup2 (`cgroup.events`), inotify real sin shim por `(fs_id, ino)` y
+2. Sandbox real: cablear en `kernel` los namespaces de montaje clonables,
+   permisos DAC y árboles/atributos que ya expone `kernel-fs` (`MountNamespace`,
+   `Credentials`, `MountAttrUpdate`, `DetachedMountTree`), `open_tree`/`fspick`/
+   `mount_setattr`, `unshare`, seccomp y file capabilities.
+3. cgroup2 (`cpu.stat` real y límites), inotify (ya real por `(fs_key, ino)` sin
+   shim; faltan `IN_OPEN`/`IN_ACCESS`/`IN_CLOSE_NOWRITE` y `CLOSE_WRITE` en
+   `close_range`/`dup2`/`dup3`) y
    netlink `ROUTE`/hotplug.
-4. KMA-M3, hardware real, Secure Boot/TPM, scheduler SMP real, aislamiento DMA
-   estricto y CI.
+4. KMA-M3, hardware real, scheduler SMP real, aislamiento DMA estricto y CI.
+   Secure Boot y TPM tienen smokes de firmware verificados (OVMF secboot con
+   claves locales; ACPI TPM2 con `swtpm`), pero el driver TPM del kernel sigue
+   pendiente (diseño en `kernel-packaging/docs/tpm2-diseno.md`).
