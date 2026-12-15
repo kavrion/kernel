@@ -6,7 +6,6 @@ use core::sync::atomic::Ordering;
 use kernel_abi::Errno;
 use kernel_abi::caps::{CAP_LAST_CAP, CAP_SETPCAP};
 use kernel_abi::structs::UtsName;
-use kernel_core::arch::x86_64::timer;
 use kernel_core::mem::PAGE_SIZE;
 
 use crate::fd::{EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, fd_eventfd};
@@ -19,9 +18,9 @@ use crate::process::{
 
 use super::user::{user_cstr, user_slice_mut, write_user, write_user_u64};
 use super::{
-    ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS, PR_GET_DUMPABLE, PR_SET_CHILD_SUBREAPER,
-    PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG, RANDOM_FALLBACK_SEED,
-    RANDOM_STATE, TIMER_TICKS_PER_SEC, XORSHIFT_MULTIPLIER,
+    ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS, PR_GET_DUMPABLE, PR_GET_NO_NEW_PRIVS,
+    PR_SET_CHILD_SUBREAPER, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG,
+    RANDOM_FALLBACK_SEED, RANDOM_STATE, XORSHIFT_MULTIPLIER,
 };
 
 /// `uname(buf)`: copy a Linux `struct utsname` into the user buffer.
@@ -184,14 +183,20 @@ const SECURE_ALL_LOCKS: u32 = SECBIT_NOROOT_LOCKED
 /// `PR_SET_PDEATHSIG` and `PR_SET_CHILD_SUBREAPER`) never read user memory or
 /// the process table. Everything else runs under the caller credentials and is
 /// persisted only when the operation changes them.
-pub(super) fn sys_prctl(option: u64, arg2: u64, arg3: u64, _arg4: u64, _arg5: u64) -> i64 {
+pub(super) fn sys_prctl(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
     match option {
         PR_GET_DUMPABLE => 1,
-        PR_SET_PDEATHSIG
-        | PR_SET_DUMPABLE
-        | PR_SET_NAME
-        | PR_SET_NO_NEW_PRIVS
-        | PR_SET_CHILD_SUBREAPER => 0,
+        PR_GET_NO_NEW_PRIVS => i64::from(crate::process::no_new_privs()),
+        PR_SET_NO_NEW_PRIVS => {
+            if arg2 != 1 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
+                return Errno::EINVAL.as_i64();
+            }
+            match crate::process::set_no_new_privs() {
+                Ok(()) => 0,
+                Err(error) => error.as_errno().as_i64(),
+            }
+        }
+        PR_SET_PDEATHSIG | PR_SET_DUMPABLE | PR_SET_NAME | PR_SET_CHILD_SUBREAPER => 0,
         PR_GET_KEEPCAPS | PR_GET_SECUREBITS | PR_CAPBSET_READ | PR_SET_KEEPCAPS
         | PR_SET_SECUREBITS | PR_CAPBSET_DROP | PR_CAP_AMBIENT => apply_prctl(option, arg2, arg3),
         _ => Errno::EINVAL.as_i64(),
@@ -411,15 +416,14 @@ const _: () = {
 /// page-cache bytes (the closest modelled shared-memory source). There is no
 /// swap, high memory or buffer cache accounting, so those fields are zero.
 /// Load averages are not tracked either and stay `[0, 0, 0]`; `procs` counts
-/// live process slots and `uptime` comes from the LAPIC tick counter.
+/// live process slots and `uptime` comes from the calibrated monotonic clock.
 pub(super) fn sys_sysinfo(info_ptr: u64) -> i64 {
     write_user(info_ptr, build_sysinfo())
 }
 
 /// Snapshot the sources used by [`sys_sysinfo`].
 fn build_sysinfo() -> SysInfo {
-    let uptime_ticks = timer::ticks() / TIMER_TICKS_PER_SEC;
-    let uptime = i64::try_from(uptime_ticks).unwrap_or(i64::MAX);
+    let uptime = super::time::monotonic_seconds();
 
     let (free, allocated, freed) = crate::init::with_frames(|frames| {
         (

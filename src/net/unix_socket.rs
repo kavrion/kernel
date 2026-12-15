@@ -82,6 +82,27 @@ impl UnixSocket {
         result
     }
 
+    /// Bind a pathname address and materialise its VFS socket inode.
+    ///
+    /// `node_path` is the canonical global path resolved by the syscall layer
+    /// (chroot/cwd aware). The socket inode is created before the registry
+    /// entry; if registration fails the node is removed again so a failed bind
+    /// leaves no stale pathname. An already bound/connected socket surfaces
+    /// the core `EINVAL` without touching the filesystem.
+    pub(crate) fn bind_path(&self, addr: UnixAddr, node_path: &str) -> KernelResult<()> {
+        if self.local_addr().is_some() || self.is_connected() || self.is_listening() {
+            return self.bind(addr);
+        }
+        crate::vfs::create_socket_node(node_path)?;
+        match self.bind(addr) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = crate::vfs::unlink(node_path);
+                Err(error)
+            }
+        }
+    }
+
     /// Put a bound stream socket in passive mode.
     pub fn listen(&self, backlog: usize) -> KernelResult<()> {
         self.socket.listen(backlog)
@@ -136,7 +157,12 @@ impl UnixSocket {
     pub fn read(&self, buf: &mut [u8]) -> KernelResult<usize> {
         match self.socket.recv(buf) {
             Ok(Some(read)) => {
-                if read > 0 && self.kind() == UnixSocketType::Stream {
+                if read > 0
+                    && matches!(
+                        self.kind(),
+                        UnixSocketType::Stream | UnixSocketType::Seqpacket
+                    )
+                {
                     self.wake_after_read();
                 }
                 Ok(read)
@@ -211,6 +237,11 @@ impl UnixSocket {
         result
     }
 
+    /// Copy queued data without consuming it (`MSG_PEEK`).
+    pub fn peek(&self, buf: &mut [u8]) -> KernelResult<Option<usize>> {
+        self.socket.peek(buf)
+    }
+
     /// Receive one message plus its optional source address.
     pub fn recv_from(&self, buf: &mut [u8]) -> KernelResult<Option<(Option<UnixAddr>, usize)>> {
         self.socket.recv_from(buf)
@@ -228,7 +259,10 @@ impl UnixSocket {
     pub fn recv_with_metadata(&self, buf: &mut [u8]) -> KernelResult<Option<UnixReceived>> {
         let received = self.socket.recv_with_metadata(buf)?;
         if received.as_ref().is_some_and(|received| received.len > 0)
-            && self.kind() == UnixSocketType::Stream
+            && matches!(
+                self.kind(),
+                UnixSocketType::Stream | UnixSocketType::Seqpacket
+            )
         {
             self.wake_after_read();
         }
@@ -303,5 +337,98 @@ impl UnixSocket {
     /// Receive timestamp configuration for `recvmsg(2)`.
     pub fn timestamp_state(&self) -> super::TimestampState {
         self.options.lock().timestamp_state()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs;
+
+    #[test]
+    fn pathname_bind_creates_vfs_socket_node_and_unlink_allows_rebind() {
+        let _vfs = crate::vfs::TEST_LOCK.lock();
+        vfs::init().unwrap();
+        let path = "/run/unix-node-test.sock";
+        let socket = UnixSocket::new(UnixSocketType::Stream);
+        socket
+            .bind_path(UnixAddr::Path(String::from(path)), path)
+            .unwrap();
+        let meta = vfs::stat_path(path).unwrap();
+        assert_eq!(meta.mode & kernel_fs::vfs::S_IFMT, kernel_fs::vfs::S_IFSOCK);
+        assert_eq!(meta.mode & 0o777, 0o755);
+
+        // chmod works on the materialised socket inode.
+        vfs::chmod(path, kernel_abi::types::Mode::new(0o777)).unwrap();
+        assert_eq!(vfs::stat_path(path).unwrap().mode & 0o777, 0o777);
+
+        // Opening a socket path with open(2) fails with ENXIO.
+        assert_eq!(
+            vfs::open(
+                path,
+                kernel_abi::flags::OpenFlags::RDONLY,
+                kernel_abi::types::Mode::new(0)
+            )
+            .unwrap_err()
+            .as_errno(),
+            Errno::ENXIO
+        );
+
+        // A second bind on the existing pathname is EADDRINUSE.
+        let other = UnixSocket::new(UnixSocketType::Stream);
+        assert_eq!(
+            other
+                .bind_path(UnixAddr::Path(String::from(path)), path)
+                .unwrap_err(),
+            KernelError::Abi(Errno::EADDRINUSE)
+        );
+
+        // unlink removes the node and clears the registry name so even a live
+        // old socket no longer blocks rebinding.
+        vfs::unlink(path).unwrap();
+        assert_eq!(vfs::stat_path(path).unwrap_err(), KernelError::NotFound);
+        let rebound = UnixSocket::new(UnixSocketType::Stream);
+        rebound
+            .bind_path(UnixAddr::Path(String::from(path)), path)
+            .unwrap();
+        vfs::unlink(path).unwrap();
+        drop(socket);
+        drop(rebound);
+    }
+
+    #[test]
+    fn abstract_bind_creates_no_vfs_node_and_missing_parent_is_enoent() {
+        let _vfs = crate::vfs::TEST_LOCK.lock();
+        vfs::init().unwrap();
+        let socket = UnixSocket::new(UnixSocketType::Datagram);
+        socket
+            .bind(UnixAddr::Abstract(b"node-test-abstract".to_vec()))
+            .unwrap();
+        assert_eq!(
+            vfs::stat_path("/run/node-test-abstract").unwrap_err(),
+            KernelError::NotFound
+        );
+
+        let missing_parent = UnixSocket::new(UnixSocketType::Stream);
+        assert_eq!(
+            missing_parent
+                .bind_path(
+                    UnixAddr::Path(String::from("/no-such-dir/s.sock")),
+                    "/no-such-dir/s.sock",
+                )
+                .unwrap_err(),
+            KernelError::NotFound
+        );
+        let not_dir = UnixSocket::new(UnixSocketType::Stream);
+        assert_eq!(
+            not_dir
+                .bind_path(
+                    UnixAddr::Path(String::from("/hello.txt/x.sock")),
+                    "/hello.txt/x.sock",
+                )
+                .unwrap_err()
+                .as_errno(),
+            Errno::ENOTDIR
+        );
     }
 }

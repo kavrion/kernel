@@ -100,6 +100,53 @@ memoria.
 - `SETCRTC`/`PAGE_FLIP` esperan al `used` del dispositivo, por lo que un
   dispositivo que no completa bloquea el ioctl hasta el límite de sondeo.
 
+## DRM/KMS extendido (2026-12-15)
+
+Sobre el contrato de F4.1 se añadieron los ioctls y la validación que usan
+libdrm/wlroots/Mesa (ver `kernel/src/drm/{events,props}.rs`, `backend/{gem,props,atomic}.rs`,
+`file/{handles,modeset}.rs` e `ioctl/*`):
+
+- **Nodos:** `/dev/dri/card0` (226:0, master posible) y `/dev/dri/renderD128`
+  (226:128, nunca master). Ambos comparten el backend; el render node solo
+  admite core/GEM/dumb/ADDFB y devuelve `EACCES` para modeset, master y auth.
+  Varios fds (y `dup`/`fork`) comparten el mismo backend.
+- **Core y GEM:** `VERSION`, `GET_CAP` (`DRM_CAP_DUMB_BUFFER=1`,
+  `DRM_CAP_PRIME=0`), `GET_UNIQUE`, `SET_UNIQUE`/`DROP_UNIQUE` (solo limpiar con
+  `unique_len=0`; otro valor `EOPNOTSUPP`), `GET_MAGIC`/`AUTH_MAGIC`,
+  `SET_MASTER`/`DROP_MASTER` (master único; conflicto `EACCES`),
+  `SET_CLIENT_CAP`/`GET_CLIENT_CAP` (universal planes, atomic, aspect ratio;
+  `GET_CLIENT_CAP` es extensión Kavrion), `SET_CLIENT_NAME` (≤ 64 B),
+  `GEM_CLOSE`/`GEM_FLINK`/`GEM_OPEN` con refcounts de handles/fbs/blobs y
+  `PRIME_HANDLE_TO_FD`/`PRIME_FD_TO_HANDLE` que responden `EOPNOTSUPP`.
+- **KMS:** `GETRESOURCES`, `GETCRTC`/`SETCRTC`, `GETENCODER`, `GETCONNECTOR`
+  (patrón de dos llamadas), `GETFB`/`ADDFB`/`ADDFB2`/`GETFB2`/`RMFB`,
+  `CREATE_DUMB`/`MAP_DUMB`/`DESTROY_DUMB`, `DIRTYFB` (valida flags,
+  cliprects/FB y completa como no-op: los dumb buffers son coherentes con CPU y
+  el flush lo hace el flip/atomic), `GETPLANERESOURCES`, `GETPLANE`, `SETPLANE`
+  y `PAGE_FLIP` con `PAGE_FLIP_EVENT`.
+- **Propiedades y blobs:** `GETPROPERTY`, `GETPROPBLOB`, `CREATEPROPBLOB`,
+  `DESTROYPROPBLOB`, `OBJ_GETPROPERTIES`, `OBJ_SETPROPERTY`, `SETPROPERTY`
+  (legacy). Catálogo de 14 propiedades (`DPMS`, `CRTC_ID`, `ACTIVE`,
+  `MODE_ID`, `type`, `FB_ID`, `CRTC_X/Y/W/H`, `SRC_X/Y/W/H`), ids de objeto
+  `CRTC`/`CONNECTOR`/`ENCODER` = 1 y plano primario = 2.
+- **Atomic:** `MODE_ATOMIC` exige `CAP` atomic activo; valida flags
+  (`TEST_ONLY`, `NONBLOCK`, `ALLOW_MODESET`, `PAGE_FLIP_EVENT`; `ASYNC` y
+  desconocidos `EINVAL`) y aplica de forma coherente: objetos ≤ 32, props ≤ 128,
+  CRTC/connector/plano con sus propiedades conocidas, FB y modo compatibles. Un
+  commit `TEST_ONLY` valida sin aplicar; el resto actualiza scanout, propiedades
+  y secuencia vblank.
+- **Eventos:** `read` sobre el fd DRM entrega `drm_event_vblank` de 32 bytes
+  (tipo `VBLANK`/`FLIP_COMPLETE`, `user_data`, `tv_sec`/`tv_usec` monótonos,
+  `sequence`, `crtc_id`) de una cola acotada de 32; `poll` informa `POLLIN` si
+  hay eventos. La cola llena descarta el evento nuevo y cuenta el drop.
+- **Formatos:** `ADDFB2` acepta `XRGB8888` y `ARGB8888` (el plano anuncia
+  ambos); `ADDFB` legacy sigue siendo XRGB8888 con `bpp=32`.
+- **Límites honestos:** un solo CRTC/connector/plano primario a pantalla
+  completa; sin cursor, plano overlay, flip asíncrono, modifiers, PRIME
+  dma-buf, syncobj, leases ni fences. El flip sigue siendo síncrono (el evento
+  se encola al completar) y los ids históricos de CRTC/connector/encoder se
+  mantienen en 1.
+
 ## Guía de uso
 
 La integración con el nodo `/dev/dri/card0`, los ioctls DRM y los nodos de

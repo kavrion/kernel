@@ -22,7 +22,12 @@ use kernel_fs::vfs::InodeRef;
 use super::MAX_PROCESSES;
 
 /// Maximum number of VMAs tracked per process.
-pub const MAX_VMAS: usize = 256;
+///
+/// Mesa llvmpipe maps `libLLVM`, `libgallium` and their dependency closure
+/// through many small `mmap` calls with guard gaps (the previous 256-entry
+/// table filled after ~251 mappings); 1024 entries leave headroom without
+/// growing the per-process static table beyond a couple of MiB.
+pub const MAX_VMAS: usize = 1024;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 const PROT_READ_BIT: u8 = 1 << 0;
@@ -217,27 +222,17 @@ pub struct VmaTable {
     slots: [Option<Vma>; MAX_VMAS],
 }
 
-struct Builder {
-    slots: [Option<Vma>; MAX_VMAS],
-    len: usize,
-}
-
-impl Builder {
-    const fn new() -> Self {
-        Self {
-            slots: [None; MAX_VMAS],
-            len: 0,
-        }
-    }
-
-    fn push(&mut self, vma: Vma) -> bool {
-        if self.len == MAX_VMAS {
-            return false;
-        }
-        self.slots[self.len] = Some(vma);
-        self.len += 1;
-        true
-    }
+/// Collect transformed entries without a second 64 KiB array on the stack.
+///
+/// The fixed table itself lives in the per-slot static; operations that can
+/// split entries rebuild a heap buffer (with a fallible reservation) and copy
+/// the leading slots back in place.
+fn transformed_builder(capacity: usize) -> KernelResult<Vec<Option<Vma>>> {
+    let mut slots = Vec::new();
+    slots
+        .try_reserve(capacity)
+        .map_err(|_| KernelError::NoMemory)?;
+    Ok(slots)
 }
 
 impl VmaTable {
@@ -250,7 +245,7 @@ impl VmaTable {
 
     /// Clear every entry.
     pub fn reset(&mut self) {
-        *self = Self::new();
+        self.slots.fill(None);
     }
 
     /// Number of stored VMAs.
@@ -336,26 +331,7 @@ impl VmaTable {
     /// A valid range that overlaps no VMA succeeds. A split needs a free slot;
     /// when the table is full the operation fails unchanged with `NoMemory`.
     pub fn remove_range(&mut self, start: u64, end: u64) -> KernelResult<()> {
-        Self::validate_range(start, end)?;
-        let mut out = Builder::new();
-        for slot in &self.slots {
-            let Some(vma) = *slot else {
-                break;
-            };
-            if vma.end <= start || vma.start >= end {
-                if !out.push(vma) {
-                    return Err(KernelError::NoMemory);
-                }
-                continue;
-            }
-            if vma.start < start && !out.push(sliced(vma, vma.start, start)) {
-                return Err(KernelError::NoMemory);
-            }
-            if vma.end > end && !out.push(sliced(vma, end, vma.end)) {
-                return Err(KernelError::NoMemory);
-            }
-        }
-        self.slots = out.slots;
+        let _ = self.remove_range_reporting(start, end)?;
         Ok(())
     }
 
@@ -366,30 +342,49 @@ impl VmaTable {
     /// pins after the page tables have been updated.
     pub fn remove_range_reporting(&mut self, start: u64, end: u64) -> KernelResult<Vec<Vma>> {
         Self::validate_range(start, end)?;
-        let mut out = Builder::new();
+        let len = self.len();
+        let mut out = transformed_builder(len.saturating_add(2))?;
         let mut removed = Vec::new();
+        removed
+            .try_reserve(len.saturating_add(2))
+            .map_err(|_| KernelError::NoMemory)?;
         for slot in &self.slots {
             let Some(vma) = *slot else {
                 break;
             };
             if vma.end <= start || vma.start >= end {
-                if !out.push(vma) {
+                if out.len() == MAX_VMAS {
                     return Err(KernelError::NoMemory);
                 }
+                out.push(Some(vma));
                 continue;
             }
             let removed_start = vma.start.max(start);
             let removed_end = vma.end.min(end);
             removed.push(sliced(vma, removed_start, removed_end));
-            if vma.start < start && !out.push(sliced(vma, vma.start, start)) {
-                return Err(KernelError::NoMemory);
+            if vma.start < start {
+                if out.len() == MAX_VMAS {
+                    return Err(KernelError::NoMemory);
+                }
+                out.push(Some(sliced(vma, vma.start, start)));
             }
-            if vma.end > end && !out.push(sliced(vma, end, vma.end)) {
-                return Err(KernelError::NoMemory);
+            if vma.end > end {
+                if out.len() == MAX_VMAS {
+                    return Err(KernelError::NoMemory);
+                }
+                out.push(Some(sliced(vma, end, vma.end)));
             }
         }
-        self.slots = out.slots;
+        Self::replace_slots(&mut self.slots, &out);
         Ok(removed)
+    }
+
+    /// Copy a transformed prefix back into the fixed slot array and clear the
+    /// rest, leaving no stale entries behind.
+    fn replace_slots(slots: &mut [Option<Vma>; MAX_VMAS], out: &[Option<Vma>]) {
+        for (index, slot) in slots.iter_mut().enumerate() {
+            *slot = out.get(index).copied().flatten();
+        }
     }
 
     /// Change the protection of `start..end`, splitting VMAs at the boundaries.
@@ -441,19 +436,24 @@ impl VmaTable {
         if !self.contains(start, end) {
             return Err(KernelError::NotFound);
         }
-        let mut out = Builder::new();
+        let len = self.len();
+        let mut out = transformed_builder(len.saturating_add(2))?;
         for slot in &self.slots {
             let Some(vma) = *slot else {
                 break;
             };
             if vma.end <= start || vma.start >= end {
-                if !out.push(vma) {
+                if out.len() == MAX_VMAS {
                     return Err(KernelError::NoMemory);
                 }
+                out.push(Some(vma));
                 continue;
             }
-            if vma.start < start && !out.push(sliced(vma, vma.start, start)) {
-                return Err(KernelError::NoMemory);
+            if vma.start < start {
+                if out.len() == MAX_VMAS {
+                    return Err(KernelError::NoMemory);
+                }
+                out.push(Some(sliced(vma, vma.start, start)));
             }
             let covered_start = vma.start.max(start);
             let covered_end = vma.end.min(end);
@@ -461,14 +461,18 @@ impl VmaTable {
             covered.prot = prot;
             covered.pinned = pinned.unwrap_or(vma.pinned);
             covered.shared_dirty = shared_dirty.unwrap_or(vma.shared_dirty);
-            if !out.push(covered) {
+            if out.len() == MAX_VMAS {
                 return Err(KernelError::NoMemory);
             }
-            if vma.end > end && !out.push(sliced(vma, end, vma.end)) {
-                return Err(KernelError::NoMemory);
+            out.push(Some(covered));
+            if vma.end > end {
+                if out.len() == MAX_VMAS {
+                    return Err(KernelError::NoMemory);
+                }
+                out.push(Some(sliced(vma, end, vma.end)));
             }
         }
-        self.slots = out.slots;
+        Self::replace_slots(&mut self.slots, &out);
         Ok(())
     }
 
@@ -502,7 +506,9 @@ impl VmaTable {
 
     /// Replace this table with a copy of `other`.
     pub fn copy_from(&mut self, other: &VmaTable) {
-        *self = *other;
+        for (destination, source) in self.slots.iter_mut().zip(other.slots.iter()) {
+            *destination = *source;
+        }
     }
 
     fn validate_backing(vma: &Vma) -> KernelResult<()> {
@@ -633,11 +639,18 @@ pub fn reset_slot(slot: usize) {
 /// the child, matching the shared PTEs copied by `clone_user_space`. The caller
 /// holds `PROCESSES`, so the order is `PROCESSES -> VMA_TABLES`.
 pub fn copy_slot(parent: usize, child: usize) {
-    let mut tables = VMA_TABLES.lock();
-    let Some(source) = tables.get(parent).copied() else {
+    if parent == child || parent >= MAX_PROCESSES || child >= MAX_PROCESSES {
         return;
+    }
+    let mut tables = VMA_TABLES.lock();
+    let (source, destination) = if parent < child {
+        let (left, right) = tables.split_at_mut(child);
+        (&left[parent], &mut right[0])
+    } else {
+        let (left, right) = tables.split_at_mut(parent);
+        (&right[0], &mut left[child])
     };
-    for vma in source.as_slice().iter().flatten() {
+    for vma in source.slots.iter().flatten() {
         if vma.kind == VmaKind::Device
             && let Some((token, _)) = vma.file
         {
@@ -648,8 +661,8 @@ pub fn copy_slot(parent: usize, child: usize) {
             );
         }
     }
-    if let Some(destination) = tables.get_mut(child) {
-        *destination = source;
+    for (destination_slot, source_slot) in destination.slots.iter_mut().zip(source.slots.iter()) {
+        *destination_slot = *source_slot;
     }
 }
 

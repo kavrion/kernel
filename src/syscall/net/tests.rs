@@ -14,6 +14,27 @@ use crate::syscall::dispatch;
 
 use super::*;
 
+// Test-only descriptor-slot override for socket syscalls.
+//
+// Host tests install fake process slots without `process::init`, so the real
+// slot helpers fall back to 0. Cross-slot tests opt into their table slot for
+// the current test thread only, leaving other tests on the default fallback.
+std::thread_local! {
+    static TEST_SLOT: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+}
+
+pub(super) fn test_slot() -> Option<usize> {
+    TEST_SLOT.with(|current| current.get())
+}
+
+pub(super) fn set_test_slot(slot: usize) {
+    TEST_SLOT.with(|current| current.set(Some(slot)));
+}
+
+pub(super) fn clear_test_slot() {
+    TEST_SLOT.with(|current| current.set(None));
+}
+
 fn setup_sockets() {
     crate::vfs::init().unwrap();
     crate::vfs::fd_init(0).unwrap();
@@ -259,7 +280,7 @@ fn setsockopt_rejects_unknown_options_and_bad_lengths() {
 
 /// A fixed test page inside `USER_BASE..USER_LIMIT` used as userspace memory.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
-mod scratch {
+pub(super) mod scratch {
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2367,6 +2388,7 @@ mod netlink {
             page + MSG_CONTROL as u64,
             256,
         );
+        scratch::write_bytes(page + MSG_NAME as u64, &[0u8; 16]);
         assert_eq!(recvmsg_direct(receiver, MSGHDR, MSG_DONTWAIT), 4);
         let mut data = [0u8; 4];
         scratch::read_bytes(page + PAYLOAD as u64, &mut data);
@@ -2408,4 +2430,22 @@ mod netlink {
         fd_close(0, receiver).unwrap();
         cleanup();
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
+#[test]
+fn socket_ioctl_siocoutq_reports_zero_queued_bytes() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_sockets();
+    let fd = new_socket(SOCK_STREAM);
+    let value = scratch::user_page();
+    scratch::write_i32(value, -1);
+    assert_eq!(dispatch(nr::IOCTL, fd, 0x5411, value, 0, 0, 0), 0);
+    assert_eq!(scratch::read_i32(value), 0);
+    assert_eq!(
+        dispatch(nr::IOCTL, fd, 0x1234, value, 0, 0, 0),
+        Errno::ENOTTY.as_i64()
+    );
+    dispatch(nr::CLOSE, fd, 0, 0, 0, 0, 0);
+    setup_sockets();
 }

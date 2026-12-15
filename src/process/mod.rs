@@ -28,6 +28,7 @@
 
 mod cred;
 mod exit;
+mod file_caps;
 mod fork;
 mod fpu;
 mod futex;
@@ -36,6 +37,7 @@ mod mm_device;
 mod pending;
 mod robust;
 mod sched;
+mod seccomp;
 mod session;
 mod signal;
 mod table;
@@ -50,10 +52,13 @@ pub use cred::{
     CapabilitySets, Credentials, MAX_GROUPS, SECBIT_KEEP_CAPS, SECBIT_KEEP_CAPS_LOCKED,
     SECBIT_NO_CAP_AMBIENT_RAISE, SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED, SECBIT_NO_SETUID_FIXUP,
     SECBIT_NO_SETUID_FIXUP_LOCKED, SECBIT_NOROOT, SECBIT_NOROOT_LOCKED, credentials_of,
-    current_credentials, current_egid, current_euid, current_fsgid, current_fsuid, current_gid,
-    current_uid, set_credentials_of, set_current_credentials,
+    current_credentials, current_credentials_or_root, current_egid, current_euid, current_fsgid,
+    current_fsuid, current_gid, current_uid, set_credentials_of, set_current_credentials,
 };
 pub use exit::{exit, exit_group};
+pub use file_caps::{
+    ExecImage, FileCapability, apply_exec_credentials, apply_exec_credentials_current,
+};
 pub use fork::{clone_thread, fork, fork_with_stack};
 pub use fpu::reset_fpu_for_exec;
 pub use futex::FutexKey;
@@ -61,6 +66,7 @@ pub(crate) use futex::{block_on_futex, wake_futex};
 pub use mm::{brk, mmap, mprotect, munmap};
 #[cfg(test)]
 pub(crate) use pending::PENDING_TEST_LOCK;
+pub(crate) use pending::signal_wait_siginfo;
 pub use pending::{Pending, clear_pending, has_pending, pending, set_pending, take_pending};
 pub(crate) use pending::{
     PipeWaiter, block_on_console_read, block_on_epoll, block_on_eventfd_read, block_on_flock,
@@ -72,19 +78,30 @@ pub(crate) use pending::{
 };
 pub use robust::{ROBUST_LIST_HEAD_SIZE, RobustList, current_robust_list, set_current_robust_list};
 pub use sched::{on_page_fault, on_syscall_exit, on_timer, preemptions, yield_current};
+#[cfg(test)]
+pub(crate) use seccomp::reset_all as seccomp_reset_all;
+pub(crate) use seccomp::{
+    SeccompResult, evaluate_syscall as seccomp_evaluate, inherit as seccomp_inherit,
+    install_filter as seccomp_install_filter, install_strict_filter as seccomp_install_strict,
+    no_new_privs, queue_sigsys_current as seccomp_queue_sigsys, reset as seccomp_reset,
+    set_no_new_privs, verify_filter as seccomp_verify_filter,
+};
 pub use session::{current_pgid, current_sid, pgid_of, setpgid, setsid, sid_of};
 pub use signal::{
-    begin_sigsuspend, current_sig_blocked, current_sig_pending, pending_signal_for_slot,
-    pid_exists, reset_signals_for_exec, send_console_signal, send_signal, set_current_sig_blocked,
-    set_signal_action, signal_action, signal_blocked_or_ignored, signal_mask_after,
-    take_pending_signal_for_slot, tgkill, try_pending_signal_for_slot,
+    SigTimedWaitOutcome, begin_sigsuspend, begin_sigtimedwait, current_sig_blocked,
+    current_sig_pending, pending_signal_for_slot, pid_exists, reset_signals_for_exec,
+    send_console_signal, send_signal, set_current_sig_blocked, set_signal_action, signal_action,
+    signal_blocked_or_ignored, signal_mask_after, take_pending_signal_for_slot, tgkill,
+    try_pending_signal_for_slot,
 };
+pub use signal::{current_altstack, set_current_altstack};
 pub use table::{
-    Cwd, ProcessInfo, current_brk, current_cwd, current_fs_base, current_fs_root, current_index,
-    current_mmap_base, current_pid, current_ppid, current_resource_slot, current_root,
-    current_tgid, current_umask, init, process_info, process_snapshot, set_current_brk,
-    set_current_clear_child_tid, set_current_cwd, set_current_fs_base, set_current_fs_root,
-    set_current_mmap_base, set_current_root, set_current_umask,
+    ALTSTACK_SS_DISABLE, AltStack, Cwd, ProcessInfo, current_brk, current_cwd, current_fs_base,
+    current_fs_root, current_index, current_mmap_base, current_pid, current_ppid,
+    current_resource_slot, current_root, current_tgid, current_umask, init, process_info,
+    process_snapshot, set_current_brk, set_current_clear_child_tid, set_current_cwd,
+    set_current_fs_base, set_current_fs_root, set_current_mmap_base, set_current_root,
+    set_current_umask,
 };
 pub(crate) use tty::{
     clear_current_tty, current_is_session_leader, current_tty, pgrp_in_session, set_current_tty,
@@ -106,6 +123,57 @@ pub const MAX_PROCESSES: usize = 32;
 
 const _: () =
     assert!(MAX_PROCESSES == kernel_core::arch::x86_64::syscall::CHILD_STACK_PROCESS_LIMIT);
+
+/// Slot index of the current process without requiring a successfully
+/// initialized process table.
+///
+/// Before `process::init` (or when the current slot is empty) this returns 0,
+/// so callers without a live process fall back to the initial state. Host
+/// tests that install a fake table with `test_support` use the fake current
+/// slot directly.
+pub(crate) fn current_slot_lenient() -> usize {
+    let table = table::PROCESSES.lock();
+    if table
+        .slots
+        .get(table.current)
+        .and_then(|slot| slot.as_ref())
+        .is_some()
+    {
+        table.current
+    } else {
+        0
+    }
+}
+
+/// Occupied slots sharing the running slot's thread-group ID.
+///
+/// Used by `seccomp(SECCOMP_FILTER_FLAG_TSYNC)` without holding `PROCESSES`
+/// while the seccomp state table is updated.
+pub(crate) fn current_tgid_slots() -> ([usize; MAX_PROCESSES], usize) {
+    let table = table::PROCESSES.lock();
+    let mut slots = [0usize; MAX_PROCESSES];
+    let mut count = 0usize;
+    let Some(tgid) = table
+        .slots
+        .get(table.current)
+        .and_then(|slot| slot.as_ref())
+        .map(|process| process.tgid)
+    else {
+        slots[0] = table.current;
+        return (slots, 1);
+    };
+    for (index, slot) in table.slots.iter().enumerate() {
+        if slot.as_ref().is_some_and(|process| process.tgid == tgid) && count < MAX_PROCESSES {
+            slots[count] = index;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        slots[0] = table.current;
+        count = 1;
+    }
+    (slots, count)
+}
 
 /// Size of each process kernel stack.
 ///
@@ -150,7 +218,7 @@ pub(crate) mod test_support {
     use super::signal::{
         DeliveryOutcome, deliver_pending, reset_action_leaders, set_action_leader,
     };
-    use super::table::{Cwd, PROCESSES, Process, ProcessTable};
+    use super::table::{AltStack, Cwd, PROCESSES, Process, ProcessTable};
 
     /// Serializes tests that temporarily mutate the global process table.
     pub(crate) static TABLE_TEST_LOCK: SpinLock<()> = SpinLock::new(());
@@ -184,6 +252,7 @@ pub(crate) mod test_support {
             sig_pending: 0,
             in_sigsuspend: false,
             sigsuspend_old_mask: 0,
+            altstack: AltStack::disabled(),
             umask: DEFAULT_UMASK,
             cred: Credentials::root(),
             robust_list: RobustList::EMPTY,
@@ -251,6 +320,23 @@ pub(crate) mod test_support {
         }
     }
 
+    /// Replace the credentials of a fake process slot.
+    pub(crate) fn set_credentials(slot: usize, credentials: Credentials) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.cred = credentials;
+        }
+    }
+
+    /// Raw pending signal mask of a fake slot.
+    pub(crate) fn sig_pending(slot: usize) -> u64 {
+        PROCESSES
+            .lock()
+            .slots
+            .get(slot)
+            .and_then(|slot| slot.as_ref())
+            .map_or(0, |process| process.sig_pending)
+    }
+
     /// Set the raw wait status stored in a fake zombie.
     pub(crate) fn set_exit_status(slot: usize, status: i32) {
         if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
@@ -298,6 +384,19 @@ pub(crate) mod test_support {
         if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
             process.sig_pending = mask;
         }
+    }
+
+    /// Replace the blocked signal mask of `slot`.
+    pub(crate) fn set_sig_blocked(slot: usize, mask: u64) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.sig_blocked = mask;
+        }
+    }
+
+    /// Deliver a signal through the real table path without requiring INIT_OK.
+    pub(crate) fn send_signal_raw(pid: i64, signal: u64) -> kernel_core::KernelResult<()> {
+        let mut table = PROCESSES.lock();
+        super::signal::send_signal_in(&mut table, pid, signal)
     }
 
     /// Run the real completion path for `slot`.

@@ -1,4 +1,4 @@
-//! Host tests for the evdev conversion, metadata, ioctl helpers and routing.
+//! Host tests for evdev conversion, metadata, ioctl wrappers and routing.
 
 use alloc::sync::Arc;
 
@@ -6,6 +6,7 @@ use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::Mode;
 use kernel_core::KernelError;
+use kernel_drivers::virtio_input::VirtioInputDevIds;
 use kernel_gfx::input::InputEvent;
 
 use super::*;
@@ -16,12 +17,12 @@ use crate::fd::{
 
 fn info() -> InputInfo {
     let mut info = InputInfo::new();
-    info.name[..3].copy_from_slice(b"Kbd");
-    info.name_len = 3;
-    info.ev_bits[0] = 0x03; // EV_SYN | EV_KEY
-    info.ev_bits_len = 1;
+    info.set_name(b"Kbd");
     info.key_bits[3] = 0x40; // bit 30 (KEY_A)
     info.key_bits_len = KEY_BITS_BYTES;
+    info.abs_bits[0] = 0x03;
+    info.abs_bits_len = 8;
+    info.rebuild_ev_bits();
     info.ids = VirtioInputDevIds {
         bustype: 3,
         vendor: 0x0627,
@@ -32,10 +33,13 @@ fn info() -> InputInfo {
 }
 
 fn install() {
+    let info = info();
     *INPUT.lock() = Some(Input {
         backend: None,
         queue: EventQueue::with_who(INPUT_WHO),
-        info: info(),
+        info,
+        state: EvdevState::new(),
+        grab: None,
     });
 }
 
@@ -105,7 +109,7 @@ fn poll_ready_reports_queued_events_and_respects_the_mask() {
 }
 
 #[test]
-fn encode_event_matches_the_linux_layout() {
+fn encode_event_matches_the_linux_layout_and_realtime_clock() {
     let event = InputEvent::raw(1, 30, -2).stamped(9, 500);
     let mut bytes = [0u8; INPUT_EVENT_BYTES];
     encode_event(&event, &mut bytes);
@@ -115,32 +119,87 @@ fn encode_event_matches_the_linux_layout() {
     assert_eq!(bytes[16..18], 1i16.to_le_bytes());
     assert_eq!(bytes[18..20], 30i16.to_le_bytes());
     assert_eq!(bytes[20..24], (-2i32).to_le_bytes());
+
+    let mut realtime = [0u8; INPUT_EVENT_BYTES];
+    encode_event_clock(&event, ioctl::CLOCK_REALTIME, &mut realtime);
+    let expected = 9i64.saturating_add(kernel_core::time::realtime_epoch());
+    assert_eq!(
+        i64::from_le_bytes(realtime[0..8].try_into().unwrap()),
+        expected
+    );
+    assert_eq!(i64::from_le_bytes(realtime[8..16].try_into().unwrap()), 500);
 }
 
 #[test]
-fn split_ticks_uses_the_nominal_frequency() {
-    assert_eq!(split_ticks(0), (0, 0));
-    assert_eq!(split_ticks(1), (0, 10_000));
-    assert_eq!(split_ticks(150), (1, 500_000));
-    assert_eq!(split_ticks(u64::MAX), (184_467_440_737_095_516, 150_000));
+fn split_monotonic_nanos_matches_evdev_timeval() {
+    assert_eq!(split_monotonic_nanos(0), (0, 0));
+    assert_eq!(split_monotonic_nanos(1_000), (0, 1));
+    assert_eq!(split_monotonic_nanos(1_500_000_000), (1, 500_000));
+    assert_eq!(split_monotonic_nanos(u64::MAX), (18_446_744_073, 709_551));
 }
 
 #[test]
-fn name_and_bitmap_helpers_match_evdev_semantics() {
-    let info = info();
-    let mut name = [0xffu8; NAME_IOCTL_BYTES];
-    fill_name(&info, &mut name);
-    assert_eq!(&name[..4], b"Kbd\0");
-    assert!(name[4..].iter().all(|byte| *byte == 0));
+fn metadata_rebuilds_type_bitmap_and_abs_capabilities() {
+    let mut info = InputInfo::new();
+    info.set_name(b"Tablet");
+    info.set_phys(b"virtio-input");
+    info.set_uniq(b"serial-1");
+    info.key_bits[3] = 0x40;
+    info.abs_bits[0] = 0x03; // ABS_X | ABS_Y
+    info.rel_bits[0] = 0x03; // REL_X | REL_Y
+    info.led_bits[0] = 0x01;
+    info.rebuild_ev_bits();
+    assert_eq!(info.ev_bits[0] & 0x0f, 0x0f); // SYN|KEY|REL|ABS
+    assert_ne!(info.ev_bits[2] & 0x02, 0); // EV_LED bit 17
+    assert!(info.supports_abs(0));
+    assert!(info.supports_abs(1));
+    assert!(!info.supports_abs(2));
+    assert!(!info.supports_abs(64));
+    let state = EvdevState::new();
+    assert_eq!(state.key[0], 0);
+}
 
-    let mut ev = [0xffu8; EV_BITS_BYTES];
-    fill_bits(&info.ev_bits, info.ev_bits_len, &mut ev);
-    assert_eq!(ev, [0x03, 0, 0, 0]);
-
-    let mut keys = [0xffu8; KEY_BITS_BYTES];
-    fill_bits(&info.key_bits, info.key_bits_len, &mut keys);
-    assert_eq!(keys[3] & 0x40, 0x40);
-    assert!(keys[4..].iter().all(|byte| *byte == 0));
+#[test]
+fn observe_event_updates_key_led_switch_and_abs_state() {
+    let mut state = EvdevState::new();
+    let mut abs = [evdev::InputAbsInfo::ZERO; evdev::ABS_CNT];
+    let press = virtio_input::VirtioInputEvent {
+        type_: evdev::EV_KEY,
+        code: 30,
+        value: 1,
+    };
+    observe_event(&press, &mut state, &mut abs);
+    assert_eq!(state.key[30 / 8] & (1 << (30 % 8)), 1 << (30 % 8));
+    let release = virtio_input::VirtioInputEvent {
+        type_: evdev::EV_KEY,
+        code: 30,
+        value: 0,
+    };
+    observe_event(&release, &mut state, &mut abs);
+    assert_eq!(state.key[30 / 8] & (1 << (30 % 8)), 0);
+    observe_event(
+        &virtio_input::VirtioInputEvent {
+            type_: evdev::EV_ABS,
+            code: 0,
+            value: 1234,
+        },
+        &mut state,
+        &mut abs,
+    );
+    assert_eq!(abs[0].value, 1234);
+    observe_event(
+        &virtio_input::VirtioInputEvent {
+            type_: evdev::EV_SW,
+            code: 0,
+            value: 1,
+        },
+        &mut state,
+        &mut abs,
+    );
+    assert_eq!(state.sw[0] & 1, 1);
+    let event = InputEvent::raw(evdev::EV_LED, 0, 1);
+    evdev::observe_input_event(&event, &mut state, &mut abs);
+    assert_eq!(state.led[0] & 1, 1);
 }
 
 #[test]
@@ -149,25 +208,55 @@ fn evdev_ioctls_report_version_id_and_reject_bad_pointers() {
     install();
 
     assert_eq!(
-        ioctl(EVIOCGVERSION, 0),
+        ioctl(ioctl::EVIOCGVERSION, 0),
         Err(KernelError::Abi(Errno::EFAULT))
     );
-    assert_eq!(ioctl(EVIOCGID, 0), Err(KernelError::Abi(Errno::EFAULT)));
     assert_eq!(
-        ioctl(EVIOCGNAME_256, 0),
+        ioctl(ioctl::EVIOCGID, 0),
         Err(KernelError::Abi(Errno::EFAULT))
     );
-    assert_eq!(ioctl(EVIOCGBIT_EV, 0), Err(KernelError::Abi(Errno::EFAULT)));
     assert_eq!(
-        ioctl(EVIOCGBIT_KEY, 0),
+        ioctl(ioctl::EVIOCGNAME_256, 0),
+        Err(KernelError::Abi(Errno::EFAULT))
+    );
+    assert_eq!(
+        ioctl(ioctl::EVIOCGPHYS_256, 0),
+        Err(KernelError::Abi(Errno::EFAULT))
+    );
+    assert_eq!(
+        ioctl(ioctl::EVIOCGUNIQ_256, 0),
+        Err(KernelError::Abi(Errno::EFAULT))
+    );
+    assert_eq!(
+        ioctl(ioctl::EVIOCGBIT_EV, 0),
+        Err(KernelError::Abi(Errno::EFAULT))
+    );
+    assert_eq!(
+        ioctl(ioctl::EVIOCGBIT_KEY, 0),
+        Err(KernelError::Abi(Errno::EFAULT))
+    );
+    assert_eq!(
+        ioctl(ioctl::EVIOCGKEY_96, 0),
+        Err(KernelError::Abi(Errno::EFAULT))
+    );
+    assert_eq!(
+        ioctl(ioctl::EVIOCGABS_X, 0),
+        Err(KernelError::Abi(Errno::EFAULT))
+    );
+    assert_eq!(
+        ioctl(ioctl::EVIOCSABS_X, 0),
+        Err(KernelError::Abi(Errno::EFAULT))
+    );
+    assert_eq!(
+        ioctl(ioctl::EVIOCSCLOCKID, 0),
         Err(KernelError::Abi(Errno::EFAULT))
     );
     assert_eq!(ioctl(0xdead_beef, 0), Err(KernelError::Abi(Errno::ENOTTY)));
 
     clear();
     assert_eq!(
-        ioctl(EVIOCGNAME_256, 0),
-        Err(KernelError::Abi(Errno::EFAULT))
+        ioctl(ioctl::EVIOCGNAME_256, 0),
+        Err(KernelError::Abi(Errno::ENODEV))
     );
 }
 

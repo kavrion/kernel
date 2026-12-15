@@ -1,70 +1,169 @@
-//! Per-open `/dev/dri/card0` state.
+//! Per-open DRM state for `/dev/dri/card0` and `/dev/dri/renderD128`.
 //!
-//! Linux keeps GEM dumb-buffer handles and framebuffer ids per DRM file. The
-//! kernel node stores the shared [`DrmBackend`] plus an ownership set; the
-//! ioctl layer only accepts handles created through this descriptor, so two
-//! processes cannot destroy each other's buffers. `dup`/`fork` share the same
-//! [`DrmFile`] through the descriptor `Arc`, matching an open file
-//! description.
+//! Linux keeps GEM dumb-buffer handles, framebuffer ids, client caps, the
+//! client name and the DRM event queue per DRM file description. The kernel
+//! node stores the shared backend plus an ownership set; the ioctl layer only
+//! accepts handles created through this descriptor, so two processes cannot
+//! destroy each other's buffers. `dup`/`fork` share the same [`DrmFile`]
+//! through the descriptor `Arc`, matching an open file description.
 //!
-//! Closing the last descriptor makes a best-effort cleanup: framebuffers are
-//! removed first, then every remaining dumb buffer is destroyed. A buffer
-//! still referenced by a live user mapping is marked `destroy_on_unmap`
-//! instead; the backend frees its frames when the last VMA goes away, so a
-//! mapping keeps its pages valid after `close`.
+//! Closing the last descriptor removes framebuffers and user blobs, drops the
+//! file's GEM handle references and releases DRM master if this file held it.
+//! A buffer still referenced by a live user mapping is marked
+//! `destroy_on_unmap` instead; the backend frees its frames when the last VMA
+//! goes away, so a mapping keeps its pages valid after `close`.
 
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::char::{CharDevice, DeviceMapping};
 use kernel_gfx::drm::{
-    ConnectorInfo, CrtcState, DriverVersion, DrmError, DrmModeFbCmd, DrmModeFbCmd2,
-    DrmModeModeInfo, DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer, EncoderInfo, PageFlip,
-    ResourceInfo, SetCrtcRequest,
+    ConnectorInfo, CrtcState, DRM_EVENT_VBLANK_BYTES, DriverVersion, DrmError, DrmModeModeInfo,
+    EncoderInfo, ResourceInfo, SetCrtcRequest,
 };
 
 use super::backend::DrmBackendOps;
+use super::events::{EventQueue, read_events};
+
+mod handles;
+mod modeset;
+#[cfg(test)]
+mod tests;
 
 /// Page size used by the dumb-buffer mmap offset convention.
 const PAGE: u64 = kernel_core::mem::PAGE_SIZE as u64;
+
+/// Next unique file id (1-based; zero is reserved for direct backend adapters).
+static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_file_id() -> u64 {
+    let id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+    if id == 0 { 1 } else { id }
+}
 
 #[derive(Default)]
 struct OwnedHandles {
     dumbs: BTreeSet<u32>,
     fbs: BTreeSet<u32>,
+    blobs: BTreeSet<u32>,
 }
 
-/// Registered devtmpfs node (`/dev/dri/card0`).
+#[derive(Clone, Copy)]
+struct ClientState {
+    universal_planes: bool,
+    atomic: bool,
+    aspect_ratio: bool,
+    name: [u8; kernel_gfx::drm::DRM_CLIENT_NAME_MAX_LEN],
+    name_len: usize,
+}
+
+impl Default for ClientState {
+    fn default() -> Self {
+        Self {
+            universal_planes: false,
+            atomic: false,
+            aspect_ratio: false,
+            name: [0u8; kernel_gfx::drm::DRM_CLIENT_NAME_MAX_LEN],
+            name_len: 0,
+        }
+    }
+}
+
+/// Registered devtmpfs node (`/dev/dri/card0` or `/dev/dri/renderD128`).
 pub(crate) struct DrmNode {
     backend: Arc<dyn DrmBackendOps>,
+    render: bool,
 }
 
 impl DrmNode {
+    /// Primary KMS node (`card0`).
     pub(crate) fn new(backend: Arc<dyn DrmBackendOps>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            render: false,
+        }
+    }
+
+    /// Render node (`renderD128`): GEM/dumb operations only, never master.
+    pub(crate) fn new_render(backend: Arc<dyn DrmBackendOps>) -> Self {
+        Self {
+            backend,
+            render: true,
+        }
     }
 }
 
 impl CharDevice for DrmNode {
     fn open(&self) -> KernelResult<Option<Arc<dyn CharDevice>>> {
-        Ok(Some(Arc::new(DrmFile::new(Arc::clone(&self.backend)))))
+        let file = if self.render {
+            DrmFile::new_render(Arc::clone(&self.backend))
+        } else {
+            DrmFile::new(Arc::clone(&self.backend))
+        };
+        Ok(Some(Arc::new(file)))
     }
 }
 
 /// Open DRM file description.
 pub(crate) struct DrmFile {
     backend: Arc<dyn DrmBackendOps>,
+    id: u64,
+    render: bool,
     owned: SpinLock<OwnedHandles>,
+    client: SpinLock<ClientState>,
+    events: SpinLock<EventQueue>,
 }
 
 impl DrmFile {
+    /// Open the primary node; the first opener becomes DRM master if free.
     pub(crate) fn new(backend: Arc<dyn DrmBackendOps>) -> Self {
+        Self::new_with_mode(backend, false)
+    }
+
+    /// Open a render node; render files never become DRM master.
+    pub(crate) fn new_render(backend: Arc<dyn DrmBackendOps>) -> Self {
+        Self::new_with_mode(backend, true)
+    }
+
+    fn new_with_mode(backend: Arc<dyn DrmBackendOps>, render: bool) -> Self {
+        let id = allocate_file_id();
+        if !render {
+            // Linux grants master to the first opener of the primary node.
+            let _ = backend.acquire_master(id);
+        }
         Self {
             backend,
+            id,
+            render,
             owned: SpinLock::new(OwnedHandles::default()),
+            client: SpinLock::new(ClientState::default()),
+            events: SpinLock::new(EventQueue::new()),
         }
+    }
+
+    pub(crate) fn is_render(&self) -> bool {
+        self.render
+    }
+
+    pub(crate) fn is_master(&self) -> bool {
+        !self.render && self.backend.is_master(self.id)
+    }
+
+    pub(crate) fn acquire_master(&self) -> Result<(), DrmError> {
+        if self.render {
+            return Err(DrmError::AccessDenied);
+        }
+        self.backend.acquire_master(self.id)
+    }
+
+    pub(crate) fn release_master(&self) -> Result<(), DrmError> {
+        if self.render {
+            return Err(DrmError::AccessDenied);
+        }
+        self.backend.release_master(self.id)
     }
 
     pub(crate) fn version(&self) -> DriverVersion {
@@ -75,8 +174,8 @@ impl DrmFile {
         self.backend.get_cap(capability)
     }
 
-    pub(crate) fn set_master(&self, master: bool) {
-        self.backend.set_master(master);
+    pub(crate) fn unique_id(&self) -> &'static str {
+        self.backend.unique_id()
     }
 
     pub(crate) fn get_magic(&self) -> u32 {
@@ -114,90 +213,25 @@ impl DrmFile {
         self.backend.get_connector(connector_id, encoders, modes)
     }
 
-    pub(crate) fn create_dumb(&self, request: DumbBuffer) -> Result<DumbBuffer, DrmError> {
-        let mut owned = self.owned.lock();
-        let dumb = self.backend.create_dumb(request)?;
-        owned.dumbs.insert(dumb.handle);
-        Ok(dumb)
-    }
-
-    pub(crate) fn map_dumb(&self, handle: u32) -> Result<u64, DrmError> {
-        let owned = self.owned.lock();
-        if !owned.dumbs.contains(&handle) {
-            return Err(DrmError::NotFound);
+    pub(crate) fn read_events(&self, buffer: &mut [u8]) -> KernelResult<usize> {
+        if buffer.len() < DRM_EVENT_VBLANK_BYTES {
+            return Err(KernelError::Abi(kernel_abi::Errno::EINVAL));
         }
-        self.backend.map_offset(handle)
-    }
-
-    pub(crate) fn destroy_dumb(&self, handle: u32) -> Result<(), DrmError> {
-        let mut owned = self.owned.lock();
-        if !owned.dumbs.contains(&handle) {
-            return Err(DrmError::NotFound);
+        let mut queue = self.events.lock();
+        let written = read_events(&mut queue, buffer);
+        if written == 0 {
+            return Err(KernelError::WouldBlock);
         }
-        self.backend.destroy_dumb(handle)?;
-        owned.dumbs.remove(&handle);
-        Ok(())
+        Ok(written)
     }
 
-    pub(crate) fn add_fb2(&self, request: DrmModeFbCmd2) -> Result<u32, DrmError> {
-        let mut owned = self.owned.lock();
-        if request.fb_id != 0 || !owned.dumbs.contains(&request.handles[0]) {
-            return Err(DrmError::InvalidArgument);
+    pub(crate) fn poll_events(&self, events: i16) -> i16 {
+        const POLLIN: i16 = 0x0001;
+        if events & POLLIN != 0 && !self.events.lock().is_empty() {
+            POLLIN
+        } else {
+            0
         }
-        let fb = self.backend.add_fb2(request)?;
-        owned.fbs.insert(fb);
-        Ok(fb)
-    }
-
-    pub(crate) fn get_fb2(&self, fb_id: u32) -> Result<DrmModeFbCmd2, DrmError> {
-        self.backend.get_fb2(fb_id)
-    }
-
-    pub(crate) fn add_fb(&self, request: DrmModeFbCmd) -> Result<u32, DrmError> {
-        let mut owned = self.owned.lock();
-        if request.fb_id != 0 || !owned.dumbs.contains(&request.handle) {
-            return Err(DrmError::InvalidArgument);
-        }
-        let fb = self.backend.add_fb(request)?;
-        owned.fbs.insert(fb);
-        Ok(fb)
-    }
-
-    pub(crate) fn get_fb(&self, fb_id: u32) -> Result<DrmModeFbCmd, DrmError> {
-        self.backend.get_fb(fb_id)
-    }
-
-    pub(crate) fn remove_fb(&self, fb_id: u32) -> Result<(), DrmError> {
-        let mut owned = self.owned.lock();
-        if !owned.fbs.contains(&fb_id) {
-            return Err(DrmError::NotFound);
-        }
-        self.backend.remove_fb(fb_id)?;
-        owned.fbs.remove(&fb_id);
-        Ok(())
-    }
-
-    pub(crate) fn set_crtc(&self, request: &SetCrtcRequest<'_>) -> Result<(), DrmError> {
-        let owned = self.owned.lock();
-        if request.fb_id != 0 && !owned.fbs.contains(&request.fb_id) {
-            return Err(DrmError::NotFound);
-        }
-        self.backend.set_crtc(request)
-    }
-
-    pub(crate) fn page_flip(&self, flip: PageFlip) -> Result<(), DrmError> {
-        let owned = self.owned.lock();
-        if !owned.fbs.contains(&flip.fb_id) {
-            return Err(DrmError::NotFound);
-        }
-        self.backend.page_flip(flip)
-    }
-
-    pub(crate) fn wait_vblank(
-        &self,
-        request: DrmWaitVblankRequest,
-    ) -> Result<DrmWaitVblankReply, DrmError> {
-        self.backend.wait_vblank(request)
     }
 
     /// Resolve a `MAP_DUMB` offset and acquire the pages for one VMA.
@@ -279,9 +313,12 @@ impl CharDevice for DrmFile {
         super::ioctl::dispatch(self, request, arg)
     }
 
-    fn poll(&self, _events: i16) -> i16 {
-        // Page flips are synchronous in F4.1 and there is no event queue.
-        0
+    fn read(&self, _offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
+        self.read_events(buffer)
+    }
+
+    fn poll(&self, events: i16) -> i16 {
+        self.poll_events(events)
     }
 
     fn mmap(&self, offset: u64, length: u64) -> KernelResult<Option<Arc<dyn DeviceMapping>>> {
@@ -291,20 +328,31 @@ impl CharDevice for DrmFile {
 
 impl Drop for DrmFile {
     fn drop(&mut self) {
-        let (dumbs, fbs) = {
+        let (dumbs, fbs, blobs) = {
             let mut owned = self.owned.lock();
             (
                 core::mem::take(&mut owned.dumbs),
                 core::mem::take(&mut owned.fbs),
+                core::mem::take(&mut owned.blobs),
             )
         };
         for fb in fbs {
-            let _ = self.backend.remove_fb(fb);
+            if self.backend.remove_fb(fb).is_err() {
+                // A closing file may still own the active scanout; disable
+                // the CRTC and retry so framebuffers do not leak.
+                let disable = SetCrtcRequest::new(kernel_gfx::drm::MOCK_CRTC_ID, 0, None, &[]);
+                let _ = self.backend.set_crtc(&disable);
+                let _ = self.backend.remove_fb(fb);
+            }
+        }
+        for blob in blobs {
+            let _ = self.backend.destroy_blob(blob);
         }
         for handle in dumbs {
-            if self.backend.destroy_dumb(handle).is_err() {
-                self.backend.mark_destroy_on_unmap(handle);
-            }
+            let _ = self.backend.gem_release(handle);
+        }
+        if !self.render && self.backend.is_master(self.id) {
+            let _ = self.backend.release_master(self.id);
         }
     }
 }
@@ -319,111 +367,4 @@ pub(crate) fn mmap_handle(offset: u64) -> Option<u32> {
         return None;
     }
     u32::try_from(handle).ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::backend::DrmBackend;
-    use super::*;
-    use kernel_abi::Errno;
-    use kernel_gfx::drm::DumbBuffer;
-
-    fn device() -> Arc<DrmBackend> {
-        Arc::new(DrmBackend::new())
-    }
-
-    fn ops(backend: &Arc<DrmBackend>) -> Arc<dyn DrmBackendOps> {
-        let cloned: Arc<dyn DrmBackendOps> = backend.clone();
-        cloned
-    }
-
-    #[test]
-    fn handles_are_owned_by_the_opening_file() {
-        let backend = device();
-        let first = DrmFile::new(ops(&backend));
-        let second = DrmFile::new(ops(&backend));
-        let dumb = first.create_dumb(DumbBuffer::new(64, 64, 32)).unwrap();
-        assert_eq!(second.map_dumb(dumb.handle), Err(DrmError::NotFound));
-        assert_eq!(second.destroy_dumb(dumb.handle), Err(DrmError::NotFound));
-        assert_eq!(
-            first.map_dumb(dumb.handle).unwrap(),
-            u64::from(dumb.handle) * PAGE
-        );
-        first.destroy_dumb(dumb.handle).unwrap();
-        assert_eq!(backend.dumb_count(), 0);
-    }
-
-    #[test]
-    fn mmap_offsets_accept_handle_and_legacy_zero() {
-        assert_eq!(mmap_handle(0), Some(1));
-        assert_eq!(mmap_handle(PAGE), Some(1));
-        assert_eq!(mmap_handle(3 * PAGE), Some(3));
-        assert_eq!(mmap_handle(1), None);
-        assert_eq!(mmap_handle(u64::MAX), None);
-
-        let backend = device();
-        let file = DrmFile::new(ops(&backend));
-        let dumb = file.create_dumb(DumbBuffer::new(64, 64, 32)).unwrap();
-        assert_eq!(file.map_dumb(dumb.handle).unwrap(), PAGE);
-
-        let mapping = file.mmap_mapping(PAGE, dumb.size).unwrap().unwrap();
-        assert_eq!(mapping.len_pages(), 4);
-        assert_eq!(backend.mapping_pages(dumb.handle), Some(4));
-        mapping.release(0, 4);
-        assert_eq!(backend.mapping_pages(dumb.handle), Some(0));
-        assert!(matches!(
-            file.mmap_mapping(PAGE, dumb.size + 1),
-            Err(KernelError::Abi(Errno::EINVAL))
-        ));
-        assert!(matches!(
-            file.mmap_mapping(2 * PAGE, dumb.size),
-            Err(KernelError::Abi(Errno::ENOENT))
-        ));
-    }
-
-    #[test]
-    fn closing_the_file_releases_mappings_after_unmap() {
-        let backend = device();
-        let file = DrmFile::new(ops(&backend));
-        let dumb = file.create_dumb(DumbBuffer::new(64, 64, 32)).unwrap();
-        let mapping = file.mmap_mapping(0, dumb.size).unwrap().unwrap();
-        assert_eq!(backend.dumb_count(), 1);
-
-        drop(file);
-        // The VMA still owns the pages, so the buffer survives the close.
-        assert_eq!(backend.dumb_count(), 1);
-        mapping.release(0, 4);
-        assert_eq!(backend.dumb_count(), 0);
-        assert_eq!(backend.total_bytes(), 0);
-    }
-
-    #[test]
-    fn framebuffer_handles_are_file_scoped() {
-        let backend = device();
-        let first = DrmFile::new(ops(&backend));
-        let second = DrmFile::new(ops(&backend));
-        let dumb = first.create_dumb(DumbBuffer::new(32, 32, 32)).unwrap();
-        let add = DrmModeFbCmd2 {
-            width: 32,
-            height: 32,
-            pixel_format: kernel_gfx::drm::DRM_FORMAT_XRGB8888,
-            handles: [dumb.handle, 0, 0, 0],
-            pitches: [dumb.pitch, 0, 0, 0],
-            ..DrmModeFbCmd2::default()
-        };
-        let fb = first.add_fb2(add).unwrap();
-        assert_eq!(second.remove_fb(fb), Err(DrmError::NotFound));
-        let mode = kernel_gfx::drm::KmsMode::new(32, 32, 60);
-        let connectors = [kernel_gfx::drm::MOCK_CONNECTOR_ID];
-        let request =
-            SetCrtcRequest::new(kernel_gfx::drm::MOCK_CRTC_ID, fb, Some(mode), &connectors);
-        assert_eq!(second.set_crtc(&request), Err(DrmError::NotFound));
-        first.set_crtc(&request).unwrap();
-        first.remove_fb(fb).unwrap_err();
-        // Clear scanout before removing the framebuffer.
-        let disable = SetCrtcRequest::new(kernel_gfx::drm::MOCK_CRTC_ID, 0, None, &[]);
-        first.set_crtc(&disable).unwrap();
-        first.remove_fb(fb).unwrap();
-        first.destroy_dumb(dumb.handle).unwrap();
-    }
 }

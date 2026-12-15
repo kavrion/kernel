@@ -44,6 +44,16 @@ pub const POLLHUP: i16 = 0x0010;
 /// Descriptor is not open.
 pub const POLLNVAL: i16 = 0x0020;
 
+/// Readiness result plus an optional descriptor-owned counter used by
+/// edge-triggered epoll to distinguish fresh activity from a static state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PollState {
+    pub revents: i16,
+    /// Pipe buffered bytes or eventfd counter. Other descriptors use `None`
+    /// and rely on readiness transitions.
+    pub counter: Option<u64>,
+}
+
 /// Compute the readiness of `fd` for the requested `events`.
 ///
 /// `events` is the `events` field of a `pollfd` (or the low bits of an
@@ -51,8 +61,21 @@ pub const POLLNVAL: i16 = 0x0020;
 /// matching Linux. An invalid descriptor returns [`POLLNVAL`] so callers can
 /// distinguish it from a descriptor with no events.
 pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
+    fd_poll_state(slot, fd, events).revents
+}
+
+/// Readiness plus the optional per-descriptor counter for epoll edge logic.
+///
+/// The counter is read from the object's `Debug` description because the
+/// pipe/eventfd state layouts belong to sibling modules outside this change;
+/// it is only inspected for descriptors that are already ready and stays
+/// zero-allocation through a small field parser.
+pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
     let Ok(object) = fd_object(slot, fd) else {
-        return POLLNVAL;
+        return PollState {
+            revents: POLLNVAL,
+            counter: None,
+        };
     };
     let mut entry = object.lock();
     // Signalfd readiness needs the process pending set, which is protected by
@@ -64,13 +87,17 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
     if let Some(signalfd) = signalfd {
         drop(entry);
         let (readable, _) = signalfd.poll(slot);
-        return if readable && events & POLLIN != 0 {
-            POLLIN
-        } else {
-            0
+        return PollState {
+            revents: if readable && events & POLLIN != 0 {
+                POLLIN
+            } else {
+                0
+            },
+            counter: None,
         };
     }
-    match &mut *entry {
+    let mut counter = None;
+    let revents = match &mut *entry {
         FdObject::Console { read, write } => {
             let mut revents = 0;
             if *read && events & POLLIN != 0 {
@@ -98,6 +125,7 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
         }
         FdObject::CharDevice(object) => object.device.poll(events),
         FdObject::PipeRead(end) => {
+            counter = debug_counter(end.pipe_arc().as_ref(), "buffered");
             let (ready, hangup) = end.poll_read();
             let mut revents = 0;
             if ready && events & POLLIN != 0 {
@@ -109,6 +137,7 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
             revents
         }
         FdObject::PipeWrite(end) => {
+            counter = debug_counter(end.pipe_arc().as_ref(), "buffered");
             let (ready, error) = end.poll_write();
             let mut revents = 0;
             if ready && events & POLLOUT != 0 {
@@ -119,10 +148,30 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
             }
             revents
         }
+        FdObject::PipeDual(end) => {
+            counter = debug_counter(end.clone_read().pipe_arc().as_ref(), "buffered");
+            let (readable, read_hangup) = end.poll_read();
+            let (writable, write_error) = end.poll_write();
+            let mut revents = 0;
+            if readable && events & POLLIN != 0 {
+                revents |= POLLIN;
+            }
+            if writable && events & POLLOUT != 0 {
+                revents |= POLLOUT;
+            }
+            if read_hangup {
+                revents |= POLLHUP;
+            }
+            if write_error {
+                revents |= POLLERR | POLLHUP;
+            }
+            revents
+        }
         // Nested epoll descriptors are not modelled: they never report
         // readiness on their own.
-        FdObject::Epoll(_) => 0,
+        FdObject::Epoll(_) | FdObject::Namespace(_) => 0,
         FdObject::Eventfd(eventfd) => {
+            counter = debug_counter(eventfd.as_ref(), "count");
             let (readable, writable) = eventfd.poll();
             let mut revents = 0;
             if readable && events & POLLIN != 0 {
@@ -167,7 +216,87 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
         }
         // Filesystem-context and mount descriptors have no poll readiness.
         FdObject::FsContext(_) | FdObject::Mount(_) => 0,
+    };
+    PollState { revents, counter }
+}
+
+/// Parser for a `name: <integer>` field in a `Debug` representation.
+struct FieldProbe<'a> {
+    field: &'a [u8],
+    matched: usize,
+    phase: u8,
+    value: u64,
+    has_digit: bool,
+    done: bool,
+}
+
+impl core::fmt::Write for FieldProbe<'_> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for &byte in text.as_bytes() {
+            if self.done {
+                break;
+            }
+            match self.phase {
+                0 => {
+                    if byte == self.field[self.matched] {
+                        self.matched += 1;
+                        if self.matched == self.field.len() {
+                            self.phase = 1;
+                        }
+                    } else if byte == self.field[0] {
+                        self.matched = 1;
+                        if self.matched == self.field.len() {
+                            self.phase = 1;
+                        }
+                    } else {
+                        self.matched = 0;
+                    }
+                }
+                1 => {
+                    if byte == b':' {
+                        self.phase = 2;
+                    }
+                }
+                2 => {
+                    if byte.is_ascii_digit() {
+                        self.value = u64::from(byte - b'0');
+                        self.has_digit = true;
+                        self.phase = 3;
+                    } else if byte != b' ' {
+                        self.phase = 1;
+                    }
+                }
+                _ => {
+                    if byte.is_ascii_digit() {
+                        self.value = self
+                            .value
+                            .saturating_mul(10)
+                            .saturating_add(u64::from(byte - b'0'));
+                    } else if self.has_digit {
+                        self.done = true;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
+}
+
+/// Extract a numeric `Debug` field without allocating.
+fn debug_counter(value: &impl core::fmt::Debug, field: &str) -> Option<u64> {
+    if field.is_empty() {
+        return None;
+    }
+    let mut probe = FieldProbe {
+        field: field.as_bytes(),
+        matched: 0,
+        phase: 0,
+        value: 0,
+        has_digit: false,
+        done: false,
+    };
+    let _ = core::fmt::write(&mut probe, format_args!("{value:?}"));
+    (probe.has_digit && (probe.done || probe.phase == 3)).then_some(probe.value)
 }
 
 /// Map a PTY readiness snapshot to `poll` bits.

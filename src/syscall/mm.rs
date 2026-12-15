@@ -45,6 +45,29 @@ pub(super) fn sys_mmap(
     }
 }
 
+/// `mremap(old_address, old_size, new_size, flags, new_address)`.
+///
+/// Resizes or relocates a high-region mapping. In-place shrinking and growth
+/// into a free adjacent gap do not need `MREMAP_MAYMOVE`; moving to a free gap
+/// requires it and `MREMAP_FIXED` places the result at `new_address` while
+/// replacing the destination range. Validation errors map to `EINVAL`,
+/// `EFAULT` or `ENOMEM` as in Linux.
+pub(super) fn sys_mremap(
+    old_address: u64,
+    old_size: u64,
+    new_size: u64,
+    flags: u64,
+    new_address: u64,
+) -> i64 {
+    match crate::process::VmaTable::mremap(old_address, old_size, new_size, flags, new_address) {
+        Ok(address) => match i64::try_from(address) {
+            Ok(address) => address,
+            Err(_) => Errno::EOVERFLOW.as_i64(),
+        },
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
 /// `munmap(addr, length)`: release high mappings, frames and page-cache pins.
 ///
 /// Shared writable file mappings write their modified pages back to the inode

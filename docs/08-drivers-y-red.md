@@ -163,7 +163,8 @@ F3 integra `libs/ext4-ro` como filesystem real de solo lectura:
   en un `InodeSlot` compartido por los handles vivos, actualizado tras
   `write`/`truncate`. Las lecturas normales de ficheros regulares por
   descriptor pasan por el page cache read-through de `kernel`
-  (`fd_read`/`fd_pread`).
+  (`fd_read`/`fd_pread`) si son menores de 128 KiB, o directas del inodo
+  (`LARGE_READ_BYPASS`) si son mayores o iguales.
 - `vfs::mount_ext4(device)` monta la raíz ext4 (`ino` 2) en `/mnt` con
   `MountFlags::RDONLY`; `mount_ext4_disk` escanea MBR/GPT y prueba cada
   partición antes de caer al disco completo. `vfs::mount` también acepta
@@ -324,20 +325,30 @@ conexiones TCP activas y pasivas; `kernel/src/net.rs` añade `UdpSocket`/
 `TcpSocket`/`NetSocket`, puerto efímero, peer, listeners, handles aceptados y
 `Drop` que libera el puerto/handle.
 
-Las syscalls 41-55 cubren `socket`, `socketpair`, `bind`, `connect`, `listen`,
-`accept`/`accept4`, `sendto`, `recvfrom`, `sendmsg`/`recvmsg`, `shutdown`,
-`getsockname`, `getpeername`, `setsockopt` y `getsockopt` sobre `AF_INET`,
-`AF_UNIX` y `AF_NETLINK`; `sendmsg`/`recvmsg` están cableados en
-`syscall/mod.rs` y recorren iovecs/control en todas las familias, con
+Las syscalls 41-55 y 307 cubren `socket`, `socketpair`, `bind`, `connect`,
+`listen`, `accept`/`accept4`, `sendto`, `recvfrom`, `sendmsg`/`sendmmsg`/`recvmsg`,
+`shutdown`, `getsockname`, `getpeername`, `setsockopt` y `getsockopt` sobre
+`AF_INET`, `AF_UNIX` (stream/datagram/`SOCK_SEQPACKET`) y `AF_NETLINK`;
+`sendmsg`/`sendmmsg`/`recvmsg` están cableados en `syscall/mod.rs` y recorren
+iovecs/control en todas las familias (`sendmmsg` reutiliza `sendmsg` por cada
+`mmsghdr`, escribe `msg_len` y recorta `vlen` a 1024), con
 `SCM_CREDENTIALS` (netlink/AF_UNIX con `SO_PASSCRED`), `SCM_RIGHTS` en `AF_UNIX`
-(fds duplicados/instalados con `MSG_CMSG_CLOEXEC` y cierre de los no entregados)
+(incluido seqpacket; fds instalados como el mismo `FdObject` compartido también
+cross-slot, con `MSG_CMSG_CLOEXEC` y cierre de los no entregados)
 y cmsgs de timestamp (`SO_TIMESTAMP*`, `SO_TIMESTAMPNS*`, `SO_TIMESTAMPING*`
-OLD/NEW). `sendmsg` AF_UNIX datagram acepta un `sockaddr_un` pathname/abstract o
-el peer conectado (errores `ENOENT`, `EDESTADDRREQ`, `ENOTCONN`, `EPROTOTYPE`,
-`EINVAL`/`EFAULT`) y stream encola al peer; `recvmsg` del stream entrega los
-derechos y las credenciales del primer byte. Las lecturas que drenan capacidad
-llaman a `wake_net_waiters` (fuera de la ruta de finalización) para despertar
-`poll`/`epoll` de escritura. `SO_PASSRIGHTS` y `SO_PASSPIDFD` se almacenan,
+OLD/NEW). `sendmsg` AF_UNIX datagram acepta un `sockaddr_un` pathname/abstract
+(con o sin NUL final) o el peer conectado (errores `ENOENT`, `EDESTADDRREQ`,
+`ENOTCONN`, `EPROTOTYPE`, `EINVAL`/`EFAULT`), stream y seqpacket encolan al
+peer; stream copia como mucho la capacidad del canal y devuelve escritura
+parcial (sin tope de 256 KiB), y seqpacket conserva el límite de mensaje con
+una cola acotada por conexión y dirección (128
+mensajes/64 KiB, máximo 64 KiB por mensaje), trunca al buffer del receptor con
+`MSG_TRUNC` y soporta `socketpair`, pathname/abstract, `bind`/`listen`/
+`connect`/`accept`/`accept4`, `getsockname`/`getpeername`, `SO_TYPE`
+(`SOCK_SEQPACKET=5`) y `SO_ACCEPTCONN`. `recvmsg` del stream entrega los
+derechos y las credenciales del primer byte; seqpacket los entrega por
+mensaje. Las lecturas que drenan capacidad llaman a `wake_net_waiters` (fuera
+de la ruta de finalización) para despertar `poll`/`epoll` de escritura. `SO_PASSRIGHTS` y `SO_PASSPIDFD` se almacenan,
 `SO_PEERCRED` devuelve el peer `AF_UNIX`, `SO_RCVBUF`/`SO_SNDBUF` duplican el
 valor con topes Linux y `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` exigen
 `CAP_NET_ADMIN`; `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` validan la estructura del
@@ -348,14 +359,15 @@ y `accept` con `Pending::NetAccept`; `send`/`write` no bloquean y TCP acepta
 como mucho un MSS por llamada. `kernel::net::poll` drena la NIC desde el
 timer, la salida de syscall y el idle del scheduler, y `wake_net_waiters`
 despierta `NetRead`/`NetAccept`/`Poll`/`Epoll`; las escrituras y lecturas de
-streams `AF_UNIX` despiertan ambos extremos cuando cambian datos o capacidad.
+streams y seqpacket `AF_UNIX` despiertan ambos extremos cuando cambian datos o
+capacidad.
 
 Limitaciones de red: una sola interfaz (virtio-net o e1000e, nunca ambas),
 sin `O_NONBLOCK`/`MSG_DONTWAIT` generales para sockets, sin
 retransmisión/RTO/ventana dinámica, TCP con un MSS por `send`, sin IPv6, sin
-reensamblado de fragmentos IPv4 ni timestamps de hardware. `SCM_RIGHTS`,
-`SCM_PIDFD`, los filtros BPF reales y el proxy cross-slot de `SCM_RIGHTS` (que
-no conserva `fstat`/`lseek` de ficheros) siguen pendientes; `getsockopt` cubre
+reensamblado de fragmentos IPv4 ni timestamps de hardware. `SCM_PIDFD`, los
+filtros BPF reales siguen pendientes; `SCM_RIGHTS` comparte el mismo
+open-file-description también entre slots; `getsockopt` cubre
 `SOL_SOCKET` y `SOL_NETLINK`. e1000e usa MSI-X (vector 0x50) con contador de
 IRQ; sin VLAN, offloads, EEPROM/PHY avanzado, jumbo ni varias colas, y su DMA
 pasa por el IOMMU. El `DmaBuffer` de 17 frames no se libera. La deuda detallada
@@ -384,11 +396,12 @@ pid/uid/gid del emisor; 0/0/0 para el kernel) cuando el socket tiene
 `MSG_CTRUNC`, `MSG_CMSG_CLOEXEC`). `recvmsg` añade también cmsgs de
 timestamp (`SCM_TIMESTAMP*`/`SCM_TIMESTAMPING*` OLD/NEW); los writes
 sintéticos a `/sys/.../uevent` se reenvían al grupo 1 mediante el hook
-instalado en `net::init`/creación del socket uevent. `sendmsg` está
-cableado en `syscall/mod.rs` (`nr::SENDMSG => sys_sendmsg(a1,a2,a3)`); además
-de netlink cubre `AF_UNIX` datagram/stream con destino `sockaddr_un`/peer y
-`SCM_RIGHTS`, y `recvmsg` instala fds con `MSG_CMSG_CLOEXEC`, marca
-`MSG_CTRUNC` y cierra los no entregados. Las opciones soportadas incluyen
+instalado en `net::init`/creación del socket uevent. `sendmsg` (46) y
+`sendmmsg` (307) están cableados en `syscall/mod.rs`; además de netlink cubren
+`AF_UNIX` datagram/stream con destino `sockaddr_un` (con o sin NUL)/peer,
+escritura parcial de streams grandes y `SCM_RIGHTS`, y `recvmsg` instala la
+misma referencia compartida del `FdObject` (también cross-slot) con
+`MSG_CMSG_CLOEXEC`, marca `MSG_CTRUNC` y cierra los no entregados. Las opciones soportadas incluyen
 `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`, `SO_PASSRIGHTS`, `SO_PASSPIDFD`,
 `SO_PEERCRED`, timestamps, `SO_RCVBUF`/`SO_SNDBUF` duplicados, `*BUFFORCE` con
 `CAP_NET_ADMIN` y `SOL_NETLINK` ADD/DROP/LIST_MEMBERSHIPS.

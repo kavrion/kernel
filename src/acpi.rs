@@ -20,7 +20,7 @@ use kernel_core::{KernelError, KernelResult};
 use kernel_drivers::acpi::aml::AmlMachine;
 use kernel_drivers::acpi::{
     self as driver, AcpiTables, DmarUnit, Fadt, GenericAddress, Madt, MadtEntry, Mcfg, Rsdp,
-    TableHeader,
+    TableHeader, Tpm2,
 };
 
 use crate::console::KernelConsole;
@@ -41,6 +41,7 @@ pub(crate) struct PlatformInfo {
     pub pm1b_control: u32,
     pub reset_register: Option<GenericAddress>,
     pub reset_value: u8,
+    pub tpm2: Option<Tpm2>,
 }
 
 static PLATFORM: SpinLock<Option<PlatformInfo>> = SpinLock::new(None);
@@ -97,6 +98,7 @@ pub(crate) fn probe(rsdp_addr: u64) -> Option<AcpiInfo> {
     let console = &crate::console::EARLY_CONSOLE;
     let Some((rsdp_bytes, rsdp)) = read_rsdp(rsdp_addr, console) else {
         console.write_str("kernel: iommu dmar none\n");
+        console.write_str("kernel: acpi tpm2 none\n");
         return None;
     };
 
@@ -295,6 +297,7 @@ fn build_platform(tables: &AcpiTables<'_>, console: &KernelConsole) -> PlatformI
         pm1b_control,
         reset_register,
         reset_value,
+        tpm2: tables.tpm2(),
     }
 }
 
@@ -323,6 +326,14 @@ fn inventory(rsdp_bytes: &'static [u8], dmar_seen: bool, console: &KernelConsole
                 }
                 None => console.write_str("kernel: iommu dmar none\n"),
             }
+            match tables.tpm2() {
+                Some(tpm2) => {
+                    console.write_str("kernel: ");
+                    console.write_str(&tpm2.summary_line());
+                    console.write_str("\n");
+                }
+                None => console.write_str("kernel: acpi tpm2 none\n"),
+            }
             let platform = build_platform(&tables, console);
             *PLATFORM.lock() = Some(platform);
         }
@@ -330,6 +341,7 @@ fn inventory(rsdp_bytes: &'static [u8], dmar_seen: bool, console: &KernelConsole
             console.write_str("kernel: acpi error tables ");
             console.write_str(error_tag(error));
             console.write_str("\n");
+            console.write_str("kernel: acpi tpm2 error\n");
             if dmar_seen {
                 console.write_str("kernel: iommu error dmar\n");
             } else {

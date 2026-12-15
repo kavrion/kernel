@@ -29,6 +29,9 @@ Readiness por objeto:
 Un `read` de eventfd con contador cero usa `Pending::EventfdRead` (o `-EAGAIN`
 con `EFD_NONBLOCK`); un `write` despierta a los lectores bloqueados y a los
 waiters de `poll`/`epoll`. `POLLERR`/`POLLHUP` se reportan aunque no se pidieran.
+`fd_poll_state` devuelve además un `counter` opcional (bytes de pipe o contador
+de eventfd) que `epoll` usa para detectar actividad nueva sin una época global;
+el resto de descriptores usa `None` y se apoya en transiciones de readiness.
 Un `poll`/`ppoll` sin descriptores listos valida el deadline y bloquea el proceso
 con
 `Pending::Poll`; `ppoll` ignora la máscara de señales. Un `epoll_create1` crea
@@ -43,16 +46,23 @@ procfs pollables que usa systemd: `/proc/self/mountinfo` (aristas por cambio de
 montaje) y `/proc/sys/kernel/hostname` (journald lo registra con `EPOLLPRI`;
 de momento no emite eventos espurios). `epoll_event` está packed de 12 bytes; un
 eventfd se registra como cualquier pipe/PTY y sus writes despiertan a los
-waiters. `epoll_wait`/`epoll_pwait` recogen hasta `maxevents` (1..=1024),
-descartan los fds cerrados o con token obsoleto y escriben los eventos; si no
-hay eventos duermen con `Pending::Epoll`. `epoll_pwait2` (441) usa la misma recogida y
+waiters. `EPOLLET` y `EPOLLONESHOT` viven en cada interés: `EPOLLET` entrega un borde por
+transición/contador nuevo y se rearma al desaparecer la readiness o con
+`EPOLL_CTL_MOD`; `EPOLLONESHOT` desarma tras una entrega y solo se rearma con
+`EPOLL_CTL_MOD`. El estado es por registro (sin época global) y una actividad
+en otro fd no rearma un interés ya listo. `epoll_wait`/`epoll_pwait` recogen
+hasta `maxevents` (1..=1024), descartan los fds cerrados o con token obsoleto y
+escriben los eventos; si no hay eventos duermen con `Pending::Epoll`. `epoll_pwait2` (441) usa la misma recogida y
 bloqueo, pero el timeout es un `timespec` de usuario: NULL espera para siempre,
 `tv_nsec` fuera de `0..1e9` o `tv_sec` negativo da `EINVAL` y un intervalo cero
 solo sondea. La máscara de señales sigue ignorándose.
 
-Los deadlines se expresan en ticks absolutos del LAPIC: `timeout` positivo se
-redondea hacia arriba a ticks (`TIMER_TICKS_PER_SEC = 100`), `0` solo sondea y
-un valor negativo espera indefinidamente. `process::pending::next_io_deadline`
+Los deadlines de `poll`/`ppoll`/`epoll` se expresan en ticks absolutos del
+LAPIC: `timeout` positivo se redondea hacia arriba a ticks
+(`TIMER_TICKS_PER_SEC = 100`), `0` solo sondea y un valor negativo espera
+indefinidamente. Los `timerfd` calculan sus expiraciones con el reloj monótono
+calibrado y `next_tick_deadline` redondea el restante a ticks nominales para
+compartir el mismo despertar. `process::pending::next_io_deadline`
 permite al hook de salida mantener la CPU en `hlt` con interrupciones hasta el
 primer vencimiento cuando no hay otra tarea `Runnable`, y
 `wake_expired_io` despierta a los waiters al llegar el tick. En la finalización,
@@ -136,16 +146,17 @@ Limitaciones: la configuración es estática (`10.0.2.15/24`, gw `10.0.2.2`, DNS
 (UNIX y `accept4` sí los modelan). `sendmsg`/`recvmsg` cubren todas las familias:
 en `AF_UNIX` `sendmsg` acepta `sockaddr_un` pathname/abstract o el peer
 conectado, encola streams y adjunta `SCM_RIGHTS` y credenciales al primer byte, mientras `recvmsg` instala los
-fds recibidos (con `MSG_CMSG_CLOEXEC`, `MSG_CTRUNC` y cierre de los no
-entregados) junto a `SCM_CREDENTIALS` y cmsgs de timestamp
+fds recibidos como referencias al mismo `FdObject` compartido del emisor
+(también cross-slot: sockets, pipes y ficheros conservan opciones, `accept`/
+`listen`, cursor y flags) con `MSG_CMSG_CLOEXEC`, `MSG_CTRUNC` y cierre de los no
+entregados, junto a `SCM_CREDENTIALS` y cmsgs de timestamp
 (`SO_TIMESTAMP*`, `SO_TIMESTAMPNS*`, `SO_TIMESTAMPING*` OLD/NEW); `socketpair`
 crea pares `AF_UNIX`. Las opciones incluyen `SO_RCVBUF`/`SO_SNDBUF` duplicados
 con topes, `*BUFFORCE` con `CAP_NET_ADMIN`, `SO_PASSPIDFD`, `SO_PEERCRED` en
 `AF_UNIX` y `SOL_NETLINK` ADD/DROP/LIST. TCP no retransmite, no estima RTT y
 usa una ventana fija. `recv` bloquea siempre salvo no-bloqueo y `send` no
-bloquea. Quedan pendientes `SCM_PIDFD`, el proxy cross-slot de `SCM_RIGHTS`
-(sin `fstat`/`lseek` de ficheros), los filtros BPF reales y el timestamping de
-hardware.
+bloquea. Quedan pendientes `SCM_PIDFD`, los filtros BPF reales y el
+timestamping de hardware.
 
 ## futex privado y robust list
 
@@ -191,11 +202,14 @@ writers: usize         extremos de escritura vivos
 closed: bool           readers == 0 && writers == 0
 ```
 
-`FdObject` añade `PipeRead(Arc<PipeReadEnd>)` y
-`PipeWrite(Arc<PipeWriteEnd>)`. Los FIFOs con nombre reutilizan estos mismos
+`FdObject` añade `PipeRead(Arc<PipeReadEnd>)`, `PipeWrite(Arc<PipeWriteEnd>)` y
+`PipeDual(Arc<PipeDualEnd>)`. Los FIFOs con nombre reutilizan estos mismos
 objetos: `fd/fifo.rs` mantiene un registro por `CacheId` y adjunta extremos al
-`Pipe` vivo (`Pipe::attach_read`/`attach_write`) o crea uno nuevo; el detalle
-está en `05-vfs-y-descriptores.md`. `readers`/`writers` cuentan objetos de
+`Pipe` vivo (`Pipe::attach_read_fifo`/`attach_write_fifo`/`attach_dual_fifo`) o
+crea uno nuevo; el detalle está en `05-vfs-y-descriptores.md`. El extremo dual
+de `O_RDWR` cuenta a la vez como lector y escritor del mismo `Pipe` y expone su
+lado de lectura/escritura para que `Pending::PipeRead`/`PipeWrite` funcionen sin
+cambios. `readers`/`writers` cuentan objetos de
 extremo, no descriptores: `dup`/`dup2`/`dup3`/`fork` clonan el mismo `Arc` y el
 `Drop` del último `Arc` decrementa el contador y despierta a los waiters del
 otro lado. `O_NONBLOCK` vive en el extremo (equivalente a la open file
@@ -278,8 +292,9 @@ propias y `TIOCVHANGUP` es no-op.
 
 ## /proc dinámico
 
-`ProcFs` consulta un `ProcBackend` registrado por el kernel para uptime,
-meminfo, mounts, procesos, VMA, fds, `fdinfo`, cmdline, `exe` y `fd/N`;
+`ProcFs` consulta un `ProcBackend` registrado por el kernel para uptime
+(reloj monótono calibrado en nanosegundos con frecuencia 1e9), meminfo, mounts,
+procesos, VMA, fds, `fdinfo`, cmdline, `exe` y `fd/N`;
 `/proc/self` es un alias de directorio al pid actual. Sin backend mantiene el
 árbol estático de fallback. `fdinfo` tiene un directorio dinámico y un fichero
 por descriptor con `pos:`, `flags:` (octal con prefijo 0), `mnt_id:`, `ino:` y
@@ -329,28 +344,33 @@ externo modifica el framebuffer.
   `tgid` comparten dominio, pero dos procesos distintos no.
 - `poll`/`ppoll`/`epoll` bloquean con deadline, pero el timeout se mide en
   ticks del LAPIC sin calibrar (redondeo hacia arriba y hasta un tick de
-  retraso); no hay `poll` con `POLLPRI`; `ppoll`/`epoll_pwait` ignoran la
-  máscara de señales. La familia `epoll` es básica: sin `epoll_create` (213),
-  `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE` ni anidamiento; `eventfd` y
-  `pidfd` ya se pueden observar, y solo existen `epoll_create1`, `epoll_ctl` y
-  `epoll_wait`/`epoll_pwait`/`epoll_pwait2`.
+  retraso); los `timerfd` usan el reloj monótono calibrado para sus
+  expiraciones y convierten el restante a ticks para despertar. No hay `poll`
+  con `POLLPRI`; `ppoll`/`epoll_pwait` ignoran la máscara de señales. La
+  familia `epoll` soporta `EPOLLET` (estado por registro y contador de
+  pipe/eventfd) y `EPOLLONESHOT` (rearme por `EPOLL_CTL_MOD`); faltan
+  `epoll_create` (213), `EPOLLEXCLUSIVE` y anidamiento; `eventfd`, `timerfd`,
+  sockets, `pidfd` e inotify se pueden observar, y solo existen
+  `epoll_create1`, `epoll_ctl` y `epoll_wait`/`epoll_pwait`/`epoll_pwait2`.
 - La red está limitada a una interfaz virtio-net legacy con configuración
   estática de QEMU. `recv`/`read` bloquean con `Pending::NetRead` sin
   `O_NONBLOCK` ni `MSG_DONTWAIT`; `send`/`write` no duermen y TCP acepta como
   mucho un MSS. Hay `listen`/`accept`/`accept4`, `socketpair`, `sendmsg`/
   `recvmsg` para todas las familias y `setsockopt`/`getsockopt` con timestamps,
   credenciales y `SOL_NETLINK`; faltan retransmisión/RTO/ventana dinámica, `O_NONBLOCK`
-  general en UDP/TCP, IPv6, DHCP/DNS en kernel, `SCM_RIGHTS`, `SO_PEERCRED`,
-  `NETLINK_PKTINFO`, timestamps de hardware y filtros BPF reales. netlink cubre
+  general en UDP/TCP, IPv6, DHCP/DNS en kernel, `SCM_PIDFD`, `NETLINK_PKTINFO`,
+  timestamps de hardware y filtros BPF reales. netlink cubre
   `ROUTE`/`KOBJECT_UEVENT` con grupos 1/2/3, unicast/multicast, `SCM_CREDENTIALS`
   en `recvmsg` y hook de `/sys/.../uevent`. La pila descarta fragmentos IPv4 y no
   calcula checksum UDP de salida.
 - Los pipes usan un buffer único de 4 KiB (no `PIPE_BUF` atómico por
   escritor), contadores de extremos, `Pending::PipeRead`/`PipeWrite` y
   escrituras parciales; `readv`/`writev` no duermen sobre pipes, mientras que
-  `poll`/`epoll` sí informan de datos y espacio libre. No hay `splice`/`tee`
-  ni `F_SETPIPE_SZ`; los FIFOs con nombre reutilizan el mismo `Pipe` por inodo
-  y no admiten `O_RDWR`. La tabla de 512 descriptores
+  `poll`/`epoll` sí informan de datos y espacio libre. `splice` (275) existe
+  para `pipe <-> fichero` y `pipe <-> pipe` (4 KiB, offsets y flags) pero sin
+  `Pending` propio: sin progreso devuelve `EAGAIN`; `tee`, `vmsplice` y
+  `F_SETPIPE_SZ` siguen fuera. Los FIFOs con nombre reutilizan el mismo `Pipe` por inodo
+  y admiten `O_RDWR` mediante `PipeDual` sin bloquear en `open`. La tabla de 512 descriptores
   (`FD_MAX`, sin fds >= 512) y los objetos de descriptor se detallan en
   `05-vfs-y-descriptores.md`.
 - La consola y cada PTY tienen `winsize`, `termios`/`termios2`, `ISIG` y pgrp

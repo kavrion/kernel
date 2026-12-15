@@ -2,9 +2,13 @@
 
 use kernel_abi::Errno;
 use kernel_abi::signal::{SI_TKILL, SIGRTMAX, sig};
+use kernel_abi::structs::Timespec;
+use kernel_core::arch::monotonic_nanos;
 
 use super::decode_pid;
-use super::user::{read_user_u64, user_slice, user_slice_mut, write_user, write_user_u64};
+use super::user::{
+    read_user, read_user_u64, user_slice, user_slice_mut, write_user, write_user_u64,
+};
 use super::{KERNEL_SIGSET_SIZE, SIGACTION_SIZE};
 
 /// `siginfo_t` size on x86_64.
@@ -266,6 +270,134 @@ pub(super) fn sys_rt_sigprocmask(how: u64, set_ptr: u64, oldset: u64, sigsetsize
 /// `rt_sigpending(set)`: report the pending-and-unblocked signal mask.
 pub(super) fn sys_rt_sigpending(ptr: u64) -> i64 {
     write_user_u64(ptr, crate::process::current_sig_pending())
+}
+
+/// `sizeof(stack_t)` on x86_64 (`sp`, `flags`, padding, `size`).
+const STACK_T_SIZE: usize = 24;
+/// Minimum alternate signal stack size accepted on x86_64 (glibc default).
+const MINSIGSTKSZ: u64 = 2048;
+/// `SS_ONSTACK`: the process is currently executing on its alternate stack.
+const SS_ONSTACK: u32 = 1;
+
+fn encode_stack_t(stack: &crate::process::AltStack) -> [u8; STACK_T_SIZE] {
+    let mut bytes = [0u8; STACK_T_SIZE];
+    bytes[0..8].copy_from_slice(&stack.sp.to_le_bytes());
+    bytes[8..12].copy_from_slice(&(stack.flags as i32).to_le_bytes());
+    bytes[16..24].copy_from_slice(&stack.size.to_le_bytes());
+    bytes
+}
+
+/// `sigaltstack(ss, old_ss)`: store or query the per-process alternate stack.
+///
+/// `ss` is a 24-byte `stack_t` (`ss_sp` at 0, `ss_flags` at 8, `ss_size` at
+/// 16). `ss_flags` may be 0 (enabled, `ss_size >= MINSIGSTKSZ`) or
+/// `SS_DISABLE` (disabled with zero sp/size). `old_ss`, when non-null, receives
+/// the previous state before `ss` is applied. `SS_ONSTACK` is never reported
+/// because signal delivery does not switch to the alternate stack yet.
+pub(super) fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64) -> i64 {
+    let previous = match crate::process::current_altstack() {
+        Ok(stack) => stack,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    if old_ss_ptr != 0 && user_slice_mut(old_ss_ptr, STACK_T_SIZE).is_none() {
+        return Errno::EFAULT.as_i64();
+    }
+    let new_stack = if ss_ptr == 0 {
+        None
+    } else {
+        let Some(bytes) = user_slice(ss_ptr, STACK_T_SIZE) else {
+            return Errno::EFAULT.as_i64();
+        };
+        let sp = read_le_u64(bytes, 0);
+        let flags = read_le_i32(bytes, 8) as u32;
+        let size = read_le_u64(bytes, 16);
+        if flags & !(SS_ONSTACK | crate::process::ALTSTACK_SS_DISABLE) != 0
+            || flags & SS_ONSTACK != 0
+        {
+            return Errno::EINVAL.as_i64();
+        }
+        if flags & crate::process::ALTSTACK_SS_DISABLE != 0 {
+            Some(crate::process::AltStack::disabled())
+        } else {
+            if size < MINSIGSTKSZ {
+                return Errno::ENOMEM.as_i64();
+            }
+            if sp == 0 || sp.checked_add(size).is_none() {
+                return Errno::EINVAL.as_i64();
+            }
+            Some(crate::process::AltStack { sp, size, flags: 0 })
+        }
+    };
+    if old_ss_ptr != 0 {
+        let encoded = encode_stack_t(&previous);
+        let Some(buffer) = user_slice_mut(old_ss_ptr, STACK_T_SIZE) else {
+            return Errno::EFAULT.as_i64();
+        };
+        buffer.copy_from_slice(&encoded);
+    }
+    if let Some(stack) = new_stack
+        && let Err(error) = crate::process::set_current_altstack(stack)
+    {
+        return error.as_errno().as_i64();
+    }
+    0
+}
+
+/// `rt_sigtimedwait(set, info, timeout, sigsetsize)`.
+///
+/// Consumes the lowest pending signal selected by the 8-byte `sigset_t` without
+/// running its handler, writes an optional 128-byte `siginfo_t`, and returns
+/// the signal number. With no pending selection the process blocks in
+/// `Pending::SignalWait`; an optional `timespec` is a relative timeout mapped
+/// to an absolute monotonic deadline (`EAGAIN` on expiry) and a deliverable
+/// signal outside the set interrupts with `EINTR`. A zero timeout returns
+/// `EAGAIN` when the set only becomes pending later.
+pub(super) fn sys_rt_sigtimedwait(
+    set_ptr: u64,
+    info_ptr: u64,
+    timeout_ptr: u64,
+    sigsetsize: u64,
+) -> i64 {
+    if sigsetsize != KERNEL_SIGSET_SIZE {
+        return Errno::EINVAL.as_i64();
+    }
+    let mask = match read_user_u64(set_ptr) {
+        Ok(mask) => mask,
+        Err(errno) => return errno.as_i64(),
+    };
+    if info_ptr != 0 && user_slice_mut(info_ptr, SIGINFO_SIZE).is_none() {
+        return Errno::EFAULT.as_i64();
+    }
+    let deadline_ns = if timeout_ptr == 0 {
+        None
+    } else {
+        let timespec = match read_user::<Timespec>(timeout_ptr) {
+            Ok(timespec) => timespec,
+            Err(errno) => return errno.as_i64(),
+        };
+        let duration = match super::time::timespec_to_nanos(timespec) {
+            Ok(duration) => duration,
+            Err(errno) => return errno.as_i64(),
+        };
+        Some(monotonic_nanos().saturating_add(duration))
+    };
+    match crate::process::begin_sigtimedwait(mask, info_ptr, deadline_ns) {
+        Ok(crate::process::SigTimedWaitOutcome::Signal { slot, signal }) => {
+            let queued = crate::fd::take_queued_siginfo(slot, signal);
+            if info_ptr != 0 {
+                let bytes = crate::process::signal_wait_siginfo(signal, queued);
+                let Some(buffer) = user_slice_mut(info_ptr, SIGINFO_SIZE) else {
+                    return Errno::EFAULT.as_i64();
+                };
+                buffer.copy_from_slice(&bytes);
+            }
+            signal as i64
+        }
+        Ok(crate::process::SigTimedWaitOutcome::Interrupted) => Errno::EINTR.as_i64(),
+        Ok(crate::process::SigTimedWaitOutcome::TimedOut) => Errno::EAGAIN.as_i64(),
+        Ok(crate::process::SigTimedWaitOutcome::Blocked) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
 }
 
 /// `rt_sigsuspend(mask, sigsetsize)`: block until a signal is delivered.

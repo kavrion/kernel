@@ -45,10 +45,11 @@
 //! receives remain destructive. `recvmsg`/`sendmsg` exist for every socket
 //! family and attach `SCM_CREDENTIALS`, `SCM_RIGHTS` (`AF_UNIX`) and receive
 //! timestamp cmsgs (`SO_TIMESTAMP*`, `SO_TIMESTAMPNS*`, `SO_TIMESTAMPING*`
-//! OLD/NEW) when enabled. Cross-slot `SCM_RIGHTS` delivery uses a forwarding
-//! [`NetSocket::Proxy`] descriptor because the descriptor table is private to
-//! `fd/`; same-slot delivery duplicates the real object, so only the
-//! cross-process fallback keeps generic socket `fstat`/`lseek` answers. TCP implements
+//! OLD/NEW) when enabled. Cross-slot `SCM_RIGHTS` delivery installs the same
+//! shared `FdObject` reference in the receiver table through
+//! `fd::fd_dup_from`, so sockets, pipes and files keep the shared open-file
+//! description semantics (socket options, accept/listen, cursor and flags).
+//! TCP implements
 //! passive `listen`/`accept` (with `accept4`/`SOCK_CLOEXEC` and
 //! `SOCK_NONBLOCK` stored on the accepted descriptor), but still has no
 //! retransmission, timers or dynamic window, and the stack only understands
@@ -77,6 +78,11 @@ pub use kernel_net::*;
 // `TCP_MAX_BACKLOG` lives in `kernel_net::stack`, not at the crate root.
 pub use kernel_net::stack::TCP_MAX_BACKLOG;
 
+/// Remove a pathname from the `AF_UNIX` registry after a VFS `unlink`.
+pub(crate) fn forget_unix_path(path: &str) {
+    kernel_net::unix::remove_registered_path(path);
+}
+
 use crate::e1000e::E1000eNet;
 use crate::virtio_net::VirtioNet;
 
@@ -86,6 +92,7 @@ mod net_socket;
 mod netlink_socket;
 #[doc(hidden)]
 pub mod rights;
+mod route;
 mod sockopt;
 mod tcp_socket;
 mod uevent;
@@ -221,6 +228,7 @@ pub(crate) fn current_ucred() -> Ucred {
 /// [`crate::e1000e::init`] and leaves the stack unpublished.
 pub fn init() -> KernelResult<()> {
     uevent::init();
+    route::install_provider();
     let mut slot = STACK.lock();
     if slot.is_some() {
         return Ok(());
@@ -251,6 +259,7 @@ pub fn init() -> KernelResult<()> {
     *BOOT.lock() = Some(boot);
     *slot = Some(NetStack::new(device, boot.config));
     drop(slot);
+    route::broadcast_inventory();
     preload_arp(boot.config);
     Ok(())
 }

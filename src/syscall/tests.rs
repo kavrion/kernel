@@ -16,7 +16,6 @@ use kernel_abi::time::{
 use kernel_abi::types::{Mode, at, seek};
 use kernel_core::KernelError;
 use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT};
-use kernel_core::arch::x86_64::timer;
 use kernel_core::task::TaskState;
 use kernel_fs::path::MAX_PATH_LEN;
 
@@ -188,7 +187,7 @@ fn prctl_value(option: u64, arg2: u64, arg3: u64, creds: &mut Credentials) -> Re
 fn prctl_accepts_only_the_noop_subset() {
     assert_eq!(dispatch(nr::PRCTL, PR_SET_NAME, 0, 0, 0, 0, 0), 0);
     assert_eq!(dispatch(nr::PRCTL, PR_SET_DUMPABLE, 0, 0, 0, 0, 0), 0);
-    assert_eq!(dispatch(nr::PRCTL, PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0), 0);
     assert_eq!(dispatch(nr::PRCTL, PR_SET_PDEATHSIG, 0, 0, 0, 0, 0), 0);
     assert_eq!(
         dispatch(nr::PRCTL, PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0, 0),
@@ -1440,9 +1439,10 @@ fn nominal_clock_values_are_plausible() {
         assert!((0..1_000_000_000).contains(&timespec.tv_nsec));
     }
     assert!(nominal_timespec(CLOCK_REALTIME).unwrap().tv_sec >= REALTIME_EPOCH);
+    let before = i64::try_from(kernel_core::arch::monotonic_nanos() / 1_000_000_000).unwrap();
     let monotonic = nominal_timespec(CLOCK_MONOTONIC).unwrap();
-    let expected = i64::try_from(timer::ticks() / TIMER_TICKS_PER_SEC).unwrap();
-    assert_eq!(monotonic.tv_sec, expected);
+    let after = i64::try_from(kernel_core::arch::monotonic_nanos() / 1_000_000_000).unwrap();
+    assert!((before..=after).contains(&monotonic.tv_sec));
     assert_eq!(nominal_timespec(-1).unwrap_err(), Errno::EINVAL);
 }
 
@@ -1709,7 +1709,7 @@ fn ioctl_console_requests_validate_fd_and_pointers() {
             Errno::EFAULT.as_i64()
         );
         assert_eq!(
-            dispatch(nr::IOCTL, fd, TCGETS, USER_LIMIT - 59, 0, 0, 0),
+            dispatch(nr::IOCTL, fd, TCGETS, USER_LIMIT - 35, 0, 0, 0),
             Errno::EFAULT.as_i64()
         );
         for request in [TCSETS, TCSETSW, TCSETSF] {
@@ -1718,7 +1718,7 @@ fn ioctl_console_requests_validate_fd_and_pointers() {
                 Errno::EFAULT.as_i64()
             );
             assert_eq!(
-                dispatch(nr::IOCTL, fd, request, USER_LIMIT - 59, 0, 0, 0),
+                dispatch(nr::IOCTL, fd, request, USER_LIMIT - 35, 0, 0, 0),
                 Errno::EFAULT.as_i64()
             );
         }
@@ -2065,6 +2065,10 @@ fn umask_needs_the_process_table() {
 
 #[test]
 fn poll_and_ppoll_validate_the_user_buffers() {
+    // Serializing with the fake-table tests keeps this slot-less probe without
+    // a process table even while other tests run in parallel.
+    let _table = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    crate::process::test_support::clear();
     // No process table is needed while the pointers are invalid.
     assert_eq!(
         dispatch(nr::PPOLL, 0, 0, 1, 0, 0, 0),
@@ -2557,11 +2561,12 @@ fn mknod_syscalls_are_dispatched_and_create_fifos() {
     assert_eq!(metadata.size, 0);
     crate::vfs::unlink(path).unwrap();
 
-    // Los dispositivos todavía no están soportados.
-    assert_eq!(
-        crate::vfs::mknod(path, Mode::new(S_IFCHR | 0o600), 0).unwrap_err(),
-        KernelError::Abi(Errno::EOPNOTSUPP)
-    );
+    // Los nodos de dispositivo se materializan con sus números `rdev`.
+    crate::vfs::mknod(path, Mode::new(S_IFCHR | 0o600), 0x103).unwrap();
+    let device = crate::vfs::stat_path(path).unwrap();
+    assert_eq!(device.mode & S_IFMT, S_IFCHR);
+    assert_eq!(device.rdev, 0x103);
+    crate::vfs::unlink(path).unwrap();
     setup_vfs();
 }
 

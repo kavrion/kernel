@@ -183,7 +183,11 @@ programa en `TSS.RSP0`/`GS:8` para su **próxima** entrada al kernel (IRQ o
 syscall). Al cambiar CR3, el kernel sigue visible porque `clone_user_window`
 comparte todas las entradas fuera de la ventana de usuario. El quantum usa
 `TIMER_INITIAL_COUNT = 100_000` con divide-by-16; no está calibrado y solo
-busca que el tick sea corto en QEMU/TCG.
+busca que el tick sea corto en QEMU/TCG. El reloj visible de usuario
+(`clock_gettime`, `sysinfo`, `/proc/uptime`, `timerfd` y `ITIMER_REAL`) usa el
+reloj monótono calibrado por TSC de `kernel-core`, que sigue avanzando con
+`IF=0`; el quantum del scheduler y los timeouts de `poll`/`epoll` continúan en
+ticks nominales del LAPIC.
 
 ## Fórmulas CFS-like
 
@@ -336,7 +340,7 @@ ruta absoluta, sin NUL y de longitud `<= CWD_MAX` (`ENAMETOOLONG` si no cabe) y
   `EFAULT` y `ENAMETOOLONG` se propagan.
 - `getcwd` exige `size >= len + 1` (`ERANGE`), valida el buffer (`EFAULT`) y
   escribe el cwd y un NUL; devuelve el puntero `buf` como Linux.
-- `fchdir` (81) sigue devolviendo `-ENOSYS`.
+- `fchdir` (81) resuelve un `dirfd` real (directorio obligatorio, `EBADF`/`ENOTDIR`/`EINVAL`, prefijo de chroot validado con `ENOENT`) y fija el cwd canónico; ver `05-vfs-y-descriptores.md`.
 
 ## Señales, umask y grupos
 
@@ -471,12 +475,18 @@ ambient vacíos.
   y dos `CapUserData` de 12 bytes para los bits 0..31 y 32..63. `capget`
   resuelve PID 0/actual al slot llamante y cualquier otro PID con
   `credentials_of`; no hay mediación de permisos, así que leer otro proceso
-  está permitido (simplificación documentada). `capset` solo escribe el
-  llamante (otro PID existente `-EPERM`, desconocido `-ESRCH`), exige
-  effective ⊆ permitted y permitted ⊆ bounding, y sin `CAP_SETPCAP` ni
-  `euid == 0` solo admite reducir los tres conjuntos. Los bits por encima de
-  `CAP_LAST_CAP` se truncan, el ambient se recorta a permitted ∩ inheritable
-  y el resultado se guarda con `set_current_credentials`.
+  está permitido (simplificación documentada). Con `data == NULL` y versión 3
+  `capget` devuelve 0; con una versión desconocida escribe de vuelta
+  `LINUX_CAPABILITY_VERSION_3` en el campo `version` (preservando `pid`,
+  comprobando `EFAULT`) antes de devolver `-EINVAL`, como hace `cap-ng` al
+  sondear el kernel. `capset` solo escribe el llamante (otro PID existente
+  `-EPERM`, desconocido `-ESRCH`), exige effective ⊆ permitted, permitted ⊆
+  old.permitted y ⊆ bounding, permite activar en effective bits ya presentes
+  en permitted y aplica las reglas Linux de inheritable (`old.inheritable |
+  old.permitted` sin `CAP_SETPCAP`; siempre `old.inheritable | old.bounding`).
+  Los bits por encima de `CAP_LAST_CAP` se truncan, el ambient se recorta a
+  permitted ∩ inheritable y el resultado se guarda con
+  `set_current_credentials`.
 - `syscall/misc.rs` implementa `prctl`: `PR_CAP_AMBIENT` (`IS_SET`, `RAISE`,
   `LOWER`, `CLEAR_ALL`), `PR_CAPBSET_READ`/`DROP` (DROP exige `CAP_SETPCAP`),
   `PR_SET`/`GET_KEEPCAPS` y `PR_SET`/`GET_SECUREBITS` (los `*_LOCKED` no se

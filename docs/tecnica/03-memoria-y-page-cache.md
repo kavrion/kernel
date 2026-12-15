@@ -39,8 +39,9 @@ que `malloc`/`brk` sigan creciendo abajo.
 ## brk, mmap, munmap y mprotect
 
 `brk(12)` mantiene el comportamiento Linux: `0` consulta, crecer mapea páginas
-zeroed RW|USER|NX, decrecer solo mueve el puntero y una petición que no cabe
-devuelve el break actual. `brk` sigue en la ventana baja y no devuelve error al
+zeroed RW|USER|NX, decrecer desmapea y libera las páginas completamente por
+encima del nuevo break (conservando la página parcial) y una petición que no
+cabe devuelve el break actual. `brk` sigue en la ventana baja y no devuelve error al
 crecer: si no cabe responde con el break anterior. El rango bajo de `mmap`,
 `munmap` y `mprotect` conserva el comportamiento no-op anterior para no romper
 ash/busybox.
@@ -95,12 +96,17 @@ ABI de seis argumentos:
 - Si la asignación o la protección fallan, se liberan las páginas parciales,
   se sueltan los pins tomados y se retira la VMA. Al terminar se ejecuta
   `flush_tlb_range`.
-- Las lecturas normales de ficheros regulares (`fd_read`/`fd_pread` en
+- Las lecturas normales de ficheros regulares (`fd_read`/`fd_pread`/`preadv` en
   `kernel/src/fd/ops.rs`) usan el mismo page cache para inodos con `cache_id` y
-  `file_type == File` (tmpfs, ext4 y CpioFs): se leen páginas de 4 KiB con
+  `file_type == File` (tmpfs, ext4 y CpioFs) mientras la longitud solicitada sea
+  menor que `LARGE_READ_BYPASS = 128 * 1024`: se leen páginas de 4 KiB con
   `page_cache::read_page`, se copia el rango solicitado y se respeta EOF
-  (`offset >= size` devuelve 0 sin pedir páginas). `fd_read` avanza el cursor
-  del fichero; `fd_pread` no lo toca. Los descriptores solo de escritura,
+  (`offset >= size` devuelve 0 sin pedir páginas). Las lecturas de `>= 128 KiB`
+  hacen bypass del page cache y llaman directamente a `Inode::read` sobre el
+  rango recortado por EOF, sin insertar páginas (siguen usando la caché de
+  bloques ext4, read-ahead y bulk DMA). En ambas rutas se respetan las lecturas
+  parciales, el cursor y los límites `i64`; `fd_read` avanza el cursor del
+  fichero y `fd_pread`/`preadv` no lo tocan. Los descriptores solo de escritura,
   directorios, symlinks y dispositivos siguen el camino genérico `File::read`.
   `read_page` no registra el inodo en el mapa `CacheId -> InodeRef` (los
   llamadores de `mmap` lo hacen explícitamente con `register_inode`), evitando
@@ -117,6 +123,42 @@ shared_dirty` al dividir. `reset_slot` (reaping/exec/fin de hilo) copia las VMAs
 vacía la tabla, suelta el lock y llama a `release_vma`, de modo que el writeback
 y el unpin no corren con `VMA_TABLES` tomado.
 
+## mremap
+
+`mremap` (25) opera sobre la región alta y la tabla de VMAs
+(`src/process/mm/mremap.rs`, entrada `VmaTable::mremap`) y mueve PTE hoja
+reales, así que conserva contenido, permisos y pins del page cache sin copiar
+páginas:
+
+- Valida alineación de `old_address` (y `new_address` con `MREMAP_FIXED`),
+  `old_size != 0`, `new_size != 0`, `DONTUNMAP` solo con `MAYMOVE` y sin
+  `FIXED`, `new_len == old_len` bajo `DONTUNMAP`; rango antiguo fuera de la
+  región alta `EFAULT`, `new_len` mayor que la ventana `ENOMEM`, `FIXED` que
+  solapa el origen `EINVAL`. El rango debe estar cubierto por una única VMA
+  (`EFAULT` si no).
+- Sin cambio de tamaño y sin `FIXED` devuelve la misma dirección. Encoge en
+  sitio la VMA, desmapea y libera los frames/pins de la cola. Crece en sitio si
+  la VMA termina en `old_end` y el hueco `[old_end, new_end)` está libre dentro
+  de `USER_HIGH_LIMIT`; materializa la extensión según el tipo
+  (`map_zero_page` para anónimo, page cache para fichero, `map_page_phys` para
+  dispositivo) y revierte si falla la publicación en la tabla.
+- Si no cabe en sitio, con `MREMAP_MAYMOVE` busca hueco top-down en
+  `[USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP]`; con `MREMAP_FIXED` usa
+  `new_address`, reemplaza las VMAs destino (suelta pins/frames) y desmapea ese
+  rango. Mueve los PTE presentes y libera el resto del origen; si el nuevo
+  tamaño es menor que el origen, desmapea la cola y suelta su backing.
+- `MREMAP_DONTUNMAP` (solo anónimo privado; compartido o no-anónimo `EINVAL`,
+  `FIXED` prohibido) coloca una VMA nueva con `place_top_down`, copia las
+  páginas a frames frescos (`copy_anon_pages`) y **mantiene el mapeo origen**
+  apuntando a sus páginas (sin userfaultfd no hay forma de retirarlo con la
+  semántica Linux de fallo hasta tocar).
+- Todas las rutas hacen `flush_user_tlb` y liberan backing con `release_vma`
+  (writeback/unpin de `MAP_SHARED` incluido). Devuelven la dirección nueva o
+  `ENOMEM` si no hay hueco/PTE. El movimiento reubica las PTE hoja existentes
+  sin volver a validar permisos; las extensiones usan la política `prot` de la
+  VMA (`page_flags`/`materialize_file`) y no crean páginas ejecutables si el
+  mapeo original no lo era.
+
 `user::map_anon`/`map_zero_page`/`map_page_bytes` asignan un frame por página,
 lo zeroan o copian el contenido, y lo mapean con los flags pedidos;
 `user::map_page_phys` mapea una página del page cache con `SHARED`. Los frames
@@ -130,10 +172,17 @@ ino, page_index)`. `PageBuf` usa una asignación propia `#[repr(C, align(4096))]
 para que `physical_address()` sea la página física que se mapea en userland a
 través del identity map. `PageFlags::SHARED` (bit 7) se traduce en el bit
 software `PageTableEntry::SOFTWARE_SHARED` (bit 9), que distingue una hoja
-compartida de una hoja privada o `PROT_NONE`. La capacidad por defecto es 2048
-páginas (8 MiB) y la evicción LRU solo considera entradas con `pins == 0`; una
-entrada pinned nunca se desaloja ni se invalida, así que el mapa puede superar
-la capacidad.
+compartida de una hoja privada o `PROT_NONE`. La capacidad por defecto es
+`DEFAULT_CAPACITY = 4096` páginas (16 MiB) y la evicción LRU solo considera
+entradas con `pins == 0`; una entrada pinned nunca se desaloja ni se invalida,
+así que el mapa puede superar la capacidad. El mapa `entries: BTreeMap<Key,
+Entry>` se complementa con un índice `evictable: BTreeSet<(last_used, Key)>`
+que contiene exactamente las entradas sin pin ordenadas por uso: las
+operaciones de hit (`probe`/`probe_shared`), `pin_existing`, `unpin`,
+`insert_filled` e `invalidate` mantienen ese índice en `O(log n)` y la
+expulsión toma el primer elemento con `pop_first` en `O(log n)`, sin recorrer
+el mapa en cada inserción. Las claves vivas no se pisan: un key existente con
+pins devuelve la página actual y cuenta `pinned_skips`.
 
 API y contabilidad:
 
@@ -150,8 +199,9 @@ API y contabilidad:
 - `resident_page(id, page)` devuelve la página residente sin rellenar ni tocar
   pines; el writeback la usa para leer el `PageBuf` y llamar a `Inode::write`
   con el lock del page cache liberado.
-- `invalidate`/`invalidate_all` descartan solo entradas sin pin y cuentan los
-  saltos; el hook de modificación de tmpfs sigue invalidando su inodo.
+- `invalidate`/`invalidate_all` descartan solo entradas sin pin, las retiran
+  del índice `evictable` y cuentan los saltos; el hook de modificación de tmpfs
+  sigue invalidando su inodo.
 - `CacheStats` expone páginas, bytes, páginas pinned, referencias, hits,
   misses, fills, evictions, pin/unpin y skips. `/proc/meminfo` publica
   `PageCachePages`, `PageCachePinned` y `PageCacheRefs` (y `Cached` en KiB).
@@ -214,53 +264,72 @@ concurrentes. La pila dinámica de la región alta llega con `PT_INTERP`/ld.so.
 Los tests usan `MAX_VMAS` en vez de un 64 literal, y las 256 entradas cubren
 los más de 64 mappings que reqwest/tokio crean con sus hilos.
 
-## Loader dinámico
+## Loader dinámico y static PIE
 
-`dynamic` extiende el loader con `PT_INTERP`. El ejecutable principal puede ser
-`ET_EXEC` (bias 0) o `ET_DYN`. Un `ET_DYN` intenta primero el sesgo bajo
+`dynamic` (dividido en `src/dynamic/mod.rs` y `src/dynamic/stack.rs`) extiende
+el loader con `PT_INTERP` y soporta static PIE (`ET_DYN` sin `PT_INTERP`). El
+ejecutable principal puede ser `ET_EXEC` (bias 0), `ET_DYN` dinámico o `ET_DYN`
+static PIE. Un `ET_DYN` intenta primero el sesgo bajo
 `USER_BASE - align_down(min_vaddr)`; si el rango no cabe bajo
 `USER_STACK_BOTTOM`, usa `USER_HIGH_MAIN_BASE - align_down(min_vaddr)`, exige
 que todos los `PT_LOAD` queden en
 `USER_HIGH_MAIN_BASE..USER_HIGH_MAIN_LIMIT` y marca `MainPlan.high`. Es la vía
-del binario `xpm` 0.1.1 de 8.5 MiB; un `ET_DYN` pequeño mantiene el camino bajo.
-Los `PT_LOAD` se mapean con permisos finales y el BSS se zeroa. Un main alto
-conserva `brk = USER_BASE` para que `malloc`/`brk` sigan creciendo en la ventana
-baja. El intérprete se resuelve por VFS (`/lib64/ld-linux-x86-64.so.2`), debe
-ser `ET_DYN` sin `PT_INTERP` propio y se mapea en
-`USER_HIGH_BASE..USER_HIGH_INTERP_LIMIT` (8 MiB), por debajo del main y del área
-de mmap. La entrada es `interp_bias + e_entry`.
+del binario `xpm` 0.1.1 de 8.5 MiB y de `/usr/bin/ldconfig` (static PIE de
+~1.2 MiB que queda en la ventana baja); un `ET_DYN` pequeño mantiene el camino
+bajo. Los `PT_LOAD` se mapean con permisos finales W^X y el BSS se zeroa. Un
+main alto conserva `brk = USER_BASE` para que `malloc`/`brk` sigan creciendo en
+la ventana baja. El intérprete se resuelve por VFS
+(`/lib64/ld-linux-x86-64.so.2`), debe ser `ET_DYN` sin `PT_INTERP` propio y se
+mapea en `USER_HIGH_BASE..USER_HIGH_INTERP_LIMIT` (8 MiB), por debajo del main
+y del área de mmap. La entrada es `interp_bias + e_entry`; un static PIE no
+tiene intérprete y entra por `bias + e_entry` de la imagen principal.
 
-El stack dinámico ocupa 8 MiB en `USER_HIGH_STACK_BOTTOM..TOP`, con guard page
-bajo `USER_HIGH_MMAP_TOP`. El auxv incluye `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`,
-`AT_PAGESZ`, `AT_BASE`, `AT_FLAGS`, `AT_ENTRY`, credenciales, `AT_HWCAP`
-conservador (FPU/TSC/CMOV/FXSR/SSE/SSE2), `AT_SECURE=0`, `AT_RANDOM` (16 bytes
-de virtio-rng con fallback), `AT_EXECFN`, `AT_CLKTCK=100` y `AT_NULL`. Las VMAs
-de los `PT_LOAD` del main alto, el intérprete y la pila se registran para que
-`ld.so` pueda aplicar RELRO con `mprotect`; el main bajo conserva el break.
+El stack dinámico (también para static PIE) ocupa 8 MiB en
+`USER_HIGH_STACK_BOTTOM..TOP`, con guard page bajo `USER_HIGH_MMAP_TOP`. El
+auxv incluye `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_BASE`,
+`AT_FLAGS`, `AT_ENTRY`, credenciales, `AT_HWCAP` conservador
+(FPU/TSC/CMOV/FXSR/SSE/SSE2), `AT_SECURE=0`, `AT_RANDOM` (16 bytes de
+virtio-rng con fallback), `AT_EXECFN`, `AT_CLKTCK=100` y `AT_NULL`. En
+dinámicos `AT_BASE` es el bias del intérprete; en static PIE es 0 porque no hay
+intérprete, mientras `AT_PHDR`/`AT_ENTRY` describen la imagen principal ya
+sesgada (`plan.phdr`, `bias + e_entry`) para que el arranque static-PIE de
+glibc se auto-relocalice con su `PT_DYNAMIC`/RELR. Las VMAs de los `PT_LOAD`
+del main alto, el intérprete opcional y la pila se registran para que `ld.so` o
+glibc static-PIE puedan aplicar RELRO con `mprotect`; el main bajo conserva el
+break y su `mprotect` sigue siendo no-op como en el resto de mapeos bajos.
 
 Syscalls añadidas para glibc/ld.so: `pread64`, `madvise`, `readlink`/
 `readlinkat`, `getrlimit`/`prlimit64`, `sched_getaffinity`, `select`/`pselect6`.
 `rseq` sigue devolviendo `ENOSYS` (glibc lo tolera).
 
-El ELF se valida con `Elf64Header::validate_image`; los segmentos deben quedar
-dentro de la ventana elegida (baja o main alta) y no solapar la pila. Se cargan
-con un `UserSink` que asigna frames, los zeroa y los mapea primero RW|USER;
-después se aplican los
-permisos finales (W^X: RW y EX no pueden coexistir). El mapeo usa
-`user::map_page`, una versión out-of-line de `PageTableBuilder::map` que recorre
-las tablas con `PageTableMemory`/`FrameSource` y zeroa las tablas nuevas entrada
-a entrada. La pila de kernel por proceso es de 128 KiB y varios
-`PageTable::new()` de 4 KiB alineados en el mismo frame la desbordaban.
+`execve` (`src/exec/mod.rs`) valida el ELF con `Elf64Header::validate_image`,
+clasifica `ET_DYN` sin `PT_INTERP` como static PIE y lo manda a
+`dynamic::plan_main`/`dynamic::load` con `interpreter = None`; `ET_EXEC` sin
+intérprete conserva `user::load_elf` y su pila baja de 16 KiB. En `dynamic`,
+los segmentos deben quedar dentro de la ventana elegida (baja o main alta) y no
+solapar la pila: `load_image` agrupa páginas por dirección final, copia el
+contenido desde `p_offset + (vaddr - p_vaddr)` (soporta `p_vaddr - p_offset`
+distinto de cero, como el último `PT_LOAD` de `ldconfig`), zeroa el BSS, une
+permisos por página y rechaza W^X antes de mapear con `user::map_page`, una
+versión out-of-line de `PageTableBuilder::map` que recorre las tablas con
+`PageTableMemory`/`FrameSource` y zeroa las tablas nuevas entrada a entrada.
+`user::load_elf` mantiene su `UserSink` para los `ET_EXEC` fijos. La pila de
+kernel por proceso es de 128 KiB y varios `PageTable::new()` de 4 KiB alineados
+en el mismo frame la desbordaban.
 
 ## Límites de memoria
 
-- `munmap`/`mprotect` son reales en la región alta; `brk` al decrecer no libera
-  frames. Sin COW y sin page faults de demanda; el writeback de `MAP_SHARED`
+- `munmap`/`mprotect` son reales en la región alta; `brk` al decrecer también
+  desmapea y libera frames de las páginas completamente por encima del break.
+  Sin COW y sin page faults de demanda; el writeback de `MAP_SHARED`
   escribible se limita a tmpfs (`shared_writable`) y se hace al desmapear/`exit`
   o en `msync`.
-- `execve` carga ELF estáticos y dinámicos (`PT_INTERP`); un `ET_DYN` que no
-  cabe en la ventana baja usa la ventana alta de main de 16 MiB (`xpm`), el
-  intérprete dispone de 8 MiB y no hay COW.
+- `execve` carga ELF `ET_EXEC` estáticos, dinámicos con `PT_INTERP` y static
+  PIE (`ET_DYN` sin `PT_INTERP`, con bias y auxv `AT_BASE=0`); un `ET_DYN` que
+  no cabe en la ventana baja usa la ventana alta de main de 16 MiB (`xpm`), el
+  intérprete dispone de 8 MiB y no hay COW. En la ventana baja `mprotect` sigue
+  siendo no-op, así que el RELRO de un main o static PIE bajo no se aplica; sí
+  se aplica en la ventana alta con las VMAs registradas.
 - `argv`/`envp` se copian a `Vec<String>` en heap con límites de 128 `argv` y
   256 `envp` (4096 B por cadena) y luego al stack inicial (16 KiB estático u
   8 MiB dinámico); la shell pasa `NULL`, pero systemd/udev pueden pasar
@@ -271,8 +340,9 @@ a entrada. La pila de kernel por proceso es de 128 KiB y varios
   los `MAP_PRIVATE` de tmpfs y los mapeos de overlay, devtmpfs y procfs usan
   copia privada.
 - El page cache se usa en mappings file-backed y en las lecturas normales de
-  ficheros regulares con `cache_id` (`fd_read`/`fd_pread`); las páginas pinned
-  por un mapping vivo no se invalidan, así que `write(2)`/`truncate(2)`
-  concurrentes sobre tmpfs o ext4 comparten la limitación de coherencia ya
-  descrita. Los inodos sin `cache_id` o que no son ficheros regulares siguen
-  yendo directos al inodo.
+  ficheros regulares con `cache_id` menores de 128 KiB (`fd_read`/`fd_pread`);
+  las lecturas de `>= LARGE_READ_BYPASS` (128 KiB) van directas a
+  `Inode::read` sin poblar el page cache; las páginas pinned por un mapping vivo
+  no se invalidan, así que `write(2)`/`truncate(2)` concurrentes sobre tmpfs o
+  ext4 comparten la limitación de coherencia ya descrita. Los inodos sin
+  `cache_id` o que no son ficheros regulares siguen yendo directos al inodo.

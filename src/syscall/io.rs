@@ -25,6 +25,8 @@ const TCFLSH: u64 = 0x540b;
 const TIOCGSID: u64 = 0x5429;
 /// `TIOCVHANGUP`: virtual hangup used by systemd `TTYVHangup=`.
 const TIOCVHANGUP: u64 = 0x5437;
+/// `SIOCOUTQ` (`TIOCOUTQ`): bytes queued for transmission on a socket.
+const SIOCOUTQ: u64 = 0x5411;
 
 /// `fcntl` POSIX record-lock commands.
 const F_GETLK: u64 = 5;
@@ -70,33 +72,27 @@ struct Termios2 {
 }
 
 fn termios_from_2(source: Termios2) -> Termios {
-    let mut termios = Termios {
+    Termios {
         c_iflag: source.c_iflag,
         c_oflag: source.c_oflag,
         c_cflag: source.c_cflag,
         c_lflag: source.c_lflag,
         c_line: source.c_line,
-        c_cc: [0u8; 32],
-        c_ispeed: source.c_ispeed,
-        c_ospeed: source.c_ospeed,
-    };
-    termios.c_cc[..19].copy_from_slice(&source.c_cc);
-    termios
+        c_cc: source.c_cc,
+    }
 }
 
 fn termios_to_2(source: Termios) -> Termios2 {
-    let mut target = Termios2 {
+    Termios2 {
         c_iflag: source.c_iflag,
         c_oflag: source.c_oflag,
         c_cflag: source.c_cflag,
         c_lflag: source.c_lflag,
         c_line: source.c_line,
-        c_cc: [0u8; 19],
-        c_ispeed: source.c_ispeed,
-        c_ospeed: source.c_ospeed,
-    };
-    target.c_cc.copy_from_slice(&source.c_cc[..19]);
-    target
+        c_cc: source.c_cc,
+        c_ispeed: crate::console::B38400,
+        c_ospeed: crate::console::B38400,
+    }
 }
 
 /// Wake PTY readers, writers and pollers after a readiness transition.
@@ -832,6 +828,17 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             crate::process::wake_pty_waiters(&pair);
         }
         return result;
+    }
+    // Socket descriptors answer the generic queue query used by dbus-broker
+    // after sending a message carrying file descriptors. Our AF_UNIX model
+    // copies descriptors into the receiving queue at send time, so the
+    // sender's unsent-byte count is zero; returning ENOTTY here is fatal for
+    // the broker's write dispatch.
+    if crate::fd::fd_socket(slot, fd).is_ok() {
+        return match request {
+            SIOCOUTQ => write_user(arg, 0i32),
+            _ => Errno::ENOTTY.as_i64(),
+        };
     }
     // Dynamic character devices (for example /dev/dri/card0) receive the raw
     // request and argument and validate user pointers with the copy helpers

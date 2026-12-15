@@ -3,7 +3,7 @@ use crate::process::Credentials;
 use crate::process::DEFAULT_UMASK;
 use crate::process::RobustList;
 use crate::process::pending::{PENDING_TEST_LOCK, has_pending, take_pending};
-use crate::process::table::{Cwd, INIT, Process, ProcessTable, process_ids};
+use crate::process::table::{AltStack, Cwd, INIT, Process, ProcessTable, process_ids};
 use crate::sched::NICE_0_LOAD;
 use crate::signals::{SIGKILL, SIGTERM, signal_bit};
 use crate::user::USER_STACK_BOTTOM;
@@ -42,6 +42,7 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: i32) -> Proc
         sig_pending: 0,
         in_sigsuspend: false,
         sigsuspend_old_mask: 0,
+        altstack: AltStack::disabled(),
         umask: DEFAULT_UMASK,
         cred: Credentials::root(),
         robust_list: RobustList::EMPTY,

@@ -14,12 +14,14 @@ VFS: SpinLock<Vfs>                        registro de mounts (kernel-fs)
 FD_TABLES: SpinLock<[FdTable; 32]>        una tabla de 512 fds por slot
 FdTable { slots: [Option<FdSlot>; 512] }
 FdSlot { object: Arc<SpinLock<FdObject>>, cloexec: bool }
-FdObject = Console { read, write } | File(FileObject)
+FdObject = Console { read, write } | File(FileObject) | CharDevice(CharObject)
          | PipeRead(Arc<PipeReadEnd>) | PipeWrite(Arc<PipeWriteEnd>)
+         | PipeDual(Arc<PipeDualEnd>)
          | PtyMaster(PtyEnd) | PtySlave(PtyEnd) | Epoll(Arc<EpollState>)
-         | Eventfd(Arc<Eventfd>) | Socket(Arc<NetSocket>)
+         | Eventfd(Arc<Eventfd>) | Timerfd(Arc<Timerfd>) | Socket(Arc<NetSocket>)
          | FsContext(FsContext) | Mount(MountFd)
-FileObject { file: Box<dyn File>, path: Option<String>, flock_owner: Option<u64>, mountinfo_seen: u64 }
+FileObject { file: Box<dyn File>, path: Option<String>, flock_owner: Option<u64>,
+             flock_key: Option<CacheId>, mountinfo_seen: u64 }
 ```
 
 La implementación vive en `fd/`: `table.rs` (objetos, tabla y helpers),
@@ -27,8 +29,8 @@ La implementación vive en `fd/`: `table.rs` (objetos, tabla y helpers),
 `fd_dir_path`, `fd_flock_target`), `mount.rs` (`FsContext`/`MountFd` y la API
 nueva de montaje), `pipe.rs` (buffer y extremos), `fifo.rs`
 (registro de FIFOs con nombre), `poll.rs` (readiness), `epoll.rs` (intereses y
-recogida), `eventfd.rs` (contador y wake), `flock.rs` (tabla global de advisory
-locks) y `tests.rs` (host).
+recogida), `eventfd.rs` (contador y wake), `timerfd.rs` (expiraciones
+monótonas), `flock.rs` (tabla global de advisory locks) y `tests.rs` (host).
 `mod.rs` solo declara, re-exporta y documenta el orden de locks. Las syscalls
 de xattrs y `flock` viven en `syscall/xattr.rs` y `syscall/flock.rs`; la
 resolución `*at` en `syscall/fs.rs`.
@@ -126,16 +128,35 @@ nodo dinámico, el descriptor pasa a ser `FdObject::CharDevice(CharObject)` y
 `read`, `write`, `ioctl`, `poll` y `mmap` se enrutan al driver con el objeto
 por fichero. `fstat` conserva el inodo y el modo capturados al abrir.
 
-El arranque llama a `kernel::drm::init()` tras montar el VFS. En F4.1 registra
-`dri/card0` (major 226, minor 0) con un backend DRM de memoria; el nodo sólo
-existe después de esa llamada. `kernel/src/drm` contiene el backend
-(`backend.rs`: dumb buffers en frames contiguos, CRTC/connector virtuales,
-framebuffers y page flip síncrono), el estado por descriptor (`file.rs`: tabla
-de handles/framebuffers y limpieza al cerrar) y el dispatcher de ioctls
-(`ioctl.rs`). El subconjunto soportado es VERSION, GET_CAP, GETRESOURCES,
-GETCRTC, GETENCODER, GETCONNECTOR, CREATE_DUMB, MAP_DUMB, DESTROY_DUMB,
-ADDFB/ADDFB2, GETFB/GETFB2, RMFB, SETCRTC, PAGE_FLIP, WAIT_VBLANK,
-GET_MAGIC, AUTH_MAGIC, SET_MASTER y DROP_MASTER; el resto devuelve `ENOTTY`.
+El arranque llama a `kernel::drm::init()` tras montar el VFS. Registra
+`dri/card0` (major 226, minor 0) y `dri/renderD128` (major 226, minor 128) con
+un backend DRM de memoria o virtio-gpu; los nodos sólo existen después de esa
+llamada y comparten el mismo backend. `renderD128` nunca es master (modeset,
+master y auth devuelven `EACCES`; solo core/GEM/dumb/ADDFB están en su
+allowlist). Varios fds y `dup`/`fork` comparten el backend. `kernel/src/drm`
+divide la implementación en backend (`backend.rs` + `backend/*`: dumb buffers
+en frames contiguos, handles GEM/FLINK/OPEN con refcounts, propiedades/blobs y
+validación atómica), estado por descriptor (`file.rs` + `file/{handles,modeset}.rs`),
+propiedades/blobs (`props.rs`), eventos vblank (`events.rs`) y dispatcher
+(`ioctl.rs` + `ioctl/{gem,kms,props,atomic,user,wire}.rs`).
+
+Ioctls soportados: VERSION, GET_CAP (`DRM_CAP_DUMB_BUFFER=1`, `DRM_CAP_PRIME=0`),
+GET_UNIQUE, SET_UNIQUE/DROP_UNIQUE (solo limpiar con `unique_len = 0`; otro
+valor `EOPNOTSUPP`), GET_MAGIC, AUTH_MAGIC, SET_MASTER, DROP_MASTER,
+SET_CLIENT_CAP/GET_CLIENT_CAP (extensión Kavrion), SET_CLIENT_NAME,
+GEM_CLOSE/GEM_FLINK/GEM_OPEN, PRIME_HANDLE_TO_FD/PRIME_FD_TO_HANDLE
+(`EOPNOTSUPP`), GETRESOURCES, GETCRTC/SETCRTC, GETENCODER, GETCONNECTOR,
+GETFB/ADDFB/ADDFB2/GETFB2/RMFB, CREATE_DUMB/MAP_DUMB/DESTROY_DUMB, PAGE_FLIP
+(con `PAGE_FLIP_EVENT`), DIRTYFB, GETPLANERESOURCES/GETPLANE/SETPLANE,
+GETPROPERTY/GETPROPBLOB/CREATEPROPBLOB/DESTROYPROPBLOB/OBJ_GETPROPERTIES/
+OBJ_SETPROPERTY/SETPROPERTY y MODE_ATOMIC (`TEST_ONLY`/`NONBLOCK`/
+`ALLOW_MODESET`/`PAGE_FLIP_EVENT`; `ASYNC` y flags desconocidos `EINVAL`). El
+resto devuelve `ENOTTY`. Un CRTC, un connector y un plano primario (id 2, ids
+históricos de CRTC/connector/encoder = 1); formatos `XRGB8888` y `ARGB8888`.
+`read`/`poll` del fd DRM entregan `drm_event_vblank` de 32 bytes desde una cola
+acotada de 32. Límites: sin cursor, plano overlay, flip asíncrono, modifiers,
+PRIME dma-buf, syncobj ni leases; el plano primario cubre la pantalla completa
+y el flip es síncrono con evento al completar.
 
 `mmap` de un descriptor DRM usa `MAP_SHARED` y sólo acepta `PROT_READ`/
 `PROT_WRITE` (nunca `PROT_EXEC`): `MAP_DUMB` devuelve `handle << PAGE_SHIFT` y
@@ -153,7 +174,9 @@ aún tienen VMAs se marcan para liberar frames cuando llegue el último
 `DumbMemory::drop`.
 
 `vfs::mount_with_data(target, source, fstype, flags, data)` implementa la
-semántica clásica de `mount(2)` sin namespaces por proceso. El handler de la
+semántica clásica de `mount(2)` sobre el namespace global del kernel (`kernel-fs`
+ya expone `MountNamespace` clonable con `unshare`/registro inicial y árboles
+detached, pendiente de cablear). El handler de la
 syscall copia `data` (máximo 4096 bytes) y `fstype`/`data` nulos llegan como
 `None`/cadena vacía:
 
@@ -170,7 +193,8 @@ syscall copia `data` (máximo 4096 bytes) y `fstype`/`data` nulos llegan como
   vuelve a lectura/escritura.
 - `MS_SHARED`/`MS_SLAVE`/`MS_PRIVATE`/`MS_UNBINDABLE` (con `MS_REC`) validan
   que el target exista y se aceptan como no-op controlado: no hay propagación
-  real ni namespaces por proceso todavía.
+  real ni namespace por proceso en el kernel todavía (la API de
+  `kernel-fs::mount::MountNamespace`/`MountPropagation` ya existe).
 - Un target ya montado se sobremonta: el último montaje gana y el anterior deja
   de ser visible. La tabla es plana, así que no se apila el montaje viejo para
   restaurarlo al desmontar.
@@ -183,9 +207,11 @@ Con `fstype` no nulo se conserva el comportamiento previo: `mount` valida que
 el target sea absoluto y un directorio existente (`stat_path`), elige el driver
 (`proc` fuerza `MountFlags::RDONLY`, `tmpfs`, `devtmpfs`, `devpts`, `sysfs`,
 `cgroup2`, `overlay`, `ext4`; otro `-ENODEV`) y llama a `Vfs::mount_fs`. Un
-target ya montado también se reemplaza en esta ruta (no hay `-EEXIST`). Los
-drivers actuales aceptan `data` pero no aplican opciones: `tmpfs mode=`/`size=`
-se copian y se ignoran hasta que el driver gane opciones de montaje.
+target ya montado también se reemplaza en esta ruta (no hay `-EEXIST`). El
+el montaje clásico `mount(2)` ya reenvía `data` con `mount_fs_with_data` y
+aplica `tmpfs mode=`/`size=` (`Tmpfs::with_mount_data`/`apply_mount_options`);
+`fsopen`/`fsconfig` (`fd/mount.rs`) sigue creando `Tmpfs::new()` sin aplicar las
+opciones de cadena, y así lo hace la ruta nueva de systemd.
 
 Cada `MountPoint` recibe un `id` monotónico al construirse (nunca 0 y nunca
 reutilizado); `kernel_fs::mount::covering_mount` elige el target más largo y
@@ -274,7 +300,7 @@ dispositivos (`tmpfs`, `/dev/vda1`) se dejan intactos. `umount2` acepta
 `MNT_DETACH`, `MNT_FORCE` y `UMOUNT_NOFOLLOW` (no-op de resolución final sin
 seguir el enlace).
 
-`vfs.rs` mantiene además `MOUNT_GENERATION`, una generación monótona que sube
+`vfs/state.rs` mantiene además `MOUNT_GENERATION`, una generación monótona que sube
 en cada alta, baja, movimiento, bind, remount o cambio de flags visible. Los
 descriptores de `/proc/self/mountinfo` guardan en `FileObject::mountinfo_seen`
 la última generación observada y `fd_poll` reporta `POLLIN` una sola vez por
@@ -297,7 +323,7 @@ vista fusionada. El montaje ext4 y la demo overlay se detallan en
 
 ## Mutaciones, enlaces y metadatos
 
-`Metadata` (`src/vfs.rs`) contiene `{ ino, mode, size, uid, gid, nlink, atime,
+`Metadata` (`src/vfs/state.rs`) contiene `{ ino, mode, size, uid, gid, nlink, atime,
 mtime, ctime }`. `metadata_for(inode)` consulta los getters del trait
 `kernel_fs::vfs::Inode`; tmpfs los guarda en su `FileMeta` y overlay los delega
 en upper o lower, mientras que cpio, ext4, devfs y procfs conservan los
@@ -414,10 +440,20 @@ no las implementan.
 ## flock
 
 `fd/flock.rs` mantiene una tabla global `SpinLock<Vec<Entry>>` con
-`{ key: CacheId, owner: u64, exclusive: bool }`. La clave es el `cache_id`
-`(fs_id, ino)` del inodo y el owner es un token del open-file-description que
-vive en `FileObject`; `dup` y `fork` comparten el `FileObject`, así que
-comparten owner y lock, mientras que dos `open` separados compiten.
+`{ key: CacheId, owner: u64, exclusive: bool }`. La clave es estable por inodo:
+`key_for_inode` usa el `cache_id` `(fs_id, ino)` cuando el inodo lo expone
+(tmpfs, ext4, cpio), `filesystem_id() + ino` si el driver sólo publica la
+identidad de filesystem (9P), y para los pseudofilesystems sin ninguna de las
+dos (devtmpfs, procfs, sysfs, devpts, cgroup2, overlay) reserva un dominio
+sintético `(MOUNT_KEY_FLAG | mount_id, ino)` obtenido del montaje que cubre la
+ruta. Los dominios sintéticos llevan el bit alto y no colisionan con los
+`fs_id` reales ni entre filesystems distintos con números de inodo repetidos
+(por ejemplo `/dev/console` y `/dev/pts/ptmx`). El owner es un token del
+open-file-description: vive en `FileObject`, en `CharObject` o en los extremos
+de un FIFO con nombre (`PipeReadEnd`/`PipeWriteEnd`/`PipeDualEnd`); `dup` y
+`fork` comparten el objeto del descriptor, así que comparten owner y lock,
+mientras que dos `open` separados compiten. El `Drop` de `FileObject` o de
+`FdObject` llama a `release_owner` al cerrar el último duplicado.
 
 `flock(73)` acepta `LOCK_SH`, `LOCK_EX`, `LOCK_UN` y el bit `LOCK_NB`; una
 combinación sin operación o con bits desconocidos devuelve `-EINVAL`. La tabla
@@ -426,15 +462,17 @@ es exclusivo o el existente ya era exclusivo, devuelve `WouldBlock`; sin
 `LOCK_NB` la syscall bloquea con `Pending::Flock` y el hook de planificación
 reintenta al despertar, con `-EINTR` si hay una señal entregable. Un mismo owner
 puede convertir `SH` a `EX` o al revés si no hay otros tenedores. `LOCK_UN`
-libera la entrada y despierta a los waiters; el `Drop` del último `FileObject`
-llama a `release_owner`, de modo que cerrar el último `dup`/hijo también libera.
+libera la entrada y despierta a los waiters.
 
-Un fd que no es `FdObject::File` devuelve `-EINVAL` y un inodo sin `cache_id`
-(overlay, devfs, procfs) `-EOPNOTSUPP`; ext4 y `CpioFs` sí exponen `cache_id` y
-admiten `flock` aunque sean de solo lectura. `fcntl` acepta y valida
-`F_GETLK`/`F_SETLK`/`F_SETLKW` como no-op sin tabla de conflictos; no hay
-leases ni `flock` por proceso: el owner es el open-file-description, no el
-PID.
+Están soportados los ficheros regulares y demás inodos con identidad
+(tmpfs/ext4/cpio/9P), los nodos de carácter devtmpfs como `/dev/console`
+abiertos como `FdObject::File` o `FdObject::CharDevice`, y las FIFOs con nombre;
+`/dev/console` y el resto de nodos de devtmpfs funcionan aunque no tengan
+`cache_id`. Los descriptores sin inodo asociado (pipes anónimos, sockets,
+eventfd, epoll, PTY, signalfd, timerfd, inotify, contextos de montaje) devuelven
+`-EINVAL`. `fcntl` acepta y valida `F_GETLK`/`F_SETLK`/`F_SETLKW` como no-op
+sin tabla de conflictos; no hay leases ni `flock` por proceso: el owner es el
+open-file-description, no el PID.
 
 ## eventfd
 
@@ -464,6 +502,23 @@ driver (`CharDevice::ioctl`); en el resto de descriptores no tty sigue
 devolviendo `-ENOTTY`. El contador no se hereda por `fork` como copia: el hijo
 comparte el `Arc` del descriptor, igual que un pipe o un socket.
 
+## timerfd
+
+`timerfd_create` (283), `timerfd_settime` (286) y `timerfd_gettime` (287)
+instalan y operan un `FdObject::Timerfd(Arc<Timerfd>)` compartido por
+`dup`/`fork`. Los clockid aceptados son `CLOCK_REALTIME`, `CLOCK_MONOTONIC` y
+`CLOCK_BOOTTIME`; en `create` solo se admiten `TFD_CLOEXEC`/`TFD_NONBLOCK` y en
+`settime` `TFD_TIMER_ABSTIME`/`TFD_TIMER_CANCEL_ON_SET` (este último reservado
+a `CLOCK_REALTIME`). El estado guarda el próximo vencimiento y el intervalo en
+nanosegundos; el reloj base es `arch::monotonic_nanos()` (TSC calibrado,
+legible con `IF=0`, con fallback nominal) y `CLOCK_REALTIME` suma el epoch del
+RTC. Un `read` de 8 bytes devuelve el número acumulado de expiraciones
+(little-endian) y reprograma el deadline; sin expiraciones devuelve `-EAGAIN` o
+bloquea con `Pending::TimerfdRead`. `poll`/`epoll` marcan `POLLIN` si ya venció.
+El `next_tick_deadline` que consume el scheduler redondea el restante en
+nanosegundos a ticks nominales del LAPIC (`TIMER_TICKS_PER_SEC = 100`) para
+compartir el despertar de `poll`/`epoll`.
+
 ## Orden de locks
 
 Orden estricto, sin anidarlos:
@@ -481,8 +536,9 @@ Orden estricto, sin anidarlos:
    como mucho, el lock del objeto. Nunca se anidan VFS y la tabla de fds en la
    misma operación de metadatos. `process::current_index()` se consulta y se
    suelta antes de tocar `FD_TABLES`.
-5. `flock` resuelve primero el `FileObject` y su owner (tabla y lock del
-   objeto), suelta ambos y solo entonces toma `LOCKS` en `fd/flock.rs`; la
+5. `flock` resuelve primero la clave del inodo y el owner del objeto
+   (tabla y lock del descriptor), suelta ambos y solo entonces toma `LOCKS` en
+   `fd/flock.rs`; la
    liberación tampoco anida `LOCKS` con `FD_TABLES`.
 
 ### Excepción del walk con raíz lógica
@@ -531,12 +587,16 @@ instala 0..=2; `fd_copy(parent, child)` clona Arcs y CLOEXEC en un hijo vacío;
 queda ninguno. `dup`, `dup2` y `dup3` comparten el objeto (y por tanto la ruta,
 el owner de `flock`, el contador de eventfd, el offset o el extremo de pipe);
 `dup2` cierra el destino y es la base de las redirecciones de ash (`>`, `>>`,
-`2>`, `> /dev/null`). `pipe`/`pipe2` instalan ambos extremos en los dos huecos
+`2>`, `> /dev/null`). `fd_dup_from(source_slot, source_fd, destination_slot,
+cloexec)` realiza la misma clonación del `Arc<SpinLock<FdObject>>` entre dos
+slots bajo un único `FD_TABLES`, sin tomar el lock por objeto y guardando
+`CLOEXEC` solo en el slot destino; la usa la entrega `SCM_RIGHTS` cross-slot.
+`pipe`/`pipe2` instalan ambos extremos en los dos huecos
 más bajos; `fork` comparte los objetos abiertos, no la tabla. Al cerrar
 o reemplazar un descriptor, el `FdSlot` removido se dropea **después** de
 soltar `FD_TABLES`, porque el `Drop` del último `Arc` de un pipe puede
 despertar waiters y tomar `PROCESSES`, y el `Drop` del último `FileObject`
-libera su owner de `flock`.
+libera su owner de `flock` cuando se destruye el objeto del descriptor.
 
 `pidfd_open` (434) instala un descriptor de proceso en el menor fd libre. El
 objeto no es legible ni escribible, comparte identidad con `dup`/`fork` y su
@@ -559,13 +619,18 @@ descriptor.
 
 ## Sockets de red como descriptores
 
-`fd_socket_alloc` y `fd_tcp_socket_alloc` instalan un
+`fd_socket_alloc`, `fd_tcp_socket_alloc` y `fd_unix_socket_alloc` instalan un
 `FdObject::Socket(Arc<NetSocket>)` en el menor fd libre del líder del grupo;
-`NetSocket` es `Udp(UdpSocket)` o `Tcp(TcpSocket)`. `socket` (41) es el único
-creador: `AF_INET` + `SOCK_DGRAM` produce UDP y `AF_INET` + `SOCK_STREAM`
-produce TCP. Acepta `SOCK_CLOEXEC` y `SOCK_NONBLOCK` en `type` (el segundo se
-acepta pero los sockets siguen bloqueando) e `IPPROTO_TCP`/`IPPROTO_UDP` como
-protocolo explícito. `fd_socket(slot, fd)` clona el `Arc` y devuelve `-EBADF`
+`NetSocket` envuelve UDP, TCP, UNIX o netlink. Un descriptor recibido por
+`SCM_RIGHTS` comparte exactamente el mismo `FdObject` que el emisor (también
+cross-slot), de modo que `SO_DOMAIN`/`SO_TYPE`/`SO_PROTOCOL`/`SO_ACCEPTCONN`/
+`SO_PEERCRED`, `accept`/`accept4`, `listen`, `getsockname`/`getpeername`,
+`shutdown`, `read`/`write` y `poll` operan sobre el socket real. `socket`
+(41) crea `AF_INET` + `SOCK_DGRAM` (UDP) o `SOCK_STREAM` (TCP), `AF_UNIX` +
+`SOCK_STREAM`/`SOCK_DGRAM`/`SOCK_SEQPACKET` (local) y `AF_NETLINK` con
+`SOCK_RAW`/`SOCK_DGRAM`. Acepta `SOCK_CLOEXEC` y `SOCK_NONBLOCK` en `type`;
+el no-bloqueo se guarda en los sockets UNIX/netlink (UDP/TCP conservan su
+política de espera). `fd_socket(slot, fd)` clona el `Arc` y devuelve `-EBADF`
 para un fd cerrado o `-ENOTSOCK` si el objeto no es un socket.
 
 `UdpSocket` y `TcpSocket` guardan `{ port: Option<u16>, peer:
@@ -582,14 +647,14 @@ Operaciones sobre el descriptor:
 | Operación | Comportamiento |
 |---|---|
 | `read`/`write` | `fd_read`/`fd_write` delegan en `NetSocket::read`/`write`; `read` sin datos duerme con `Pending::NetRead`, TCP devuelve 0 tras FIN/RST y `write` TCP acepta un MSS; UDP `write` usa el peer conectado |
-| `recvfrom`/`sendto` | UDP: el primero devuelve el origen y el segundo exige `sockaddr`; TCP: dirección nula usa el stream conectado y `sendto` no nula da `-EISCONN`; AF_UNIX soporta pathname/abstract/`socketpair`; netlink usa `sockaddr_nl`; `flags` acepta `MSG_DONTWAIT`/`MSG_NOSIGNAL`/`MSG_CMSG_CLOEXEC` y netlink la sonda `MSG_PEEK|MSG_TRUNC` con `len=0` |
-| `recvmsg`/`sendmsg` | iovecs y control en todas las familias; `sendmsg` AF_UNIX datagram/stream con `sockaddr_un` o peer y `SCM_RIGHTS`; `recvmsg` entrega `SCM_CREDENTIALS` (netlink/AF_UNIX con `SO_PASSCRED`; en streams son las credenciales del primer byte), `SCM_RIGHTS` (instala fds, `MSG_CMSG_CLOEXEC`, cierra no entregados y marca `MSG_CTRUNC`) y cmsgs de timestamp OLD/NEW; `MSG_TRUNC`/`MSG_CTRUNC` |
-| `setsockopt`/`getsockopt` | `SOL_SOCKET` (timestamps OLD/NEW, `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` estructurales, `SO_RCVBUF`/`SO_SNDBUF` duplicados con topes y mínimos Linux, `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` con `CAP_NET_ADMIN`, `SO_PEERCRED` en `AF_UNIX`), `IPPROTO_IP`/`TCP_NODELAY` y `SOL_NETLINK` ADD/DROP/LIST_MEMBERSHIPS; tamaños/punteros inválidos `-EINVAL`/`-EFAULT`, opción desconocida `-ENOPROTOOPT` |
+| `recvfrom`/`sendto` | UDP: el primero devuelve el origen y el segundo exige `sockaddr`; TCP: dirección nula usa el stream conectado y `sendto` no nula da `-EISCONN`; AF_UNIX soporta pathname/abstract/`socketpair` y `SOCK_SEQPACKET` (conexión con límites de mensaje, `sendto` con dirección en seqpacket da `-EISCONN`), netlink usa `sockaddr_nl`; `flags` acepta `MSG_DONTWAIT`/`MSG_NOSIGNAL`/`MSG_CMSG_CLOEXEC` y netlink la sonda `MSG_PEEK|MSG_TRUNC` con `len=0` |
+| `recvmsg`/`sendmsg` | iovecs y control en todas las familias; `sendmsg` AF_UNIX datagram/stream/seqpacket con `sockaddr_un` o peer y `SCM_RIGHTS` (seqpacket adjunta metadatos a cada mensaje); `recvmsg` entrega `SCM_CREDENTIALS` (netlink/AF_UNIX con `SO_PASSCRED`; en streams son las credenciales del primer byte), `SCM_RIGHTS` (instala el mismo `FdObject` compartido, también cross-slot, `MSG_CMSG_CLOEXEC`, cierra no entregados y marca `MSG_CTRUNC`) y cmsgs de timestamp OLD/NEW; `MSG_TRUNC`/`MSG_CTRUNC` (seqpacket consume el mensaje y marca `MSG_TRUNC` si no cabe) |
+| `setsockopt`/`getsockopt` | `SOL_SOCKET` (timestamps OLD/NEW, `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` estructurales, `SO_RCVBUF`/`SO_SNDBUF` duplicados con topes y mínimos Linux, `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` con `CAP_NET_ADMIN`, `SO_PEERCRED` en `AF_UNIX`), `IPPROTO_IP`/`TCP_NODELAY` y `SOL_NETLINK` ADD/DROP/LIST_MEMBERSHIPS; `SO_TYPE` devuelve `SOCK_SEQPACKET` en UNIX seqpacket, `SO_ACCEPTCONN` refleja `listen`; tamaños/punteros inválidos `-EINVAL`/`-EFAULT`, opción desconocida `-ENOPROTOOPT` |
 | `lseek` | `-ESPIPE` (no hay cursor) |
 | `ioctl` | `-ENOTTY` (no es tty) |
 | `getdents` | `-ENOTDIR` |
 | `fstat` | `S_IFSOCK \| 0o600`, tamaño 0, metadata sintética |
-| `poll`/`epoll` | `NetSocket::readable`/`writable`: UDP con datagramas/pila, TCP con datos/EOF y `Established` |
+| `poll`/`epoll` | `NetSocket::readable`/`writable`: UDP con datagramas/pila, TCP con datos/EOF y `Established`, UNIX con cola/EOF/listener pendiente (stream y seqpacket) y netlink con cola |
 | `fcntl`/`flock` | `F_GETFD`/`F_SETFD` y `F_DUPFD*` funcionan; `F_GETFL` devuelve 0 y `F_SETFL` es no-op (no hay `O_NONBLOCK`); `flock` devuelve `-EINVAL` porque no es `File` |
 
 `setsockopt` (54) y `getsockopt` (55) resuelven el socket y la opción antes de
@@ -618,19 +683,21 @@ inodo, que tmpfs expone por inodo. Reglas:
 
 | Caso | Comportamiento |
 |---|---|
-| `O_RDONLY`/`O_WRONLY` | se traduce a `FdObject::PipeRead`/`PipeWrite`; el modo de acceso `O_RDWR` (y `O_ACCMODE == 3`) devuelve `-EINVAL` |
-| Primer `open` | crea un `Pipe::create` y registra la entrada; el extremo no solicitado se libera fuera del lock del registro, de modo que un lector sin escritores ve EOF y un escritor sin lectores recibe `-EPIPE` |
-| `open` posterior | reutiliza el `Pipe` vivo y adjunta un extremo con `Pipe::attach_read`/`attach_write`; los contadores de readers/writers suben y el flag `O_NONBLOCK` es independiente por apertura |
-| `O_NONBLOCK` | se guarda en el extremo; `read`/`write` sobre un FIFO usan `Pending::PipeRead`/`PipeWrite` como los pipes anónimos y devuelven `-EAGAIN` si el extremo es no bloqueante |
-| Cierre | el `Drop` del último extremo libera el `Pipe`; la siguiente apertura crea uno nuevo y el registro descarta las entradas muertas con `retain` |
-| EOF/`EPIPE` | sin escritores, `read` devuelve 0; sin lectores, `write` devuelve `-EPIPE` y encola `SIGPIPE` |
-| `fstat` | al ser `PipeRead`/`PipeWrite`, reporta `S_IFIFO \| 0o600` sintético con tamaño 0; el inodo conserva su modo real para `stat` |
-| `poll`/`epoll` | reutilizan `fd_poll` sobre el `Pipe`: datos, espacio libre, EOF y peer cerrado |
+| `O_RDONLY`/`O_WRONLY` | se traduce a `FdObject::PipeRead`/`PipeWrite`; el modo de acceso `O_ACCMODE == 3` devuelve `-EINVAL` |
+| `O_RDWR` | instala un `FdObject::PipeDual(Arc<PipeDualEnd>)` que cuenta a la vez como lector y escritor del mismo `Pipe`; la apertura nunca bloquea, admite `O_NONBLOCK` y mantiene vivos ambos extremos mientras el descriptor siga abierto (sin EOF ni `EPIPE` prematuros al cerrar otros pares) |
+| Primer `open` | crea un `Pipe::create` y registra la entrada; el extremo no solicitado se libera fuera del lock del registro, de modo que un lector sin escritores ve EOF y un escritor sin lectores recibe `-EPIPE`; en `O_RDWR` se adjunta el extremo dual y se liberan los dos originales, dejando un lector y un escritor vivos |
+| `open` posterior | reutiliza el `Pipe` vivo y adjunta un extremo con `Pipe::attach_read_fifo`/`attach_write_fifo`/`attach_dual_fifo`; los contadores de readers/writers suben y el flag `O_NONBLOCK` es independiente por apertura |
+| `O_NONBLOCK` | se guarda en cada extremo (en el dual se actualiza en ambos con `F_SETFL`); `read`/`write` sobre un FIFO usan `Pending::PipeRead`/`PipeWrite` como los pipes anónimos y devuelven `-EAGAIN` si el extremo es no bloqueante |
+| Cierre | el `Drop` del último extremo libera el `Pipe`; la siguiente apertura crea uno nuevo y el registro descarta las entradas muertas con `retain`; cerrar un dual decrementa ambos contadores y despierta a los waiters correspondientes |
+| EOF/`EPIPE` | sin escritores, `read` devuelve 0; sin lectores, `write` devuelve `-EPIPE` y encola `SIGPIPE`; el dual cuenta como escritor y lector, así que nunca ve EOF ni `EPIPE` por sus propios extremos |
+| `fstat` | al ser `PipeRead`/`PipeWrite`/`PipeDual`, reporta `S_IFIFO \| 0o600` sintético con tamaño 0; el inodo conserva su modo real para `stat` |
+| `poll`/`epoll` | reutilizan `fd_poll` sobre el `Pipe`: datos, espacio libre, EOF y peer cerrado; el dual informa `POLLIN`/`POLLOUT` según el buffer compartido |
 
 `open` no bloquea esperando al otro extremo: la primera apertura instala el
 extremo y sigue. `lseek` devuelve `-ESPIPE` y `getdents` `-ENOTDIR`, igual que
-en un pipe anónimo. `flock` sobre una FIFO devuelve `-EINVAL` porque el objeto
-no es `FdObject::File`.
+en un pipe anónimo. Los extremos de FIFO con nombre guardan la clave `flock`
+del inodo (`cache_id`), así que `flock` funciona sobre ellos; un pipe anónimo
+sigue devolviendo `-EINVAL`.
 
 ## fstat y getdents
 
@@ -676,18 +743,23 @@ bloquea con `Pending::NetRead`, `send` no bloquea y TCP acepta un MSS. Existen
 `SO_PASSPIDFD`, buffers duplicados `SO_RCVBUF`/`SO_SNDBUF`, `*BUFFORCE` con
 `CAP_NET_ADMIN`, filtros estructurales y `SOL_NETLINK`; el no-bloqueo general
 (`O_NONBLOCK`/`MSG_DONTWAIT`) sigue pendiente en UDP/TCP aunque UNIX y
-`accept4` lo modelan. El proxy cross-slot de `SCM_RIGHTS` no conserva
-`fstat`/`lseek` de ficheros y `SCM_PIDFD` sigue pendiente. Un eventfd transfiere
-8 bytes y comparte contador/flags entre duplicados. No se aplican permisos ni
-umask, y el
+`accept4` lo modelan. `SCM_RIGHTS` conserva el mismo open-file-description
+también cross-slot: sockets, pipes y ficheros mantienen opciones, `accept`/
+`listen`, cursor, `fstat`/`lseek` y flags; `SCM_PIDFD` sigue pendiente. Un eventfd transfiere
+8 bytes y comparte contador/flags entre duplicados. Los permisos POSIX DAC se
+aplican con las credenciales del proceso (puente en `kernel/src/vfs/permissions.rs`),
+aunque el `umask` sigue sin aplicarse; y el
 page cache se usa en mappings file-backed y en `fd_read`/`fd_pread` de ficheros
-regulares con `cache_id` (tmpfs, ext4, CpioFs). tmpfs
+regulares con `cache_id` (tmpfs, ext4, CpioFs) por debajo de 128 KiB; las
+lecturas de `>= LARGE_READ_BYPASS` (128 KiB) van directas a `Inode::read` sin
+insertar páginas. tmpfs
 crea symlinks, hard links, xattrs `user.*`, ficheros regulares y FIFOs con
 `mknod`; overlay implementa symlink, hard links, rename de ficheros y xattrs
 con copy-up, pero el rename de directorios devuelve `-EXDEV` y los alias lower
-no copiados no se unifican. El path walk no resuelve symlinks y el `dirfd` real
-guarda la ruta del `FileObject`, que puede quedar obsoleta tras un rename de
-directorio o un cambio de montaje. Los FIFOs no admiten `O_RDWR` y `mknod` no
+no copiados no se unifican. El path walk de `kernel-fs` sí resuelve symlinks
+(`MAX_SYMLINKS = 40`, `ELOOP`, variantes `nofollow`); el `dirfd` real guarda la
+ruta del `FileObject`, que puede quedar obsoleta tras un rename de directorio o
+un cambio de montaje. Los FIFOs admiten `O_RDWR` y `mknod` no
 crea nodos char/block/socket; los nodos de bloque solo llegan por
 `register_block_device`, son de solo lectura y no tienen major/minor real ni
 hotplug. 9p se monta únicamente en `/host` al arrancar y es read-write; cubre
@@ -725,24 +797,29 @@ soportado. Los límites de terminal y de IPC están en
 ## Deuda de modularización
 
 `fd/` está dividido en `table`, `mount`, `ops`, `char`, `dirent`, `dup`, `wrappers`,
-`pipe`, `fifo`, `poll`, `epoll`, `eventfd`, `flock` y `tests`; `kernel-fs`
+`pipe`, `fifo`, `poll`, `epoll`, `eventfd`, `timerfd`, `flock` y `tests`; `kernel-fs`
 dividió el overlay en `overlay/{copy,links,xattr}.rs` y devtmpfs en
-`devfs/tests.rs`. F4.1 añadió `drm/{backend,backend/tests,memory,file,ioctl,
-tests}.rs` y `process/mm_device.rs`. Tras extraer `dirent`, `dup`, `wrappers` y
-los helpers de carácter, `fd/ops.rs` queda en ~770 líneas; `process/mm.rs`
-queda en ~780 y `kernel/src/drm/backend.rs` en ~720, todos por debajo del
-límite duro de 800. Siguen por encima `syscall/io.rs` (~884),
-`syscall/fs.rs` (~918), `fd/tests.rs` (~850) y `syscall/tests.rs`; los cortes
-naturales siguen siendo un `syscall/fs/{path,stat,meta}.rs` para el dispatcher.
+`devfs/tests.rs`. F4.1 añadió `drm/` y `process/mm_device.rs`; el bloque F6
+dividió DRM en `drm/{backend,backend/*,file,file/*,ioctl,ioctl/*,props,events}.rs`,
+la entrada en `input/{evdev,ioctl,tests_ioctl}.rs` y `syscall/f6*_tests.rs`.
+`process/mm/mremap.rs` añade 702 líneas al dominio mm. `fd/inotify.rs` tiene
+786 líneas. El VFS de `kernel` quedó partido en `src/vfs/{mod,state,mount,path,mutate,permissions,namespace,security,tests}.rs`
+(`namespace.rs` y `security.rs` en curso); `kernel-fs` separa VFS/mount/tmpfs
+en carpetas. Siguen por encima `syscall/io.rs` (~884),
+`syscall/fs.rs` (~918), `fd/tests.rs` (~1.1k) y `syscall/tests.rs`; `fd/ops.rs`
+(~1.4k) suma el read-through y el bypass de lecturas grandes; los cortes
+naturales siguen siendo un `syscall/fs/{path,stat,meta}.rs` para el
+dispatcher.
 `syscall/xattr.rs` (~306) y `syscall/flock.rs` (~42) ya están separados por
 dominio. `process/pending.rs` separó `pending/complete.rs` y
 `pending/tests.rs`. Siguen por encima del límite duro `syscall/tests.rs`
-(~1.9k), `process/tests.rs` (~1.36k), `page_cache.rs` (~1.08k), `signals.rs`
+(~1.9k), `process/tests.rs` (~1.36k), `fd/ops.rs` (~1.4k), `signals.rs`
 (~894), `syscall/io.rs` (~884) y `process/vma/tests.rs` (~803); se dividirán al
 tocarlos en `process/tests/{table,wait,sched,signal}.rs`,
 `syscall/tests/{io,fs,poll,process,signal}.rs` y
-`signals/{action,frame,delivery}.rs`, y `page_cache.rs` en
-`page_cache/{buf,stats,pin}.rs` si crece. El resto de dominios ya usa `mod.rs` +
+`signals/{action,frame,delivery}.rs`. `page_cache` ya quedó dividido en
+`page_cache.rs`, `page_cache/global.rs` y `page_cache/tests*.rs`. El resto de
+dominios ya usa `mod.rs` +
 submódulos por responsabilidad.
 
 
@@ -750,12 +827,32 @@ submódulos por responsabilidad.
 
 - `fd/inotify.rs` implementa `inotify_init`/`init1`, `add_watch` y `rm_watch`
   con una tabla `wd -> watch` por descriptor, cola acotada de 256 eventos,
-  `IN_Q_OVERFLOW`, merge de máscaras (`IN_MASK_ADD`, `IN_MASK_CREATE`) y
-  `IN_IGNORED` al eliminar un watch. `read` serializa
-  `{wd, mask, cookie, len, name}` con padding a 4 y bloquea con
-  `Pending::InotifyRead`; `poll` solo reporta `POLLIN`. Los hooks de
-  `vfs.rs`/`fd/ops.rs` emiten CREATE, DELETE, MOVED_FROM/MOVED_TO, MODIFY,
-  ATTRIB y CLOSE_WRITE. Los watches se identifican por ruta canónica.
+  `IN_Q_OVERFLOW` (descarta el más antiguo y deja `wd = -1`), merge de máscaras
+  (`IN_MASK_ADD`, `IN_MASK_CREATE` con `EEXIST`), `IN_ONLYDIR` (`ENOTDIR` si no
+  es directorio), `IN_DONT_FOLLOW`, `IN_EXCL_UNLINK` y `IN_ONESHOT` (entrega
+  una vez y añade `IN_IGNORED`). Los watches se identifican por la identidad
+  estable `(fs_key, ino)` del VFS, no por ruta: un rename conserva el watch y
+  un hard link reutiliza el mismo `wd`; las rutas con `DONT_FOLLOW` vigilan el
+  inodo del symlink. `read` serializa `{wd, mask, cookie, len, name}` con
+  padding a 4 y bloquea con `Pending::InotifyRead`; `poll` solo reporta
+  `POLLIN`; un buffer menor que la cabecera (16 B) o que el primer registro da
+  `EINVAL`.
+- Los hooks de `vfs/`/`fd/ops.rs` emiten `CREATE` (con `IN_ISDIR`),
+  `DELETE`/`DELETE_SELF`, `MOVED_FROM`/`MOVED_TO` con cookie, `MOVE_SELF`,
+  `MODIFY` (incluido `ftruncate`), `ATTRIB` y `CLOSE_WRITE` al cerrar el último
+  descriptor escribible (también en `fd_close_all`/`fd_close_cloexec` y al
+  ejecutar `execve`). `rmdir` emite `DELETE_SELF`+`IN_IGNORED`; `umount` emite
+  `UNMOUNT`+`IN_IGNORED`; el hook de cgroup2 sintetiza `IN_MODIFY` sobre
+  `cgroup.events` al cambiar `populated`/`frozen`; `cgroup2::rmdir` avisa
+  `Removed` para que el VFS emita los eventos de directorio. Los eventos se
+  entregan por identidad de padre (hijos, con nombre) o del objeto (sin
+  nombre).
+- Límites de inotify: `IN_OPEN`, `IN_ACCESS` e `IN_CLOSE_NOWRITE` no están
+  implementados; `close_range`, `dup2`/`dup3` sobre un destino abierto no
+  emiten `IN_CLOSE_WRITE`, y los caminos por fd (`fchmod`, `fchown`,
+  `futimens`, `fsetxattr`) no pasan por los hooks de ruta `IN_ATTRIB` (sí lo
+  hacen las variantes por ruta). El shim de laboratorio que sustituía inotify
+  por eventfd ya no es necesario.
 - `memfd_create` instala un fichero tmpfs privado con `FdObject::File`; el
   descriptor soporta `read`/`write`/`lseek`/`ftruncate` y `F_ADD_SEALS`/
   `F_GET_SEALS` (`F_SEAL_WRITE` bloquea escrituras y `SHRINK`/`GROW` bloquean
@@ -764,6 +861,28 @@ submódulos por responsabilidad.
   como Linux; solo los ficheros anónimos de memfd se aceptan. Sin esta regla
   systemd añadía `/proc/self/mountinfo` a epoll y giraba al ser siempre
   legible.
+- `EPOLLET` (bit 31 de `events`) es edge-triggered por registro: cada interés
+  guarda `edge_seen`, `last_revents` y `last_counter` (bytes de pipe o contador
+  de eventfd vía `PollState`/`fd_poll_state`), sin época global. El borde se
+  entrega una vez, se rearma cuando `fd_poll_state` deja de ver readiness o con
+  `EPOLL_CTL_MOD`; actividad en otro fd no lo rearma, y un contador que crece
+  (pipe/eventfd con `POLLIN`) o decrece (con `POLLOUT`) cuenta como actividad
+  nueva. `EPOLLONESHOT` desarma el interés tras entregar (aunque la readiness
+  siga) y solo se rearma con `EPOLL_CTL_MOD`; el rearme por `MOD` borra el edge
+  previo y reporta la readiness actual una vez. `epoll_create` (213),
+  `EPOLLEXCLUSIVE` y el anidamiento siguen sin implementar.
+- `fchdir` (81) resuelve un `dirfd` real con `fd_dir_path`, exige directorio
+  (`ENOTDIR`), rechaza fds cerrados (`EBADF`) o internos sin ruta (`EINVAL`),
+  valida que la ruta quede dentro del `chroot` vigente (`ENOENT` fuera) y fija
+  el cwd con la ruta global canónica.
+- `splice` (275) mueve bytes entre `pipe -> fichero`, `fichero -> pipe` y
+  `pipe -> pipe` en trozos de 4 KiB. Acepta `SPLICE_F_MOVE`/`NONBLOCK`/`MORE`/
+  `GIFT` (los hints no copian menos); dos ficheros `EINVAL`; offsets explícitos
+  solo en ficheros (`ESPIPE` en pipes), se actualizan junto con las posiciones
+  y no avanzan si la transferencia falla; EOF devuelve lo asentado. Como
+  `Pending` aún no tiene variante `Splice`, un pipe bloqueante que no puede
+  progresar devuelve `EAGAIN` en vez de dormir; `tee` y `F_SETPIPE_SZ` siguen
+  fuera.
 - `mkdir` comprueba primero si el destino ya existe y devuelve `EEXIST`,
   incluida la raíz de un montaje (systemd hace `mkdir` sobre
   `/sys/fs/cgroup`). Así no consulta el montaje padre, que puede ser de solo

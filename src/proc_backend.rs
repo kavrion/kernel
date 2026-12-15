@@ -1,8 +1,8 @@
 //! Real procfs backend wired to kernel state.
 //!
 //! The driver lives in `kernel-fs`; this module answers its snapshots from the
-//! timer, the frame allocator, the page cache, the VFS mount table and the
-//! process/VMA tables. Locks are always released before the data reaches
+//! calibrated monotonic clock, the frame allocator, the page cache, the VFS
+//! mount table and the process/VMA tables. Locks are always released before the data reaches
 //! procfs: the process table is copied into [`ProcessInfo`], the VMA table is
 //! formatted inside its own lock, and the mount table is cloned.
 //!
@@ -19,7 +19,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::seek;
-use kernel_core::arch::x86_64::timer;
 use kernel_core::mem::PAGE_SIZE;
 use kernel_core::sync::{Once, SpinLock};
 use kernel_core::task::TaskState;
@@ -218,12 +217,17 @@ fn copy_into(destination: &mut [u8], source: &[u8]) -> usize {
 const PIDFD_INO_BASE: u64 = 1 << 63;
 
 impl ProcBackend for KernelProcBackend {
+    /// Uptime in nanoseconds from the calibrated monotonic clock.
+    ///
+    /// `ProcBackend` names the unit "ticks"; returning nanoseconds with
+    /// `ticks_per_second = 1_000_000_000` lets procfs format `seconds.centiseconds`
+    /// with the real monotonic clock instead of the nominal LAPIC tick rate.
     fn uptime_ticks(&self) -> u64 {
-        timer::ticks()
+        kernel_core::arch::monotonic_nanos()
     }
 
     fn ticks_per_second(&self) -> u64 {
-        crate::syscall::TIMER_TICKS_PER_SEC
+        kernel_core::time::NANOS_PER_SEC
     }
 
     fn meminfo(&self) -> Vec<u8> {

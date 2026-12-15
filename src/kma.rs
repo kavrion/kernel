@@ -1,14 +1,22 @@
-//! KMA-M0 demo module at boot.
+//! KMA-M3 boot integration over `kernel_core::kma::KmaManager`.
 //!
-//! The fixture is embedded in the kernel image so the smoke only needs the
-//! normal ESP. Loading happens after paging and AP parking, before the first
-//! driver probe. Any loader error is logged and boot continues.
+//! The embedded fixtures are loaded through the persistent lifecycle manager:
+//! load + init, acquire/release with the Busy unload rejection, safe unload
+//! (runs `exit`, tears down the W^X window and frees frames), the imports
+//! fixture against the default export table, and the tampered fixture which
+//! must be rejected by signature verification. The stable `kernel: kma ...`
+//! lines expected by `kma-smoke.py` are preserved; any failure is logged and
+//! never blocks boot.
 
 use core::fmt::Write;
 
 use kernel_core::console::Console;
-use kernel_core::kma;
+use kernel_core::frame::BitmapFrameAllocator;
+use kernel_core::kma::{
+    DEFAULT_KEYRING, KmaLoadError, KmaManager, KmaManagerError, KmaRegistryError, default_exports,
+};
 use kernel_core::mem::Frame;
+use kernel_core::paging::FrameSource;
 
 /// Committed KMA-M0 demo fixture, regenerated with
 /// `repos/kernel-libs/kma/fixtures/regenerate.sh`.
@@ -39,48 +47,130 @@ impl<C: Console> Write for ConsoleWriter<'_, C> {
     }
 }
 
-/// Loads, relocates, runs and unloads the embedded demo module.
+/// Frame-source adapter borrowing the global allocator for one manager call.
+struct Frames<'a>(&'a mut BitmapFrameAllocator);
+
+impl FrameSource for Frames<'_> {
+    fn alloc_frame(&mut self) -> Option<Frame> {
+        self.0.alloc_frame()
+    }
+
+    fn free_frame(&mut self, frame: Frame) {
+        self.0.free_frame(frame)
+    }
+}
+
+/// Load, exercise and safely unload the embedded fixtures.
 ///
 /// The caller must pass the active kernel PML4 and the frame allocator. The
-/// loader temporarily reserves PML4 slot 288 and releases it before returning;
-/// APs are online in their idle loop but never execute the module. TLB flushes
-/// are broadcast to them, and the module's `init`/`exit` run on the BSP.
+/// manager keeps each module in its own 1 GiB PML4-288 slot and releases the
+/// shared PDPT when the last module is unloaded.
 pub(crate) fn run_demo(console: &impl Console, root: Frame) {
     let mut writer = ConsoleWriter(console);
-    match crate::init::with_frames(|frames| kma::run(DEMO, frames, root)) {
+    let mut manager = KmaManager::new();
+    let exports = default_exports();
+
+    let loaded = crate::init::with_frames(|frames| {
+        let mut source = Frames(frames);
+        manager.load(DEMO, &mut source, root, &DEFAULT_KEYRING, &exports)
+    });
+    match loaded {
         Ok(report) => {
             let _ = writeln!(
                 writer,
                 "kernel: kma loaded name={} relocs={}",
-                report.name(),
-                report.relocations
+                report.name, report.relocations
             );
             let _ = writeln!(writer, "kernel: kma init={:#x}", report.init_result);
-            let _ = writeln!(writer, "kernel: kma exit=ok");
-            let _ = writeln!(writer, "kernel: kma unload ok");
+            let mut unloaded = false;
+            match manager.acquire(&report.name) {
+                Ok(handle) => {
+                    let busy = crate::init::with_frames(|frames| {
+                        let mut source = Frames(frames);
+                        manager.unload(&report.name, &mut source, root)
+                    });
+                    match busy {
+                        Err(KmaManagerError::Registry(KmaRegistryError::Busy(_))) => {
+                            let _ = writeln!(writer, "kernel: kma busy=ok");
+                        }
+                        Ok(_) => {
+                            let _ = writeln!(writer, "kernel: kma busy=unexpected");
+                            let _ = writeln!(writer, "kernel: kma exit=ok");
+                            let _ = writeln!(writer, "kernel: kma unload ok");
+                            unloaded = true;
+                        }
+                        Err(error) => {
+                            let _ = writeln!(writer, "kernel: kma error busy {error}");
+                        }
+                    }
+                    let _ = manager.release(handle);
+                }
+                Err(error) => {
+                    let _ = writeln!(writer, "kernel: kma error acquire {error}");
+                }
+            }
+            if !unloaded {
+                match crate::init::with_frames(|frames| {
+                    let mut source = Frames(frames);
+                    manager.unload(&report.name, &mut source, root)
+                }) {
+                    Ok(_) => {
+                        let _ = writeln!(writer, "kernel: kma exit=ok");
+                        let _ = writeln!(writer, "kernel: kma unload ok");
+                    }
+                    Err(error) => {
+                        let _ = writeln!(writer, "kernel: kma error unload {error}");
+                    }
+                }
+            }
         }
         Err(error) => {
             let _ = writeln!(writer, "kernel: kma error {error}");
         }
     }
-    match crate::init::with_frames(|frames| kma::run(DEMO_IMPORTS, frames, root)) {
+
+    let imports = crate::init::with_frames(|frames| {
+        let mut source = Frames(frames);
+        manager.load(DEMO_IMPORTS, &mut source, root, &DEFAULT_KEYRING, &exports)
+    });
+    match imports {
         Ok(report) => {
             let _ = writeln!(writer, "kernel: kma imports init={:#x}", report.init_result);
-            let _ = writeln!(writer, "kernel: kma imports=ok");
+            match crate::init::with_frames(|frames| {
+                let mut source = Frames(frames);
+                manager.unload(&report.name, &mut source, root)
+            }) {
+                Ok(_) => {
+                    let _ = writeln!(writer, "kernel: kma imports=ok");
+                }
+                Err(error) => {
+                    let _ = writeln!(writer, "kernel: kma imports error {error}");
+                }
+            }
         }
         Err(error) => {
             let _ = writeln!(writer, "kernel: kma imports error {error}");
         }
     }
-    match crate::init::with_frames(|frames| kma::run(DEMO_BAD, frames, root)) {
-        Err(kma::KmaLoadError::BadSignature) => {
+
+    let tampered = crate::init::with_frames(|frames| {
+        let mut source = Frames(frames);
+        manager.load(DEMO_BAD, &mut source, root, &DEFAULT_KEYRING, &exports)
+    });
+    match tampered {
+        Err(KmaManagerError::Load(KmaLoadError::BadSignature)) => {
             let _ = writeln!(writer, "kernel: kma tampered=rejected");
         }
-        Ok(_) => {
+        Ok(report) => {
             let _ = writeln!(writer, "kernel: kma tampered=accepted");
+            let _ = crate::init::with_frames(|frames| {
+                let mut source = Frames(frames);
+                manager.unload(&report.name, &mut source, root)
+            });
         }
         Err(error) => {
             let _ = writeln!(writer, "kernel: kma tampered-error {error}");
         }
     }
+    let _ = writeln!(writer, "kernel: kma stats {}", manager.stats());
 }

@@ -7,9 +7,10 @@
 //! report `POLLIN` as soon as at least one expiration is pending.
 //!
 //! The timer never busy-waits: a blocking read or a `poll`/`epoll` wait stores
-//! the absolute tick deadline, and the existing timer hook wakes the task when
-//! the deadline is reached. Expiration counts are computed from the clock, so
-//! a delayed read still observes every interval that elapsed.
+//! the deadline derived from the calibrated monotonic clock, and the existing
+//! timer hook wakes the task when the nominal scheduler tick reaches it.
+//! Expiration counts are computed from the same monotonic clock, so a delayed
+//! read still observes every interval that elapsed.
 
 use alloc::sync::Arc;
 use core::mem::size_of;
@@ -34,9 +35,6 @@ pub const TFD_NONBLOCK: u64 = tfd::NONBLOCK as u64;
 pub const TFD_TIMER_ABSTIME: u64 = tfd::TIMER_ABSTIME as u64;
 /// Cancel the timer when the realtime clock is set.
 pub const TFD_TIMER_CANCEL_ON_SET: u64 = tfd::TIMER_CANCEL_ON_SET as u64;
-
-/// Nanoseconds in one nominal LAPIC tick.
-const NSEC_PER_TICK: i128 = 1_000_000_000 / super::super::syscall::TIMER_TICKS_PER_SEC as i128;
 
 /// Timer state protected by the object lock.
 struct TimerState {
@@ -182,13 +180,17 @@ impl Timerfd {
         self.read_without_wake(buffer)
     }
 
-    /// Absolute LAPIC tick at which the next expiration happens.
+    /// Absolute LAPIC tick at which the scheduler should wake for the next
+    /// expiration.
     ///
-    /// `None` when the timer is disarmed or armed far enough in the future to
-    /// saturate. Realtime deadlines are rebased on the boot epoch.
+    /// The timer itself stores nanoseconds on its descriptor clock; this
+    /// boundary converts the remaining time to the nominal scheduler tick
+    /// grid. `None` when the timer is disarmed.
     pub(crate) fn next_tick_deadline(&self) -> Option<u64> {
         let next = self.state.lock().next_ns?;
-        Some(ns_to_tick_deadline(self.clockid, next))
+        let remaining_ns = next.saturating_sub(self.now_ns());
+        let delay = ticks_for_delay_ns(remaining_ns, crate::syscall::TIMER_TICKS_PER_SEC);
+        Some(timer::ticks().saturating_add(delay))
     }
 }
 
@@ -205,16 +207,16 @@ impl core::fmt::Debug for Timerfd {
     }
 }
 
-/// Current monotonic time used by timerfd deadlines in nanoseconds.
+/// Current calibrated monotonic time used by timerfd deadlines in nanoseconds.
 ///
 /// Host tests can override it with [`set_test_now_ns`] to simulate clock
-/// advancement without a live LAPIC.
+/// advancement without a live clock source.
 fn clock_now_ns() -> i128 {
     #[cfg(test)]
     if let Some(now) = test_now_ns() {
         return now;
     }
-    i128::from(timer::ticks()) * NSEC_PER_TICK
+    i128::from(kernel_core::arch::monotonic_nanos())
 }
 
 #[cfg(test)]
@@ -251,18 +253,15 @@ fn ns_to_timespec(nanos: i128) -> Timespec {
     }
 }
 
-/// Convert an absolute clock value into the LAPIC tick deadline.
-fn ns_to_tick_deadline(clockid: i32, next_ns: i128) -> u64 {
-    let base = if clockid == CLOCK_REALTIME {
-        i128::from(realtime_epoch()) * i128::from(NSEC_PER_SEC)
-    } else {
-        0
-    };
-    let offset = next_ns.saturating_sub(base);
-    if offset <= 0 {
+/// Round a nanosecond delay up to nominal scheduler ticks.
+fn ticks_for_delay_ns(delay_ns: i128, ticks_per_sec: u64) -> u64 {
+    if delay_ns <= 0 || ticks_per_sec == 0 {
         return 0;
     }
-    let ticks = (offset + NSEC_PER_TICK - 1) / NSEC_PER_TICK;
+    let nanos = u128::try_from(delay_ns).unwrap_or(u128::MAX);
+    let ticks = nanos
+        .saturating_mul(u128::from(ticks_per_sec))
+        .div_ceil(1_000_000_000);
     u64::try_from(ticks).unwrap_or(u64::MAX)
 }
 
@@ -425,7 +424,9 @@ mod tests {
         let epfd = fd_epoll_create(SLOT, false).unwrap();
         let state = fd_epoll_state(SLOT, epfd).unwrap();
         fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, fd, POLLIN as u32, 0x71).unwrap();
-        assert_eq!(epoll_next_deadline(SLOT, &state), Some(15));
+        // The programmed deadline already elapsed at t=160 ms, so the next
+        // wake tick is the current one.
+        assert_eq!(epoll_next_deadline(SLOT, &state), Some(0));
         assert_eq!(epoll_collect(SLOT, &state, 4), [(POLLIN as u32, 0x71)]);
         assert_eq!(read_count(fd), 1);
         assert_eq!(fd_poll(SLOT, fd, POLLIN), 0);
@@ -476,6 +477,18 @@ mod tests {
 
         fd_close(SLOT, fd).unwrap();
         cleanup();
+    }
+
+    #[test]
+    fn scheduler_tick_delay_rounds_up_and_saturates() {
+        assert_eq!(ticks_for_delay_ns(-1, 100), 0);
+        assert_eq!(ticks_for_delay_ns(0, 100), 0);
+        assert_eq!(ticks_for_delay_ns(1, 100), 1);
+        assert_eq!(ticks_for_delay_ns(10_000_000, 100), 1);
+        assert_eq!(ticks_for_delay_ns(10_000_001, 100), 2);
+        assert_eq!(ticks_for_delay_ns(150_000_000, 100), 15);
+        assert_eq!(ticks_for_delay_ns(1_000, 0), 0);
+        assert_eq!(ticks_for_delay_ns(i128::MAX, 100), u64::MAX);
     }
 
     #[test]

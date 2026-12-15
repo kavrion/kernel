@@ -84,6 +84,8 @@ pub fn fd_pidfd_open(pid: i64, flags: u64) -> KernelResult<u64> {
         read: false,
         write: false,
         nonblock: false,
+        flock_key: None,
+        flock_owner: None,
     });
     fd_insert(active_slot(), object, flags & PIDFD_CLOEXEC != 0)
 }

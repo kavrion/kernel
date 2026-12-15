@@ -18,15 +18,16 @@ use kernel_drivers::pci::{Bar, LegacyPciConfig, MAX_DEVICE, PciAddress, PciConfi
 use kernel_drivers::virtio::feature as virtio_feature;
 use kernel_drivers::virtio::{VirtioQueue, status};
 use kernel_drivers::virtio_input::{
-    self, ConfigReader, VirtioInput, VirtioInputError, config, ev, read_devids, read_ev_bits,
-    read_id_name, trim_name,
+    self, ConfigReader, VirtioInput, VirtioInputError, config, ev, read_abs_info, read_devids,
+    read_ev_bits, read_id_name, read_id_serial, read_prop_bits, trim_name,
 };
 use kernel_drivers::virtio_pci_modern::{
     ModernVirtioPci, VirtioPciCapability, VirtioPciCaps, common,
 };
 
+use super::evdev::{ABS_CNT, EV_SND, InputAbsInfo, PROP_BITS_BYTES};
 use super::queue::{ModernInputQueue, ModernNotifier, RingLayout, choose_queue_size};
-use super::{EV_BITS_BYTES, InputDevice, InputInfo, MAX_NAME_BYTES};
+use super::{InputDevice, InputInfo, MAX_NAME_BYTES};
 use crate::mmio_mapper::ActivePageTablesMapper;
 
 /// PCI bus scanned for the modern virtio-input function (q35 root bus).
@@ -170,6 +171,23 @@ fn config_error() -> VirtioInputError {
     VirtioInputError::NotReady
 }
 
+/// Read one `EV_BITS` selector into a fixed bitmap and record its length.
+fn read_bits_into<R: ConfigReader + ?Sized>(
+    reader: &mut R,
+    event_type: u16,
+    target: &mut [u8],
+) -> usize {
+    let mut scratch = [0u8; 128];
+    match read_ev_bits(reader, event_type, &mut scratch) {
+        Ok(size) => {
+            let copy = size.min(target.len()).min(scratch.len());
+            target[..copy].copy_from_slice(&scratch[..copy]);
+            copy
+        }
+        Err(_) => 0,
+    }
+}
+
 /// Read the supported configuration selectors into [`InputInfo`].
 fn read_info(transport: &mut ModernVirtioPci<MmioRegion>) -> KernelResult<InputInfo> {
     if transport.device_config_len().is_none() {
@@ -186,25 +204,50 @@ fn read_info(transport: &mut ModernVirtioPci<MmioRegion>) -> KernelResult<InputI
     } else {
         trimmed
     };
-    let copy = source.len().min(MAX_NAME_BYTES - 1);
-    info.name[..copy].copy_from_slice(&source[..copy]);
-    info.name_len = copy;
+    info.set_name(source);
+    info.set_phys(b"virtio-input");
 
-    if let Ok(size) = read_ev_bits(&mut reader, ev::KEY, &mut info.key_bits) {
-        info.key_bits_len = size.min(MAX_NAME_BYTES);
+    let mut serial = [0u8; 64];
+    if let Ok(size) = read_id_serial(&mut reader, &mut serial) {
+        let serial = trim_name(&serial[..size.min(serial.len())]);
+        if !serial.is_empty() {
+            info.set_uniq(serial);
+        }
     }
+    let mut prop_scratch = [0u8; 128];
+    if let Ok(size) = read_prop_bits(&mut reader, &mut prop_scratch) {
+        let copy = size.min(PROP_BITS_BYTES).min(prop_scratch.len());
+        info.prop_bits[..copy].copy_from_slice(&prop_scratch[..copy]);
+        info.prop_bits_len = copy;
+    }
+    info.key_bits_len = read_bits_into(&mut reader, ev::KEY, &mut info.key_bits);
+    info.rel_bits_len = read_bits_into(&mut reader, ev::REL, &mut info.rel_bits);
+    info.abs_bits_len = read_bits_into(&mut reader, ev::ABS, &mut info.abs_bits);
+    info.msc_bits_len = read_bits_into(&mut reader, ev::MSC, &mut info.msc_bits);
+    info.sw_bits_len = read_bits_into(&mut reader, ev::SW, &mut info.sw_bits);
+    info.led_bits_len = read_bits_into(&mut reader, ev::LED, &mut info.led_bits);
+    info.snd_bits_len = read_bits_into(&mut reader, EV_SND, &mut info.snd_bits);
     if let Ok(ids) = read_devids(&mut reader) {
         info.ids = ids;
     }
 
-    // QEMU does not publish an EV_BITS(EV_SYN) selector, so the type bitmap
-    // cannot be read verbatim. This driver always forwards SYN_REPORT and the
-    // device-reported key codes, so advertise exactly those two types.
-    info.ev_bits[0] = 0x01;
-    if info.key_bits_len != 0 {
-        info.ev_bits[0] |= 0x02;
+    // QEMU does not publish an EV_BITS(EV_SYN) selector, so the type bitmap is
+    // rebuilt from the per-type bitmaps this driver actually forwards.
+    for axis in 0..ABS_CNT {
+        if info.supports_abs(axis)
+            && let Ok(abs) = read_abs_info(&mut reader, axis as u8)
+        {
+            info.abs_info[axis] = InputAbsInfo {
+                value: 0,
+                minimum: abs.min,
+                maximum: abs.max,
+                fuzz: abs.fuzz,
+                flat: abs.flat,
+                resolution: abs.res,
+            };
+        }
     }
-    info.ev_bits_len = EV_BITS_BYTES;
+    info.rebuild_ev_bits();
     Ok(info)
 }
 

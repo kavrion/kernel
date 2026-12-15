@@ -105,7 +105,7 @@ impl NetlinkSocket {
         creds: Ucred,
     ) -> KernelResult<usize> {
         let sent = self.inner.send_message(pid, groups, data, creds)?;
-        if pid != 0 || groups != 0 {
+        if pid != 0 || groups != 0 || self.inner.protocol() == NetlinkProtocol::Route {
             crate::process::wake_net_waiters();
         }
         Ok(sent)
@@ -114,7 +114,11 @@ impl NetlinkSocket {
     /// Send to the kernel default peer (`pid = 0`, no groups), used by
     /// `write(2)` on a netlink descriptor.
     pub fn send(&self, data: &[u8]) -> KernelResult<usize> {
-        self.inner.send_message(0, 0, data, Ucred::default())
+        let sent = self.inner.send_message(0, 0, data, Ucred::default())?;
+        if self.inner.protocol() == NetlinkProtocol::Route {
+            crate::process::wake_net_waiters();
+        }
+        Ok(sent)
     }
 
     /// Pop one queued datagram and return its source metadata and credentials.

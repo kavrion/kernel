@@ -10,7 +10,9 @@ no se compila el handler (evita conflicto con `std`).
 
 ## Tests de host
 
-**757 tests de host en este crate** (2091 en el workspace a fecha de
+**El recuento exacto cambia con cada bloque**: ejecuta `cargo test -p kernel`
+para el número vigente de este crate. En la última revisión documentada había
+757 tests de host en este crate (2091 en el workspace a fecha de
 2026-12-14). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
 eventfd, red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
@@ -18,14 +20,12 @@ punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 (`-ECHILD`), `wait4` bloqueante/espurio/EINTR/SIGKILL y la tabla `Pending`,
 `stat_to_abi`, la resolución `AT_FDCWD`/absoluta/`AT_EMPTY_PATH`, el rechazo
 de punteros inválidos de `stat`/`fstat`/`newfstatat`/`access`/`faccessat`,
-los valores nominales de los relojes y sus errores (`-EINVAL`/`-EFAULT`), y
-número desconocido (`-ENOSYS`). El total de 2091 incluye 757 tests en `kernel`,
-280 en `kernel-fs`, 279 en `kernel-drivers`, 149 en `kernel-net`, 103 en
-`kernel-gfx`, 185 en `kernel-core`, 108 en `ext4-ro`, 61 en `kernel-libs`, 86 en
-`kma`, 39 en `kernel-abi`, 23 en `kernel-user`, 12 en `free-list-alloc`, 6 en
-`kernel-tools` y 3 en `kernel-boot`.
-Los tests de los demás crates se ejecutan aparte y no forman parte de los de
-este crate.
+los valores de los relojes (monótono calibrado o fallback nominal) y sus
+errores (`-EINVAL`/`-EFAULT`), y
+número desconocido (`-ENOSYS`). El total de 2091 corresponde al corte
+2026-12-14; en este corte `kernel-fs` suma 330 tests, `kernel-gfx` 106 y
+`kernel-abi` 40. Los tests de los demás crates se ejecutan aparte y no forman
+parte de los de este crate.
 
 ### Scheduler y procesos
 
@@ -107,7 +107,10 @@ este crate.
   (`-EINVAL`),
   `prctl` desconocido (`-EINVAL`) y de capabilities/securebits/ambient sobre
   credenciales explícitas, `capget`/`capset` (roundtrip de palabras de 64
-  bits, versión, `-EPERM` de subconjuntos y `-EFAULT`) y `sysinfo` (tamaño y
+  bits, versión con writeback y `data == NULL`, `-EPERM` de subconjuntos,
+  subir effective desde permitted, reglas de inheritable y `-EFAULT`) y el
+  dominio `syscall::net` añade `sendmmsg` (lotes stream/datagram y `msg_len`)
+  y `sendmsg` de stream grande con escritura parcial y `SCM_RIGHTS`; `sysinfo` (tamaño y
   offsets de 112 bytes, fuentes y `-EFAULT`), `set_tid_address` (PID 1 de
   fallback),
   `set_robust_list` con longitud inválida (`-EINVAL`) y punteros fuera de
@@ -146,12 +149,18 @@ este crate.
 
 - Tests de `page_cache`: relleno/hit, cola parcial zeroed, página más allá de
   EOF, error de lectura sin insertar, invalidación por inodo, LRU con capacidad
-  1/2/3, alineación de `PageBuf`, páginas pinned que no se desalojan ni
-  invalidan y pueden superar la capacidad, `unpin`/`unpin_range`, underflows,
-  `pin_existing` sin página (`NotFound`), pins duplicados al estilo `fork` y
-  `fd_read` a través del page cache con invalidación por escritura y cruce de
-  página/EOF. Los tests de PTEs `SHARED`/`SOFTWARE_SHARED`, `clone_user_space`
-  y `clear_user_space` con hojas `PROT_NONE` altas viven en `kernel-core`.
+  1/2/3 y orden tras `pin_existing`/`unpin`/`probe_shared`, alineación de
+  `PageBuf`, páginas pinned que no se desalojan ni invalidan, no se
+  reemplazan, no desplazan la capacidad unpinned y pueden superar la capacidad,
+  `unpin`/`unpin_range`, underflows, `pin_existing` sin página (`NotFound`),
+  pins duplicados al estilo `fork`, capacidad por defecto de 4096 páginas
+  (16 MiB), estrés de expulsión con 4096 accesos, `fd_read` a través del page
+  cache con invalidación por escritura y cruce de página/EOF, y en
+  `fd/tests/read_bypass.rs` el bypass `>= LARGE_READ_BYPASS` de
+  `fd_read`/`fd_pread` (sin poblar el page cache), el umbral de 128 KiB, EOF,
+  cursor, lecturas parciales y límites `i64`. Los tests de PTEs
+  `SHARED`/`SOFTWARE_SHARED`, `clone_user_space` y `clear_user_space` con hojas
+  `PROT_NONE` altas viven en `kernel-core`.
 - Tests de `process/vma`: insert/remove/protect, place top-down, splits y
   pinned/shared. La tabla usa `MAX_VMAS = 256` y los tests derivan el tamaño de
   esa constante, así que ya no hay conteos fijos de 64; las 256 entradas cubren
@@ -205,23 +214,34 @@ este crate.
   `-E2BIG`, nunca `-ENOSYS`); tmpfs cubre set/get/list/remove, `CREATE`/
   `REPLACE`, namespaces, límites de nombre/valor/presupuesto, hard links y
   `ENODATA` (ver `kernel-fs`).
-- Tests de `flock` (`fd/flock.rs`): dos owners `SH` conviven, un `EX` de otro
-  owner devuelve `WouldBlock`, la conversión `SH`/`EX` del mismo owner se
-  actualiza y `release_owner` limpia sus entradas. El smoke `xattrflock` cubre
-  el bloqueo real entre padre e hijo y el `dup`.
+- Tests de `flock` (`fd/flock.rs` y `fd/tests/flock.rs`): dos owners `SH`
+  conviven, un `EX` de otro owner devuelve `WouldBlock`, la conversión `SH`/`EX`
+  del mismo owner se actualiza y `release_owner` limpia sus entradas. Los tests
+  de host cubren claves derivadas para inodos sin `cache_id` (`/dev/console`,
+  nodos de carácter dinámicos), conflicto entre dos `open`, `dup` compartiendo
+  owner, `LOCK_UN`, liberación al cerrar el último descriptor, FIFOs y el
+  despacho de `flock` con `LOCK_NB` (`-EAGAIN`). El smoke `xattrflock` cubre el
+  bloqueo real entre padre e hijo y el `dup`.
 - Tests de `mknod` y FIFOs: `mknod_syscalls_are_dispatched_and_create_fifos`
   recorre 133/259, comprueba el tipo `S_IFIFO` en `st_mode` y que `S_IFCHR`
   devuelve `-EOPNOTSUPP`; `fd/tests.rs` crea una FIFO y valida que dos
   aperturas comparten el mismo `Arc<Pipe>`, que cerrar el último escritor deja
-  EOF inmediato, que una apertura nueva no reutiliza el pipe liberado y que
-  `O_RDWR` devuelve `-EINVAL`. Los tests de tmpfs cubren
+  EOF inmediato y que una apertura nueva no reutiliza el pipe liberado.
+  `fd/tests/fifo_rdwr.rs` cubre `O_RDWR|O_NONBLOCK`: escritura y lectura por el
+  mismo fd, `WouldBlock` en vacío/lleno sin EOF ni `EPIPE`, `poll`/`epoll`,
+  `F_SETFL` en ambos sentidos, convivencia con lector/escritor externos,
+  liberación al cerrar y `dup` compartido. Los tests de tmpfs cubren
   `mknod_creates_regular_files_and_fifos` y el rechazo de duplicados, tipos no
   soportados e I/O directo al inodo (`ENXIO`).
-- Tests de readiness y epoll (`fd/poll.rs`, `fd/epoll.rs`): consola, ficheros
-  y PTY en su dirección, `POLLNVAL` para fd cerrado, pipe vacío/lleno/EOF/peer
-  cerrado (`POLLIN`/`POLLOUT`/`POLLHUP`/`POLLERR`), `epoll_ctl`
-  `ADD`/`MOD`/`DEL` con `EEXIST`/`ENOENT`/`EBADF`/`EINVAL`, `epoll_collect`
-  con datos y `data`, y descarte de un fd cerrado de la lista de intereses.
+- Tests de readiness y epoll (`fd/poll.rs`, `fd/epoll.rs`, `syscall/f6*_tests.rs`):
+  `PollState` con contador de pipe/eventfd, consola, ficheros, PTY y
+  `POLLNVAL` para fd cerrado, pipe vacío/lleno/EOF/peer cerrado
+  (`POLLIN`/`POLLOUT`/`POLLHUP`/`POLLERR`), `epoll_ctl`
+  `ADD`/`MOD`/`DEL` con `EEXIST`/`ENOENT`/`EBADF`/`EINVAL`, `EPOLLET` por
+  registro (un borde por transición/contador, rearme al vaciar o con `MOD`,
+  actividad ajena que no rearma), `EPOLLONESHOT` que desarma hasta `MOD`,
+  `epoll_collect` con datos y `data`, descarte de fd cerrado/token reciclado y
+  aceptación de timerfd/sockets/eventfd.
 - Tests de `process::pending`: `set`/`take`/`clear` por slot, slots fuera de
   rango, wake de `PipeRead`/`PipeWrite`, de `EventfdRead` al escribir el
   contador y de `Poll`/`Epoll` cuando cambia un pipe o un eventfd, y deadlines
@@ -296,6 +316,11 @@ este crate.
   errores, `SCM_RIGHTS` en datagramas/streams con fds de pipe/memfd, cierre del
   original, `MSG_CMSG_CLOEXEC`, truncado con cierre de no entregados y cmsgs
   malformados, buffers duplicados/`*BUFFORCE`, `SO_PASSPIDFD` y `SO_PEERCRED`.
+  `syscall/net/rights_tests.rs` simula dos slots de proceso y entrega por
+  `SCM_RIGHTS` un listener `AF_UNIX` stream (comprueba `SO_DOMAIN`/`SO_TYPE`/
+  `SO_PROTOCOL`/`SO_ACCEPTCONN`, `getsockname`, `listen` compartido, `accept4`
+  no bloqueante, `SO_PEERCRED`, `shutdown` y datos) y un pipe/memfd (flags
+  `O_NONBLOCK` y cursor compartidos, cierre del original y de los fds ocultos).
   Los ciclos de dos peticiones y dos respuestas sobre una misma conexión
   stream cubren `poll`/`epoll` bloqueantes con finalización real, lecturas
   parciales, `SCM_RIGHTS` en petición/respuesta, `SCM_CREDENTIALS` explícito y
@@ -450,9 +475,11 @@ este crate.
   payload y repite con `epoll_create1`/`epoll_ctl(ADD)`/`epoll_wait(-1)`
   comprobando `events` y `data`. Exige `poll ok`, `epoll ok` y
   `poll: status=0`; no necesita busybox. Limitaciones: timeout en ticks sin
-  calibrar, sin `epoll_create`, `EPOLLET`, `EPOLLONESHOT` ni anidamiento, y
-  `ppoll` ignora la máscara de señales (las señales cancelan con `EINTR`).
-  Eventfd tiene tests de host propios y no se añade al fixture `polltest`.
+  calibrar, sin `epoll_create`, `EPOLLEXCLUSIVE` ni anidamiento; `EPOLLET` y
+  `EPOLLONESHOT` están cubiertos por tests host (`fd/epoll.rs`,
+  `syscall/f6_tests.rs`, `syscall/f6_epoll_tests.rs`), y `ppoll` ignora la
+  máscara de señales (las señales cancelan con `EINTR`). Eventfd tiene tests de
+  host propios y no se añade al fixture `polltest`.
 - Smoke `filemap` en QEMU/OVMF (`filemap-smoke.py`): mapea `/hello.txt`
   (tmpfs) y `/usr/bin/hello-dyn` (`CpioFs`) con `mmap` file-backed; exige
   `filemap: ok`, `filemap: status=0` y, cuando el `CpioFs` está presente,

@@ -170,15 +170,14 @@ fn bar0(bars: &[Bar; 6]) -> KernelResult<(PhysAddr, u64)> {
 /// Build the evdev metadata published for the xHCI keyboard.
 fn input_info(ids: XhciIds) -> InputInfo {
     let mut info = InputInfo::new();
-    let copy = XHCI_NAME.len().min(info.name.len() - 1);
-    info.name[..copy].copy_from_slice(&XHCI_NAME[..copy]);
-    info.name_len = copy;
-    info.ev_bits[0] = 0x01 | 0x02; // EV_SYN | EV_KEY
-    info.ev_bits_len = EV_BITS_BYTES;
+    info.set_name(XHCI_NAME);
+    info.set_phys(b"usb-xhci");
     let mut key_bits = [0u8; KEY_BITS_BYTES];
     fill_key_bitmap(&mut key_bits);
     info.key_bits[..KEY_BITS_BYTES].copy_from_slice(&key_bits);
     info.key_bits_len = KEY_BITS_BYTES;
+    info.ev_bits[0] = 0x01 | 0x02; // EV_SYN | EV_KEY
+    info.ev_bits_len = EV_BITS_BYTES;
     info.ids = kernel_drivers::virtio_input::VirtioInputDevIds {
         bustype: ids.bustype,
         vendor: ids.vendor,

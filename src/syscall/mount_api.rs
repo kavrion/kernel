@@ -13,16 +13,17 @@ use alloc::string::String;
 
 use kernel_abi::Errno;
 use kernel_abi::mount::{
-    FSMOUNT_CLOEXEC, FSOPEN_CLOEXEC, MOVE_MOUNT_F_AUTOMOUNTS, MOVE_MOUNT_F_EMPTY_PATH,
-    MOVE_MOUNT_F_SYMLINKS, MOVE_MOUNT_T_AUTOMOUNTS, MOVE_MOUNT_T_EMPTY_PATH, MOVE_MOUNT_T_SYMLINKS,
-    fsconfig as fsconfig_abi,
+    AT_EMPTY_PATH, AT_RECURSIVE, AT_SYMLINK_NOFOLLOW, FSMOUNT_CLOEXEC, FSOPEN_CLOEXEC,
+    MOVE_MOUNT_F_AUTOMOUNTS, MOVE_MOUNT_F_EMPTY_PATH, MOVE_MOUNT_F_SYMLINKS,
+    MOVE_MOUNT_T_AUTOMOUNTS, MOVE_MOUNT_T_EMPTY_PATH, MOVE_MOUNT_T_SYMLINKS, MountAttr,
+    OPEN_TREE_CLOEXEC, OPEN_TREE_CLONE, fsconfig as fsconfig_abi,
 };
 use kernel_core::KernelError;
 
 use crate::fd::FsConfigCommand;
 
-use super::fs::{decode_dirfd, resolve_dirfd};
-use super::user::{user_cstr, user_slice};
+use super::fs::{decode_dirfd, resolve_dirfd, resolve_dirfd_nofollow};
+use super::user::{read_user, user_cstr, user_slice};
 
 const MAX_FS_NAME: usize = 256;
 const MAX_KEY_LEN: usize = 256;
@@ -315,19 +316,174 @@ pub(super) fn sys_move_mount(
     errno_result(crate::vfs::move_mount_path(&source, &target))
 }
 
-/// `open_tree(2)`: unsupported probe; always returns `-ENOSYS`.
-pub(super) fn sys_open_tree(_dfd: u64, _path: u64, _flags: u64) -> i64 {
-    Errno::ENOSYS.as_i64()
+fn empty_fd_path(slot: usize, dirfd: i64) -> Result<String, Errno> {
+    if dirfd < 0 {
+        return Err(Errno::EBADF);
+    }
+    let fd = u64::try_from(dirfd).map_err(|_| Errno::EBADF)?;
+    match crate::fd::fd_recorded_path(slot, fd) {
+        Ok(Some(path)) => Ok(path),
+        Ok(None) => Err(Errno::EINVAL),
+        Err(error) => Err(error.as_errno()),
+    }
 }
 
-/// `fspick(2)`: unsupported probe; always returns `-ENOSYS`.
+/// `open_tree(dfd, path, flags)`: reference or clone a mount subtree.
+///
+/// `OPEN_TREE_CLONE` produces a detached tree descriptor that `move_mount(2)`
+/// can attach; without it the descriptor references the existing mount at the
+/// path. `AT_RECURSIVE`, `AT_EMPTY_PATH`, `AT_SYMLINK_NOFOLLOW` and
+/// `OPEN_TREE_CLOEXEC` are accepted; unknown flags return `EINVAL`.
+pub(super) fn sys_open_tree(dfd: u64, path_ptr: u64, flags: u64) -> i64 {
+    let Ok(flags) = u32::try_from(flags) else {
+        return Errno::EINVAL.as_i64();
+    };
+    let known =
+        OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH;
+    if flags & !known != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    let clone = flags & OPEN_TREE_CLONE != 0;
+    let recursive = flags & AT_RECURSIVE != 0;
+    let cloexec = flags & OPEN_TREE_CLOEXEC != 0;
+    let slot = current_slot();
+    let dirfd = decode_dirfd(dfd);
+    let path = match user_cstr(path_ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let target = if path.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return Errno::ENOENT.as_i64();
+        }
+        match empty_fd_path(slot, dirfd) {
+            Ok(path) => path,
+            Err(errno) => return errno.as_i64(),
+        }
+    } else if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        match resolve_dirfd_nofollow(dirfd, &path) {
+            Ok(path) => path,
+            Err(errno) => return errno.as_i64(),
+        }
+    } else {
+        match resolve_dirfd(dirfd, &path) {
+            Ok(path) => path,
+            Err(errno) => return errno.as_i64(),
+        }
+    };
+    if clone && let Err(error) = crate::vfs::permissions::require_sys_admin() {
+        return error.as_errno().as_i64();
+    }
+    match crate::vfs::open_tree_current(&target, clone, recursive) {
+        Ok(kernel_fs::mount::OpenTree::Detached(tree)) => {
+            match crate::fd::fd_open_tree_detached(slot, tree, cloexec) {
+                Ok(fd) => i64::try_from(fd).unwrap_or(Errno::EOVERFLOW.as_i64()),
+                Err(error) => error.as_errno().as_i64(),
+            }
+        }
+        Ok(kernel_fs::mount::OpenTree::Reference(mount)) => {
+            match crate::fd::fd_open_tree_reference(slot, mount, target, cloexec) {
+                Ok(fd) => i64::try_from(fd).unwrap_or(Errno::EOVERFLOW.as_i64()),
+                Err(error) => error.as_errno().as_i64(),
+            }
+        }
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `fspick(2)`: unsupported; reports `EOPNOTSUPP` honestly so callers fall
+/// back instead of assuming filesystem context picking is implemented.
 pub(super) fn sys_fspick(_dfd: u64, _path: u64, _flags: u64) -> i64 {
-    Errno::ENOSYS.as_i64()
+    Errno::EOPNOTSUPP.as_i64()
 }
 
-/// `mount_setattr(2)`: unsupported probe; always returns `-ENOSYS`.
-pub(super) fn sys_mount_setattr(_dfd: u64, _path: u64, _flags: u64, _attr: u64, _size: u64) -> i64 {
-    Errno::ENOSYS.as_i64()
+/// `mount_setattr(dfd, path, flags, uattr, usize)`: apply mount attributes.
+///
+/// Supports `AT_RECURSIVE`, `AT_EMPTY_PATH` and `AT_SYMLINK_NOFOLLOW` with
+/// `attr_set`/`attr_clr`; `propagation` and `userns_fd` are rejected until
+/// shared-subtree propagation and user namespaces exist.
+pub(super) fn sys_mount_setattr(dfd: u64, path_ptr: u64, flags: u64, uattr: u64, size: u64) -> i64 {
+    let Ok(flags) = u32::try_from(flags) else {
+        return Errno::EINVAL.as_i64();
+    };
+    let known = AT_EMPTY_PATH | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW;
+    if flags & !known != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    let Ok(size) = usize::try_from(size) else {
+        return Errno::EINVAL.as_i64();
+    };
+    if size < core::mem::size_of::<MountAttr>() || size > 4096 {
+        return Errno::EINVAL.as_i64();
+    }
+    if uattr == 0 {
+        return Errno::EFAULT.as_i64();
+    }
+    let attr = match read_user::<MountAttr>(uattr) {
+        Ok(attr) => attr,
+        Err(errno) => return errno.as_i64(),
+    };
+    // systemd passes a negative sentinel in `userns_fd` when IDMAP is not
+    // requested; Linux only consumes the field together with
+    // MOUNT_ATTR_IDMAP, which this kernel rejects as unsupported.
+    if attr.propagation != 0
+        || attr.userns_fd != 0
+            && attr.attr_set & u64::from(kernel_abi::mount::MOUNT_ATTR_IDMAP) != 0
+    {
+        return Errno::EINVAL.as_i64();
+    }
+    let Ok(attr_set) = u32::try_from(attr.attr_set) else {
+        return Errno::EINVAL.as_i64();
+    };
+    let Ok(attr_clr) = u32::try_from(attr.attr_clr) else {
+        return Errno::EINVAL.as_i64();
+    };
+    let recursive = flags & AT_RECURSIVE != 0;
+    let slot = current_slot();
+    let dirfd = decode_dirfd(dfd);
+    let path = match user_cstr(path_ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    if path.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd >= 0 {
+        let fd = match u64::try_from(dirfd) {
+            Ok(fd) => fd,
+            Err(_) => return Errno::EBADF.as_i64(),
+        };
+        match crate::fd::fd_is_mount_object(slot, fd) {
+            Ok(true) => {
+                return match crate::fd::fd_mount_setattr(slot, fd, attr_set, attr_clr, recursive) {
+                    Ok(()) => 0,
+                    Err(error) => error.as_errno().as_i64(),
+                };
+            }
+            Ok(false) => {}
+            Err(error) => return error.as_errno().as_i64(),
+        }
+    }
+    let target = if path.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return Errno::ENOENT.as_i64();
+        }
+        match empty_fd_path(slot, dirfd) {
+            Ok(path) => path,
+            Err(errno) => return errno.as_i64(),
+        }
+    } else if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        match resolve_dirfd_nofollow(dirfd, &path) {
+            Ok(path) => path,
+            Err(errno) => return errno.as_i64(),
+        }
+    } else {
+        match resolve_dirfd(dirfd, &path) {
+            Ok(path) => path,
+            Err(errno) => return errno.as_i64(),
+        }
+    };
+    match crate::vfs::set_mount_attrs(&target, attr_set, attr_clr, recursive) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
 }
 
 #[cfg(test)]
@@ -384,7 +540,7 @@ mod tests {
         );
         // The fd-level helper covers ENODEV without fabricating user memory.
         assert_eq!(
-            crate::fd::fd_fsopen(SLOT, "proc", false).unwrap_err(),
+            crate::fd::fd_fsopen(SLOT, "ramfs", false).unwrap_err(),
             KernelError::Abi(Errno::ENODEV)
         );
         cleanup();
@@ -619,18 +775,24 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_probes_return_enosys() {
+    fn new_mount_api_probes_report_honest_errors() {
+        // open_tree validates flags and the path pointer; fspick is honestly
+        // unsupported; mount_setattr rejects unknown flags.
         assert_eq!(
             dispatch(nr::OPEN_TREE, 0, 0, 0, 0, 0, 0),
-            Errno::ENOSYS.as_i64()
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::OPEN_TREE, 0, 0, 0x800, 0, 0, 0),
+            Errno::EINVAL.as_i64()
         );
         assert_eq!(
             dispatch(nr::FSPICK, 0, 0, 0, 0, 0, 0),
-            Errno::ENOSYS.as_i64()
+            Errno::EOPNOTSUPP.as_i64()
         );
         assert_eq!(
             dispatch(nr::MOUNT_SETATTR, u64::MAX, 0, 0, 0, 0, 0),
-            Errno::ENOSYS.as_i64()
+            Errno::EINVAL.as_i64()
         );
     }
 }

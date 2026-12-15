@@ -30,9 +30,13 @@ Flujo de una ejecución con éxito:
 1. Se lee el root actual con `process::current_root()` y se clona con
    `init::clone_address_space` (hojas USER a frames nuevos, kernel compartido).
 2. `clear_user_window` borra la ventana del clon.
-3. `PageTableBuilder::with_root` reutiliza el root clonado; `user::load_elf`
-   valida el ELF, carga los segmentos con W^X, mapea cuatro páginas de pila y
-   escribe el stack inicial.
+3. `PageTableBuilder::with_root` reutiliza el root clonado. Un `ET_EXEC` sin
+   intérprete usa `user::load_elf` (valida el ELF, carga los segmentos con W^X,
+   mapea cuatro páginas de pila baja y escribe el stack inicial). Un `ET_DYN`
+   (dinámico con `PT_INTERP` o static PIE sin él) usa `dynamic::plan_main` y
+   `dynamic::load`: aplica bias, mapea W^X, carga el intérprete opcional, monta
+   el stack alto de 8 MiB con auxv completo y para un static PIE entra por
+   `bias + e_entry` con `AT_BASE = 0` para que glibc se auto-relocalice.
 4. Solo si todo lo anterior funciona: `process::set_current_root(new_root)`,
    `cpu::switch_address_space(new_root)` (flush de TLB),
    `process::set_current_fs_base(0)` (la imagen nueva arranca sin TLS) y
@@ -83,12 +87,18 @@ Un `ET_DYN` que no cabe en la ventana baja se coloca con bias
 `USER_HIGH_MAIN_BASE - align_down(min_vaddr)` y todos sus `PT_LOAD` deben quedar
 en la ventana de main; es el caso del binario `xpm` 0.1.1 de 8.5 MiB. El main
 alto conserva `brk = USER_BASE` para que `malloc`/`brk` sigan creciendo en la
-ventana baja; un `ET_DYN` pequeño mantiene el camino bajo. `MainPlan.high`
-transporta la decisión y `register_vmas` registra los `PT_LOAD` del main alto,
-el intérprete y la pila para que `ld.so` pueda aplicar RELRO con `mprotect`.
+ventana baja; un `ET_DYN` pequeño mantiene el camino bajo. Un static PIE
+(`ET_DYN` sin `PT_INTERP`, como `/usr/bin/ldconfig`) usa la misma política de
+bias/ventana, W^X y stack alto, pero sin intérprete: `AT_BASE = 0`,
+`AT_PHDR`/`AT_ENTRY` describen la imagen principal y `execve` entra por
+`bias + e_entry`. `MainPlan.high` transporta la decisión y `register_vmas`
+registra los `PT_LOAD` del main alto, el intérprete opcional y la pila para que
+`ld.so` o glibc static-PIE puedan aplicar RELRO con `mprotect` (el RELRO de un
+main bajo no se aplica porque `mprotect` bajo sigue siendo no-op).
 
 `brk(12)` mantiene el comportamiento Linux: `0` consulta, crecer mapea páginas
-zeroed RW|USER|NX, decrecer solo mueve el puntero y una petición que no cabe
+zeroed RW|USER|NX, decrecer desmapea y libera las páginas por encima del nuevo
+break y una petición que no cabe
 devuelve el break actual. `mmap(9)` admite anónimo privado y fichero en la
 región alta, con `MAP_FIXED` y offset alineado; `munmap` y `mprotect` son reales
 allí y los rangos bajos siguen siendo no-op. W^X se rechaza en `mmap` y
@@ -110,16 +120,19 @@ página a un frame privado y suelta el pin, mientras que sobre un `MAP_SHARED`
 de tmpfs conserva el pin y el PTE `SHARED`. No hay COW ni demand paging.
 
 La page cache (`src/page_cache.rs`) indexa `PageBuf` de 4 KiB alineados por
-`(fs_id, ino, página)`, con capacidad de 2048 páginas y LRU que solo desaloja
-entradas sin pin. `read_page` sirve tanto las copias privadas de mappings como
-las lecturas normales de ficheros regulares con `cache_id` (`fd_read`/
-`fd_pread` en `fd/ops.rs`, respetando EOF y el cursor); `pin_page` rellena y
-fija, `pin_existing` fija una página ya residente (fork), `unpin`/`unpin_range`
-sueltan referencias; la invalidación por `notify_modified` en `write`/`truncate`
-también respeta los pins. `read_page` no retiene el inodo en el registro de
-`CacheId -> InodeRef`, que `mmap` registra explícitamente con `register_inode`.
-`/proc/meminfo` expone `PageCachePages`, `PageCachePinned` y `PageCacheRefs`
-además de `Cached`.
+`(fs_id, ino, página)`, con capacidad por defecto de 4096 páginas (16 MiB,
+`DEFAULT_CAPACITY`) y LRU O(log n) mediante un `BTreeSet` de entradas sin pin
+ordenadas por uso; solo desaloja entradas sin pin. `read_page` sirve tanto las
+copias privadas de mappings como las lecturas normales de ficheros regulares
+con `cache_id` menores de 128 KiB (`fd_read`/`fd_pread` en `fd/ops.rs`,
+respetando EOF y el cursor); las lecturas de al menos `LARGE_READ_BYPASS`
+(128 KiB) leen directamente del inodo sin insertar en el page cache.
+`pin_page` rellena y fija, `pin_existing` fija una página ya residente (fork),
+`unpin`/`unpin_range` sueltan referencias; la invalidación por `notify_modified`
+en `write`/`truncate` también respeta los pins. `read_page` no retiene el inodo
+en el registro de `CacheId -> InodeRef`, que `mmap` registra explícitamente con
+`register_inode`. `/proc/meminfo` expone `PageCachePages`, `PageCachePinned` y
+`PageCacheRefs` además de `Cached`.
 
 Límites: sin COW, sin páginas sucias por página y sin coherencia fuerte de
 `write(2)`/`truncate(2)` concurrentes con páginas pinneadas; el writeback de

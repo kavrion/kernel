@@ -3,6 +3,7 @@
 use core::sync::atomic::Ordering;
 
 use kernel_abi::Errno;
+use kernel_core::arch::monotonic_nanos;
 use kernel_core::arch::x86_64::exceptions::InterruptFrame;
 use kernel_core::mem::Frame;
 use kernel_core::sync::SpinLock;
@@ -15,8 +16,9 @@ use crate::signals::{
 
 use super::MAX_PROCESSES;
 use super::exit::terminate_slot;
+use super::pending::{Pending, set_pending};
 use super::table::{
-    INIT_OK, PROCESSES, Process, ProcessTable, SIG_ACTIONS, current_index, current_pid,
+    AltStack, INIT_OK, PROCESSES, Process, ProcessTable, SIG_ACTIONS, current_index, current_pid,
     current_process, current_process_mut,
 };
 use super::wait::{note_child_continue, note_child_stop};
@@ -127,6 +129,25 @@ pub(super) fn take_pending_signal_in(
     Some(signal)
 }
 
+/// Alternate signal stack configured for the running process.
+///
+/// Returns `EAGAIN` before the process table exists or when the current slot
+/// is empty. A slot that never called `sigaltstack` reports `SS_DISABLE`.
+pub fn current_altstack() -> KernelResult<AltStack> {
+    let table = PROCESSES.lock();
+    current_process(&table)
+        .map(|process| process.altstack)
+        .ok_or(KernelError::WouldBlock)
+}
+
+/// Replace the alternate signal stack of the running process.
+pub fn set_current_altstack(stack: AltStack) -> KernelResult<()> {
+    let mut table = PROCESSES.lock();
+    let process = current_process_mut(&mut table).ok_or(KernelError::WouldBlock)?;
+    process.altstack = stack;
+    Ok(())
+}
+
 /// Replace the blocked signal mask of the running process.
 ///
 /// `SIGKILL` can never stay blocked, so its bit is cleared before storing.
@@ -195,6 +216,67 @@ pub fn begin_sigsuspend(mask: u64) -> KernelResult<bool> {
         process.state = TaskState::Blocked;
     }
     Ok(ready)
+}
+
+/// Result of entering `rt_sigtimedwait`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SigTimedWaitOutcome {
+    /// A selected signal was pending and has been consumed for `slot`.
+    Signal { slot: usize, signal: u64 },
+    /// A deliverable signal outside the set interrupted the call.
+    Interrupted,
+    /// The timeout expired before a selected signal arrived.
+    TimedOut,
+    /// No signal was ready: the process is blocked in [`Pending::SignalWait`].
+    Blocked,
+}
+
+/// Enter `rt_sigtimedwait` for `mask` on the running process.
+///
+/// Consumes the lowest pending signal selected by `mask` without running its
+/// handler (even when the signal is blocked), returns `EINTR` when another
+/// unblocked deliverable signal is already pending, returns `EAGAIN` when the
+/// absolute monotonic `deadline_ns` has already expired, or blocks with
+/// [`Pending::SignalWait`]. Without a process table the errno is `EAGAIN`.
+pub fn begin_sigtimedwait(
+    mask: u64,
+    info_ptr: u64,
+    deadline_ns: Option<u64>,
+) -> KernelResult<SigTimedWaitOutcome> {
+    let mut table = PROCESSES.lock();
+    let slot = table.current;
+    if table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .is_none()
+    {
+        return Err(KernelError::WouldBlock);
+    }
+    if let Some(signal) = take_pending_signal_in(&mut table, slot, mask) {
+        return Ok(SigTimedWaitOutcome::Signal { slot, signal });
+    }
+    if pending_deliverable(&table, slot) {
+        return Ok(SigTimedWaitOutcome::Interrupted);
+    }
+    if deadline_ns.is_some_and(|deadline| monotonic_nanos() >= deadline) {
+        return Ok(SigTimedWaitOutcome::TimedOut);
+    }
+    if !set_pending(
+        slot,
+        Pending::SignalWait {
+            mask,
+            info_ptr,
+            deadline_ns,
+        },
+    ) {
+        return Err(KernelError::WouldBlock);
+    }
+    let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut()) else {
+        return Err(KernelError::WouldBlock);
+    };
+    process.state = TaskState::Blocked;
+    Ok(SigTimedWaitOutcome::Blocked)
 }
 
 /// Apply one `rt_sigprocmask` operation to a mask.
@@ -329,7 +411,9 @@ pub(super) fn send_signal_in(table: &mut ProcessTable, pid: i64, signal: u64) ->
             continue;
         }
         process.sig_pending |= bit;
-        if process.state == TaskState::Blocked && process.sig_blocked & bit == 0 {
+        if process.state == TaskState::Blocked
+            && (process.sig_blocked & bit == 0 || super::pending::signal_wait_matches(index, bit))
+        {
             process.state = TaskState::Runnable;
         }
     }
@@ -538,7 +622,9 @@ pub fn tgkill(tgid: i64, tid: i64, signal: u64) -> KernelResult<()> {
             return Err(KernelError::Abi(Errno::ESRCH));
         };
         process.sig_pending |= bit;
-        if process.state == TaskState::Blocked && process.sig_blocked & bit == 0 {
+        if process.state == TaskState::Blocked
+            && (process.sig_blocked & bit == 0 || super::pending::signal_wait_matches(index, bit))
+        {
             process.state = TaskState::Runnable;
         }
         process.sig_pending

@@ -31,6 +31,8 @@ use super::vma::{
     with_table,
 };
 
+mod mremap;
+
 pub(super) const PAGE: u64 = PAGE_SIZE as u64;
 /// Serializes address-space mutations that update both page tables and the
 /// VMA table. Threads of one process can call mmap/munmap/mprotect
@@ -72,12 +74,31 @@ pub(super) fn mmap_placement(brk: u64, mmap_base: u64, len: u64) -> Option<u64> 
     (address >= USER_BASE && address >= floor).then_some(address)
 }
 
+/// Page range released when the break shrinks from `current` to `new`.
+///
+/// Only pages fully above the new break are unmapped; a partial page that still
+/// holds bytes below the break stays mapped.
+fn brk_shrink_range(current: u64, new: u64) -> Option<(u64, u64)> {
+    if new >= current {
+        return None;
+    }
+    let start = page_align_up(new)?;
+    let end = page_align_up(current)?;
+    (start < end).then_some((start, end))
+}
+
+#[cfg(test)]
+pub(super) fn brk_shrink_range_for_test(current: u64, new: u64) -> Option<(u64, u64)> {
+    brk_shrink_range(current, new)
+}
+
 /// Adjust the program break of the running process.
 ///
 /// `0` reports the current break. Growing maps zeroed anonymous pages up to
 /// the new value; a request at or beyond the guard page below the mmap region
-/// fails by returning the current break, Linux-style. Shrinking only lowers
-/// the pointer: mappings and frames are released by `munmap`, not by `brk`.
+/// fails by returning the current break, Linux-style. Shrinking unmaps and
+/// releases the pages completely above the new break, preserving the partial
+/// page that still holds bytes below it.
 pub fn brk(new: u64) -> KernelResult<u64> {
     if !INIT_OK.load(Ordering::Acquire) {
         return if new == 0 {
@@ -105,6 +126,13 @@ pub fn brk(new: u64) -> KernelResult<u64> {
         if start < end && crate::user::map_anon(process.root, start, end).is_none() {
             return Ok(current);
         }
+    } else if let Some((start, end)) = brk_shrink_range(current, new) {
+        let root = process.root;
+        crate::init::with_frames(|frames| {
+            let mut frames = &mut *frames;
+            user_space::unmap_user_range(&mut IdentityPageMemory, &mut frames, root, start, end)
+        })?;
+        flush_user_tlb(start, end);
     }
     process.brk = new;
     Ok(new)
