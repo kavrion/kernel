@@ -1,20 +1,18 @@
 //! Hidden descriptor duplicates and `SCM_RIGHTS` delivery helpers.
 //!
-//! The kernel descriptor layer does not expose a public "clone this object"
-//! primitive outside `fd/`, so an outgoing runtime `SCM_RIGHTS` payload keeps
-//! its references alive by duplicating each user descriptor into a hidden
-//! high-numbered slot of the sender table. The payload is an opaque
-//! `Arc<dyn Any + Send + Sync>` carried by `kernel-net` with the message; its
-//! `Drop` closes every hidden duplicate that was not handed to a receiver, so
-//! queued, truncated or discarded messages cannot leak references.
+//! An outgoing runtime `SCM_RIGHTS` payload keeps its references alive by
+//! duplicating each user descriptor into a hidden high-numbered slot of the
+//! sender table. The payload is an opaque `Arc<dyn Any + Send + Sync>` carried
+//! by `kernel-net` with the message; its `Drop` closes every hidden duplicate
+//! that was not handed to a receiver, so queued, truncated or discarded
+//! messages cannot leak references.
 //!
-//! Receiving duplicates the hidden descriptor into the receiver table when
-//! both processes share a slot (the host-test layout) and otherwise installs a
-//! small forwarding `NetSocket::Proxy` that reads, writes and polls through
-//! the sender's hidden descriptor. The proxy preserves shared open-file
-//! descriptions for pipes, sockets and files; `fstat`/`lseek` on such a proxy
-//! keep the generic socket answers because `fd/` is outside this module's
-//! ownership.
+//! Receiving installs the hidden descriptor's shared `FdObject` reference into
+//! the receiver table with [`fd_dup_from`], including cross-slot delivery. The
+//! receiver therefore gets the same open file description as the sender:
+//! socket options, `accept`/`listen`, address queries, `SO_PEERCRED`,
+//! `shutdown`, pipe ends and regular-file cursor/flags all work without a
+//! forwarding wrapper.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -24,8 +22,7 @@ use kernel_abi::Errno;
 use kernel_core::KernelError;
 use kernel_core::sync::SpinLock;
 
-use crate::fd::{FD_MAX, fd_close, fd_dup, fd_is_open, fd_set_cloexec, fd_socket_install};
-use crate::net::NetSocket;
+use crate::fd::{FD_MAX, fd_close, fd_dup, fd_dup_from, fd_is_open};
 
 /// One hidden duplicate kept in the sender's descriptor table.
 pub(crate) struct HiddenFd {
@@ -71,28 +68,6 @@ impl RightsPayload {
         let mut taken = Vec::new();
         core::mem::swap(&mut *guard, &mut taken);
         taken
-    }
-}
-
-/// Forwarding object installed as a socket descriptor when the receiver lives
-/// in another process slot than the sender. Dropping the last duplicate closes
-/// the hidden source descriptor.
-#[doc(hidden)]
-pub struct RightsProxy {
-    hidden: HiddenFd,
-}
-
-impl RightsProxy {
-    fn new(hidden: HiddenFd) -> Self {
-        Self { hidden }
-    }
-
-    pub(crate) fn slot(&self) -> usize {
-        self.hidden.slot()
-    }
-
-    pub(crate) fn fd(&self) -> u64 {
-        self.hidden.fd()
     }
 }
 
@@ -169,36 +144,22 @@ pub(crate) fn deliver_rights(
             drop(hidden_fd);
             continue;
         }
-        if hidden_fd.slot() == receiver_slot {
-            match fd_dup(receiver_slot, hidden_fd.fd(), 0) {
-                Ok(fd) => {
-                    if cloexec && fd_set_cloexec(receiver_slot, fd, true).is_err() {
-                        let _ = fd_close(receiver_slot, fd);
-                        failed = true;
-                        continue;
-                    }
-                    match i32::try_from(fd) {
-                        Ok(fd) => installed.push(fd),
-                        Err(_) => {
-                            let _ = fd_close(receiver_slot, fd);
-                            failed = true;
-                        }
-                    }
+        let source_slot = hidden_fd.slot();
+        let source_fd = hidden_fd.fd();
+        let cloned = fd_dup_from(source_slot, source_fd, receiver_slot, cloexec);
+        // The hidden duplicate is only needed while the message is queued.
+        // Once the receiver holds the shared object reference (or delivery
+        // failed), close it through `HiddenFd::drop`.
+        drop(hidden_fd);
+        match cloned {
+            Ok(fd) => match i32::try_from(fd) {
+                Ok(fd) => installed.push(fd),
+                Err(_) => {
+                    let _ = fd_close(receiver_slot, fd);
+                    failed = true;
                 }
-                Err(_) => failed = true,
-            }
-        } else {
-            let proxy = RightsProxy::new(hidden_fd);
-            match fd_socket_install(receiver_slot, NetSocket::Proxy(proxy), cloexec) {
-                Ok(fd) => match i32::try_from(fd) {
-                    Ok(fd) => installed.push(fd),
-                    Err(_) => {
-                        let _ = fd_close(receiver_slot, fd);
-                        failed = true;
-                    }
-                },
-                Err(_) => failed = true,
-            }
+            },
+            Err(_) => failed = true,
         }
     }
     let truncated = installed.len() < total;

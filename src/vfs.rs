@@ -838,6 +838,19 @@ pub fn umount_with_flags(target: &str, flags: u32) -> KernelResult<()> {
     }
 }
 
+/// Stable mount identity covering `path`, if the path is mounted.
+///
+/// Used to synthesize a lock domain for pseudo filesystems that do not expose
+/// a `filesystem_id` (devtmpfs, procfs, sysfs, ...). The path is normalized
+/// against `/` before the mount lookup.
+pub(crate) fn mount_id_of_path(path: &str) -> Option<u64> {
+    let absolute = path::resolve_at("/", path).ok()?;
+    let vfs = VFS.lock();
+    vfs.mount_snapshot(&absolute)
+        .ok()
+        .map(|(mount, _)| mount.id())
+}
+
 /// Clone the live mount table for `/proc/mounts`.
 ///
 /// The returned handles keep their roots alive without holding the VFS lock,

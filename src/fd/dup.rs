@@ -45,6 +45,47 @@ pub(super) fn fd_dup_min(slot: usize, old: u64, min: u64, cloexec: bool) -> Kern
     Ok(index as u64)
 }
 
+/// Duplicate `source_fd` from `source_slot` into the lowest free descriptor of
+/// `destination_slot`.
+///
+/// The destination slot references the same `Arc<SpinLock<FdObject>>`, so both
+/// descriptors share the open file description: cursor, status flags, socket
+/// state, pipe ends and `flock` owner. `cloexec` is stored only on the new slot.
+/// The lookup and insertion happen under one `FD_TABLES` guard without taking
+/// the per-object lock, so cross-slot `SCM_RIGHTS` delivery can use it without
+/// holding any lock across process slots. Invalid slots are `InvalidArgument`,
+/// a closed source is `EBADF` and a full destination is `EMFILE`.
+pub fn fd_dup_from(
+    source_slot: usize,
+    source_fd: u64,
+    destination_slot: usize,
+    cloexec: bool,
+) -> KernelResult<u64> {
+    let source_index = fd_index(source_fd)?;
+    let mut tables = FD_TABLES.lock();
+    let object = {
+        let source = tables
+            .get(source_slot)
+            .ok_or(KernelError::InvalidArgument)?;
+        source
+            .slots
+            .get(source_index)
+            .and_then(|entry| entry.as_ref())
+            .map(|entry| Arc::clone(&entry.object))
+            .ok_or(KernelError::Abi(Errno::EBADF))?
+    };
+    let destination = table_mut(&mut tables, destination_slot)?;
+    let Some(index) = destination.slots.iter().position(Option::is_none) else {
+        return Err(KernelError::Abi(Errno::EMFILE));
+    };
+    destination.slots[index] = Some(FdSlot {
+        object,
+        cloexec,
+        token: super::table::next_slot_token(),
+    });
+    Ok(index as u64)
+}
+
 /// `dup2`: make `new` refer to the same object as `old`.
 ///
 /// `old == new` on an open descriptor is a successful no-op. The destination

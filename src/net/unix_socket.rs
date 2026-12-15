@@ -136,7 +136,12 @@ impl UnixSocket {
     pub fn read(&self, buf: &mut [u8]) -> KernelResult<usize> {
         match self.socket.recv(buf) {
             Ok(Some(read)) => {
-                if read > 0 && self.kind() == UnixSocketType::Stream {
+                if read > 0
+                    && matches!(
+                        self.kind(),
+                        UnixSocketType::Stream | UnixSocketType::Seqpacket
+                    )
+                {
                     self.wake_after_read();
                 }
                 Ok(read)
@@ -228,7 +233,10 @@ impl UnixSocket {
     pub fn recv_with_metadata(&self, buf: &mut [u8]) -> KernelResult<Option<UnixReceived>> {
         let received = self.socket.recv_with_metadata(buf)?;
         if received.as_ref().is_some_and(|received| received.len > 0)
-            && self.kind() == UnixSocketType::Stream
+            && matches!(
+                self.kind(),
+                UnixSocketType::Stream | UnixSocketType::Seqpacket
+            )
         {
             self.wake_after_read();
         }

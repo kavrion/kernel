@@ -4,7 +4,9 @@
 //! stores [`FdSlot`] entries whose object is shared through an `Arc` so `fork`
 //! and the `dup` family can reference the same open file (and therefore the
 //! same offset), pipe end, eventfd counter, PTY endpoint or UDP/TCP socket
-//! without copying it. `/dev/ptmx` and `/dev/pts/N` are intercepted in
+//! without copying it. Cross-slot `SCM_RIGHTS` delivery uses [`fd_dup_from`] to
+//! install the same reference in the receiver table, preserving the shared open
+//! file description. `/dev/ptmx` and `/dev/pts/N` are intercepted in
 //! [`fd_open`] and become [`FdObject::PtyMaster`]/[`FdObject::PtySlave`]
 //! objects instead of VFS files; `socket(2)` descriptors become
 //! [`FdObject::Socket`] (UDP or TCP), `eventfd(2)` descriptors become
@@ -63,12 +65,12 @@ mod tests;
 pub use char::{fd_char_ioctl, fd_char_mmap};
 #[cfg(test)]
 pub(crate) use dirent::{DIRENT_ALIGN, DIRENT_HEADER, DIRENT64_ALIGN, DIRENT64_HEADER};
-pub use dup::{fd_dup, fd_dup2, fd_dup3};
-pub(crate) use epoll::epoll_collect;
+pub use dup::{fd_dup, fd_dup_from, fd_dup2, fd_dup3};
 pub use epoll::{
     EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EpollEvent, EpollState, MAX_EPOLL_EVENTS,
     fd_epoll_create, fd_epoll_ctl, fd_epoll_state,
 };
+pub(crate) use epoll::{epoll_collect, note_activity};
 pub use eventfd::{
     EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, Eventfd, fd_eventfd, fd_eventfd_object,
 };
@@ -83,13 +85,13 @@ pub use mount::{
     fd_move_mount_to,
 };
 pub use ops::{
-    FdFsClass, fd_access, fd_add_seals, fd_close, fd_close_all, fd_close_cloexec,
-    fd_console_readable, fd_copy, fd_dir_path, fd_fallocate, fd_flock_target, fd_flock_unlock,
-    fd_fs_class, fd_get_cloexec, fd_get_seals, fd_getdents, fd_getdents_classic, fd_init, fd_inode,
-    fd_is_console, fd_is_open, fd_is_tty, fd_lseek, fd_memfd_alloc, fd_open, fd_pipe, fd_pipe_read,
-    fd_pipe_write, fd_pread, fd_pty, fd_pty_nonblock, fd_pwrite, fd_read, fd_set_cloexec,
-    fd_set_status_flags, fd_socket, fd_socket_alloc, fd_stat, fd_status_flags, fd_tcp_socket_alloc,
-    fd_truncate, fd_unix_socket_alloc, fd_write,
+    FdFsClass, LARGE_READ_BYPASS, fd_access, fd_add_seals, fd_close, fd_close_all,
+    fd_close_cloexec, fd_console_readable, fd_copy, fd_dir_path, fd_fallocate, fd_flock_target,
+    fd_flock_unlock, fd_fs_class, fd_get_cloexec, fd_get_seals, fd_getdents, fd_getdents_classic,
+    fd_init, fd_inode, fd_is_console, fd_is_open, fd_is_tty, fd_lseek, fd_memfd_alloc, fd_open,
+    fd_pipe, fd_pipe_read, fd_pipe_write, fd_pread, fd_pty, fd_pty_nonblock, fd_pwrite, fd_read,
+    fd_set_cloexec, fd_set_status_flags, fd_socket, fd_socket_alloc, fd_stat, fd_status_flags,
+    fd_tcp_socket_alloc, fd_truncate, fd_unix_socket_alloc, fd_write,
 };
 pub use pidfd::{fd_pidfd_open, fd_pidfd_pid};
 pub use pipe::{PIPE_CAPACITY, Pipe, PipeReadEnd, PipeWriteEnd};

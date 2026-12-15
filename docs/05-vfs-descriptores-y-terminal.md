@@ -81,11 +81,14 @@ reportan el inodo del enlace, `open` abre ese inodo y solo `readlink` lee su
 payload; `execve` sigue resolviendo los symlinks del initramfs. Tampoco hay
 `fchdir` ni `statfs` todavía.
 
-Los relojes son nominales y no están calibrados: `ticks()` del LAPIC se divide
-por `TIMER_TICKS_PER_SEC = 100`. `CLOCK_REALTIME` suma el epoch fijo
-`1767225600` (2026-01-01T00:00:00Z); los monótonos parten de 0.
-`clock_getres` responde 1 ms para todos los clockid soportados.
-`nanosleep`/`clock_nanosleep` validan los argumentos pero no bloquean.
+Los relojes visibles usan el reloj monótono calibrado de `kernel-core`
+(`monotonic_nanos`, TSC calibrado contra el PIT; fallback a ticks nominales si
+falla la calibración). `CLOCK_REALTIME` suma el epoch del CMOS RTC instalado al
+arrancar (`set_realtime_epoch`), con respaldo `1767225600`
+(2026-01-01T00:00:00Z); los monótonos parten de 0. `clock_getres` informa del
+periodo del TSC (1 ns típico), de un tick nominal en el fallback o de 1 ms para
+los `*_COARSE`. `nanosleep`/`clock_nanosleep` validan los argumentos pero no
+bloquean.
 
 `kernel_main` monta un tmpfs en `/` con contenido de demostración:
 
@@ -109,8 +112,9 @@ hard links, rename de ficheros y xattrs con copy-up de datos, metadatos y
 xattrs sobre su upper; el rename de directorios devuelve `EXDEV`. Ext4 sigue
 read-only y no implementa las operaciones nuevas. Las mutaciones de ruta nuevas
 comprueban `MountFlags::RDONLY` y devuelven `-EROFS`; `unlink`/`rmdir` siguen
-delegando en el driver. El `flock` es independiente del filesystem y se indexa
-por `cache_id`, así que overlay, devfs y procfs devuelven `-EOPNOTSUPP`.
+delegando en el driver. El `flock` es independiente del filesystem y usa una
+clave estable por inodo: `cache_id` cuando existe, `filesystem_id + ino` en 9P
+y un dominio sintético por montaje para devtmpfs, procfs, sysfs y overlay.
 
 Cada proceso tiene su propia tabla de `FD_MAX = 512` descriptores; los hilos
 usan la tabla del líder del grupo (`current_resource_slot`), igual que sus VMAs
@@ -126,12 +130,16 @@ y su root:
 `u32` de vida del slot (`next_slot_token`/`fd_slot_token`); `fd_copy` conserva
 los tokens heredados y `epoll` usa ese token para descartar intereses de un fd
 cerrado cuyo número se reutilizó. `FdObject` es `Console { read, write }`, `File(FileObject)`,
-`PipeRead(Arc<PipeReadEnd>)`, `PipeWrite(Arc<PipeWriteEnd>)`,
+`CharDevice(CharObject)`, `PipeRead(Arc<PipeReadEnd>)`,
+`PipeWrite(Arc<PipeWriteEnd>)`, `PipeDual(Arc<PipeDualEnd>)`,
 `PtyMaster`/`PtySlave(PtyEnd)`, `Epoll(Arc<EpollState>)`,
 `Eventfd(Arc<Eventfd>)`, `Socket(Arc<NetSocket>)`, `FsContext(FsContext)` o
-`Mount(MountFd)`. `FileObject` envuelve el
-`File` con su ruta absoluta (para `fd_dir_path`) y su owner de `flock`, de modo
-que `dup`/`fork` comparten ruta, offset y lock. El pipe usa un buffer de 4 KiB y
+`Mount(MountFd)`. `FileObject` envuelve el `File` con su ruta absoluta (para
+`fd_dir_path`), su clave de inodo y su owner de `flock`; `CharObject` y los
+extremos de FIFO también guardan su owner, de modo que `dup`/`fork` comparten
+ruta, offset y lock; `fd_dup_from` instala el mismo `FdObject` compartido en
+otro slot para `SCM_RIGHTS` cross-slot (sockets, pipes y ficheros conservan
+opciones, `accept`/`listen`, cursor y flags). El pipe usa un buffer de 4 KiB y
 extremos con contadores, `EpollState` guarda la lista de intereses compartida
 por los duplicados, `Eventfd` conserva el contador y los flags
 `EFD_SEMAPHORE`/`O_NONBLOCK` a través de `dup`/`fork`, el pidfd comparte su
@@ -151,8 +159,10 @@ montaje son `MountPoint::id()` y coinciden con `statx(STX_MNT_ID)`.
 `dup`, `dup2` y `dup3` comparten el objeto y son la base de las redirecciones
 de ash (`echo hi > /tmp/x`, `echo x > /dev/null`). La tabla no se mantiene
 bloqueada durante la I/O bloqueante: se clona el Arc y se suelta el lock. La
-tabla de `flock` vive en `fd/flock.rs` y se indexa por `(fs_id, ino)`; el owner
-se libera en el `Drop` del último `FileObject`.
+tabla de `flock` vive en `fd/flock.rs` y se indexa por la clave estable del
+inodo (`cache_id`, `filesystem_id + ino` o dominio de montaje sintético); el
+owner se libera en el `Drop` del último objeto de descriptor (`FileObject` o
+`FdObject`).
 
 El heap es una arena estática de 64 MiB gestionada por `libs/free-list-alloc`
 (lista libre ordenada, first-fit, split y coalescing; `alloc`/`dealloc` reales).

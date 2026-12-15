@@ -119,6 +119,24 @@ pub fn fd_poll(slot: usize, fd: u64, events: i16) -> i16 {
             }
             revents
         }
+        FdObject::PipeDual(end) => {
+            let (readable, read_hangup) = end.poll_read();
+            let (writable, write_error) = end.poll_write();
+            let mut revents = 0;
+            if readable && events & POLLIN != 0 {
+                revents |= POLLIN;
+            }
+            if writable && events & POLLOUT != 0 {
+                revents |= POLLOUT;
+            }
+            if read_hangup {
+                revents |= POLLHUP;
+            }
+            if write_error {
+                revents |= POLLERR | POLLHUP;
+            }
+            revents
+        }
         // Nested epoll descriptors are not modelled: they never report
         // readiness on their own.
         FdObject::Epoll(_) => 0,

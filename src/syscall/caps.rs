@@ -13,10 +13,14 @@
 //! capability-based permission model this kernel does not have.
 //!
 //! Bits above [`CAP_LAST_CAP`] are not modelled; the version 3 words are
-//! truncated to [`CapabilitySets::ALL_KNOWN`] instead of failing. `capget`
-//! writes the header back next to the data, and `capset` keeps the ambient
-//! invariant `ambient ⊆ permitted ∩ inheritable` by clearing stale ambient
-//! bits, matching how Linux recomputes ambient state on a credential change.
+//! truncated to [`CapabilitySets::ALL_KNOWN`] instead of failing. When the
+//! caller passes another capability version, both calls write the preferred
+//! version 3 back into the user header (keeping the PID field untouched) before
+//! returning `EINVAL`, as Linux's `cap_validate_magic` does. `capget` with a
+//! null data pointer and version 3 returns success, and `capset` keeps the
+//! ambient invariant `ambient ⊆ permitted ∩ inheritable` by clearing stale
+//! ambient bits, matching how Linux recomputes ambient state on a credential
+//! change.
 
 use kernel_abi::Errno;
 use kernel_abi::caps::{
@@ -49,6 +53,12 @@ pub(super) fn sys_capget(header_ptr: u64, data_ptr: u64) -> i64 {
         Ok(header) => header,
         Err(errno) => return errno.as_i64(),
     };
+    if let Err(errno) = validate_header_version(header_ptr, header.version) {
+        return errno.as_i64();
+    }
+    if data_ptr == 0 {
+        return 0;
+    }
     let data = match capget_data(header) {
         Ok(data) => data,
         Err(errno) => return errno.as_i64(),
@@ -65,6 +75,9 @@ pub(super) fn sys_capset(header_ptr: u64, data_ptr: u64) -> i64 {
         Ok(header) => header,
         Err(errno) => return errno.as_i64(),
     };
+    if let Err(errno) = validate_header_version(header_ptr, header.version) {
+        return errno.as_i64();
+    }
     // Linux validates the magic and the target PID before copying the data.
     if let Err(errno) = capset_target(header) {
         return errno.as_i64();
@@ -110,13 +123,25 @@ fn capset_data(data: [CapUserData; CAP_DATA_ENTRIES]) -> Result<(), Errno> {
     kernel_result(set_current_credentials(new))
 }
 
-/// Check the only supported capability header version.
+/// Check the version field and write back [`LINUX_CAPABILITY_VERSION_3`].
+///
+/// Linux stores its preferred version in the user header before returning
+/// `EINVAL`, keeping `pid` untouched; a failed write is `EFAULT`.
+fn validate_header_version(header_ptr: u64, version: u32) -> Result<(), Errno> {
+    if version == LINUX_CAPABILITY_VERSION_3 {
+        return Ok(());
+    }
+    if write_user::<u32>(header_ptr, LINUX_CAPABILITY_VERSION_3) != 0 {
+        return Err(Errno::EFAULT);
+    }
+    Err(Errno::EINVAL)
+}
+
+/// Check the only supported capability header version without user memory.
 fn validate_version(version: u32) -> Result<(), Errno> {
     if version == LINUX_CAPABILITY_VERSION_3 {
         Ok(())
     } else {
-        // Linux writes its preferred version back before returning EINVAL;
-        // the writeback is not modelled because the header may be read-only.
         Err(Errno::EINVAL)
     }
 }
@@ -173,9 +198,12 @@ fn decode(data: [CapUserData; CAP_DATA_ENTRIES]) -> (u64, u64, u64) {
 
 /// Validate `capset` data against the old credentials.
 ///
-/// The checks follow the Linux order: effective must be a subset of permitted,
-/// permitted must stay inside the bounding set, and a caller without
-/// `CAP_SETPCAP` and a non-root effective UID may only reduce the three sets.
+/// The checks follow Linux's `cap_capset`: effective must be a subset of the
+/// new permitted set (it may raise bits already in permitted), permitted and
+/// inheritable can only shrink or stay inside the old sets, and inheritable
+/// stays inside the old inheritable/bounding union (without `CAP_SETPCAP` it
+/// also stays inside old inheritable/permitted). The bounding cap is kept from
+/// the previous model so the permitted set never escapes it.
 fn apply_capset(
     data: [CapUserData; CAP_DATA_ENTRIES],
     old: Credentials,
@@ -188,14 +216,13 @@ fn apply_capset(
     if effective & !permitted != 0 {
         return Err(Errno::EPERM);
     }
-    if permitted & !old.caps.bounding != 0 {
+    if permitted & !old.caps.bounding != 0 || permitted & !old.caps.permitted != 0 {
         return Err(Errno::EPERM);
     }
-    if !unrestricted(&old)
-        && (effective & !old.caps.effective != 0
-            || permitted & !old.caps.permitted != 0
-            || inheritable & !old.caps.inheritable != 0)
-    {
+    if !unrestricted(&old) && inheritable & !(old.caps.inheritable | old.caps.permitted) != 0 {
+        return Err(Errno::EPERM);
+    }
+    if inheritable & !(old.caps.inheritable | old.caps.bounding) != 0 {
         return Err(Errno::EPERM);
     }
 
@@ -208,9 +235,9 @@ fn apply_capset(
     Ok(new)
 }
 
-/// Whether the caller may raise sets without a reduction check.
+/// Whether the caller holds `CAP_SETPCAP` (root shortcut included).
 fn unrestricted(creds: &Credentials) -> bool {
-    creds.euid == 0 || creds.has_cap_effective(CAP_SETPCAP)
+    creds.has_cap_effective(CAP_SETPCAP)
 }
 
 /// Map a kernel result to its errno.
@@ -274,6 +301,11 @@ mod tests {
     fn header_version_and_target_rules() {
         assert_eq!(validate_version(LINUX_CAPABILITY_VERSION_3), Ok(()));
         assert_eq!(validate_version(0x2008_0521), Err(Errno::EINVAL));
+        assert_eq!(
+            validate_header_version(0, LINUX_CAPABILITY_VERSION_3),
+            Ok(())
+        );
+        assert_eq!(validate_header_version(0, 0x2008_0521), Err(Errno::EFAULT));
         assert_eq!(target_of(0), Ok(Target::Current));
         assert_eq!(target_of(1), Ok(Target::Current));
         assert_eq!(target_of(2), Ok(Target::Other(2)));
@@ -372,5 +404,163 @@ mod tests {
             capget_data(header(LINUX_CAPABILITY_VERSION_3, 0)),
             Err(Errno::EAGAIN)
         );
+    }
+
+    #[test]
+    fn capset_raises_effective_from_permitted() {
+        let bit = 1u64 << CAP_CHOWN;
+        let mut old = Credentials::root();
+        old.uid = 1000;
+        old.euid = 1000;
+        old.caps = CapabilitySets::empty();
+        old.caps.bounding = CapabilitySets::ALL_KNOWN;
+        old.caps.permitted = bit;
+
+        let new = apply_capset(raw_data(bit, bit, 0), old).expect("raise effective from permitted");
+        assert_eq!(new.caps.effective, bit);
+        assert_eq!(new.caps.permitted, bit);
+        assert_eq!(new.caps.inheritable, 0);
+    }
+
+    #[test]
+    fn capset_enforces_permitted_and_inheritable_rules() {
+        let bit = 1u64 << CAP_CHOWN;
+        let other = 1u64 << CAP_SETPCAP;
+        let mut old = Credentials::root();
+        old.uid = 1000;
+        old.euid = 1000;
+        old.caps = CapabilitySets::empty();
+        old.caps.bounding = CapabilitySets::ALL_KNOWN;
+        old.caps.permitted = bit;
+
+        assert_eq!(
+            apply_capset(raw_data(other, bit, 0), old),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            apply_capset(raw_data(bit, bit | other, 0), old),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            apply_capset(raw_data(0, bit, other), old),
+            Err(Errno::EPERM)
+        );
+
+        let new = apply_capset(raw_data(bit, bit, bit), old).expect("inheritable from permitted");
+        assert_eq!(new.caps.inheritable, bit);
+
+        let mut limited = Credentials::root();
+        limited.caps.bounding &= !bit;
+        assert_eq!(
+            apply_capset(raw_data(0, 0, bit), limited),
+            Err(Errno::EPERM)
+        );
+
+        // With CAP_SETPCAP, inheritable may grow inside the bounding set.
+        let mut privileged = Credentials::root();
+        privileged.caps = CapabilitySets::empty();
+        privileged.caps.bounding = CapabilitySets::ALL_KNOWN;
+        privileged.caps.permitted = bit;
+        let new = apply_capset(raw_data(0, bit, other), privileged)
+            .expect("CAP_SETPCAP inheritable growth");
+        assert_eq!(new.caps.inheritable, other);
+    }
+
+    #[test]
+    fn capget_and_capset_version_writeback_and_null_data() {
+        use core::ffi::c_void;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut c_void;
+        }
+
+        const ADDR: usize = 0x0058_0000;
+        const PAGE: usize = 0x1000;
+        const PROT_READ: i32 = 1;
+        const PROT_WRITE: i32 = 2;
+        const MAP_PRIVATE: i32 = 0x02;
+        const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
+        const MAP_ANONYMOUS: i32 = 0x20;
+
+        static PAGE_PTR: AtomicUsize = AtomicUsize::new(0);
+        let mapped = PAGE_PTR.load(Ordering::Relaxed);
+        let page = if mapped != 0 {
+            mapped as u64
+        } else {
+            // SAFETY: test-only anonymous mapping of an unused fixed page
+            // inside the low user window; arguments match the Linux mmap ABI.
+            let ptr = unsafe {
+                mmap(
+                    ADDR as *mut c_void,
+                    PAGE,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(ptr as isize, -1, "mmap of the capability test page failed");
+            assert_eq!(ptr as usize, ADDR);
+            PAGE_PTR.store(ptr as usize, Ordering::Relaxed);
+            ptr as u64
+        };
+
+        // SAFETY: `ptr` is inside the mapped test page and aligned to header.
+        unsafe { (page as *mut CapUserHeader).write_unaligned(header(0, 4321)) };
+        assert_eq!(
+            dispatch(nr::CAPGET, page, 0, 0, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+        // SAFETY: same mapped header read back after the syscall writeback.
+        let after = unsafe { (page as *const CapUserHeader).read_unaligned() };
+        assert_eq!(after.version, LINUX_CAPABILITY_VERSION_3);
+        assert_eq!(after.pid, 4321);
+
+        // A non-null data pointer still gets EINVAL from the invalid version.
+        let second = page + 64;
+        // SAFETY: `second` stays inside the mapped test page.
+        unsafe { (second as *mut CapUserHeader).write_unaligned(header(0x2008_0521, 99)) };
+        assert_eq!(
+            dispatch(nr::CAPGET, second, page + 128, 0, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+        // SAFETY: same mapped header read back after the syscall writeback.
+        let after = unsafe { (second as *const CapUserHeader).read_unaligned() };
+        assert_eq!(after.version, LINUX_CAPABILITY_VERSION_3);
+        assert_eq!(after.pid, 99);
+
+        // Version 3 with a null data pointer succeeds without touching the
+        // process table.
+        let third = page + 192;
+        // SAFETY: `third` stays inside the mapped test page.
+        unsafe {
+            (third as *mut CapUserHeader).write_unaligned(header(LINUX_CAPABILITY_VERSION_3, 77))
+        };
+        assert_eq!(dispatch(nr::CAPGET, third, 0, 0, 0, 0, 0), 0);
+        // SAFETY: same mapped header read back after the success.
+        let after = unsafe { (third as *const CapUserHeader).read_unaligned() };
+        assert_eq!(after.version, LINUX_CAPABILITY_VERSION_3);
+        assert_eq!(after.pid, 77);
+
+        // capset shares the same version writeback path.
+        let fourth = page + 256;
+        // SAFETY: `fourth` stays inside the mapped test page.
+        unsafe { (fourth as *mut CapUserHeader).write_unaligned(header(0, 55)) };
+        assert_eq!(
+            dispatch(nr::CAPSET, fourth, 0, 0, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+        // SAFETY: same mapped header read back after the syscall writeback.
+        let after = unsafe { (fourth as *const CapUserHeader).read_unaligned() };
+        assert_eq!(after.version, LINUX_CAPABILITY_VERSION_3);
+        assert_eq!(after.pid, 55);
     }
 }

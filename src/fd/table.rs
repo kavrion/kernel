@@ -14,7 +14,7 @@ use kernel_abi::Errno;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::char::CharDevice;
-use kernel_fs::vfs::File;
+use kernel_fs::vfs::{CacheId, File};
 
 use crate::net::NetSocket;
 use crate::process::MAX_PROCESSES;
@@ -24,7 +24,7 @@ use super::epoll::EpollState;
 use super::eventfd::Eventfd;
 use super::inotify::Inotify;
 use super::mount::{FsContext, MountFd};
-use super::pipe::{PipeReadEnd, PipeWriteEnd};
+use super::pipe::{PipeDualEnd, PipeReadEnd, PipeWriteEnd};
 use super::signalfd::Signalfd;
 use super::timerfd::Timerfd;
 
@@ -65,8 +65,10 @@ pub struct FileObject {
     pub(super) path_only: bool,
     /// Access mode bits (`O_RDONLY`/`O_WRONLY`/`O_RDWR`) reported by `F_GETFL`.
     pub(super) access: u32,
-    /// Owner token reserved for the pending advisory-lock (`flock`) support.
+    /// Owner token of the open file description's advisory `flock`.
     pub(super) flock_owner: Option<u64>,
+    /// Stable inode lock key recorded at open time, when derivable.
+    pub(super) flock_key: Option<CacheId>,
     /// `memfd_create(MFD_ALLOW_SEALING)` descriptor: seals may be added.
     pub(super) allow_sealing: bool,
     /// Applied `F_SEAL_*` mask.
@@ -111,6 +113,7 @@ impl FileObject {
             path_only,
             access: access & 0o3,
             flock_owner: None,
+            flock_key: None,
             allow_sealing: false,
             seals: 0,
             mountinfo_seen: crate::vfs::mount_generation(),
@@ -137,9 +140,19 @@ impl FileObject {
         self.flock_owner
     }
 
-    /// Record the advisory-lock owner token for the pending `flock` support.
+    /// Record the advisory-lock owner token of this open file description.
     pub fn set_flock_owner(&mut self, owner: Option<u64>) {
         self.flock_owner = owner;
+    }
+
+    /// Stable inode lock key stored when the descriptor was opened.
+    pub fn flock_key(&self) -> Option<CacheId> {
+        self.flock_key
+    }
+
+    /// Record the stable inode lock key used by `flock`.
+    pub fn set_flock_key(&mut self, key: CacheId) {
+        self.flock_key = Some(key);
     }
 
     /// Applied `F_SEAL_*` mask.
@@ -199,6 +212,10 @@ pub struct CharObject {
     pub write: bool,
     /// `O_NONBLOCK` is honoured by stream-like devices such as evdev.
     pub nonblock: bool,
+    /// Stable inode lock key of the devtmpfs node, when known.
+    pub flock_key: Option<CacheId>,
+    /// Owner token of the open description's advisory `flock`.
+    pub flock_owner: Option<u64>,
 }
 
 /// Object behind an open descriptor.
@@ -209,10 +226,12 @@ pub enum FdObject {
     File(FileObject),
     /// Dynamic character device with per-open driver state.
     CharDevice(CharObject),
-    /// Read end of an anonymous pipe.
+    /// Read end of an anonymous pipe or named FIFO.
     PipeRead(Arc<PipeReadEnd>),
-    /// Write end of an anonymous pipe.
+    /// Write end of an anonymous pipe or named FIFO.
     PipeWrite(Arc<PipeWriteEnd>),
+    /// Named FIFO opened `O_RDWR`: both ends of the same pipe.
+    PipeDual(Arc<PipeDualEnd>),
     /// An epoll instance shared by every duplicate of this descriptor.
     Epoll(Arc<EpollState>),
     /// Eventfd counter shared by every duplicate of this descriptor.
@@ -233,6 +252,21 @@ pub enum FdObject {
     FsContext(FsContext),
     /// Detached mount created by `fsmount(2)`.
     Mount(MountFd),
+}
+
+impl Drop for FdObject {
+    fn drop(&mut self) {
+        let owner = match self {
+            Self::CharDevice(object) => object.flock_owner.take(),
+            Self::PipeRead(end) => end.take_flock_owner(),
+            Self::PipeWrite(end) => end.take_flock_owner(),
+            Self::PipeDual(end) => end.take_flock_owner(),
+            _ => None,
+        };
+        if let Some(owner) = owner {
+            super::flock::release_owner(owner);
+        }
+    }
 }
 
 /// Monotonic token identifying one lifetime of a descriptor slot.

@@ -8,13 +8,11 @@
 //! [`crate::fd::fd_tcp_accepted`].
 
 use kernel_abi::Errno;
-use kernel_abi::flags::OpenFlags;
 use kernel_abi::structs::Ucred;
 use kernel_core::{KernelError, KernelResult};
 
 use kernel_net::unix::{UnixAddr, UnixSocketType};
 
-use super::rights::RightsProxy;
 use super::{
     Ipv4Addr, NetlinkSocket, SockOptValue, TcpSocket, TimestampState, UdpSocket, UnixSocket,
 };
@@ -30,8 +28,6 @@ pub enum NetSocket {
     Unix(UnixSocket),
     /// Netlink socket (route or kobject uevent).
     Netlink(NetlinkSocket),
-    /// Cross-process `SCM_RIGHTS` forwarding descriptor.
-    Proxy(RightsProxy),
 }
 
 /// A connection returned by [`NetSocket::accept`].
@@ -100,7 +96,6 @@ impl NetSocket {
             Self::Tcp(socket) => socket.read(buf),
             Self::Unix(socket) => socket.read(buf),
             Self::Netlink(socket) => socket.recv(buf),
-            Self::Proxy(proxy) => crate::fd::fd_read(proxy.slot(), proxy.fd(), buf),
         }
     }
 
@@ -111,7 +106,7 @@ impl NetSocket {
     pub fn recv_from(&self, buf: &mut [u8]) -> KernelResult<Option<(Ipv4Addr, u16, usize)>> {
         match self {
             Self::Udp(socket) => socket.recv_from(buf),
-            Self::Tcp(_) | Self::Unix(_) | Self::Netlink(_) | Self::Proxy(_) => {
+            Self::Tcp(_) | Self::Unix(_) | Self::Netlink(_) => {
                 Err(KernelError::Abi(Errno::EOPNOTSUPP))
             }
         }
@@ -124,7 +119,7 @@ impl NetSocket {
     ) -> KernelResult<Option<(Option<UnixAddr>, usize)>> {
         match self {
             Self::Unix(socket) => socket.recv_from(buf),
-            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) | Self::Proxy(_) => {
+            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) => {
                 Err(KernelError::Abi(Errno::EOPNOTSUPP))
             }
         }
@@ -133,9 +128,7 @@ impl NetSocket {
     /// Put a stream socket in passive mode; `EOPNOTSUPP` on datagrams.
     pub fn listen(&self, backlog: usize) -> KernelResult<()> {
         match self {
-            Self::Udp(_) | Self::Netlink(_) | Self::Proxy(_) => {
-                Err(KernelError::Abi(Errno::EOPNOTSUPP))
-            }
+            Self::Udp(_) | Self::Netlink(_) => Err(KernelError::Abi(Errno::EOPNOTSUPP)),
             Self::Tcp(socket) => socket.listen(backlog),
             Self::Unix(socket) => socket.listen(backlog),
         }
@@ -144,9 +137,7 @@ impl NetSocket {
     /// Pop an accepted connection; `EOPNOTSUPP` on datagrams.
     pub fn accept(&self, nonblock: bool) -> KernelResult<Option<AcceptedSocket>> {
         match self {
-            Self::Udp(_) | Self::Netlink(_) | Self::Proxy(_) => {
-                Err(KernelError::Abi(Errno::EOPNOTSUPP))
-            }
+            Self::Udp(_) | Self::Netlink(_) => Err(KernelError::Abi(Errno::EOPNOTSUPP)),
             Self::Tcp(socket) => socket
                 .accept(nonblock)
                 .map(|accepted| accepted.map(AcceptedSocket::Tcp)),
@@ -176,7 +167,6 @@ impl NetSocket {
                 socket.send(data)?;
                 Ok(data.len())
             }
-            Self::Proxy(proxy) => crate::fd::fd_write(proxy.slot(), proxy.fd(), data),
         }
     }
 
@@ -184,7 +174,7 @@ impl NetSocket {
     pub fn send_unix_to(&self, addr: &UnixAddr, data: &[u8]) -> KernelResult<usize> {
         match self {
             Self::Unix(socket) => socket.send_to(addr, data),
-            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) | Self::Proxy(_) => {
+            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) => {
                 Err(KernelError::Abi(Errno::EOPNOTSUPP))
             }
         }
@@ -193,7 +183,7 @@ impl NetSocket {
     /// `shutdown(2)` dispatched to the concrete socket.
     pub fn shutdown(&self, how: u64) -> KernelResult<()> {
         match self {
-            Self::Udp(_) | Self::Netlink(_) | Self::Proxy(_) => Ok(()),
+            Self::Udp(_) | Self::Netlink(_) => Ok(()),
             Self::Tcp(socket) => socket.shutdown(how),
             Self::Unix(socket) => socket.shutdown(how),
         }
@@ -206,14 +196,6 @@ impl NetSocket {
             Self::Tcp(socket) => socket.readable(),
             Self::Unix(socket) => socket.readable(),
             Self::Netlink(socket) => socket.readable(),
-            Self::Proxy(proxy) => {
-                let revents = crate::fd::fd_poll(
-                    proxy.slot(),
-                    proxy.fd(),
-                    crate::fd::POLLIN | crate::fd::POLLHUP | crate::fd::POLLERR,
-                );
-                revents & (crate::fd::POLLIN | crate::fd::POLLHUP | crate::fd::POLLERR) != 0
-            }
         }
     }
 
@@ -224,11 +206,6 @@ impl NetSocket {
             Self::Tcp(socket) => socket.writable(),
             Self::Unix(socket) => socket.writable(),
             Self::Netlink(socket) => socket.writable(),
-            Self::Proxy(proxy) => {
-                crate::fd::fd_poll(proxy.slot(), proxy.fd(), crate::fd::POLLOUT)
-                    & crate::fd::POLLOUT
-                    != 0
-            }
         }
     }
 
@@ -237,11 +214,6 @@ impl NetSocket {
         match self {
             Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) => false,
             Self::Unix(socket) => socket.hangup(),
-            Self::Proxy(proxy) => {
-                crate::fd::fd_poll(proxy.slot(), proxy.fd(), crate::fd::POLLHUP)
-                    & crate::fd::POLLHUP
-                    != 0
-            }
         }
     }
 
@@ -250,7 +222,7 @@ impl NetSocket {
         match self {
             Self::Udp(socket) => socket.local_addr(),
             Self::Tcp(socket) => socket.local_addr(),
-            Self::Unix(_) | Self::Netlink(_) | Self::Proxy(_) => None,
+            Self::Unix(_) | Self::Netlink(_) => None,
         }
     }
 
@@ -259,7 +231,7 @@ impl NetSocket {
         match self {
             Self::Udp(socket) => socket.peer_addr(),
             Self::Tcp(socket) => socket.peer_addr(),
-            Self::Unix(_) | Self::Netlink(_) | Self::Proxy(_) => None,
+            Self::Unix(_) | Self::Netlink(_) => None,
         }
     }
 
@@ -267,7 +239,7 @@ impl NetSocket {
     pub fn local_unix(&self) -> Option<UnixAddr> {
         match self {
             Self::Unix(socket) => socket.local_addr(),
-            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) | Self::Proxy(_) => None,
+            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) => None,
         }
     }
 
@@ -275,14 +247,14 @@ impl NetSocket {
     pub fn peer_unix(&self) -> Option<UnixAddr> {
         match self {
             Self::Unix(socket) => socket.peer_addr(),
-            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) | Self::Proxy(_) => None,
+            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) => None,
         }
     }
 
     /// Whether a local socket completed a connection.
     pub fn is_connected(&self) -> bool {
         match self {
-            Self::Udp(_) | Self::Netlink(_) | Self::Proxy(_) => false,
+            Self::Udp(_) | Self::Netlink(_) => false,
             Self::Tcp(socket) => socket.peer_addr().is_some(),
             Self::Unix(socket) => socket.is_connected(),
         }
@@ -291,7 +263,7 @@ impl NetSocket {
     /// Whether a stream socket is listening.
     pub fn is_listening(&self) -> bool {
         match self {
-            Self::Udp(_) | Self::Netlink(_) | Self::Proxy(_) => false,
+            Self::Udp(_) | Self::Netlink(_) => false,
             Self::Tcp(socket) => socket.is_listening(),
             Self::Unix(socket) => socket.is_listening(),
         }
@@ -301,7 +273,7 @@ impl NetSocket {
     pub fn unix_kind(&self) -> Option<UnixSocketType> {
         match self {
             Self::Unix(socket) => Some(socket.kind()),
-            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) | Self::Proxy(_) => None,
+            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) => None,
         }
     }
 
@@ -310,8 +282,6 @@ impl NetSocket {
         match self {
             Self::Unix(socket) => socket.nonblock(),
             Self::Netlink(socket) => socket.nonblock(),
-            Self::Proxy(proxy) => crate::fd::fd_status_flags(proxy.slot(), proxy.fd())
-                .is_ok_and(|flags| flags & OpenFlags::NONBLOCK.bits() != 0),
             Self::Udp(_) | Self::Tcp(_) => false,
         }
     }
@@ -321,16 +291,6 @@ impl NetSocket {
         match self {
             Self::Unix(socket) => socket.set_nonblock(nonblock),
             Self::Netlink(socket) => socket.set_nonblock(nonblock),
-            Self::Proxy(proxy) => {
-                if let Ok(mut flags) = crate::fd::fd_status_flags(proxy.slot(), proxy.fd()) {
-                    if nonblock {
-                        flags |= OpenFlags::NONBLOCK.bits();
-                    } else {
-                        flags &= !OpenFlags::NONBLOCK.bits();
-                    }
-                    let _ = crate::fd::fd_set_status_flags(proxy.slot(), proxy.fd(), flags);
-                }
-            }
             Self::Udp(_) | Self::Tcp(_) => {}
         }
     }
@@ -342,7 +302,6 @@ impl NetSocket {
             Self::Tcp(socket) => socket.set_option(level, optname, value),
             Self::Unix(socket) => socket.set_option(level, optname, value),
             Self::Netlink(socket) => socket.set_option(level, optname, value),
-            Self::Proxy(_) => Err(Errno::ENOPROTOOPT),
         }
     }
 
@@ -353,7 +312,6 @@ impl NetSocket {
             Self::Tcp(socket) => socket.get_option(level, optname),
             Self::Unix(socket) => socket.get_option(level, optname),
             Self::Netlink(socket) => socket.get_option(level, optname),
-            Self::Proxy(_) => Err(Errno::ENOPROTOOPT),
         }
     }
 
@@ -364,7 +322,6 @@ impl NetSocket {
             Self::Tcp(socket) => socket.timestamp_state(),
             Self::Unix(socket) => socket.timestamp_state(),
             Self::Netlink(socket) => socket.timestamp_state(),
-            Self::Proxy(_) => TimestampState::default(),
         }
     }
 
@@ -373,7 +330,7 @@ impl NetSocket {
         match self {
             Self::Unix(socket) => socket.passcred(),
             Self::Netlink(socket) => socket.passcred(),
-            Self::Udp(_) | Self::Tcp(_) | Self::Proxy(_) => false,
+            Self::Udp(_) | Self::Tcp(_) => false,
         }
     }
 
@@ -381,7 +338,7 @@ impl NetSocket {
     pub fn peer_cred(&self) -> Option<Ucred> {
         match self {
             Self::Unix(socket) => Some(socket.peer_cred()),
-            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) | Self::Proxy(_) => None,
+            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) => None,
         }
     }
 }
@@ -393,7 +350,6 @@ impl core::fmt::Debug for NetSocket {
             Self::Tcp(_) => f.write_str("NetSocket::Tcp"),
             Self::Unix(_) => f.write_str("NetSocket::Unix"),
             Self::Netlink(_) => f.write_str("NetSocket::Netlink"),
-            Self::Proxy(_) => f.write_str("NetSocket::Proxy"),
         }
     }
 }

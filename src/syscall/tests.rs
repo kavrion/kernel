@@ -16,7 +16,6 @@ use kernel_abi::time::{
 use kernel_abi::types::{Mode, at, seek};
 use kernel_core::KernelError;
 use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT};
-use kernel_core::arch::x86_64::timer;
 use kernel_core::task::TaskState;
 use kernel_fs::path::MAX_PATH_LEN;
 
@@ -1440,9 +1439,10 @@ fn nominal_clock_values_are_plausible() {
         assert!((0..1_000_000_000).contains(&timespec.tv_nsec));
     }
     assert!(nominal_timespec(CLOCK_REALTIME).unwrap().tv_sec >= REALTIME_EPOCH);
+    let before = i64::try_from(kernel_core::arch::monotonic_nanos() / 1_000_000_000).unwrap();
     let monotonic = nominal_timespec(CLOCK_MONOTONIC).unwrap();
-    let expected = i64::try_from(timer::ticks() / TIMER_TICKS_PER_SEC).unwrap();
-    assert_eq!(monotonic.tv_sec, expected);
+    let after = i64::try_from(kernel_core::arch::monotonic_nanos() / 1_000_000_000).unwrap();
+    assert!((before..=after).contains(&monotonic.tv_sec));
     assert_eq!(nominal_timespec(-1).unwrap_err(), Errno::EINVAL);
 }
 
@@ -2065,6 +2065,10 @@ fn umask_needs_the_process_table() {
 
 #[test]
 fn poll_and_ppoll_validate_the_user_buffers() {
+    // Serializing with the fake-table tests keeps this slot-less probe without
+    // a process table even while other tests run in parallel.
+    let _table = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    crate::process::test_support::clear();
     // No process table is needed while the pointers are invalid.
     assert_eq!(
         dispatch(nr::PPOLL, 0, 0, 1, 0, 0, 0),

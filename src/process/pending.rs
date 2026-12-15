@@ -730,6 +730,7 @@ pub(crate) fn block_on_console_read(ptr: u64, len: u64) -> KernelResult<()> {
 ///
 /// Caller must hold the process table.
 pub(super) fn wake_console_waiters_locked(table: &mut ProcessTable) {
+    crate::fd::note_activity();
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {
         if !matches!(entry, Some(Pending::ConsoleRead { .. })) {
@@ -830,6 +831,7 @@ pub(crate) fn wake_pipe_waiters(pipe: &Arc<Pipe>, waiter: PipeWaiter) {
 /// Pending completion runs with `PROCESSES` locked; taking it again inside a
 /// pipe read/write would deadlock, so the completion path calls this variant.
 fn wake_pipe_waiters_locked(table: &mut ProcessTable, pipe: &Arc<Pipe>, waiter: PipeWaiter) {
+    crate::fd::note_activity();
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {
         let matches = match (waiter, entry) {
@@ -873,6 +875,7 @@ pub(crate) fn wake_eventfd_waiters(eventfd: &Arc<Eventfd>) {
 /// Pending completion runs with `PROCESSES` locked; taking it again inside a
 /// read/write would deadlock, so the completion path calls this variant.
 fn wake_eventfd_waiters_locked(table: &mut ProcessTable, eventfd: &Arc<Eventfd>) {
+    crate::fd::note_activity();
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {
         let matches = match entry {
@@ -901,6 +904,7 @@ fn wake_eventfd_waiters_locked(table: &mut ProcessTable, eventfd: &Arc<Eventfd>)
 /// re-evaluates its mask and consumes a record or blocks again. `poll`/`epoll`
 /// waiters are woken too because they may watch the signalfd descriptor.
 pub(crate) fn wake_signalfd_waiters(table: &mut ProcessTable) {
+    crate::fd::note_activity();
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {
         let matches = matches!(
@@ -925,6 +929,7 @@ pub(crate) fn wake_signalfd_waiters(table: &mut ProcessTable) {
 /// re-evaluates its queue. `poll`/`epoll` waiters are woken too because they
 /// may watch the descriptor.
 pub(crate) fn wake_inotify_waiters() {
+    crate::fd::note_activity();
     let mut table = PROCESSES.lock();
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {
@@ -949,6 +954,7 @@ pub(crate) fn wake_inotify_waiters() {
 /// that includes one, so all pollers are woken; their completion re-evaluates
 /// `fd_poll` and filters spurious wake-ups. Pending entries stay in place.
 pub(crate) fn wake_net_waiters() {
+    crate::fd::note_activity();
     let mut table = PROCESSES.lock();
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {
@@ -984,6 +990,7 @@ pub(crate) fn wake_poll_waiters() {
 /// Child exit uses this so processes watching pidfds with epoll/poll wake and
 /// observe the zombie. Completion filters spurious wake-ups.
 pub(super) fn wake_poll_waiters_locked(table: &mut ProcessTable) {
+    crate::fd::note_activity();
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {
         if !matches!(entry, Some(Pending::Poll { .. } | Pending::Epoll { .. })) {
@@ -1030,6 +1037,7 @@ pub(crate) fn wake_pty_waiters(pair: &Arc<PtyPair>) {
 
 /// [`wake_pty_waiters`] for callers that already hold `PROCESSES`.
 pub(super) fn wake_pty_waiters_locked(table: &mut ProcessTable, pair: &Arc<PtyPair>) {
+    crate::fd::note_activity();
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {
         let matches = match entry {
@@ -1121,6 +1129,7 @@ fn min_deadline(left: Option<u64>, right: Option<u64>) -> Option<u64> {
 /// deadline and returns 0 (or the ready events) if no descriptor became ready
 /// in the meantime.
 pub(crate) fn wake_expired_io(table: &mut ProcessTable) {
+    crate::fd::note_activity();
     let now = timer::ticks();
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {

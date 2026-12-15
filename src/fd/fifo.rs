@@ -8,6 +8,11 @@
 //! `open` crea un pipe nuevo. Eso conserva `EOF` (sin escritores) y `EPIPE`
 //! (sin lectores) sin ningún estado extra.
 //!
+//! Una apertura `O_RDWR` crea un [`PipeDualEnd`] que cuenta a la vez como
+//! lector y escritor del mismo pipe. Mientras ese descriptor siga abierto sus
+//! dos extremos mantienen vivos los contadores, así que otros cierres no
+//! provocan EOF ni `EPIPE` prematuros.
+//!
 //! Orden de bloqueo: el registro se toma por encima del estado interno de
 //! [`Pipe`] y se libera antes de soltar extremos huérfanos, porque el `Drop` de
 //! un extremo despierta waiters a través de `PROCESSES`. Sólo se guardan
@@ -64,10 +69,10 @@ static FIFOS: SpinLock<BTreeMap<CacheId, Entry>> = SpinLock::new(BTreeMap::new()
 
 /// Abre el extremo de un FIFO con nombre.
 ///
-/// `O_RDONLY` y `O_WRONLY` se resuelven aquí; el resto de la capa de
-/// descriptores ya rechazó el modo de acceso inválido. `O_RDWR` se rechaza con
-/// `EINVAL` de forma deliberada: el modelo actual tiene extremos separados y
-/// no admite un descriptor que sea lector y escritor a la vez.
+/// `O_RDONLY`, `O_WRONLY` y `O_RDWR` se resuelven aquí; el resto de la capa de
+/// descriptores ya rechazó el modo de acceso inválido. `O_RDWR` abre un
+/// descriptor dual que es lector y escritor del mismo `Pipe` y nunca bloquea,
+/// como en Linux. El `O_NONBLOCK` de la apertura se guarda en cada extremo.
 pub(crate) fn open(inode: &dyn Inode, flags: OpenFlags) -> KernelResult<FdObject> {
     let id = inode
         .cache_id()
@@ -76,7 +81,7 @@ pub(crate) fn open(inode: &dyn Inode, flags: OpenFlags) -> KernelResult<FdObject
     match flags.bits() & ACCESS_MASK {
         ACCESS_RDONLY => Ok(open_read(id, nonblock)),
         ACCESS_WRONLY => Ok(open_write(id, nonblock)),
-        ACCESS_RDWR | ACCESS_MASK => Err(KernelError::InvalidArgument),
+        ACCESS_RDWR => Ok(open_dual(id, nonblock)),
         _ => Err(KernelError::InvalidArgument),
     }
 }
@@ -87,7 +92,7 @@ fn open_read(id: CacheId, nonblock: bool) -> FdObject {
         registry.retain(|_, entry| !entry.is_dead());
         match registry.get(&id).and_then(|entry| entry.pipe.upgrade()) {
             Some(pipe) => {
-                let end = Pipe::attach_read(Arc::clone(&pipe), nonblock);
+                let end = Pipe::attach_read_fifo(Arc::clone(&pipe), nonblock, id);
                 if let Some(entry) = registry.get_mut(&id) {
                     entry.read = Arc::downgrade(&end);
                 }
@@ -95,8 +100,9 @@ fn open_read(id: CacheId, nonblock: bool) -> FdObject {
             }
             None => {
                 let (read, write) = Pipe::create(nonblock);
-                let _ = registry.insert(id, Entry::new(&read, &write));
-                (read, Some(write))
+                let end = Pipe::attach_read_fifo(Arc::clone(read.pipe_arc()), nonblock, id);
+                let _ = registry.insert(id, Entry::new(&end, &write));
+                (end, Some((read, write)))
             }
         }
     };
@@ -112,7 +118,7 @@ fn open_write(id: CacheId, nonblock: bool) -> FdObject {
         registry.retain(|_, entry| !entry.is_dead());
         match registry.get(&id).and_then(|entry| entry.pipe.upgrade()) {
             Some(pipe) => {
-                let end = Pipe::attach_write(Arc::clone(&pipe), nonblock);
+                let end = Pipe::attach_write_fifo(Arc::clone(&pipe), nonblock, id);
                 if let Some(entry) = registry.get_mut(&id) {
                     entry.write = Arc::downgrade(&end);
                 }
@@ -120,11 +126,33 @@ fn open_write(id: CacheId, nonblock: bool) -> FdObject {
             }
             None => {
                 let (read, write) = Pipe::create(nonblock);
-                let _ = registry.insert(id, Entry::new(&read, &write));
-                (write, Some(read))
+                let end = Pipe::attach_write_fifo(Arc::clone(write.pipe_arc()), nonblock, id);
+                let _ = registry.insert(id, Entry::new(&read, &end));
+                (end, Some((read, write)))
             }
         }
     };
     drop(orphan);
     FdObject::PipeWrite(end)
+}
+
+fn open_dual(id: CacheId, nonblock: bool) -> FdObject {
+    let (end, orphan) = {
+        let mut registry = FIFOS.lock();
+        registry.retain(|_, entry| !entry.is_dead());
+        match registry.get(&id).and_then(|entry| entry.pipe.upgrade()) {
+            Some(pipe) => {
+                let end = Pipe::attach_dual_fifo(Arc::clone(&pipe), nonblock, id);
+                (end, None)
+            }
+            None => {
+                let (read, write) = Pipe::create(nonblock);
+                let end = Pipe::attach_dual_fifo(Arc::clone(read.pipe_arc()), nonblock, id);
+                let _ = registry.insert(id, Entry::new(&read, &write));
+                (end, Some((read, write)))
+            }
+        }
+    };
+    drop(orphan);
+    FdObject::PipeDual(end)
 }

@@ -45,10 +45,11 @@
 //! receives remain destructive. `recvmsg`/`sendmsg` exist for every socket
 //! family and attach `SCM_CREDENTIALS`, `SCM_RIGHTS` (`AF_UNIX`) and receive
 //! timestamp cmsgs (`SO_TIMESTAMP*`, `SO_TIMESTAMPNS*`, `SO_TIMESTAMPING*`
-//! OLD/NEW) when enabled. Cross-slot `SCM_RIGHTS` delivery uses a forwarding
-//! [`NetSocket::Proxy`] descriptor because the descriptor table is private to
-//! `fd/`; same-slot delivery duplicates the real object, so only the
-//! cross-process fallback keeps generic socket `fstat`/`lseek` answers. TCP implements
+//! OLD/NEW) when enabled. Cross-slot `SCM_RIGHTS` delivery installs the same
+//! shared `FdObject` reference in the receiver table through
+//! `fd::fd_dup_from`, so sockets, pipes and files keep the shared open-file
+//! description semantics (socket options, accept/listen, cursor and flags).
+//! TCP implements
 //! passive `listen`/`accept` (with `accept4`/`SOCK_CLOEXEC` and
 //! `SOCK_NONBLOCK` stored on the accepted descriptor), but still has no
 //! retransmission, timers or dynamic window, and the stack only understands

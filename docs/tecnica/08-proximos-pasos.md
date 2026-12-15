@@ -47,7 +47,7 @@ archivos 01 a 07.
    (81), `statfs` (137), `faccessat2` (439), `openat2` (437) y `fchmodat2`
    (452); la tabla real de conflictos de los locks POSIX de `fcntl`
    (`F_SETLK`/`F_SETLKW`/`F_GETLK`, hoy validados como no-op);
-   `O_RDWR` de FIFO y `mknod` de char/block/socket; el rename de directorios en
+   `mknod` de char/block/socket; el rename de directorios en
    overlay, la unificación de los alias lower no copiados y el workdir
    transaccional. El `dirfd` actual guarda la ruta absoluta al abrir; un rename
    de directorio o un cambio de montaje puede dejarla obsoleta, y no hay
@@ -80,9 +80,9 @@ archivos 01 a 07.
   faltan retransmisión/RTO, temporizadores y ventana dinámica.
 - `O_NONBLOCK` y `MSG_DONTWAIT` generales por descriptor de socket en UDP/TCP;
   `socketpair`, `sendmsg` AF_UNIX/netlink y `recvmsg` con `SCM_CREDENTIALS`,
-  `SCM_RIGHTS` y timestamps ya están cableados. Quedan `SCM_PIDFD` (solo
-  `SO_PASSPIDFD` almacenado), el proxy cross-slot de `SCM_RIGHTS` sin
-  `fstat`/`lseek` de ficheros y los filtros BPF reales.
+  `SCM_RIGHTS` (incluida la entrega cross-slot con el mismo `FdObject`
+  compartido) y timestamps ya están cableados. Quedan `SCM_PIDFD` (solo
+  `SO_PASSPIDFD` almacenado) y los filtros BPF reales.
 - Checksum UDP de salida, reensamblado de fragmentos IPv4 y errores ICMP.
 - IPv6, renovación DHCP, resolución DNS en kernel, rutas múltiples y varias
   interfaces. `setsockopt`/`getsockopt` ya cubren `SOL_SOCKET` (timestamps,
@@ -116,8 +116,9 @@ archivos 01 a 07.
 
 - Futex compartido, `REQUEUE`/`WAKE_OP`/timeouts y procesamiento de la robust
   list en `exit`.
-- `epoll` avanzado (`EPOLLET`, `EPOLLONESHOT`, anidamiento), `rseq`/`pselect`
-  completos y calibración del tick para timeouts reales. `eventfd` ya está
+- `epoll` avanzado (`EPOLLONESHOT`, anidamiento), `rseq`/`pselect`
+  completos y calibración del tick para timeouts reales. `EPOLLET` ya está
+  soportado (necesario para `dbus-broker`). `eventfd` ya está
   implementado con `Pending::EventfdRead` y readiness en `poll`/`epoll`.
 - El bloqueo de `wait4`, pipes, PTY, eventfd, futex privado, `poll`/`epoll`,
   `flock` y `NetRead` ya está implementado; `flock` usa `Pending::Flock` y
@@ -242,8 +243,10 @@ timeout del laboratorio: usar `cargo xtask image --release`.
 
 Pendiente:
 
-1. Servicios no bloqueantes: `dbus-broker`, sockets `dm-event`/`systemd-coredump`,
-   `ldconfig` (`203/EXEC`) y symlink `/dev/log`.
+1. Servicios no bloqueantes: `dbus-broker`, socket `systemd-coredump` y symlink
+   `/dev/log`. `dm-event.socket` (FIFOs `O_RDWR`) y el lock de `/dev/console` ya
+   tienen soporte en host y quedan por validar en QEMU. El loader ya soporta
+   static PIE (`ldconfig`); queda validar `ldconfig.service` en QEMU.
 2. Sandbox real: namespaces de montaje por proceso, `open_tree`/`fspick`/
    `mount_setattr`, seccomp, file capabilities y permisos VFS.
 3. cgroup2 (`cgroup.events`), inotify real sin shim por `(fs_id, ino)` y

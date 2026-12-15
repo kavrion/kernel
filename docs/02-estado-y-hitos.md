@@ -115,7 +115,8 @@ advisory (`SH`/`EX`/`UN`/`NB`, owner por open-file-description y bloqueo con
 F3.1-c cerró `mknod`/`mknodat` (133/259) y los FIFOs con nombre: tmpfs crea
 ficheros regulares vacíos y FIFOs y rechaza char/block/socket con
 `EOPNOTSUPP`; el VFS aplica el guard `RDONLY` y `fd/fifo.rs` comparte un `Pipe`
-por inodo con `O_RDONLY`/`O_WRONLY` y `O_NONBLOCK` (`O_RDWR` `EINVAL`). El
+por inodo con `O_RDONLY`/`O_WRONLY` y `O_NONBLOCK` (después se añadió `O_RDWR`
+con `PipeDual`). El
 overlay soporta hard links con copy-up, rename de ficheros con whiteouts y
 xattrs; el rename de directorios sigue devolviendo `EXDEV`. F3.2 cerró la red:
 virtio-net legacy, `NetStack` con ARP/IPv4/ICMP echo/UDP/TCP cliente, la pila
@@ -155,7 +156,7 @@ journal de ext4, virtio-fs y el AUR real; en 9p no hay xattrs nativos,
 `mknod` solo crea REG/FIFO, cada operación usa un fid temporal, `UTIME_NOW` fija
 la época (limitación del VFS), `fsync`/`fdatasync` validan el fd y devuelven 0
 sin enviar `Tfsync` al servidor, y los wrappers creados antes de un rename
-quedan obsoletos. En la superficie local siguen `O_RDWR` de FIFO, `mknod` de
+quedan obsoletos. En la superficie local siguen `mknod` de
 char/block/socket, el rename de directorios overlay, la unificación de alias
 lower no copiados, el `dirfd` con ruta obsoleta tras rename de directorio, la
 tabla de conflictos de los locks POSIX de `fcntl` (la validación ya existe) y
@@ -192,8 +193,8 @@ legacy); después se cerró el camino local de `xpm` (main `ET_DYN` alto,
 paquetes `xpm` por HTTP (falla después de la extracción), TLS/GPG, `xpm-aur` y
 DHCP y el resto de la pila de red. El overlay mantiene `EXDEV`
 al renombrar directorios, no unifica alias lower que nunca se copiaron y no usa
-el workdir; los FIFOs no admiten `O_RDWR` y `mknod` solo crea ficheros regulares
-y FIFOs.
+el workdir; los FIFOs admiten `O_RDWR` y `mknod` solo crea ficheros regulares y
+FIFOs.
 
 F2 y F2.1 cubren `poll`/`ppoll`, la familia `epoll` básica, región alta, VMAs,
 `mmap`/`munmap`/`mprotect` reales, page cache compartida con pins por PTE,
@@ -260,9 +261,12 @@ y ~60 s en `F6_SYSTEMD_NOCONTAINER=1` con login. `filemap-smoke.py` también es
 verde. La imagen debe compilarse con `cargo xtask image --release`: en debug el
 kernel es demasiado lento para el arranque completo.
 
-Quedan como deuda no bloqueante `dbus-broker.service` (status 1), los sockets
-`dm-event`/`systemd-coredump` (`EINVAL`), `ldconfig` (`203/EXEC`), el enlace
-`/dev/log` (`ENOSYS`) y el aviso de bloqueo de `/dev/console` del getty. El
+Quedan como deuda no bloqueante `dbus-broker.service` (status 1), el socket
+`systemd-coredump` (`EINVAL`) y el enlace `/dev/log` (`ENOSYS`); el soporte de
+FIFOs `O_RDWR` para `dm-event.socket` y del lock de `/dev/console` ya está en
+host y queda pendiente de validar en QEMU. El loader ya trata `/usr/bin/ldconfig`
+como static PIE (`ET_DYN` sin `PT_INTERP`) con bias y auxv; falta validar
+`ldconfig.service` en QEMU. El
 sandbox real de systemd sigue pendiente de namespaces (`unshare`/`setns`,
 tabla de montajes por proceso), `open_tree`/`fspick`/`mount_setattr`, seccomp,
 file capabilities y comprobación de permisos VFS. La deuda detallada está en

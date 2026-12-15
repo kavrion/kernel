@@ -93,7 +93,11 @@ inanición está acotada porque toda tarea `Runnable` con menor `vruntime` gana
 en la siguiente selección, pero no hay garantía de latencia.
 
 El quantum del LAPIC no está calibrado: `TIMER_INITIAL_COUNT = 100_000` con
-divide-by-16 deja el tick en decenas de milisegundos en QEMU/TCG. Las primeras
+divide-by-16 deja el tick en decenas de milisegundos en QEMU/TCG. El reloj
+visible de usuario (`clock_gettime`, `sysinfo`, `/proc/uptime`, `timerfd` y
+`ITIMER_REAL`) usa el reloj monótono calibrado por TSC de `kernel-core`, que
+sigue avanzando con `IF=0`; el quantum del scheduler y los timeouts de
+`poll`/`epoll` continúan en ticks nominales del LAPIC. Las primeras
 8 preempciones de un arranque se registran como
 `kernel: preempt <n> from=<pid> to=<pid>`; `process::preemptions()` expone el
 contador total. En el smoke `spin`, el padre llama `sched_yield` en el bucle de

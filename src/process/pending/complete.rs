@@ -875,12 +875,20 @@ fn complete_net_accept(
 
     match socket.accept(nonblock) {
         Ok(Some(accepted)) => {
-            let Some((ip, port)) = accepted.peer_addr() else {
-                set_frame_result(frame, Errno::EINVAL.as_i64());
-                set_slot_state(table, slot, TaskState::Running);
-                return PendingOutcome::Ready;
+            let stored = match &accepted {
+                crate::net::AcceptedSocket::Unix(unix) => {
+                    store_unix_sockaddr_for(root, addr, addrlen_ptr, unix.peer_addr().as_ref())
+                }
+                crate::net::AcceptedSocket::Tcp(_) => {
+                    let Some((ip, port)) = accepted.peer_addr() else {
+                        set_frame_result(frame, Errno::EINVAL.as_i64());
+                        set_slot_state(table, slot, TaskState::Running);
+                        return PendingOutcome::Ready;
+                    };
+                    store_sockaddr_for(root, addr, addrlen_ptr, ip, port)
+                }
             };
-            if let Err(errno) = store_sockaddr_for(root, addr, addrlen_ptr, ip, port) {
+            if let Err(errno) = stored {
                 set_frame_result(frame, errno.as_i64());
                 set_slot_state(table, slot, TaskState::Running);
                 return PendingOutcome::Ready;
@@ -908,6 +916,52 @@ fn complete_net_accept(
             PendingOutcome::Ready
         }
     }
+}
+
+/// Write a `sockaddr_un` and its truncated length for a completed `accept`.
+///
+/// Completion runs with the target address space active but `PROCESSES` held,
+/// so every user range is validated against `root` explicitly. A null `addr`
+/// suppresses the peer address; `addrlen_ptr` must name a writable length.
+fn store_unix_sockaddr_for(
+    root: Frame,
+    addr: u64,
+    addrlen_ptr: u64,
+    name: Option<&kernel_net::unix::UnixAddr>,
+) -> Result<(), Errno> {
+    use kernel_net::unix;
+    if addr == 0 {
+        return Ok(());
+    }
+    if addrlen_ptr == 0 {
+        return Err(Errno::EFAULT);
+    }
+    let capacity = {
+        let Some(bytes) = crate::syscall::user_slice_mut_for(root, addrlen_ptr, 4) else {
+            return Err(Errno::EFAULT);
+        };
+        let mut raw = [0u8; 4];
+        raw.copy_from_slice(bytes);
+        u32::from_ne_bytes(raw) as usize
+    };
+    if capacity < 2 {
+        return Err(Errno::EINVAL);
+    }
+    let capacity = capacity.min(unix::SOCKADDR_UN_LEN);
+    let (bytes, length) = unix::encode_addr(name);
+    let written = length.min(capacity);
+    if written == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let Some(buffer) = crate::syscall::user_slice_mut_for(root, addr, written) else {
+        return Err(Errno::EFAULT);
+    };
+    buffer.copy_from_slice(&bytes[..written]);
+    let Some(length) = crate::syscall::user_slice_mut_for(root, addrlen_ptr, 4) else {
+        return Err(Errno::EFAULT);
+    };
+    length.copy_from_slice(&(written as u32).to_ne_bytes());
+    Ok(())
 }
 
 /// Write a `sockaddr_in` and its length for a completed `recvfrom`.

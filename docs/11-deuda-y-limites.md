@@ -25,9 +25,11 @@ estado verificado, en [docs/README.md](README.md).
   simplificado (solo se restaura la máscara guardada) y la pila de señal se
   valida contra la ventana de usuario baja o alta, no contra las páginas
   mapeadas. Si la entrega de un handler falla, el pending se conserva.
-- `poll`/`ppoll`/`epoll` soportan bloqueo y deadline, pero el timeout se mide
-  en ticks del LAPIC sin calibrar (precisión de un tick, redondeo hacia arriba);
-  `ppoll`/`epoll_pwait`/`epoll_pwait2` ignoran la máscara de señales. La
+- `poll`/`ppoll`/`epoll` soportan bloqueo y deadline, pero el timeout de la
+  llamada se mide en ticks del LAPIC sin calibrar (precisión de un tick,
+  redondeo hacia arriba); `timerfd` e `ITIMER_REAL` calculan el vencimiento con
+  el reloj monótono calibrado y solo convierten el restante a ticks para
+  despertar. `ppoll`/`epoll_pwait`/`epoll_pwait2` ignoran la máscara de señales. La
   familia `epoll` es
   básica: sin `epoll_create` (213), `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE`
   ni anidamiento de epoll; `eventfd` y `pidfd` ya se pueden observar con
@@ -42,33 +44,42 @@ estado verificado, en [docs/README.md](README.md).
   `CAP_NET_ADMIN` y `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`) y `SOL_NETLINK`
   (`NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/`LIST_MEMBERSHIPS`). Los sockets
   son `AF_INET`, `AF_UNIX` y `AF_NETLINK`; `listen`/`accept`/`accept4` y
-  `socketpair` están cableados; `sendmsg` AF_UNIX acepta `sockaddr_un` o peer y
-  `SCM_RIGHTS`, y `recvmsg` entrega `SCM_CREDENTIALS`, `SCM_RIGHTS` (instala
-  fds con `MSG_CMSG_CLOEXEC`, cierra no entregados y marca `MSG_CTRUNC`) y cmsgs
-  de timestamp. La dirección nula de `sendto`/`recvfrom` sobre TCP usa el stream
+  `socketpair` están cableados; `AF_UNIX` cubre stream, datagram y
+  `SOCK_SEQPACKET` (conexión, límites de mensaje, truncado `MSG_TRUNC`,
+  `SO_TYPE`/`SO_ACCEPTCONN` y colas acotadas); `sockaddr_un` pathname acepta
+  nombres sin NUL final; `sendmsg`/`sendmmsg` AF_UNIX aceptan `sockaddr_un` o
+  peer, escriben streams grandes parcialmente según la capacidad del canal y
+  llevan `SCM_RIGHTS`, y `recvmsg` entrega `SCM_CREDENTIALS`,
+  `SCM_RIGHTS` (instala el mismo `FdObject` compartido también cross-slot, con
+  `MSG_CMSG_CLOEXEC`, cierra no entregados y marca `MSG_CTRUNC`) y cmsgs de timestamp. La dirección nula de `sendto`/`recvfrom` sobre TCP usa el stream
   conectado. No hay `O_NONBLOCK` ni `MSG_DONTWAIT` generales para UDP/TCP:
   `recv`/`read` bloquean con `Pending::NetRead` y `accept` con
   `Pending::NetAccept`; el `SOCK_NONBLOCK` de `accept4` solo se guarda en el
   descriptor nuevo. TCP no tiene retransmisión, RTO, ventana dinámica,
   temporizadores ni reensamblado fuera de orden, y `send` acepta como mucho un
   MSS. La pila descarta fragmentos IPv4 y no implementa checksum UDP de salida;
-  `SCM_PIDFD`, el proxy cross-slot de `SCM_RIGHTS` (sin `fstat`/`lseek` de
-  ficheros), filtros BPF reales y timestamps de hardware siguen pendientes.
+  `SCM_PIDFD`, filtros BPF reales y timestamps de hardware siguen pendientes.
 - Cierre masivo de descriptores (`repos/kernel/src/fd/ops.rs:89` `fd_close_all` y
   `:107` `fd_close_cloexec`) no llama a `wake_net_waiters`; si un proceso sale
   con un peer bloqueado en `poll`/`epoll`/`NetRead` sobre su socket, el peer no
   se despierta hasta el siguiente timeout o evento. Cambio mínimo propuesto:
   llamar a `wake_net_waiters()` tras soltar `removed` si había algún
   `FdObject::Socket`; no se editó por estar `fd/**` fuera del alcance.
-- `execve` soporta ELF estáticos y dinámicos (`PT_INTERP`); un `ET_DYN` que no
-  cabe en la ventana baja usa la ventana alta de main de 16 MiB (`xpm`), el
-  intérprete dispone de 8 MiB y no hay COW/demand paging.
+- `execve` soporta ELF `ET_EXEC` estáticos, dinámicos (`PT_INTERP`) y static
+  PIE (`ET_DYN` sin `PT_INTERP`, con bias, W^X, pila alta y auxv con
+  `AT_BASE = 0`/`AT_PHDR`/`AT_ENTRY` para que glibc se auto-relocalice); un
+  `ET_DYN` que no cabe en la ventana baja usa la ventana alta de main de 16 MiB
+  (`xpm`), el intérprete dispone de 8 MiB y no hay COW/demand paging. En la
+  ventana baja `mprotect` sigue siendo no-op, por lo que el RELRO de un main o
+  static PIE bajo no se aplica; en la ventana alta las VMAs registradas sí
+  permiten el `mprotect` de RELRO.
 - `execve` copia `argv`/`envp` a `Vec<String>` en heap con límites de 128
   entradas de `argv`, 256 de `envp` y 4096 B por cadena (`E2BIG` al exceder,
   `ENOMEM` si falla la reserva, `EFAULT`/`EINVAL` en punteros/UTF-8). El stack
-  inicial es de 16 KiB para binarios estáticos y 8 MiB para dinámicos; un frame
-  que no cabe devuelve `E2BIG`. La shell pasa `NULL`, pero systemd/udev pueden
-  pasar entornos grandes sin desbordar la pila del kernel.
+  inicial es de 16 KiB para `ET_EXEC` estáticos sin intérprete y de 8 MiB para
+  dinámicos y static PIE; un frame que no cabe devuelve `E2BIG`. La shell pasa
+  `NULL`, pero systemd/udev pueden pasar entornos grandes sin desbordar la pila
+  del kernel.
 - Cada proceso tiene 512 descriptores como máximo (`FD_MAX`); no hay fds
   >= 512. Las tablas de 32 slots ocupan 256 KiB de BSS (`32 * 512 * 16`) y
   `RLIMIT_NOFILE` informa el mismo límite. Los pidfd identifican al proceso por PID numérico: no hay generación
@@ -78,16 +89,22 @@ estado verificado, en [docs/README.md](README.md).
   bloqueo. `readv`/`writev` sobre un pipe no duermen (devuelven `-EAGAIN` si no
   hay progreso); `poll`/`epoll` sí informan de datos disponibles y del espacio
   libre. No hay `splice`/`tee`; los FIFOs con nombre existen en tmpfs y
-  comparten un `Pipe` por inodo, pero no admiten `O_RDWR` ni bloquean en
-  `open` esperando al otro extremo.
+  comparten un `Pipe` por inodo; `O_RDWR` usa `PipeDual` (lector y escritor del
+  mismo `Pipe`, mantiene ambos extremos vivos y respeta `O_NONBLOCK`), y
+  `open` no bloquea esperando al otro extremo.
 - `fcntl` modela `FD_CLOEXEC`, `F_DUPFD`/`F_DUPFD_CLOEXEC`, `O_NONBLOCK`
   de pipes, PTY y eventfd y los flags básicos; `F_SETLK`/`F_SETLKW`/`F_GETLK`
   validan fd y `struct flock` de 32 bytes y `F_GETLK` responde `F_UNLCK`, sin
   tabla real de conflictos entre procesos; no hay leases ni flags avanzados.
   `flock` (73) es independiente: cubre
   `SH`/`EX`/`UN`/`NB` con owner por open-file-description, bloqueo con
-  `Pending::Flock` y liberación al cerrar el último duplicado; overlay, devfs y
-  procfs no exponen `cache_id` y devuelven `-EOPNOTSUPP`.
+  `Pending::Flock` y liberación al cerrar el último duplicado. La clave usa el
+  `cache_id` cuando existe, `filesystem_id + ino` en 9P y un dominio sintético
+  por montaje (`MOUNT_KEY_FLAG | mount_id`) para devtmpfs, procfs, sysfs,
+  overlay y demás pseudofilesystems sin identidad propia; así funcionan
+  `/dev/console`, los nodos de carácter y las FIFOs sin colisiones entre
+  filesystems. Pipes anónimos, sockets, eventfd, epoll y PTY devuelven
+  `-EINVAL`.
 - La consola tiene termios, winsize, `pgrp` y `sid` globales reales y cada PTY
   su propio estado; los procesos tienen `pgid`/`sid` y un terminal de control
   por sesión (`src/process/tty.rs`). `TIOCGPGRP`/`TIOCSPGRP` mueven el grupo de
@@ -157,9 +174,8 @@ estado verificado, en [docs/README.md](README.md).
   xattrs lower; el copy-up falla si el backing no los soporta). ext4, cpio,
   devfs, procfs y 9p devuelven `-EOPNOTSUPP`/`-ENOSYS`. No hay permisos reales
   (los ids de proceso siguen siendo 0) ni se aplica `umask` a
-  `open`/`create`/`mkdir`; tampoco `O_RDWR` de FIFO, `mknod` de
-  char/block/socket, locks POSIX de `fcntl` ni resolución de symlinks en el path
-  walk.
+  `open`/`create`/`mkdir`; tampoco `mknod` de char/block/socket, locks POSIX de
+  `fcntl` ni resolución de symlinks en el path walk.
 - `wait4` bloquea sin `WNOHANG` con `Pending::Wait`, acepta `WUNTRACED` y
   `WCONTINUED`; `waitid` añade `Pending::WaitId` y `P_ALL`/`P_PID`/`P_PGID`/
   `P_PIDFD`, pero no hay restart con `SA_RESTART` (una señal
@@ -188,7 +204,9 @@ Cerrado:
   Stress de 10 rondas por virtio (KVM) y NVMe limpios. virtio-blk admite
   además peticiones de hasta 32 KiB mediante un búfer bulk opcional (layout de
   anillos intacto) y el adaptador ext4 cachea bloques de 4 KiB con read-ahead;
-  las lecturas regulares por descriptor usan el page cache read-through.
+  las lecturas regulares por descriptor usan el page cache read-through si son
+  menores de 128 KiB y leen directas del inodo si son mayores o iguales
+  (`LARGE_READ_BYPASS`), sin poblar el page cache.
 - systemd 262 monta `/proc`, `/sys`, `/dev`, `/dev/pts`, `/dev/shm`, `/run` y
   cgroup2; `inotify`, `waitid`, `memfd_create` + `ftruncate` + `F_ADD_SEALS`,
   netlink `KOBJECT_UEVENT`, `epoll_ctl` con `EPERM` para ficheros regulares y
@@ -216,11 +234,13 @@ Estado del arranque (2026-12-14, imagen **release**):
 Pendiente (no bloqueante para multi-user/login):
 
 - **Servicios de usuario:** `dbus-broker.service` falla con status 1 y acaba
-  en `start-limit-hit`; `dm-event.socket` y `systemd-coredump.socket` fallan al
-  escuchar (`EINVAL`); `ldconfig.service` termina `203/EXEC`; el symlink
-  `/dev/log` devuelve `ENOSYS`; el getty avisa del lock de `/dev/console`
-  (`EOPNOTSUPP`) y sigue sin lock. `NETLINK_ROUTE` sigue sin responder, lo que
-  deja `Failed to open netlink` de `loopback_setup` (ignorado).
+  en `start-limit-hit`; `systemd-coredump.socket` sigue fallando al escuchar
+  (`EINVAL`); el symlink `/dev/log` devuelve `ENOSYS`; `dm-event.socket` ya
+  abre FIFOs `O_RDWR` en host y el lock de `/dev/console` ya está soportado en
+  host, ambos pendientes de validar en QEMU. `NETLINK_ROUTE` sigue sin responder, lo que
+  deja `Failed to open netlink` de `loopback_setup` (ignorado). `ldconfig`
+  (`ET_DYN` static PIE sin `PT_INTERP`) ya tiene soporte en el loader con bias,
+  W^X, stack alto y auxv `AT_BASE=0`; queda validar `ldconfig.service` en QEMU.
 - **Sandbox real de systemd:** la semantica clasica de `mount(2)`/`umount2(2)`
   cubre `MS_BIND`/`MS_REC`/`MS_REMOUNT`/`MS_MOVE`/sobremontaje/`MNT_DETACH`, y
   la API nueva minima para tmpfs (`fsopen`/`fsconfig`/`fsmount`/`move_mount`)
@@ -295,13 +315,15 @@ Seguimiento (2026-12-14): cubierto en host
    `NICE_0_LOAD`.
 4. **`alarm`/`getitimer`/`setitimer` (37/36/38)** (`syscall/time.rs` +
    `syscall/mod.rs` + `process/sched.rs`): `ITIMER_REAL` por PID con deadline en
-   ticks del LAPIC y tabla acotada de 16 entradas; `alarm(segundos)` reutiliza
-   el mismo `ITIMER_REAL` y devuelve los segundos restantes redondeados hacia
-   arriba; `setitimer`/`getitimer` validan punteros y `timespec` y soportan
-   intervalo. `take_expired_timers` lo llaman `on_timer` (solo frame ring 3),
-   `on_syscall_exit` y el bucle idle (que combina el deadline de alarma con
-   `next_io_deadline`), y `mark_expired_alarms` encola `SIGALRM` directamente en
-   la tabla sin asignar memoria en IRQ. `ITIMER_VIRTUAL`/`ITIMER_PROF` y otros
+   nanosegundos monótonos del reloj calibrado (legible con `IF=0`) y tabla
+   acotada de 16 entradas; `alarm(segundos)` reutiliza el mismo `ITIMER_REAL` y
+   devuelve los segundos restantes redondeados hacia arriba;
+   `setitimer`/`getitimer` validan punteros y `timespec` y soportan intervalo.
+   `take_expired_timers` compara contra el reloj monótono y lo llaman `on_timer`
+   (solo frame ring 3), `on_syscall_exit` y el bucle idle (que combina el
+   deadline de alarma convertido a ticks nominales por `next_alarm_deadline`
+   con `next_io_deadline`), y `mark_expired_alarms` encola `SIGALRM` directamente
+   en la tabla sin asignar memoria en IRQ. `ITIMER_VIRTUAL`/`ITIMER_PROF` y otros
    selectores devuelven `EINVAL`; los timers no se heredan en `fork` (los
    one-shot se eliminan al vencer; un periódico de un PID muerto sigue
    rearmándose sin efecto visible en `mark_expired_alarms`).

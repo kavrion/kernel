@@ -506,24 +506,6 @@ fn fifo_opens_share_one_pipe_and_close_produces_eof() {
 }
 
 #[test]
-fn fifo_rejects_read_write_open() {
-    let _guard = crate::vfs::TEST_LOCK.lock();
-    setup(PARENT);
-
-    let path = "/tmp/fifo-rdwr-test";
-    let _ = crate::vfs::unlink(path);
-    crate::vfs::mknod(path, Mode::new(S_IFIFO | 0o600), 0).unwrap();
-    assert_eq!(
-        fd_open(PARENT, path, OpenFlags::RDWR, Mode::new(0)).unwrap_err(),
-        KernelError::InvalidArgument
-    );
-    crate::vfs::unlink(path).unwrap();
-
-    fd_close_all(PARENT);
-    fd_init(PARENT).unwrap();
-}
-
-#[test]
 fn pipe_read_write_eof_and_metadata() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     setup(PARENT);
@@ -1132,3 +1114,8 @@ fn positional_pwrite_preserves_cursor_and_extends_regular_files() {
     crate::vfs::unlink("/tmp/pwrite-test").unwrap();
     fd_init(PARENT).unwrap();
 }
+
+mod dup_across;
+mod fifo_rdwr;
+mod flock;
+mod read_bypass;

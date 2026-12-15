@@ -160,14 +160,14 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
         let cwd = crate::process::current_cwd();
         let absolute = kernel_fs::path::resolve_at(cwd.as_str(), path)?;
         let file = crate::vfs::open_file(&absolute, flags, mode)?;
+        let key = super::flock::key_for_inode(file.inode_ref().as_ref(), Some(&absolute));
+        let mut object = FileObject::new_path_only(alloc::boxed::Box::new(file), Some(absolute));
+        object.set_flock_key(key);
         // A path-only descriptor never owns driver state: character devices
         // are referenced through their inode and named FIFOs stay unopened.
         return fd_insert(
             slot,
-            FdObject::File(FileObject::new_path_only(
-                alloc::boxed::Box::new(file),
-                Some(absolute),
-            )),
+            FdObject::File(object),
             flags.contains(OpenFlags::CLOEXEC),
         );
     }
@@ -213,6 +213,7 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
         };
         let metadata = crate::vfs::metadata_for(&**file.inode_ref());
         let access = flags.bits() & 0o3;
+        let key = super::flock::key_for_inode(&**file.inode_ref(), Some(&absolute));
         FdObject::CharDevice(CharObject {
             device,
             ino: metadata.ino,
@@ -220,57 +221,106 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
             read: access != 0o1,
             write: access != 0,
             nonblock: flags.contains(OpenFlags::NONBLOCK),
+            flock_key: Some(key),
+            flock_owner: None,
         })
     // Un FIFO con nombre no se sirve con InodeFile: todas sus aperturas deben
     // compartir el mismo Pipe, y el inodo sólo aporta la identidad estable.
     } else if file.inode_ref().file_type() == FileType::Fifo {
         fifo::open(&**file.inode_ref(), flags)?
     } else {
-        FdObject::File(FileObject::new_open(
-            alloc::boxed::Box::new(file),
-            Some(absolute),
-            access,
-        ))
+        let key = super::flock::key_for_inode(&**file.inode_ref(), Some(&absolute));
+        let mut object = FileObject::new_open(alloc::boxed::Box::new(file), Some(absolute), access);
+        object.set_flock_key(key);
+        FdObject::File(object)
     };
     fd_insert(slot, object, flags.contains(OpenFlags::CLOEXEC))
+}
+
+/// Stable lock key of a [`FileObject`], deriving it lazily for internal files.
+fn file_flock_key(file: &FileObject) -> CacheId {
+    file.flock_key()
+        .unwrap_or_else(|| super::flock::key_for_inode(&**file.inode(), file.path()))
+}
+
+fn ensure_lock_owner(owner: &mut Option<u64>) -> u64 {
+    if let Some(owner) = *owner {
+        owner
+    } else {
+        let fresh = super::flock::new_owner();
+        *owner = Some(fresh);
+        fresh
+    }
 }
 
 /// Resolve the flock identity `(inode key, open-file-description owner)`.
 ///
 /// The owner is allocated lazily on the first flock request and stored in the
-/// shared `FileObject`, so `dup` and `fork` keep the same owner.
+/// shared descriptor object, so `dup` and `fork` keep the same owner. Regular
+/// files, dynamic character devices and named FIFOs are supported; inodes
+/// without a filesystem id use the mount-based key derived by
+/// [`super::flock::key_for_inode`]. Other descriptor classes return `EINVAL`.
 pub fn fd_flock_target(slot: usize, fd: u64) -> KernelResult<(CacheId, u64)> {
     let object = fd_object(slot, fd)?;
     let mut entry = object.lock();
-    let FdObject::File(file) = &mut *entry else {
-        return Err(KernelError::Abi(Errno::EINVAL));
-    };
-    let key = file
-        .inode()
-        .cache_id()
-        .ok_or(KernelError::Abi(Errno::EOPNOTSUPP))?;
-    let owner = match file.flock_owner() {
-        Some(owner) => owner,
-        None => {
-            let owner = super::flock::new_owner();
-            file.set_flock_owner(Some(owner));
-            owner
+    match &mut *entry {
+        FdObject::File(file) => {
+            let key = file_flock_key(file);
+            let owner = ensure_lock_owner(&mut file.flock_owner);
+            Ok((key, owner))
         }
-    };
-    Ok((key, owner))
+        FdObject::CharDevice(object) => {
+            let key = object.flock_key.ok_or(KernelError::Abi(Errno::EINVAL))?;
+            let owner = ensure_lock_owner(&mut object.flock_owner);
+            Ok((key, owner))
+        }
+        FdObject::PipeRead(end) => {
+            let key = end.flock_key().ok_or(KernelError::Abi(Errno::EINVAL))?;
+            Ok((key, end.ensure_flock_owner()))
+        }
+        FdObject::PipeWrite(end) => {
+            let key = end.flock_key().ok_or(KernelError::Abi(Errno::EINVAL))?;
+            Ok((key, end.ensure_flock_owner()))
+        }
+        FdObject::PipeDual(end) => {
+            let key = end.flock_key().ok_or(KernelError::Abi(Errno::EINVAL))?;
+            Ok((key, end.ensure_flock_owner()))
+        }
+        _ => Err(KernelError::Abi(Errno::EINVAL)),
+    }
 }
 
 /// Release the flock of `fd` and detach its owner token.
 pub fn fd_flock_unlock(slot: usize, fd: u64) -> KernelResult<()> {
-    let (key, owner) = fd_flock_target(slot, fd)?;
     let object = fd_object(slot, fd)?;
-    {
-        let mut entry = object.lock();
-        if let FdObject::File(file) = &mut *entry {
-            file.set_flock_owner(None);
+    let mut entry = object.lock();
+    let (key, owner) = match &mut *entry {
+        FdObject::File(file) => {
+            let key = file_flock_key(file);
+            (key, file.flock_owner.take())
         }
+        FdObject::CharDevice(object) => {
+            let key = object.flock_key.ok_or(KernelError::Abi(Errno::EINVAL))?;
+            (key, object.flock_owner.take())
+        }
+        FdObject::PipeRead(end) => {
+            let key = end.flock_key().ok_or(KernelError::Abi(Errno::EINVAL))?;
+            (key, end.take_flock_owner())
+        }
+        FdObject::PipeWrite(end) => {
+            let key = end.flock_key().ok_or(KernelError::Abi(Errno::EINVAL))?;
+            (key, end.take_flock_owner())
+        }
+        FdObject::PipeDual(end) => {
+            let key = end.flock_key().ok_or(KernelError::Abi(Errno::EINVAL))?;
+            (key, end.take_flock_owner())
+        }
+        _ => return Err(KernelError::Abi(Errno::EINVAL)),
+    };
+    drop(entry);
+    if let Some(owner) = owner {
+        super::flock::unlock(key, owner);
     }
-    super::flock::unlock(key, owner);
     Ok(())
 }
 
@@ -543,6 +593,7 @@ pub fn fd_inode(slot: usize, fd: u64) -> KernelResult<InodeRef> {
         | FdObject::CharDevice(_)
         | FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
+        | FdObject::PipeDual(_)
         | FdObject::Epoll(_)
         | FdObject::Eventfd(_)
         | FdObject::Inotify(_)
@@ -611,22 +662,30 @@ pub fn fd_pty_nonblock(slot: usize, fd: u64) -> Option<bool> {
     }
 }
 
-/// Clone the read end behind `fd`, if it is a pipe read descriptor.
+/// Clone the read end behind `fd`, if it is a pipe or FIFO read descriptor.
+///
+/// A dual `O_RDWR` FIFO descriptor exposes its internal read end so blocking
+/// reads use the same `Pending::PipeRead` path as ordinary pipe ends.
 pub fn fd_pipe_read(slot: usize, fd: u64) -> Option<Arc<PipeReadEnd>> {
     let object = fd_object(slot, fd).ok()?;
     let entry = object.lock();
     match &*entry {
         FdObject::PipeRead(end) => Some(Arc::clone(end)),
+        FdObject::PipeDual(end) => Some(end.clone_read()),
         _ => None,
     }
 }
 
-/// Clone the write end behind `fd`, if it is a pipe write descriptor.
+/// Clone the write end behind `fd`, if it is a pipe or FIFO write descriptor.
+///
+/// A dual `O_RDWR` FIFO descriptor exposes its internal write end so blocking
+/// writes use the same `Pending::PipeWrite` path as ordinary pipe ends.
 pub fn fd_pipe_write(slot: usize, fd: u64) -> Option<Arc<PipeWriteEnd>> {
     let object = fd_object(slot, fd).ok()?;
     let entry = object.lock();
     match &*entry {
         FdObject::PipeWrite(end) => Some(Arc::clone(end)),
+        FdObject::PipeDual(end) => Some(end.clone_write()),
         _ => None,
     }
 }
@@ -665,11 +724,21 @@ fn blocking_char_read(
     }
 }
 
+/// Requested read length from which the page cache is bypassed.
+///
+/// Large reads go straight to [`kernel_fs::vfs::Inode::read`], which still
+/// benefits from the filesystem block cache, read-ahead and bulk DMA, instead
+/// of evicting hot pages and filling the page cache with streaming data.
+pub const LARGE_READ_BYPASS: usize = 128 * 1024;
+
 /// Read regular file bytes through the page cache in 4 KiB pages.
 ///
 /// Only `min(buffer.len(), size - offset)` bytes are requested; a page that
-/// starts beyond EOF is never fetched. Errors from the underlying
-/// [`kernel_fs::vfs::Inode::read`] propagate unchanged.
+/// starts beyond EOF is never fetched. Requests of at least
+/// [`LARGE_READ_BYPASS`] bytes are read directly from the inode without
+/// inserting pages, while respecting EOF, partial reads and signed `off_t`
+/// bounds. Errors from the underlying [`kernel_fs::vfs::Inode::read`]
+/// propagate unchanged.
 fn read_paged(
     inode: &InodeRef,
     id: CacheId,
@@ -686,6 +755,23 @@ fn read_paged(
     let requested = u64::try_from(buffer.len()).map_err(|_| KernelError::InvalidArgument)?;
     let count = usize::try_from(core::cmp::min(size - offset, requested))
         .map_err(|_| KernelError::InvalidArgument)?;
+    if buffer.len() >= LARGE_READ_BYPASS {
+        let count64 = u64::try_from(count).map_err(|_| KernelError::InvalidArgument)?;
+        let end = offset
+            .checked_add(count64)
+            .ok_or(KernelError::InvalidArgument)?;
+        if offset > i64::MAX as u64 || end > i64::MAX as u64 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let destination = buffer
+            .get_mut(..count)
+            .ok_or(KernelError::InvalidArgument)?;
+        let read = inode.read(offset, destination)?;
+        if read > count {
+            return Err(KernelError::Corrupted);
+        }
+        return Ok(read);
+    }
     let mut done = 0usize;
     let mut position = offset;
     while done < count {
@@ -711,10 +797,12 @@ fn read_paged(
 
 /// Read bytes from an open [`FileObject`].
 ///
-/// Regular files with a cache identity use the read-through page cache and
-/// advance the file cursor by the returned count. Write-only descriptors,
-/// inodes without a cache id, directories, symlinks and character/device
-/// inodes keep the generic [`kernel_fs::vfs::File::read`] path.
+/// Regular files with a cache identity use the read-through page cache for
+/// small requests and read directly from the inode for requests of at least
+/// [`LARGE_READ_BYPASS`] bytes; both advance the file cursor by the returned
+/// count. Write-only descriptors, inodes without a cache id, directories,
+/// symlinks and character/device inodes keep the generic
+/// [`kernel_fs::vfs::File::read`] path.
 fn read_file(file: &mut FileObject, buffer: &mut [u8]) -> KernelResult<usize> {
     if file.access_flags() & 0o3 == 0o1 {
         return file.read(buffer);
@@ -786,6 +874,11 @@ pub fn fd_read(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
             drop(entry);
             end.read(buffer)
         }
+        FdObject::PipeDual(end) => {
+            let end = end.clone_read();
+            drop(entry);
+            end.read(buffer)
+        }
         FdObject::PipeWrite(_) => Err(KernelError::Abi(Errno::EBADF)),
         FdObject::Epoll(_) => Err(KernelError::Abi(Errno::EINVAL)),
         FdObject::Eventfd(eventfd) => {
@@ -820,10 +913,12 @@ pub fn fd_read(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
 
 /// Read from `fd` at an explicit offset without moving the descriptor cursor.
 ///
-/// Only regular files support positional reads. Console and pipe descriptors
-/// are streams and report `ESPIPE`; epoll descriptors are not readable files
-/// and report `EINVAL`. Invalid slots and closed descriptors keep the errors
-/// from [`fd_object`], so a missing descriptor stays `EBADF`.
+/// Only regular files support positional reads. Regular files with a cache id
+/// use the same page-cache path as [`read_file`], including the large-read
+/// bypass. Console and pipe descriptors are streams and report `ESPIPE`;
+/// epoll descriptors are not readable files and report `EINVAL`. Invalid slots
+/// and closed descriptors keep the errors from [`fd_object`], so a missing
+/// descriptor stays `EBADF`.
 pub fn fd_pread(slot: usize, fd: u64, buffer: &mut [u8], offset: u64) -> KernelResult<usize> {
     let object = fd_object(slot, fd)?;
     let entry = object.lock();
@@ -844,6 +939,7 @@ pub fn fd_pread(slot: usize, fd: u64, buffer: &mut [u8], offset: u64) -> KernelR
         FdObject::Console { .. }
         | FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
+        | FdObject::PipeDual(_)
         | FdObject::Eventfd(_)
         | FdObject::Inotify(_)
         | FdObject::Signalfd(_)
@@ -890,6 +986,7 @@ pub fn fd_pwrite(slot: usize, fd: u64, data: &[u8], offset: u64) -> KernelResult
         FdObject::Console { .. }
         | FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
+        | FdObject::PipeDual(_)
         | FdObject::Eventfd(_)
         | FdObject::Inotify(_)
         | FdObject::Signalfd(_)
@@ -901,6 +998,17 @@ pub fn fd_pwrite(slot: usize, fd: u64, data: &[u8], offset: u64) -> KernelResult
             Err(KernelError::Abi(Errno::EINVAL))
         }
     }
+}
+
+/// Deliver `SIGPIPE` after a pipe write failed with `EPIPE`.
+fn pipe_write_result(result: KernelResult<usize>) -> KernelResult<usize> {
+    if matches!(result, Err(KernelError::Abi(Errno::EPIPE))) {
+        let pid = crate::process::current_pid();
+        if let Ok(pid) = i64::try_from(pid) {
+            let _ = crate::process::send_signal(pid, SIGPIPE);
+        }
+    }
+    result
 }
 
 /// Write to `fd` respecting the console direction flags.
@@ -958,14 +1066,12 @@ pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
         FdObject::PipeWrite(end) => {
             let end = Arc::clone(end);
             drop(entry);
-            let result = end.write(data);
-            if matches!(result, Err(KernelError::Abi(Errno::EPIPE))) {
-                let pid = crate::process::current_pid();
-                if let Ok(pid) = i64::try_from(pid) {
-                    let _ = crate::process::send_signal(pid, SIGPIPE);
-                }
-            }
-            result
+            pipe_write_result(end.write(data))
+        }
+        FdObject::PipeDual(end) => {
+            let end = end.clone_write();
+            drop(entry);
+            pipe_write_result(end.write(data))
         }
         FdObject::PipeRead(_) => Err(KernelError::Abi(Errno::EBADF)),
         FdObject::Epoll(_) => Err(KernelError::Abi(Errno::EINVAL)),
@@ -997,6 +1103,7 @@ pub fn fd_lseek(slot: usize, fd: u64, offset: i64, whence: i32) -> KernelResult<
         | FdObject::CharDevice(_)
         | FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
+        | FdObject::PipeDual(_)
         | FdObject::Epoll(_)
         | FdObject::Eventfd(_)
         | FdObject::Inotify(_)
@@ -1108,6 +1215,7 @@ pub fn fd_stat(slot: usize, fd: u64) -> KernelResult<Metadata> {
         }),
         FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
+        | FdObject::PipeDual(_)
         | FdObject::Epoll(_)
         | FdObject::Eventfd(_) => Ok(Metadata {
             ino: fd + 1,
@@ -1188,6 +1296,7 @@ pub fn fd_status_flags(slot: usize, fd: u64) -> KernelResult<u32> {
     let nonblock = match &*entry {
         FdObject::PipeRead(end) => end.nonblock(),
         FdObject::PipeWrite(end) => end.nonblock(),
+        FdObject::PipeDual(end) => end.nonblock(),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.nonblock(),
         FdObject::Eventfd(eventfd) => eventfd.nonblock(),
         FdObject::Inotify(inotify) => inotify.nonblock(),
@@ -1202,6 +1311,7 @@ pub fn fd_status_flags(slot: usize, fd: u64) -> KernelResult<u32> {
     // `O_RDONLY` with `EINVAL`.
     let mut flags = match &*entry {
         FdObject::File(file) => file.access_flags(),
+        FdObject::PipeDual(_) => OpenFlags::RDWR.bits(),
         _ => 0,
     };
     if nonblock {
@@ -1225,6 +1335,7 @@ pub fn fd_set_status_flags(slot: usize, fd: u64, flags: u32) -> KernelResult<()>
     match &mut *entry {
         FdObject::PipeRead(end) => end.set_nonblock(nonblock),
         FdObject::PipeWrite(end) => end.set_nonblock(nonblock),
+        FdObject::PipeDual(end) => end.set_nonblock(nonblock),
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => end.set_nonblock(nonblock),
         FdObject::Eventfd(eventfd) => eventfd.set_nonblock(nonblock),
         FdObject::Inotify(inotify) => inotify.set_nonblock(nonblock),
@@ -1262,6 +1373,7 @@ pub fn fd_is_tty(slot: usize, fd: u64) -> Option<bool> {
         FdObject::File(file) => is_devfs_console_file(file),
         FdObject::PipeRead(_)
         | FdObject::PipeWrite(_)
+        | FdObject::PipeDual(_)
         | FdObject::Epoll(_)
         | FdObject::Eventfd(_)
         | FdObject::Inotify(_)
@@ -1289,6 +1401,7 @@ pub fn fd_access(slot: usize, fd: u64) -> Option<(bool, bool)> {
         }
         FdObject::PipeRead(_) => Some((true, false)),
         FdObject::PipeWrite(_) => Some((false, true)),
+        FdObject::PipeDual(_) => Some((true, true)),
         FdObject::Epoll(_) => Some((false, false)),
         FdObject::Eventfd(_) => Some((true, true)),
         FdObject::Inotify(_) | FdObject::Signalfd(_) | FdObject::Timerfd(_) => Some((true, false)),
@@ -1346,7 +1459,7 @@ pub fn fd_fs_class(slot: usize, fd: u64) -> KernelResult<FdFsClass> {
         },
         FdObject::Console { .. } => FdFsClass::Console,
         FdObject::CharDevice(_) => FdFsClass::CharDevice,
-        FdObject::PipeRead(_) | FdObject::PipeWrite(_) => FdFsClass::Pipe,
+        FdObject::PipeRead(_) | FdObject::PipeWrite(_) | FdObject::PipeDual(_) => FdFsClass::Pipe,
         FdObject::Epoll(_) => FdFsClass::Epoll,
         FdObject::Eventfd(_) => FdFsClass::Eventfd,
         // Inotify also lives on anon_inodefs; the class enum has no separate

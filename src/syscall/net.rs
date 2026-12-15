@@ -1,9 +1,10 @@
 //! Syscalls de sockets IPv4 (UDP/TCP), locales `AF_UNIX` y `AF_NETLINK`.
 //!
 //! Implementa `socket`, `socketpair`, `bind`, `connect`, `listen`,
-//! `accept`/`accept4`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `shutdown`,
+//! `accept`/`accept4`, `sendto`, `recvfrom`, `sendmsg`, `sendmmsg`, `recvmsg`,
+//! `shutdown`,
 //! `getsockname`, `getpeername`, `setsockopt` y `getsockopt` sobre `AF_INET`,
-//! `AF_UNIX` (stream/datagram, pathname y abstract) y `AF_NETLINK`
+//! `AF_UNIX` (stream/datagram/seqpacket, pathname y abstract) y `AF_NETLINK`
 //! (`NETLINK_ROUTE` y `NETLINK_KOBJECT_UEVENT`). `socket(AF_NETLINK,
 //! SOCK_RAW|SOCK_DGRAM, 0|15)` crea un socket netlink; `bind` valida un
 //! `sockaddr_nl` y guarda pid/grupos, `getsockname` los devuelve y
@@ -22,13 +23,18 @@
 //! longitud pendiente sin consumir; en el resto de casos `MSG_PEEK` y flags
 //! desconocidos son `EINVAL`. Los buffers se validan con [`super::user`].
 //!
-//! `sendmsg`/`recvmsg` recorren iovecs y validan el control de usuario. En
-//! `AF_UNIX`, `sendmsg` acepta un destino `sockaddr_un` (pathname o abstracto)
-//! en datagramas o usa el peer conectado, y en streams encola datos hacia el
-//! peer conectado; `recvmsg` devuelve el origen, credenciales y fds recibidos.
-//! `SCM_RIGHTS` duplica los fds del emisor como referencias compartidas y los
-//! instala en el receptor (con `O_CLOEXEC` bajo `MSG_CMSG_CLOEXEC`), cerrando
-//! los no entregados por truncado (`MSG_CTRUNC`). En netlink y `AF_UNIX` con
+//! `sendmsg`/`recvmsg` recorren iovecs y validan el control de usuario; `sendmmsg`
+//! reutiliza la misma ruta por cada entrada de `mmsghdr`, escribe `msg_len` y
+//! devuelve el número de mensajes enviados. En `AF_UNIX`, `sendmsg` acepta un
+//! destino `sockaddr_un` (pathname o abstracto, con o sin NUL final) en
+//! datagramas o usa el peer conectado; streams y seqpacket encolan hacia el
+//! peer conectado (seqpacket conserva el límite de cada mensaje; stream copia
+//! como mucho la capacidad del canal y devuelve la escritura parcial); `recvmsg`
+//! devuelve el origen, credenciales, derechos y truncado.
+//! `SCM_RIGHTS` duplica los fds del emisor como referencias compartidas del
+//! mismo `FdObject` y los instala en el receptor, también entre slots distintos
+//! (con `O_CLOEXEC` bajo `MSG_CMSG_CLOEXEC`), cerrando los no entregados por
+//! truncado (`MSG_CTRUNC`). En netlink y `AF_UNIX` con
 //! `SO_PASSCRED` se entrega `SCM_CREDENTIALS` (`struct ucred`; el kernel usa
 //! 0/0/0). `SO_TIMESTAMP(_NEW)`, `SO_TIMESTAMPNS(_NEW)` y
 //! `SO_TIMESTAMPING(_NEW)` añaden al recibir `SCM_TIMESTAMP*`/
@@ -46,11 +52,9 @@
 //!
 //! Límites de esta fase: el pathname UNIX no materializa un inodo en el VFS
 //! (el registro del kernel es el espacio de nombres); `recvfrom` bloqueante
-//! sobre UNIX no escribe la dirección de origen (el camino inmediato sí);
-//! `accept` bloqueante comparte con TCP el completion que escribe
-//! `sockaddr_in`, así que el llamante debería usar `SOCK_NONBLOCK` si necesita
-//! `sockaddr_un`; los streams UNIX no propagan credenciales por escritura
-//! (solo los datagramas) y entregan los `SCM_RIGHTS` del primer byte; el
+//! sobre UNIX no escribe la dirección de origen (el camino inmediato sí); los
+//! streams UNIX no propagan credenciales por escritura (los datagramas y
+//! mensajes seqpacket sí) y entregan los `SCM_RIGHTS` del primer byte; el
 //! timestamping de hardware y la entrega de `SCM_PIDFD` no están
 //! implementados.
 
@@ -85,6 +89,8 @@ const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
 /// `SOCK_RAW`.
 const SOCK_RAW: u64 = 3;
+/// `SOCK_SEQPACKET`.
+const SOCK_SEQPACKET: u64 = 5;
 /// `sizeof(struct sockaddr_nl)`.
 const SOCKADDR_NL_LEN: usize = netlink::SOCKADDR_NL_LEN;
 /// La misma longitud como argumento `socklen`.
@@ -129,7 +135,13 @@ const MSGHDR_IOVLEN: u64 = 24;
 const MSGHDR_CONTROL: u64 = 32;
 const MSGHDR_CONTROLLEN: u64 = 40;
 const MSGHDR_FLAGS: u64 = 48;
-/// Upper bound for one scattered netlink `recvmsg`/`sendmsg` datagram.
+/// `sizeof(struct mmsghdr)` on x86_64 (`msghdr` plus `msg_len` and padding).
+const MMSGHDR_SIZE: usize = 64;
+/// Byte offset of `msg_len` inside `struct mmsghdr`.
+const MMSGHDR_MSG_LEN: u64 = 56;
+/// Upper bound for one scattered `recvmsg` buffer or netlink `sendmsg`
+/// datagram. AF_UNIX stream sends use the channel capacity instead so large
+/// stream messages are partially written rather than rejected with `EMSGSIZE`.
 const RECVMSG_MAX_BYTES: usize = 256 * 1024;
 /// Upper bound for a user control buffer length (`INT_MAX` on Linux).
 const MAX_CONTROL_LEN: u64 = i32::MAX as u64;
@@ -151,6 +163,10 @@ const NETLINK_LIST_MEMBERSHIPS: u64 = 9;
 /// Los hilos comparten la tabla de su líder de grupo; los tests de host y el
 /// arranque temprano caen en el slot 0.
 fn slot() -> usize {
+    #[cfg(test)]
+    if let Some(slot) = tests::test_slot() {
+        return slot;
+    }
     crate::process::current_resource_slot()
         .or_else(crate::process::current_index)
         .unwrap_or(0)
@@ -223,7 +239,9 @@ fn sockaddr_family(ptr: u64, len: u64) -> Result<u16, Errno> {
 ///
 /// Linux rejects lengths at or below `offsetof(sun_path)` (2) and above
 /// `sizeof(struct sockaddr_un)` (110). The bytes are copied once and decoded
-/// by [`kernel_net::unix::decode_addr`].
+/// by [`kernel_net::unix::decode_addr`], which accepts pathnames with or
+/// without a trailing NUL (using all supplied `sun_path` bytes in the latter
+/// case).
 fn parse_unix_sockaddr(ptr: u64, len: u64) -> Result<UnixAddr, Errno> {
     if ptr == 0 {
         return Err(Errno::EFAULT);
@@ -607,9 +625,61 @@ fn parse_user_send_control(ptr: u64, len: u64) -> Result<cmsg::SendControl, Errn
     cmsg::parse_send_control_full(control)
 }
 
-/// Gather and validate the iovec payload of `sendmsg(2)`.
+/// Validate the send iovec array and gather up to `limit` payload bytes.
+///
+/// Every iovec is validated first so a bad later entry fails with `EFAULT`
+/// before any transfer. Streaming `AF_UNIX` sends use this to copy only the
+/// prefix that can fit in the channel, respecting partial writes and
+/// backpressure without staging a whole large message in kernel memory.
 #[cfg_attr(not(test), allow(dead_code))]
-fn collect_send_payload(iov_ptr: u64, iov_len: u64) -> Result<alloc::vec::Vec<u8>, Errno> {
+fn collect_send_prefix(
+    iov_ptr: u64,
+    iov_len: u64,
+    limit: usize,
+) -> Result<alloc::vec::Vec<u8>, Errno> {
+    let count = super::io::iovec_count(iov_len)?;
+    if count == 0 {
+        return Ok(alloc::vec::Vec::new());
+    }
+    super::io::validate_iovecs(iov_ptr, count, false)?;
+    let mut capacity = 0usize;
+    for index in 0..count {
+        if capacity == limit {
+            break;
+        }
+        let (_, len) = super::io::read_iovec(iov_ptr, index as u64)?;
+        let len = usize::try_from(len).map_err(|_| Errno::EINVAL)?;
+        capacity += len.min(limit - capacity);
+    }
+    let mut payload = alloc::vec::Vec::with_capacity(capacity);
+    let mut remaining = capacity;
+    for index in 0..count {
+        if remaining == 0 {
+            break;
+        }
+        let (base, len) = super::io::read_iovec(iov_ptr, index as u64)?;
+        let len = usize::try_from(len).map_err(|_| Errno::EINVAL)?;
+        let take = len.min(remaining);
+        if take == 0 {
+            continue;
+        }
+        let bytes = user_slice(base, take).ok_or(Errno::EFAULT)?;
+        payload.extend_from_slice(bytes);
+        remaining -= take;
+    }
+    Ok(payload)
+}
+
+/// Validate the send iovecs and gather the complete payload up to `limit`.
+///
+/// Message-oriented sockets (datagrams, seqpacket and netlink) keep their
+/// whole-message limit and report `EMSGSIZE` above it.
+#[cfg_attr(not(test), allow(dead_code))]
+fn collect_send_payload_limited(
+    iov_ptr: u64,
+    iov_len: u64,
+    limit: usize,
+) -> Result<alloc::vec::Vec<u8>, Errno> {
     let count = super::io::iovec_count(iov_len)?;
     if count == 0 {
         return Ok(alloc::vec::Vec::new());
@@ -620,7 +690,7 @@ fn collect_send_payload(iov_ptr: u64, iov_len: u64) -> Result<alloc::vec::Vec<u8
         let (_, len) = super::io::read_iovec(iov_ptr, index as u64)?;
         let len = usize::try_from(len).map_err(|_| Errno::EINVAL)?;
         total = total.checked_add(len).ok_or(Errno::EINVAL)?;
-        if total > RECVMSG_MAX_BYTES {
+        if total > limit {
             return Err(Errno::EMSGSIZE);
         }
     }
@@ -635,6 +705,12 @@ fn collect_send_payload(iov_ptr: u64, iov_len: u64) -> Result<alloc::vec::Vec<u8
         payload.extend_from_slice(bytes);
     }
     Ok(payload)
+}
+
+/// Gather and validate the iovec payload of a netlink `sendmsg(2)`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn collect_send_payload(iov_ptr: u64, iov_len: u64) -> Result<alloc::vec::Vec<u8>, Errno> {
+    collect_send_payload_limited(iov_ptr, iov_len, RECVMSG_MAX_BYTES)
 }
 
 /// Validate `recvfrom` flags and report whether `MSG_DONTWAIT` was requested.
@@ -688,7 +764,7 @@ fn listen_backlog(backlog: u64) -> usize {
 /// of sleeping.
 /// Protocol 0 is valid for every type; explicit `IPPROTO_TCP`/`IPPROTO_UDP`
 /// are accepted only for their matching `AF_INET` socket type. `AF_UNIX`
-/// supports `SOCK_STREAM` and `SOCK_DGRAM`. `AF_NETLINK` supports
+/// supports `SOCK_STREAM`, `SOCK_DGRAM` and `SOCK_SEQPACKET`. `AF_NETLINK` supports
 /// `SOCK_RAW`/`SOCK_DGRAM` with `NETLINK_ROUTE` (0) or
 /// `NETLINK_KOBJECT_UEVENT` (15); other protocols are `EPROTONOSUPPORT` and
 /// other types `ESOCKTNOSUPPORT`.
@@ -711,6 +787,12 @@ pub(super) fn sys_socket(domain: u64, kind: u64, protocol: u64) -> i64 {
                 SOCK_STREAM => crate::fd::fd_unix_socket_alloc(
                     slot(),
                     UnixSocketType::Stream,
+                    nonblock,
+                    cloexec,
+                ),
+                SOCK_SEQPACKET => crate::fd::fd_unix_socket_alloc(
+                    slot(),
+                    UnixSocketType::Seqpacket,
                     nonblock,
                     cloexec,
                 ),
@@ -870,9 +952,12 @@ pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, add
                     Err(error) => error.as_errno().as_i64(),
                 };
             }
-            // A connected stream fixes the peer; only datagrams accept a
-            // destination on each send.
-            if socket.kind() == UnixSocketType::Stream {
+            // Connected streams and seqpackets fix the peer; only datagrams
+            // accept a destination on each send.
+            if matches!(
+                socket.kind(),
+                UnixSocketType::Stream | UnixSocketType::Seqpacket
+            ) {
                 return Errno::EISCONN.as_i64();
             }
             let destination = match parse_address(addr, addrlen) {
@@ -910,7 +995,6 @@ pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, add
                 Err(error) => error.as_errno().as_i64(),
             }
         }
-        NetSocket::Proxy(_) => Errno::EOPNOTSUPP.as_i64(),
     }
 }
 
@@ -1102,9 +1186,9 @@ fn socket_option_value(
                     NetSocket::Unix(socket) => match socket.kind() {
                         UnixSocketType::Datagram => SOCK_DGRAM as i32,
                         UnixSocketType::Stream => SOCK_STREAM as i32,
+                        UnixSocketType::Seqpacket => SOCK_SEQPACKET as i32,
                     },
                     NetSocket::Netlink(socket) => socket.socket_type().raw() as i32,
-                    NetSocket::Proxy(_) => 0,
                 }));
             }
             SO_DOMAIN => {
@@ -1112,7 +1196,6 @@ fn socket_option_value(
                     NetSocket::Unix(_) => i32::from(AF_UNIX),
                     NetSocket::Netlink(_) => i32::from(AF_NETLINK),
                     NetSocket::Udp(_) | NetSocket::Tcp(_) => i32::from(AF_INET),
-                    NetSocket::Proxy(_) => 0,
                 }));
             }
             SO_PROTOCOL => {
@@ -1121,7 +1204,6 @@ fn socket_option_value(
                     NetSocket::Tcp(_) => IPPROTO_TCP as i32,
                     NetSocket::Unix(_) => 0,
                     NetSocket::Netlink(socket) => socket.protocol().raw() as i32,
-                    NetSocket::Proxy(_) => 0,
                 }));
             }
             SO_ACCEPTCONN => {
@@ -1392,24 +1474,20 @@ pub(super) fn sys_getpeername(fd: u64, addr: u64, addrlen_ptr: u64) -> i64 {
     }
 }
 
-/// `accept(2)`/`accept4(2)` on a TCP or UNIX stream listener.
+/// `accept(2)`/`accept4(2)` on a TCP or UNIX stream/seqpacket listener.
 ///
 /// Validates the `accept4` flags and the optional output address for the
 /// listener family before touching the accept queue, then pops one established
 /// connection. With an empty queue a blocking call registers
 /// [`crate::process::Pending::NetAccept`] and returns 0; completion installs
-/// the new descriptor with CR3 active. A null `addr` is allowed and suppresses
-/// the peer address. Per Linux, `accept4`'s `SOCK_NONBLOCK` applies to the
-/// **new** descriptor; only `O_NONBLOCK` on the listening socket turns an
-/// empty queue into `EAGAIN` (otherwise the call blocks). `systemd-userwork`
-/// relies on this: it calls `accept4(..., SOCK_NONBLOCK|SOCK_CLOEXEC)` on a
-/// blocking listener. UDP is `EOPNOTSUPP` and a non-listening stream
-/// descriptor is `EINVAL`.
-///
-/// The shared completion path writes a `sockaddr_in` for accepted TCP
-/// connections; a UNIX listener that blocks in `accept` therefore only gets an
-/// exact `sockaddr_un` on the immediate path. Callers that care about the
-/// peer address should use `NONBLOCK` and retry after `poll` (systemd does).
+/// the new descriptor with CR3 active and writes `sockaddr_in` for TCP or
+/// `sockaddr_un` for UNIX. A null `addr` is allowed and suppresses the peer
+/// address. Per Linux, `accept4`'s `SOCK_NONBLOCK` applies to the **new**
+/// descriptor; only `O_NONBLOCK` on the listening socket turns an empty queue
+/// into `EAGAIN` (otherwise the call blocks). `systemd-userwork` relies on
+/// this: it calls `accept4(..., SOCK_NONBLOCK|SOCK_CLOEXEC)` on a blocking
+/// listener. UDP is `EOPNOTSUPP` and a non-listening stream descriptor is
+/// `EINVAL`.
 pub(super) fn sys_accept(fd: u64, addr: u64, addrlen_ptr: u64, flags: u64) -> i64 {
     let (cloexec, nonblock) = match accept_flags(flags) {
         Ok(value) => value,
@@ -1520,14 +1598,16 @@ fn unix_send_errno(error: KernelError, dest: Option<&UnixAddr>) -> Errno {
 
 /// `sendmsg(2)` for `AF_UNIX` and `AF_NETLINK`.
 ///
-/// Flattens the iovecs into one payload, validates the control cmgs and
-/// dispatches by socket family. `AF_UNIX` datagrams accept an explicit
-/// `sockaddr_un` (pathname or abstract namespace) or fall back to the peer
-/// fixed by `connect(2)`; streams require an already connected peer and attach
-/// `SCM_RIGHTS` handles to the first byte written. `AF_NETLINK` validates an
-/// optional `sockaddr_nl` destination, rejects `SCM_RIGHTS`, applies an
-/// explicit `SCM_CREDENTIALS` override after permission checks and uses the
-/// unicast/multicast path. Other families remain `EOPNOTSUPP`.
+/// Validates the control cmsgs and dispatches by socket family. `AF_UNIX`
+/// datagrams and seqpacket flatten their bounded payload, while streams copy
+/// only a bounded prefix (the channel capacity) and return the partial write;
+/// datagrams accept an explicit `sockaddr_un` (pathname or abstract namespace)
+/// or fall back to the peer fixed by `connect(2)`. Streams and seqpacket
+/// require a connected peer and attach `SCM_RIGHTS` handles to the first byte
+/// written. `AF_NETLINK` validates an optional `sockaddr_nl` destination,
+/// rejects `SCM_RIGHTS`, applies an explicit `SCM_CREDENTIALS` override after
+/// permission checks and uses the unicast/multicast path. Other families
+/// remain `EOPNOTSUPP`.
 pub(super) fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> i64 {
     if let Err(errno) = send_flags(flags) {
         return errno.as_i64();
@@ -1536,11 +1616,19 @@ pub(super) fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> i64 {
         Ok(socket) => socket,
         Err(errno) => return errno.as_i64(),
     };
+    sendmsg_with_socket(socket.as_ref(), msg)
+}
+
+/// `sendmsg(2)` body after descriptor lookup and flag validation.
+///
+/// Shared with [`sys_sendmmsg`], which supplies each `mmsghdr` message
+/// pointer in sequence.
+fn sendmsg_with_socket(socket: &NetSocket, msg: u64) -> i64 {
     let header = match read_msghdr(msg) {
         Ok(header) => header,
         Err(errno) => return errno.as_i64(),
     };
-    match &*socket {
+    match socket {
         NetSocket::Unix(unix) => {
             let control = match parse_user_send_control(header.control_ptr, header.control_len) {
                 Ok(control) => control,
@@ -1557,13 +1645,29 @@ pub(super) fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> i64 {
                 Ok(rights) => rights,
                 Err(errno) => return errno.as_i64(),
             };
-            let payload = match collect_send_payload(header.iov_ptr, header.iov_len) {
+            let kind = unix.kind();
+            let payload = match kind {
+                UnixSocketType::Stream => {
+                    collect_send_prefix(header.iov_ptr, header.iov_len, unix::UNIX_STREAM_CAPACITY)
+                }
+                UnixSocketType::Seqpacket => collect_send_payload_limited(
+                    header.iov_ptr,
+                    header.iov_len,
+                    unix::UNIX_SEQPACKET_MAX_MESSAGE,
+                ),
+                UnixSocketType::Datagram => collect_send_payload_limited(
+                    header.iov_ptr,
+                    header.iov_len,
+                    unix::UNIX_DATAGRAM_SIZE,
+                ),
+            };
+            let payload = match payload {
                 Ok(payload) => payload,
                 Err(errno) => return errno.as_i64(),
             };
             let named = header.name_len != 0;
-            match unix.kind() {
-                UnixSocketType::Stream => {
+            match kind {
+                UnixSocketType::Stream | UnixSocketType::Seqpacket => {
                     if named {
                         return if unix.is_connected() {
                             Errno::EISCONN.as_i64()
@@ -1656,6 +1760,72 @@ pub(super) fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> i64 {
             }
         }
         _ => Errno::EOPNOTSUPP.as_i64(),
+    }
+}
+
+/// `sendmmsg(2)`: transmit a vector of messages on one socket.
+///
+/// `vlen` is capped to Linux's `UIO_MAXIOV` (1024). Each sent message stores
+/// its byte count in the entry's `msg_len` field and the call returns the
+/// number of entries sent; an error on the first entry is returned as-is,
+/// while a later failure stops the batch and preserves the successful count.
+/// User pointers and the message array are validated with `EFAULT`.
+pub(super) fn sys_sendmmsg(fd: u64, msgvec: u64, vlen: u64, flags: u64) -> i64 {
+    if let Err(errno) = send_flags(flags) {
+        return errno.as_i64();
+    }
+    let socket = match socket_for(fd) {
+        Ok(socket) => socket,
+        Err(errno) => return errno.as_i64(),
+    };
+    let requested = (vlen as u32) as usize;
+    let count = requested.min(super::MAX_IOV_COUNT as usize);
+    if count == 0 {
+        return 0;
+    }
+    let mut sent = 0usize;
+    let mut last_error = 0i64;
+    for index in 0..count {
+        let entry = match u64::try_from(index)
+            .ok()
+            .and_then(|index| index.checked_mul(MMSGHDR_SIZE as u64))
+            .and_then(|offset| msgvec.checked_add(offset))
+        {
+            Some(entry) => entry,
+            None => {
+                last_error = Errno::EFAULT.as_i64();
+                break;
+            }
+        };
+        let result = sendmsg_with_socket(socket.as_ref(), entry);
+        if result < 0 {
+            last_error = result;
+            break;
+        }
+        let length = match u32::try_from(result) {
+            Ok(length) => length,
+            Err(_) => {
+                last_error = Errno::EOVERFLOW.as_i64();
+                break;
+            }
+        };
+        let Some(msg_len_ptr) = entry.checked_add(MMSGHDR_MSG_LEN) else {
+            last_error = Errno::EFAULT.as_i64();
+            break;
+        };
+        if write_user::<u32>(msg_len_ptr, length) != 0 {
+            last_error = Errno::EFAULT.as_i64();
+            break;
+        }
+        sent += 1;
+    }
+    if sent > 0 {
+        match i64::try_from(sent) {
+            Ok(sent) => sent,
+            Err(_) => Errno::EOVERFLOW.as_i64(),
+        }
+    } else {
+        last_error
     }
 }
 
@@ -2009,7 +2179,6 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
             }
             copied
         }
-        NetSocket::Proxy(_) => return Errno::EOPNOTSUPP.as_i64(),
     };
     match i64::try_from(copied) {
         Ok(copied) => copied,
@@ -2042,6 +2211,7 @@ pub(super) fn sys_socketpair(domain: u64, kind: u64, protocol: u64, sv: u64) -> 
     let kind = match sock_type {
         SOCK_STREAM => UnixSocketType::Stream,
         SOCK_DGRAM => UnixSocketType::Datagram,
+        SOCK_SEQPACKET => UnixSocketType::Seqpacket,
         _ => return Errno::EINVAL.as_i64(),
     };
     if sv == 0 {
@@ -2078,6 +2248,18 @@ pub(super) fn sys_socketpair(domain: u64, kind: u64, protocol: u64, sv: u64) -> 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64", not(miri)))]
+mod seqpacket_tests;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64", not(miri)))]
+mod mmsg_tests;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64", not(miri)))]
+mod unterminated_tests;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64", not(miri)))]
+mod rights_tests;
 
 /// Host integration tests for the `AF_UNIX` syscall surface.
 ///
@@ -2440,7 +2622,7 @@ mod unix_tests {
             Errno::EPROTONOSUPPORT.as_i64()
         );
         assert_eq!(
-            dispatch(nr::SOCKETPAIR, 1, 5, 0, page, 0, 0),
+            dispatch(nr::SOCKETPAIR, 1, 6, 0, page, 0, 0),
             Errno::EINVAL.as_i64()
         );
         assert_eq!(
@@ -2575,18 +2757,18 @@ mod unix_tests {
     }
 
     #[test]
-    fn unix_sockaddr_rejects_overlong_and_unterminated_paths() {
+    fn unix_sockaddr_accepts_unterminated_and_rejects_bad_lengths() {
         let _guard = crate::vfs::TEST_LOCK.lock();
         let page = setup();
         let socket = new_socket(SOCK_STREAM);
 
-        // 108 non-NUL bytes: the pathname does not fit with its terminator.
+        // 108 non-NUL pathname bytes use the full sun_path (Linux accept).
         let mut long = [b'a'; unix::SOCKADDR_UN_LEN];
         long[0..2].copy_from_slice(&unix::AF_UNIX.to_ne_bytes());
         put(page, SOCKADDR, &long);
         assert_eq!(
             dispatch(nr::BIND, socket, page + SOCKADDR as u64, 110, 0, 0, 0),
-            Errno::EINVAL.as_i64()
+            0
         );
         // Lengths at or below offsetof(sun_path) and above sizeof(sockaddr_un)
         // are rejected before the registry is touched.

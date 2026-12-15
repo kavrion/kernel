@@ -80,8 +80,8 @@ use mount_api::{
 };
 use net::{
     sys_accept, sys_bind, sys_connect, sys_getpeername, sys_getsockname, sys_getsockopt,
-    sys_listen, sys_recvfrom, sys_recvmsg, sys_sendmsg, sys_sendto, sys_setsockopt, sys_shutdown,
-    sys_socket, sys_socketpair,
+    sys_listen, sys_recvfrom, sys_recvmsg, sys_sendmmsg, sys_sendmsg, sys_sendto, sys_setsockopt,
+    sys_shutdown, sys_socket, sys_socketpair,
 };
 use poll::{
     sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait, sys_epoll_pwait2, sys_epoll_wait, sys_poll,
@@ -329,6 +329,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::RECVFROM => sys_recvfrom(a1, a2, a3, a4, a5, a6),
         nr::SENDMSG => sys_sendmsg(a1, a2, a3),
         nr::RECVMSG => sys_recvmsg(a1, a2, a3),
+        nr::SENDMMSG => sys_sendmmsg(a1, a2, a3, a4),
         nr::SHUTDOWN => sys_shutdown(a1, a2),
         nr::BIND => sys_bind(a1, a2, a3),
         nr::SETSOCKOPT => sys_setsockopt(a1, a2, a3, a4, a5),

@@ -118,11 +118,11 @@ fn encode_event_matches_the_linux_layout() {
 }
 
 #[test]
-fn split_ticks_uses_the_nominal_frequency() {
-    assert_eq!(split_ticks(0), (0, 0));
-    assert_eq!(split_ticks(1), (0, 10_000));
-    assert_eq!(split_ticks(150), (1, 500_000));
-    assert_eq!(split_ticks(u64::MAX), (184_467_440_737_095_516, 150_000));
+fn split_monotonic_nanos_matches_evdev_timeval() {
+    assert_eq!(split_monotonic_nanos(0), (0, 0));
+    assert_eq!(split_monotonic_nanos(1_000), (0, 1));
+    assert_eq!(split_monotonic_nanos(1_500_000_000), (1, 500_000));
+    assert_eq!(split_monotonic_nanos(u64::MAX), (18_446_744_073, 709_551));
 }
 
 #[test]

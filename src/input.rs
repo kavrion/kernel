@@ -13,8 +13,8 @@
 //! The driver is polled, not interrupt driven. [`poll`] drains completed event
 //! buffers into a shared [`kernel_gfx::input::EventQueue`] and is called from
 //! the timer hook, the syscall-exit hook, `read` and `poll`. Each event is
-//! timestamped from the monotonic LAPIC tick counter and tagged with source id
-//! zero before it is queued.
+//! timestamped from the calibrated monotonic clock (readable with `IF=0`) and
+//! tagged with source id zero before it is queued.
 //!
 //! The character node implements `read`, `poll` and the minimal evdev ioctl
 //! set: `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME(256)`, `EVIOCGBIT(0,4)` and
@@ -158,7 +158,7 @@ impl Input {
         let Some(backend) = backend.as_mut() else {
             return false;
         };
-        let (sec, usec) = split_ticks(kernel_core::arch::x86_64::timer::ticks());
+        let (sec, usec) = split_monotonic_nanos(kernel_core::arch::monotonic_nanos());
         queue.set_now(sec, usec);
         match backend {
             Backend::Virtio(device) => {
@@ -361,17 +361,11 @@ fn encode_event(event: &InputEvent, out: &mut [u8]) {
     slot[20..24].copy_from_slice(&event.value.to_le_bytes());
 }
 
-/// Split a monotonic tick count into seconds and microseconds.
-fn split_ticks(ticks: u64) -> (i64, i64) {
-    let frequency = crate::syscall::TIMER_TICKS_PER_SEC.max(1);
-    let seconds = ticks / frequency;
-    let micros = (ticks % frequency).saturating_mul(1_000_000 / frequency);
-    let Ok(seconds) = i64::try_from(seconds) else {
-        return (i64::MAX, 0);
-    };
-    let Ok(micros) = i64::try_from(micros) else {
-        return (seconds, 0);
-    };
+/// Split monotonic nanoseconds into seconds and microseconds for evdev.
+fn split_monotonic_nanos(nanos: u64) -> (i64, i64) {
+    let seconds = i64::try_from(nanos / 1_000_000_000).unwrap_or(i64::MAX);
+    let micros = (nanos % 1_000_000_000) / 1_000;
+    let micros = i64::try_from(micros).unwrap_or(0);
     (seconds, micros)
 }
 

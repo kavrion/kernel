@@ -1415,8 +1415,9 @@ fn thread_exit_frees_only_its_slot() {
 
 #[test]
 fn exit_group_leaves_a_zombie_leader_and_frees_threads() {
-    let _guard = super::test_support::TABLE_TEST_LOCK.lock();
+    // Keep the suite-wide test lock order (`TEST_LOCK -> TABLE_TEST_LOCK`).
     let _vfs_guard = crate::vfs::TEST_LOCK.lock();
+    let _guard = super::test_support::TABLE_TEST_LOCK.lock();
     super::test_support::clear();
     super::test_support::install(0, 10, TaskState::Running);
     super::test_support::install_thread(1, 11, 10, 0, TaskState::Runnable);

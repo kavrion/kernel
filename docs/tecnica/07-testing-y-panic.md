@@ -18,7 +18,8 @@ punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 (`-ECHILD`), `wait4` bloqueante/espurio/EINTR/SIGKILL y la tabla `Pending`,
 `stat_to_abi`, la resolución `AT_FDCWD`/absoluta/`AT_EMPTY_PATH`, el rechazo
 de punteros inválidos de `stat`/`fstat`/`newfstatat`/`access`/`faccessat`,
-los valores nominales de los relojes y sus errores (`-EINVAL`/`-EFAULT`), y
+los valores de los relojes (monótono calibrado o fallback nominal) y sus
+errores (`-EINVAL`/`-EFAULT`), y
 número desconocido (`-ENOSYS`). El total de 2091 incluye 757 tests en `kernel`,
 280 en `kernel-fs`, 279 en `kernel-drivers`, 149 en `kernel-net`, 103 en
 `kernel-gfx`, 185 en `kernel-core`, 108 en `ext4-ro`, 61 en `kernel-libs`, 86 en
@@ -107,7 +108,10 @@ este crate.
   (`-EINVAL`),
   `prctl` desconocido (`-EINVAL`) y de capabilities/securebits/ambient sobre
   credenciales explícitas, `capget`/`capset` (roundtrip de palabras de 64
-  bits, versión, `-EPERM` de subconjuntos y `-EFAULT`) y `sysinfo` (tamaño y
+  bits, versión con writeback y `data == NULL`, `-EPERM` de subconjuntos,
+  subir effective desde permitted, reglas de inheritable y `-EFAULT`) y el
+  dominio `syscall::net` añade `sendmmsg` (lotes stream/datagram y `msg_len`)
+  y `sendmsg` de stream grande con escritura parcial y `SCM_RIGHTS`; `sysinfo` (tamaño y
   offsets de 112 bytes, fuentes y `-EFAULT`), `set_tid_address` (PID 1 de
   fallback),
   `set_robust_list` con longitud inválida (`-EINVAL`) y punteros fuera de
@@ -146,12 +150,18 @@ este crate.
 
 - Tests de `page_cache`: relleno/hit, cola parcial zeroed, página más allá de
   EOF, error de lectura sin insertar, invalidación por inodo, LRU con capacidad
-  1/2/3, alineación de `PageBuf`, páginas pinned que no se desalojan ni
-  invalidan y pueden superar la capacidad, `unpin`/`unpin_range`, underflows,
-  `pin_existing` sin página (`NotFound`), pins duplicados al estilo `fork` y
-  `fd_read` a través del page cache con invalidación por escritura y cruce de
-  página/EOF. Los tests de PTEs `SHARED`/`SOFTWARE_SHARED`, `clone_user_space`
-  y `clear_user_space` con hojas `PROT_NONE` altas viven en `kernel-core`.
+  1/2/3 y orden tras `pin_existing`/`unpin`/`probe_shared`, alineación de
+  `PageBuf`, páginas pinned que no se desalojan ni invalidan, no se
+  reemplazan, no desplazan la capacidad unpinned y pueden superar la capacidad,
+  `unpin`/`unpin_range`, underflows, `pin_existing` sin página (`NotFound`),
+  pins duplicados al estilo `fork`, capacidad por defecto de 4096 páginas
+  (16 MiB), estrés de expulsión con 4096 accesos, `fd_read` a través del page
+  cache con invalidación por escritura y cruce de página/EOF, y en
+  `fd/tests/read_bypass.rs` el bypass `>= LARGE_READ_BYPASS` de
+  `fd_read`/`fd_pread` (sin poblar el page cache), el umbral de 128 KiB, EOF,
+  cursor, lecturas parciales y límites `i64`. Los tests de PTEs
+  `SHARED`/`SOFTWARE_SHARED`, `clone_user_space` y `clear_user_space` con hojas
+  `PROT_NONE` altas viven en `kernel-core`.
 - Tests de `process/vma`: insert/remove/protect, place top-down, splits y
   pinned/shared. La tabla usa `MAX_VMAS = 256` y los tests derivan el tamaño de
   esa constante, así que ya no hay conteos fijos de 64; las 256 entradas cubren
@@ -205,19 +215,28 @@ este crate.
   `-E2BIG`, nunca `-ENOSYS`); tmpfs cubre set/get/list/remove, `CREATE`/
   `REPLACE`, namespaces, límites de nombre/valor/presupuesto, hard links y
   `ENODATA` (ver `kernel-fs`).
-- Tests de `flock` (`fd/flock.rs`): dos owners `SH` conviven, un `EX` de otro
-  owner devuelve `WouldBlock`, la conversión `SH`/`EX` del mismo owner se
-  actualiza y `release_owner` limpia sus entradas. El smoke `xattrflock` cubre
-  el bloqueo real entre padre e hijo y el `dup`.
+- Tests de `flock` (`fd/flock.rs` y `fd/tests/flock.rs`): dos owners `SH`
+  conviven, un `EX` de otro owner devuelve `WouldBlock`, la conversión `SH`/`EX`
+  del mismo owner se actualiza y `release_owner` limpia sus entradas. Los tests
+  de host cubren claves derivadas para inodos sin `cache_id` (`/dev/console`,
+  nodos de carácter dinámicos), conflicto entre dos `open`, `dup` compartiendo
+  owner, `LOCK_UN`, liberación al cerrar el último descriptor, FIFOs y el
+  despacho de `flock` con `LOCK_NB` (`-EAGAIN`). El smoke `xattrflock` cubre el
+  bloqueo real entre padre e hijo y el `dup`.
 - Tests de `mknod` y FIFOs: `mknod_syscalls_are_dispatched_and_create_fifos`
   recorre 133/259, comprueba el tipo `S_IFIFO` en `st_mode` y que `S_IFCHR`
   devuelve `-EOPNOTSUPP`; `fd/tests.rs` crea una FIFO y valida que dos
   aperturas comparten el mismo `Arc<Pipe>`, que cerrar el último escritor deja
-  EOF inmediato, que una apertura nueva no reutiliza el pipe liberado y que
-  `O_RDWR` devuelve `-EINVAL`. Los tests de tmpfs cubren
+  EOF inmediato y que una apertura nueva no reutiliza el pipe liberado.
+  `fd/tests/fifo_rdwr.rs` cubre `O_RDWR|O_NONBLOCK`: escritura y lectura por el
+  mismo fd, `WouldBlock` en vacío/lleno sin EOF ni `EPIPE`, `poll`/`epoll`,
+  `F_SETFL` en ambos sentidos, convivencia con lector/escritor externos,
+  liberación al cerrar y `dup` compartido. Los tests de tmpfs cubren
   `mknod_creates_regular_files_and_fifos` y el rechazo de duplicados, tipos no
   soportados e I/O directo al inodo (`ENXIO`).
 - Tests de readiness y epoll (`fd/poll.rs`, `fd/epoll.rs`): consola, ficheros
+  (incluido `EPOLLET`: un borde por transición y rearme tras vaciar el pipe o
+  con `EPOLL_CTL_MOD`),
   y PTY en su dirección, `POLLNVAL` para fd cerrado, pipe vacío/lleno/EOF/peer
   cerrado (`POLLIN`/`POLLOUT`/`POLLHUP`/`POLLERR`), `epoll_ctl`
   `ADD`/`MOD`/`DEL` con `EEXIST`/`ENOENT`/`EBADF`/`EINVAL`, `epoll_collect`
@@ -296,6 +315,11 @@ este crate.
   errores, `SCM_RIGHTS` en datagramas/streams con fds de pipe/memfd, cierre del
   original, `MSG_CMSG_CLOEXEC`, truncado con cierre de no entregados y cmsgs
   malformados, buffers duplicados/`*BUFFORCE`, `SO_PASSPIDFD` y `SO_PEERCRED`.
+  `syscall/net/rights_tests.rs` simula dos slots de proceso y entrega por
+  `SCM_RIGHTS` un listener `AF_UNIX` stream (comprueba `SO_DOMAIN`/`SO_TYPE`/
+  `SO_PROTOCOL`/`SO_ACCEPTCONN`, `getsockname`, `listen` compartido, `accept4`
+  no bloqueante, `SO_PEERCRED`, `shutdown` y datos) y un pipe/memfd (flags
+  `O_NONBLOCK` y cursor compartidos, cierre del original y de los fds ocultos).
   Los ciclos de dos peticiones y dos respuestas sobre una misma conexión
   stream cubren `poll`/`epoll` bloqueantes con finalización real, lecturas
   parciales, `SCM_RIGHTS` en petición/respuesta, `SCM_CREDENTIALS` explícito y
