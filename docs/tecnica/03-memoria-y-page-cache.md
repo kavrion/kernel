@@ -13,24 +13,24 @@ resultante supera `USER_STACK_BOTTOM`.
 Cada `Process` conserva `brk` y `mmap_base` para la ventana baja. El break
 sigue creciendo hacia arriba en `USER_BASE..USER_STACK_BOTTOM`; los mappings
 nuevos y los mains `ET_DYN` grandes viven en la región alta, cuyo tamaño fija
-`kernel-core::user_space::USER_HIGH_SIZE` en 256 MiB:
+`kernel-core::user_space::USER_HIGH_SIZE` en 1 GiB:
 
 ```text
-USER_HIGH_BASE 0x0000_0010_0000_0000 (región de 256 MiB)
+USER_HIGH_BASE 0x0000_0010_0000_0000 (región de 1 GiB)
   ventana del intérprete dinámico (8 MiB)
 USER_HIGH_INTERP_LIMIT 0x0000_0010_0080_0000
 USER_HIGH_MAIN_BASE 0x0000_0010_0100_0000
   ventana del main ET_DYN grande (16 MiB)
 USER_HIGH_MAIN_LIMIT / USER_HIGH_MMAP_FLOOR 0x0000_0010_0200_0000
   mmap anónimo, de fichero y MAP_FIXED -> crece hacia abajo con guard page
-USER_HIGH_MMAP_TOP 0x0000_0010_0F7F_F000
-USER_HIGH_STACK_BOTTOM 0x0000_0010_0F80_0000 (pila dinámica de 8 MiB)
-USER_HIGH_LIMIT 0x0000_0010_1000_0000
+USER_HIGH_MMAP_TOP 0x0000_0010_3F7F_F000
+USER_HIGH_STACK_BOTTOM 0x0000_0010_3F80_0000 (pila dinámica de 8 MiB)
+USER_HIGH_LIMIT 0x0000_0010_4000_0000
 ```
 
-La ventana baja es de 4 MiB (imagen pequeña y `brk`); la región alta de 256 MiB
+La ventana baja es de 4 MiB (imagen pequeña y `brk`); la región alta de 1 GiB
 reparte 8 MiB de intérprete, un hueco de 8 MiB, 16 MiB de main grande, el tramo
-de `mmap` desde `USER_HIGH_MMAP_FLOOR` hasta `USER_HIGH_MMAP_TOP` (~216 MiB menos
+de `mmap` desde `USER_HIGH_MMAP_FLOOR` hasta `USER_HIGH_MMAP_TOP` (~984 MiB menos
 una guard page), una guard page y 8 MiB de pila dinámica. `mmap` anónimo crece
 hacia abajo y nunca baja del límite del main. Un `ET_DYN` que no cabe en la
 ventana baja se sesga a `USER_HIGH_MAIN_BASE` y conserva `brk = USER_BASE` para
@@ -256,13 +256,14 @@ Ciclo de vida de una hoja `SHARED`:
 - Las hojas `PROT_NONE` altas que no son `SHARED` se copian y liberan como
   datos del proceso; las supervisoras de la ventana baja nunca se tocan.
 
-Límites: 256 VMAs por proceso (`MAX_VMAS`), sin COW y sin demanda de páginas;
+Límites: 1024 VMAs por proceso (`MAX_VMAS`), sin COW y sin demanda de páginas;
 el writeback de `MAP_SHARED` escribible existe solo para inodos
 `shared_writable` (tmpfs) y se ejecuta al desmapear, al reapear o en `msync`,
 sin páginas sucias por página ni coherencia fuerte con `write(2)`/`truncate(2)`
 concurrentes. La pila dinámica de la región alta llega con `PT_INTERP`/ld.so.
-Los tests usan `MAX_VMAS` en vez de un 64 literal, y las 256 entradas cubren
-los más de 64 mappings que reqwest/tokio crean con sus hilos.
+Los tests usan `MAX_VMAS` en vez de un literal; las 1024 entradas cubren los
+mappings de Mesa llvmpipe (`libLLVM`, `libgallium` y su clausura) con huecos de
+guard page.
 
 ## Loader dinámico y static PIE
 

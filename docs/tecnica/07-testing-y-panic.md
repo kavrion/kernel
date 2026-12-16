@@ -162,9 +162,9 @@ parte de los de este crate.
   `SHARED`/`SOFTWARE_SHARED`, `clone_user_space` y `clear_user_space` con hojas
   `PROT_NONE` altas viven en `kernel-core`.
 - Tests de `process/vma`: insert/remove/protect, place top-down, splits y
-  pinned/shared. La tabla usa `MAX_VMAS = 256` y los tests derivan el tamaño de
-  esa constante, así que ya no hay conteos fijos de 64; las 256 entradas cubren
-  los más de 64 mappings que reqwest/tokio crean con sus hilos.
+  pinned/shared. La tabla usa `MAX_VMAS = 1024` y los tests derivan el tamaño de
+  esa constante; las 1024 entradas cubren los mappings de Mesa llvmpipe y sus
+  huecos de guard page.
 
 ### VFS y descriptores
 
@@ -534,7 +534,7 @@ parte de los de este crate.
 | `poll-smoke.py` | `poll` bloqueante y `epoll_create1`/`epoll_ctl`/`epoll_wait` | `poll ok`, `epoll ok`, `poll: status=0` |
 | `preempt-smoke.py` | Preempción por timer con un bucle de usuario sin syscalls | Código de salida 0 |
 | `fpu-smoke.py` | Estado FPU/SSE2 por tarea a través de syscalls y preempción | Código de salida 0 |
-| `high-smoke.py` | Región alta de 256 MiB, `mmap`/`mprotect`/`munmap`, W^X, `EFAULT` y `SIGSEGV` | Código de salida 0 |
+| `high-smoke.py` | Región alta de 1 GiB, `mmap`/`mprotect`/`munmap`, W^X, `EFAULT` y `SIGSEGV` | Código de salida 0 |
 | `filemap-smoke.py` | `mmap` file-backed de tmpfs y `CpioFs` | `filemap: ok`, `filemap: status=0`, `filemap: share ok` con `CpioFs` |
 | `dyn-smoke.py` | `PT_INTERP`/ld.so con `/usr/bin/hello-dyn` | Código de salida 0 |
 | `bash-smoke.py` | Bash y coreutils dinámicos con pipes | Código de salida 0 |

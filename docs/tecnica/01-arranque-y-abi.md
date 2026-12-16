@@ -35,7 +35,7 @@ loader → kernel_main(BootInfo)
   → mm (frames, page tables, heap)
   → irq/timers
   → smp::park() (INIT-SIPI-SIPI; APs en cli;hlt, solo tras CR3/timer)
-  → kma::run_demo() (KMA-M0: fixture embebido, W^X, init/exit, unload)
+  → kma::run_demo() (KMA-M0..M3: fixtures embebidos, KmaManager, W^X, init/exit, imports, tampered y unload)
   → vfs::init() (tmpfs raíz + contenido demo + targets /proc, /mnt, /host y /persist + demo overlay /overlay)
   → virtio_blk::init() (I/O BAR legacy + self-test de sector 0, tras CR3)
   → virtio_blk::register_block_devices() (vda/vdaN en /dev desde MBR/GPT)
@@ -148,30 +148,33 @@ con el fallback UP documentado. Un RSDP ausente escribe `kernel: acpi none` y
 
 Límites: de FACP, DSDT y SSDT solo se conserva dirección y longitud validada;
 sus payloads se escanean con el intérprete AML mínimo (`kernel-drivers`),
-que resuelve `\_S5` y los objetos simples. Del DMAR se parsean DRHD,
-RMRR, ATSR, `include_pci_all`, segmentos y device scopes, pero el IOMMU **no se
-programa**: no hay context tables, tablas de segundo nivel, fault queues, IOTLB,
-remapping de interrupciones, reserva efectiva de RMRR ni passthrough de
-dispositivos. Los drivers siguen haciendo DMA con direcciones físicas directas.
-El gate de QEMU es `qemu/iommu-smoke.py` (arranque con y sin
-`-device intel-iommu`); `IOMMU=1` lo añade a la matriz.
+que resuelve `\_S5`/`_CRS`/`_PRT`/`_DSM`. Del DMAR se parsean DRHD, RMRR,
+ATSR, `include_pci_all`, segmentos y device scopes; `src/iommu.rs` programa VT-d
+con dominio identidad, tablas de contexto/segundo nivel, fault records, IOTLB
+por QI, interrupt remapping y dominios por BDF (`kernel: iommu remap ok`,
+`kernel: iommu ir ok`, `kernel: iommu domains=N`). Faltan ATS, aislamiento DMA
+estricto por dispositivo, reserva efectiva de RMRR y liberación dinámica de
+dominios. El gate de QEMU es `qemu/iommu-smoke.py` (inventario/remap con y sin
+`-device intel-iommu`) e `iommu-ir-smoke.py` (IR y dominios por BDF con e1000e);
+`IOMMU=1` los añade a la matriz.
 
-## KMA-M0 en el arranque
+## KMA-M0..M3 en el arranque
 
-`kernel/src/kma.rs` embebe `repos/kernel-libs/kma/fixtures/demo.kmod` y llama a
-`kernel_core::kma::run` bajo `with_frames` justo después de `smp::park` y antes
-de virtio-blk. El cargador del TCB parsea el ELF con `repos/kernel-libs/kma`, exige ABI 1.0,
-`vermagic = 0x4b4d4130`, cero imports y un único `kma_module`; planifica
+`kernel/src/kma.rs` embebe `demo.kmod`, `demo-imports.kmod` y `demo-bad.kmod`
+y usa `KmaManager` bajo `with_frames` justo después de `smp::park` y antes de
+virtio-blk. El cargador del TCB parsea el ELF con `repos/kernel-libs/kma`,
+verifica firma Ed25519/keyring/revocación y ABI/`vermagic`, planifica
 `.text`/`.rodata`/`.data`/`.bss`/`.kma.meta`, aplica las relocaciones locales y
-mapea la imagen en una ventana propia del slot PML4 288 con `.text` RX,
-`.rodata`/`.kma.meta` R y `.data`/`.bss` RW. Después llama a `init` (debe
-devolver `0x4b4d41`), llama a `exit` y libera tablas y frames.
+mapea la imagen en un slot de 1 GiB dentro del PML4 288 con W^X. El demo se
+carga, inicializa (`0x4b4d41`), se referencia para comprobar `Busy`, se libera
+y se descarga con `exit`/teardown; `demo-imports.kmod` valida imports/exports y
+`demo-bad.kmod` se rechaza antes de mapear (`kernel: kma tampered=rejected`).
 
-El arranque no depende del módulo: un error de parseo, relocación, mapeo o
-`init` se registra como `kernel: kma error ...` y el kernel continúa. No hay
-firma Ed25519 (KMA-M1), imports, dependencias ni descarga en caliente real. El
-contrato completo y los límites están en
-`kernel-core/docs/tecnica/05-kma-m0.md`; el smoke es
+El arranque no depende del módulo: un error de parseo, relocación, mapeo,
+firma, `init` o descarga se registra como `kernel: kma error ...` y el kernel
+continúa. No hay descarga en caliente con SMP real ni exposición de stats por
+`/proc`/sysfs. El contrato completo está en
+`kernel-core/docs/tecnica/06-kma-m3.md`; el smoke es
 `repos/kernel-tests/qemu/kma-smoke.py`.
 
 ## Entrada de syscalls
@@ -216,15 +219,15 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `symlink` (88), `symlinkat` (266) | crea un symlink con el target copiado; target vacío, con NUL o mayor que `MAX_PATH_LEN` `-EINVAL`; entrada existente `-EEXIST`; tmpfs y overlay lo implementan (overlay escribe en upper y retira el whiteout); ext4 `-EROFS`; montaje `RDONLY` `-EROFS`; `symlinkat` acepta `dirfd` real |
 | `link` (86), `linkat` (265) | crea un hard link a un inodo existente; directorio `-EPERM`; tmpfs incrementa `nlink` y revierte la entrada si falla; `AT_SYMLINK_FOLLOW` se acepta pero no se sigue el symlink; otro flag `-EINVAL`; `linkat` acepta `dirfd` reales en ambos lados; tmpfs y overlay (el overlay materializa el target lower con copy-up y los alias lower no copiados no se unifican); ext4 `-EROFS`; cruce de filesystems `-EXDEV` cuando ambos `cache_id` están disponibles |
 | `rename` (82), `renameat` (264) | rename con `take_child`/`put_child`: mismo path o dos enlaces al mismo inodo son no-op, destino no directorio se `unlink`a y directorio vacío se `rmdir`a; el origen se restaura si falla la inserción; `renameat` acepta `dirfd` reales; sin ciclos ni validación completa de tipos; tmpfs y overlay de ficheros (el overlay hace copy-up del origen lower-only y deja whiteout del nombre anterior); el rename de directorios en overlay devuelve `-EXDEV`; cruce de filesystems `-EXDEV` cuando ambos `cache_id` están disponibles |
-| `chmod` (90), `fchmod` (91), `fchmodat` (268) | fija los bits `mode & 0o7777` conservando el tipo; sin comprobación de permisos; ruta en montaje `RDONLY` `-EROFS`; `fchmodat` acepta `dirfd` real y una ruta absoluta ignora el descriptor; overlay hace copy-up del fichero, symlink o directorio; `fchmod` usa el inodo del fd y no pasa por el guard de montaje |
-| `fchmodat2` (452) | `(dirfd, path, mode, flags)`; admite `AT_EMPTY_PATH` (0x1000) para aplicar `set_mode` sobre el fd de `dirfd` y `AT_SYMLINK_NOFOLLOW` (0x100); flags desconocidos `-EINVAL`; `fchmod_opath` de systemd lo usa para conservar permisos al crear `/etc/group`; la mutación real depende de `Inode::set_mode` (ext4 aún devuelve `-ENOSYS`) |
-| `chown` (92), `lchown` (94), `fchown` (93), `fchownat` (260) | fija uid/gid; `-1` deja el campo intacto; `lchown` no sigue el enlace final y `fchown` usa el inodo del fd; `fchownat` acepta `AT_SYMLINK_NOFOLLOW` y `dirfd` real; overlay hace copy-up con los mismos metadatos; sin privilegios; ruta en montaje `RDONLY` `-EROFS`, `fchown` va directo al inodo |
+| `chmod` (90), `fchmod` (91), `fchmodat` (268) | fija los bits `mode & 0o7777` conservando el tipo; exige ser owner o `CAP_FOWNER` (`-EPERM`); ruta en montaje `RDONLY` `-EROFS`; `fchmodat` acepta `dirfd` real y una ruta absoluta ignora el descriptor; overlay hace copy-up del fichero, symlink o directorio; `fchmod` usa el inodo del fd y no pasa por el guard de montaje |
+| `fchmodat2` (452) | `(dirfd, path, mode, flags)`; admite `AT_EMPTY_PATH` (0x1000) para aplicar `set_mode` sobre el fd de `dirfd` y `AT_SYMLINK_NOFOLLOW` (0x100); flags desconocidos `-EINVAL`; `fchmod_opath` de systemd lo usa para conservar permisos al crear `/etc/group`; la mutación depende de `Inode::set_mode` (tmpfs, overlay y ext4 con override en memoria lo implementan; ext4 RO devuelve `-EROFS`) |
+| `chown` (92), `lchown` (94), `fchown` (93), `fchownat` (260) | fija uid/gid; `-1` deja el campo intacto; `lchown` no sigue el enlace final y `fchown` usa el inodo del fd; `fchownat` acepta `AT_SYMLINK_NOFOLLOW` y `dirfd` real; overlay hace copy-up con los mismos metadatos; exige owner o `CAP_CHOWN`/`CAP_FOWNER` (cambiar uid o gid requiere `CAP_CHOWN` o grupo permitido, `-EPERM`); ruta en montaje `RDONLY` `-EROFS`, `fchown` va directo al inodo |
 | `utimensat` (280) | fija `atime`/`mtime` desde dos `Timespec`; `UTIME_OMIT` deja el campo y `times == NULL` guarda `{0,0}`; en la forma de ruta `UTIME_NOW` también se guarda como `{0,0}` en esta fase, mientras que `utimensat(fd, NULL, times, 0)` (`futimens`) aplica los tiempos explícitos al inodo abierto; los valores explícitos no validan `tv_nsec`; solo `AT_SYMLINK_NOFOLLOW`; en la forma de ruta, `dirfd` real y ruta absoluta ignora el descriptor; overlay hace copy-up preservando el campo omitido; sin `AT_EMPTY_PATH`; montaje `RDONLY` `-EROFS` |
-| `setxattr` (188)…`fremovexattr` (199) | xattrs de inodo; las variantes `l*` equivalen a las de ruta porque el path walk no sigue el symlink final y `f*` usan el inodo del fd; nombres vacíos `-EINVAL` y mayores que `NAME_MAX` (255) `-ERANGE`; valor o lista por encima de 64 KiB `-E2BIG`; `XATTR_CREATE`/`XATTR_REPLACE` (ambos o desconocidos `-EINVAL`); `size == 0` consulta la longitud, buffer corto `-ERANGE`, puntero inválido `-EFAULT`; atributo ausente `-ENODATA`; tmpfs (`user.*`, presupuesto de 64 KiB por inodo) y overlay (get/list del backing efectivo; set/remove con copy-up y copia de los xattrs lower en ficheros y symlinks); ext4/cpio/devfs/procfs/sysfs `-EOPNOTSUPP`; `set*`/`remove*` de ruta en montaje `RDONLY` `-EROFS` |
+| `setxattr` (188)…`fremovexattr` (199) | xattrs de inodo; las variantes `l*` no siguen el symlink final y `f*` usan el inodo del fd; nombres vacíos `-EINVAL` y mayores que `NAME_MAX` (255) `-ERANGE`; valor o lista por encima de 64 KiB `-E2BIG`; `XATTR_CREATE`/`XATTR_REPLACE` (ambos o desconocidos `-EINVAL`); `size == 0` consulta la longitud, buffer corto `-ERANGE`, puntero inválido `-EFAULT`; atributo ausente `-ENODATA`; tmpfs (`user.*`, presupuesto de 64 KiB por inodo) y overlay (get/list del backing efectivo; set/remove con copy-up y copia de los xattrs lower en ficheros y symlinks); ext4/cpio/devfs/procfs/sysfs `-EOPNOTSUPP`; `set*`/`remove*` de ruta en montaje `RDONLY` `-EROFS` |
 | `stat` (4), `lstat` (6) | resuelven la ruta contra el cwd y escriben `struct stat` (144 bytes); el path walk sigue symlinks en `stat` y en los componentes intermedios, mientras `lstat` deja el enlace final sin resolver; ruta vacía `-EINVAL`, inexistente `-ENOENT`, buffer inválido `-EFAULT` |
 | `fstat` (5) | consola/PTY: caracter ficticio `S_IFCHR\|0o620` con ino `fd+1` o número de par, tamaño 0 y metadata por defecto; pipe/epoll y FIFO abierta: FIFO `S_IFIFO\|0o600`, tamaño 0; fichero: `metadata_for(inode)` con uid/gid/nlink/timestamps reales en tmpfs y overlay; fd cerrado `-EBADF` |
-| `access` (21) | `vfs::access_path` sobre la ruta resuelta contra el cwd: 0 si existe; `mode` se ignora (sin permisos reales) |
-| `newfstatat` (262) | `(dirfd, path, buf, flags)`: `AT_FDCWD` resuelve contra el cwd, un `dirfd` de directorio real resuelve la ruta relativa contra su ruta absoluta y una ruta absoluta ignora el descriptor; path vacío + `AT_EMPTY_PATH` (0x1000) -> `stat_fd(dirfd)`; fd cerrado `-EBADF`, no directorio `-ENOTDIR`; `AT_SYMLINK_NOFOLLOW` se ignora; escribe `struct stat` |
+| `access` (21) | `vfs::access_path_mode` sobre la ruta resuelta contra el cwd: comprueba existencia y DAC POSIX (R/W/X, root/capabilities) con las credenciales del proceso; devuelve 0 o `-EACCES`/`-ENOENT` |
+| `newfstatat` (262) | `(dirfd, path, buf, flags)`: `AT_FDCWD` resuelve contra el cwd, un `dirfd` de directorio real resuelve la ruta relativa contra su ruta absoluta y una ruta absoluta ignora el descriptor; path vacío + `AT_EMPTY_PATH` (0x1000) -> `stat_fd(dirfd)`; fd cerrado `-EBADF`, no directorio `-ENOTDIR`; `AT_SYMLINK_NOFOLLOW` (0x100) usa `lstat_path`; escribe `struct stat` |
 | `faccessat` (269) | `(dirfd, path, mode)` con la misma resolución que `newfstatat`, sin buffer; sin flags, path vacío `-ENOENT` |
 | `getcwd` (79) | copia cwd absoluto + NUL; `size < len+1` `-ERANGE`, buffer inválido `-EFAULT`; devuelve el puntero `buf` |
 | `chdir` (80) | resuelve contra cwd, exige `S_IFMT == S_IFDIR` con `vfs::stat_path` y guarda el cwd normalizado; `-ENOTDIR`/`-ENOENT`/`-EFAULT`/`-ENAMETOOLONG` |
@@ -253,14 +256,16 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `getsockopt` (55) | `SOL_SOCKET`: `SO_ERROR` (0), `SO_TYPE` (`SOCK_DGRAM`/`SOCK_STREAM`/`SOCK_SEQPACKET`), `SO_DOMAIN` (`AF_INET`/`AF_UNIX`/`AF_NETLINK`), `SO_PROTOCOL`, `SO_ACCEPTCONN`, `SO_RCVBUF`/`SO_SNDBUF` (valor duplicado), opciones guardadas, timestamps OLD/NEW (incluido `SO_TIMESTAMPING` de 8 bytes), `SO_PASSPIDFD`, `SO_PASSRIGHTS` y `SO_PEERCRED` en `AF_UNIX` (`struct ucred` de 12 bytes; ceros si no se conoce el peer); `SOL_NETLINK`: `NETLINK_LIST_MEMBERSHIPS`; escribe el tamaño exacto y fija `optlen`; nivel/opción desconocidos `-ENOPROTOOPT`, `optlen` corto o inválido `-EINVAL`/`-EFAULT`, fd no socket `-ENOTSOCK` |
 | `socketpair` (53) | crea un par `AF_UNIX` conectado `SOCK_STREAM`, `SOCK_DGRAM` o `SOCK_SEQPACKET` con `SOCK_CLOEXEC`/`SOCK_NONBLOCK`; escribe los dos fds en `sv`; dominio/tipo/protocolo inválidos `-EINVAL`/`-EPROTONOSUPPORT`, puntero nulo `-EFAULT` |
 | `fallocate` (285) | `(fd, mode, offset, len)`: solo ficheros regulares escribibles; `mode=0` extiende el inode con ceros hasta `offset+len`, `FALLOC_FL_KEEP_SIZE=1` valida y no cambia el tamaño; otros modos `-EOPNOTSUPP`; argumentos negativos/len no positivo `-EINVAL`, fd no regular o de solo lectura `-EBADF`, overflow `-EFBIG` |
-| `mount` (165) | `(source, target, fstype, flags, data)`: `source` nulo -> `""`; `fstype` nulo habilita `MS_BIND`/`MS_REC` (fichero o directorio, tipos coincidentes), `MS_MOVE`, `MS_REMOUNT` (solo flags mutables) y propagación (`MS_SHARED`/`MS_SLAVE`/`MS_PRIVATE`/`MS_UNBINDABLE`, no-op con target existente); sin `fstype` ni operación `-EINVAL`; `data` se copia (máx 4096 bytes) y se acepta aunque los drivers no apliquen opciones (`tmpfs mode=`/`size=`); con `fstype`, `target` absoluto y directorio existente, drivers `proc` (fuerza `RDONLY`), `tmpfs`, `devtmpfs`, `devpts`, `sysfs`, `cgroup2`, `overlay` y `ext4` (fuente `/dev/vda1` o `vda1` en el registro de devfs, siempre `RDONLY`; fuente vacía/extra/no registrada `-ENODEV`); otro `fstype` `-ENODEV`; mapea `MS_RDONLY`(1)/`MS_NOSUID`(2)/`MS_NODEV`(4)/`MS_NOEXEC`(8)/`MS_RELATIME`(1<<21)/`MS_NOATIME`(1024)/`MS_NODIRATIME`(2048)/`MS_SYNCHRONOUS`(16)/`MS_MANDLOCK`(64); target ya montado se sobremonta (último gana, sin `-EEXIST`) |
+| `mount` (165) | `(source, target, fstype, flags, data)`: opera en el namespace de montaje del proceso llamante; `source` nulo -> `""`; `fstype` nulo habilita `MS_BIND`/`MS_REC` (fichero o directorio, tipos coincidentes), `MS_MOVE`, `MS_REMOUNT` (solo flags mutables) y propagación (`MS_SHARED`/`MS_SLAVE`/`MS_PRIVATE`/`MS_UNBINDABLE`, no-op con target existente); sin `fstype` ni operación `-EINVAL`; `data` se copia (máx 4096 bytes) y con `tmpfs` se aplica con `mount_fs_with_data` (`mode=`/`size=`); con `fstype`, `target` absoluto y directorio existente, drivers `proc` (fuerza `RDONLY`), `tmpfs`, `devtmpfs`, `devpts`, `sysfs`, `cgroup2`, `overlay` y `ext4` (fuente `/dev/vda1` o `vda1` en el registro de devfs, siempre `RDONLY`; fuente vacía/extra/no registrada `-ENODEV`); otro `fstype` `-ENODEV`; mapea `MS_RDONLY`(1)/`MS_NOSUID`(2)/`MS_NODEV`(4)/`MS_NOEXEC`(8)/`MS_RELATIME`(1<<21)/`MS_NOATIME`(1024)/`MS_NODIRATIME`(2048)/`MS_SYNCHRONOUS`(16)/`MS_MANDLOCK`(64); target ya montado se sobremonta (último gana, sin `-EEXIST`) |
 | `umount2` (166) | `(target, flags)`: `MNT_DETACH` elimina el montaje y sus hijos; `MNT_FORCE` se acepta como umount normal y `UMOUNT_NOFOLLOW` como no-op; flags desconocidos `-EINVAL`; `/` `-EBUSY`, target sin montaje `-ENOENT`, umount normal con hijos `-EBUSY` |
-| `open_tree` (428) / `fspick` (433) / `mount_setattr` (442) | devuelven `-ENOSYS` a propósito; la sonda de systemd (`mount_new_api_supported`) espera `ENOSYS`/`EOPNOTSUPP` para usar sus fallbacks clásicos |
-| `move_mount` (429) | `(from_dfd, from_path, to_dfd, to_path, flags)`: adjunta un montaje de `fsmount` (fd de montaje + `from_path` vacío + `MOVE_MOUNT_F_EMPTY_PATH=4`) o mueve un montaje existente por ruta; destino resuelto con `to_dfd` (`AT_FDCWD`/dirfd) o `MOVE_MOUNT_T_EMPTY_PATH=0x40`; exige target existente y directorio (`-ENOENT`/`-ENOTDIR`), rechaza `/` y `MOVE_MOUNT_BENEATH`/flags desconocidos con `-EINVAL` (fallback de systemd); el fd de montaje se consume (segundo move `-EINVAL`) |
-| `fsopen` (430) | `(fs_name, flags)`: solo `"tmpfs"` (`-ENODEV` para otro); `FSOPEN_CLOEXEC=1`; devuelve fd de contexto `FdObject::FsContext`; `-EFAULT`/`-EINVAL` |
-| `fsconfig` (431) | `(fd, cmd, key, value, aux)`: enum Linux `SET_FLAG=0`/`SET_STRING=1`/`SET_BINARY=2`/`SET_PATH=3`/`SET_PATH_EMPTY=4`/`SET_FD=5`/`CMD_CREATE=6`/`CMD_RECONFIGURE=7`/`CMD_CREATE_EXCL=8`; valida punteros (`-EFAULT`) y nombres de opción tmpfs (`source`/`size`/`mode`/`uid`/`gid`/`nr_inodes`/`noswap`/`ro`/...) y rechaza nombres desconocidos con `-EINVAL`; `CMD_CREATE` crea el superbloque tmpfs y `CMD_RECONFIGURE` actualiza flags de los montajes ya creados; tolera el número comprimido legado (5=create, 6=reconfigure) |
-| `fsmount` (432) | `(fs_fd, flags, ms_flags)`: exige contexto listo; `FSMOUNT_CLOEXEC=1`; `ms_flags` con bits `MOUNT_ATTR_*` (`RDONLY=1`, `NOSUID=2`, `NODEV=4`, `NOEXEC=8`, atime y `NOSYMFOLLOW`; desconocidos/`IDMAP`/combinación inválida `-EINVAL`); crea un `FdObject::Mount` sobre `Tmpfs::new().root()` con un target interno oculto hasta `move_mount` |
-| `mmap` (9) | anónimo privado o fichero en la región alta (`0x10_0000_0000..+256 MiB`, tabla de 256 VMAs); `MAP_FIXED` solo ahí; anónimo exige `MAP_PRIVATE\|MAP_ANONYMOUS`; fichero admite `MAP_PRIVATE` RO/RX/RW (copia privada) y `MAP_SHARED` RO/RW si el inodo declara `shared_writable` (tmpfs), rechaza `MAP_SHARED` escribible en otros inodos; RO/RX de un inodo con `cache_sharable` y `MAP_SHARED` de tmpfs comparten página y pin por PTE; crece hacia abajo desde `USER_HIGH_MMAP_TOP` hasta `USER_HIGH_MMAP_FLOOR` (el límite del main alto) con guard page; `len == 0`/offset no alineado o fuera del fichero `-EINVAL`, sin hueco/frames `-ENOMEM` |
+| `open_tree` (428) | `(dfd, path, flags)`: referencia el montaje existente o, con `OPEN_TREE_CLONE=1`, clona un `DetachedMountTree` (requiere `CAP_SYS_ADMIN`) que `move_mount` puede adjuntar; acepta `OPEN_TREE_CLOEXEC`, `AT_RECURSIVE`, `AT_EMPTY_PATH` y `AT_SYMLINK_NOFOLLOW`; flags desconocidos `-EINVAL` |
+| `fspick` (433) | devuelve `-EOPNOTSUPP` honesto para que systemd use un fallback clásico |
+| `mount_setattr` (442) | `(dfd, path, flags, uattr, usize)`: aplica `MOUNT_ATTR_*` (`RDONLY`, `NOSUID`, `NODEV`, `NOEXEC`, atime, `NOSYMFOLLOW`) con `AT_RECURSIVE`/`AT_EMPTY_PATH`/`AT_SYMLINK_NOFOLLOW`, por ruta o por fd de montaje; `propagation != 0`, `IDMAP`/`userns_fd` y atributos desconocidos se rechazan (`-EINVAL`); `fspick` queda en `-EOPNOTSUPP` |
+| `move_mount` (429) | `(from_dfd, from_path, to_dfd, to_path, flags)`: adjunta un montaje de `fsmount`/`open_tree` (fd de montaje + `from_path` vacío + `MOVE_MOUNT_F_EMPTY_PATH=4`) o mueve un montaje existente por ruta; destino resuelto con `to_dfd` (`AT_FDCWD`/dirfd) o `MOVE_MOUNT_T_EMPTY_PATH=0x40`; exige target existente y directorio (`-ENOENT`/`-ENOTDIR`), rechaza `/` y `MOVE_MOUNT_BENEATH`/flags desconocidos con `-EINVAL` (fallback de systemd); el fd de montaje se consume (segundo move `-EINVAL`) |
+| `fsopen` (430) | `(fs_name, flags)`: acepta `"tmpfs"` y `"proc"` (`-ENODEV` para otro); `FSOPEN_CLOEXEC=1`; requiere `CAP_SYS_ADMIN`; devuelve fd de contexto `FdObject::FsContext`; `-EFAULT`/`-EINVAL` |
+| `fsconfig` (431) | `(fd, cmd, key, value, aux)`: enum Linux `SET_FLAG=0`/`SET_STRING=1`/`SET_BINARY=2`/`SET_PATH=3`/`SET_PATH_EMPTY=4`/`SET_FD=5`/`CMD_CREATE=6`/`CMD_RECONFIGURE=7`/`CMD_CREATE_EXCL=8`; valida punteros (`-EFAULT`) y opciones de `tmpfs` (`mode`/`size`/`uid`/`gid`/`nr_inodes`/flags) o `proc` (`hidepid`/`gid`/`subset`/flags); `CMD_CREATE` realiza el superbloque con las opciones de cadena aplicadas y `CMD_RECONFIGURE` las reaplica y actualiza flags de los montajes ya creados; tolera el número comprimido legado (5=create, 6=reconfigure) |
+| `fsmount` (432) | `(fs_fd, flags, ms_flags)`: exige contexto listo; `FSMOUNT_CLOEXEC=1`; `ms_flags` con bits `MOUNT_ATTR_*` (`RDONLY=1`, `NOSUID=2`, `NODEV=4`, `NOEXEC=8`, atime y `NOSYMFOLLOW`; desconocidos/`IDMAP`/combinación inválida `-EINVAL`); crea un `FdObject::Mount` sobre la raíz realizada del contexto (tmpfs o proc) con un target interno oculto hasta `move_mount` |
+| `mmap` (9) | anónimo privado o fichero en la región alta (`0x10_0000_0000..+1 GiB`, tabla de 1024 VMAs); `MAP_FIXED` solo ahí; anónimo exige `MAP_PRIVATE\|MAP_ANONYMOUS`; fichero admite `MAP_PRIVATE` RO/RX/RW (copia privada) y `MAP_SHARED` RO/RW si el inodo declara `shared_writable` (tmpfs), rechaza `MAP_SHARED` escribible en otros inodos; RO/RX de un inodo con `cache_sharable` y `MAP_SHARED` de tmpfs comparten página y pin por PTE; crece hacia abajo desde `USER_HIGH_MMAP_TOP` hasta `USER_HIGH_MMAP_FLOOR` (el límite del main alto) con guard page; `len == 0`/offset no alineado o fuera del fichero `-EINVAL`, sin hueco/frames `-ENOMEM` |
 | `mprotect` (10) | valida VMA y PTEs en la región alta, rechaza W^X, materializa `PROT_NONE` si hace falta y divide VMAs; un mapeo privado pinned que pasa a RW se privatiza (copia y unpin); un `MAP_SHARED` de tmpfs a RW conserva pin y PTE `SHARED` y marca dirty; en otros inodos `MAP_SHARED` a RW `-EINVAL`; el rango bajo sigue siendo no-op |
 | `msync` (26) | valida uno de `MS_SYNC`/`MS_ASYNC`, rechaza bits desconocidos/alineación y acepta `MS_INVALIDATE` no-op; hace writeback síncrono de los rangos `MAP_SHARED` sucios (tmpfs) y devuelve `-ENOMEM` si el rango alto no está cubierto por VMAs; el rango bajo es no-op |
 | `munmap` (11) | desmapea la región alta, libera frames privados, suelta los pins de las VMAs retiradas y recorta/divide VMAs; el rango bajo sigue siendo no-op |
@@ -306,7 +311,9 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `getsid` (124) | `sid` de `pid` (0 = actual); PID desconocido `-ESRCH` |
 | `vfork` (58) | igual que `fork` (el hijo no comparte address space y el padre no se suspende); `clone`/`clone3` con `CLONE_VFORK` sí bloquean al padre con `Pending::Vfork` hasta el `execve`/exit del hijo |
 | `clone` (56) | sin `CLONE_THREAD` se sirve con `fork`; `CLONE_THREAD\|CLONE_VM` crea un hilo con slot líder, pila/TLS propios y `ptid`/`ctid`; flags de namespace `-EINVAL` |
-| `clone3` (435) | lee `struct clone_args` de 64/80/88 bytes (VER0/VER1/VER2) y despacha al mismo `clone`/`fork`; namespaces, `set_tid_size != 0`, `cgroup != 0`/`CLONE_INTO_CGROUP`, `stack_size` sin `stack` y `exit_signal > 64` `-EINVAL` (el fork existente sigue notificando con `SIGCHLD`); `size < 64` o `> 88` `-EINVAL` y puntero inválido `-EFAULT`; `CLONE_PIDFD` crea un pidfd `O_CLOEXEC`, lo escribe como `int` en `args.pidfd` y exige el campo no nulo; `CLONE_SETTLS`/`CLONE_PARENT_SETTID`/`CLONE_CHILD_SETTID`/`CLONE_CHILD_CLEARTID` solo se aceptan con `CLONE_THREAD`; `CLONE_CLEAR_SIGHAND` se acepta pero no resetea acciones (el `execve` posterior lo hace) |
+| `clone3` (435) | lee `struct clone_args` de 64/80/88 bytes (VER0/VER1/VER2) y despacha al mismo `clone`/`fork`; namespaces distintos de `CLONE_NEWNS` (que se admite en el camino de fork si el resto de flags lo permite), `set_tid_size != 0`, `cgroup != 0`/`CLONE_INTO_CGROUP`, `stack_size` sin `stack` y `exit_signal > 64` `-EINVAL` (el fork existente sigue notificando con `SIGCHLD`); `size < 64` o `> 88` `-EINVAL` y puntero inválido `-EFAULT`; `CLONE_PIDFD` crea un pidfd `O_CLOEXEC`, lo escribe como `int` en `args.pidfd` y exige el campo no nulo; `CLONE_SETTLS`/`CLONE_PARENT_SETTID`/`CLONE_CHILD_SETTID`/`CLONE_CHILD_CLEARTID` solo se aceptan con `CLONE_THREAD`; `CLONE_CLEAR_SIGHAND` se acepta pero no resetea acciones (el `execve` posterior lo hace) |
+| `unshare` (272), `setns` (308) | solo namespace de montaje (`CLONE_NEWNS=0x20000`); requieren `CAP_SYS_ADMIN`; `unshare(CLONE_NEWNS)` clona el namespace del llamante y `setns` lo sustituye por un clon del referenciado por `/proc/.../ns/mnt`; `unshare(0)` devuelve 0 y cualquier otro bit de namespace o `nstype` no soportado devuelve `-EINVAL` |
+| `seccomp` (317) | `SET_MODE_STRICT`; `SET_MODE_FILTER` con BPF clásico verificado (`seccomp_data`, saltos forward, hasta 4096 instrucciones), acciones `KILL_PROCESS`/`KILL_THREAD`/`TRAP`/`ERRNO`/`LOG`/`ALLOW`, flags `TSYNC`/`LOG`/`SPEC_ALLOW`/`TSYNC_ESRCH` (el filtro se hereda en fork/exec y se evalúa antes del dispatcher); `GET_ACTION_AVAIL`; `NEW_LISTENER`/notificación de usuario y `GET_NOTIF_SIZES` devuelven `-EOPNOTSUPP`; exige `no_new_privs` o `CAP_SYS_ADMIN` |
 | `capget` (125), `capset` (126) | versión 3 (`0x2008_0522`) con dos `CapUserData` de 12 bytes para los bits 0..31 y 32..63; `capget` resuelve PID 0/actual al slot llamante y otro PID con `credentials_of` (sin mediación de permisos, documentado), rellena effective/permitted/inheritable y escribe header+datos, devuelve 0 con `data == NULL` y versión v3, y con versión desconocida escribe de vuelta `LINUX_CAPABILITY_VERSION_3` en `version` (preservando `pid`; `EFAULT` si falla el writeback) antes de `-EINVAL`; `capset` exige effective ⊆ permitted, permitted ⊆ old.permitted y ⊆ bounding, restringe inheritable a `old.inheritable \| old.permitted` sin `CAP_SETPCAP` y a `old.inheritable \| old.bounding` siempre, permite activar en effective bits ya en permitted, escribe únicamente el llamante (`-EPERM`/`-ESRCH` para otro PID) y recorta el ambient a permitted ∩ inheritable; puntero inválido `-EFAULT`, bits > `CAP_LAST_CAP` truncados |
 | `uname` (63) | copia 390 bytes de `struct utsname`: `Linux`, `kavrion`, release del crate, versión `kavrion`, `x86_64`, dominio `(none)`; puntero inválido `-EFAULT` |
 | `sysinfo` (99) | `struct sysinfo` x86_64 de 112 bytes (`uptime`@0, `loads`@8, `totalram`@32, `freeram`@40, `sharedram`@48, `bufferram`@56, `totalswap`@64, `freeswap`@72, `procs`@80, `totalhigh`@88, `freehigh`@96, `mem_unit`@104); uptime en segundos del reloj monótono calibrado, memoria del frame allocator, `sharedram` del page cache, `procs` del snapshot y `mem_unit = 1`; loads/swap/high/buffer a 0; puntero nulo o corto `-EFAULT` |
@@ -315,7 +322,7 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `set_tid_address` (218) | PID actual, sin leer el puntero |
 | `set_robust_list` (273) | valida `len == 24` (`-EINVAL`), `head == 0` o dentro de la ventana de usuario (`-EFAULT`) y guarda `head`/`len` en el proceso; no recorre la lista al salir |
 | `get_robust_list` (274) | `(pid, head_ptr, len_ptr)`: solo `pid == 0` o el PID actual (`-ESRCH` para otro); valida ambos punteros de salida antes de escribir y devuelve los dos `u64` LE guardados (`-EFAULT`/`-EAGAIN`) |
-| `futex` (202) | `(uaddr, op, val, timeout, uaddr2, val3)`: `FUTEX_WAIT`/`WAKE` y `WAIT_BITSET`/`WAKE_BITSET`, con `FUTEX_PRIVATE_FLAG` (0x80) opcional. `WAIT` lee el `u32` de `uaddr` (`-EFAULT`); si no vale `val`, `-EAGAIN`; si vale, bloquea con `Pending::Futex` y devuelve 0 al despertar. `WAIT_BITSET` exige `val3 != 0` (`-EINVAL`) e ignora el deadline. `WAKE`/`WAKE_BITSET` no leen `uaddr`: despiertan hasta `val` waiters `Blocked` de la clave `(tgid, uaddr)` (`val == 0` no despierta), los marcan `Runnable` y devuelven la cuenta. `timeout != 0` en `WAIT`, `REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/`FD`/PI y flags desconocidos son `-ENOSYS`; `uaddr2` se ignora; no hay futex compartido entre procesos |
+| `futex` (202) | `(uaddr, op, val, timeout, uaddr2, val3)`: `FUTEX_WAIT`/`WAKE` y `WAIT_BITSET`/`WAKE_BITSET`, con `FUTEX_PRIVATE_FLAG` (0x80) opcional. `WAIT` lee el `u32` de `uaddr` (`-EFAULT`); si no vale `val`, `-EAGAIN`; si vale, bloquea con `Pending::Futex` y devuelve 0 al despertar; acepta timeout relativo y devuelve `-ETIMEDOUT` si vence antes. `WAIT_BITSET` exige `val3 != 0` (`-EINVAL`) y usa deadline absoluto monótono (o realtime con `FUTEX_CLOCK_REALTIME`). `WAKE`/`WAKE_BITSET` no leen `uaddr`: despiertan hasta `val` waiters `Blocked` de la clave `(tgid, uaddr)` (`val == 0` no despierta), los marcan `Runnable` y devuelven la cuenta. `REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/`FD`/PI y flags desconocidos son `-ENOSYS`; `uaddr2` se ignora; no hay futex compartido entre procesos |
 | `getrandom` (318) | acepta `GRND_NONBLOCK` (1), `GRND_RANDOM` (2) y `GRND_INSECURE` (4) porque el PRNG de respaldo siempre tiene entropía; bits desconocidos `-EINVAL`, `len == 0` 0 y buffer inválido `-EFAULT`; intenta `virtio_rng::fill_random` y, si no hay dispositivo o falla, rellena con xorshift64*; devuelve `len` |
 | `fork` (57) | clona la ventana de usuario y la pila de kernel; 0 en el hijo, PID en el padre |
 | `execve` (59) | `(path, argv, envp)`: copia `argv` (hasta 128) y `envp` (hasta 256) con cadenas de 4096 B a `Vec` en heap (`E2BIG`/`ENOMEM`), busca el programa en el initramfs, reemplaza la imagen y reinicia el frame; ver `02-procesos-scheduler-senales.md` |
@@ -333,7 +340,7 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
   El retorno sigue siendo `-ENOSYS`.
 - Los punteros de usuario se validan contra la unión de la ventana baja
   (`0x0040_0000..0x0080_0000`) y la región alta
-  (`0x10_0000_0000..+256 MiB`), sin overflow en `ptr + len`, con puntero no nulo
+  (`0x10_0000_0000..+1 GiB`), sin overflow en `ptr + len`, con puntero no nulo
   y page walk por PTE (`USER` presente y escritura si aplica). Huecos
   supervisores, huge pages y cruces entre regiones devuelven `-EFAULT`.
 - Los sockets usan `sockaddr_in` de 16 bytes (`sin_family` host, `sin_port`
@@ -567,9 +574,9 @@ el lock del VFS:
 resuelve el fd en la tabla del proceso actual; consola/PTY devuelven
 `S_IFCHR | 0o620` con la metadata sintética, pipe/epoll `S_IFIFO | 0o600`, y un
 fichero lee `metadata_for(&**file.inode())`. Un fd cerrado o fuera de rango
-devuelve `-EBADF`. `access_path` es `stat_path` sin usar el resultado; no hay
-comprobación de permisos. La vista de `fstat` por tipo de descriptor se completa
-en `05-vfs-y-descriptores.md`.
+devuelve `-EBADF`. `access_path_mode` resuelve el path con las credenciales del
+proceso y aplica DAC POSIX (R/W/X, root/capabilities). La vista de `fstat` por
+tipo de descriptor se completa en `05-vfs-y-descriptores.md`.
 
 `newfstatat` y `faccessat` comparten `metadata_at(dirfd, path, flags)`:
 `AT_FDCWD` cubre cualquier ruta, un `dirfd` de directorio real resuelve la ruta
@@ -578,9 +585,9 @@ fd cerrado devuelve `-EBADF` y uno que no es directorio `-ENOTDIR`; un
 `FileObject` interno sin ruta cae en `-EINVAL`. Con el path vacío, `newfstatat`
 exige `AT_EMPTY_PATH` (0x1000) y hace `stat_fd(dirfd)`; sin el flag devuelve
 `-ENOENT`. `faccessat` no tiene flags, así que el path vacío también es
-`-ENOENT`. `AT_SYMLINK_NOFOLLOW` se ignora: el path walk del VFS no sigue
-symlinks, así que `stat` y `lstat` coinciden y `statx` reporta el inodo del
-enlace. La ruta del descriptor se copia al abrir y puede quedar obsoleta tras un
+`-ENOENT`. El path walk sí resuelve symlinks (`MAX_SYMLINKS = 40`): `stat`
+sigue el enlace final, `lstat`/`AT_SYMLINK_NOFOLLOW` no, y `statx` reporta el
+inodo del enlace solo con `AT_SYMLINK_NOFOLLOW`. La ruta del descriptor se copia al abrir y puede quedar obsoleta tras un
 rename de directorio o un cambio de montaje.
 
 `stat_to_abi(meta)` construye el `Stat`: `st_ino`, `st_mode` (tipo incluido),

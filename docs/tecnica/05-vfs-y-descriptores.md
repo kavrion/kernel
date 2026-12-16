@@ -174,11 +174,12 @@ aún tienen VMAs se marcan para liberar frames cuando llegue el último
 `DumbMemory::drop`.
 
 `vfs::mount_with_data(target, source, fstype, flags, data)` implementa la
-semántica clásica de `mount(2)` sobre el namespace global del kernel (`kernel-fs`
-ya expone `MountNamespace` clonable con `unshare`/registro inicial y árboles
-detached, pendiente de cablear). El handler de la
-syscall copia `data` (máximo 4096 bytes) y `fstype`/`data` nulos llegan como
-`None`/cadena vacía:
+semántica clásica de `mount(2)` sobre el namespace de montaje del proceso
+llamante (`vfs/namespace.rs`: los slots sin celda comparten el namespace
+inicial; `unshare(CLONE_NEWNS)` instala una celda privada, `fork`/`clone` la
+heredan, `execve` la conserva y `setns` la sustituye por un clon). El handler
+de la syscall copia `data` (máximo 4096 bytes) y `fstype`/`data` nulos llegan
+como `None`/cadena vacía:
 
 - `MS_BIND` con `fstype` nulo clona el subárbol de `source` sobre el target
   existente. Admite fichero y directorio; los tipos deben coincidir o devuelve
@@ -192,9 +193,9 @@ syscall copia `data` (máximo 4096 bytes) y `fstype`/`data` nulos llegan como
   `MS_BIND` reemplaza el conjunto mutable, de modo que una petición vacía
   vuelve a lectura/escritura.
 - `MS_SHARED`/`MS_SLAVE`/`MS_PRIVATE`/`MS_UNBINDABLE` (con `MS_REC`) validan
-  que el target exista y se aceptan como no-op controlado: no hay propagación
-  real ni namespace por proceso en el kernel todavía (la API de
-  `kernel-fs::mount::MountNamespace`/`MountPropagation` ya existe).
+  que el target exista y se aceptan como no-op controlado: la propagación entre
+  pares sigue siendo no-op aunque cada proceso pueda tener su propio namespace
+  de montaje.
 - Un target ya montado se sobremonta: el último montaje gana y el anterior deja
   de ser visible. La tabla es plana, así que no se apila el montaje viejo para
   restaurarlo al desmontar.
@@ -208,10 +209,11 @@ el target sea absoluto y un directorio existente (`stat_path`), elige el driver
 (`proc` fuerza `MountFlags::RDONLY`, `tmpfs`, `devtmpfs`, `devpts`, `sysfs`,
 `cgroup2`, `overlay`, `ext4`; otro `-ENODEV`) y llama a `Vfs::mount_fs`. Un
 target ya montado también se reemplaza en esta ruta (no hay `-EEXIST`). El
-el montaje clásico `mount(2)` ya reenvía `data` con `mount_fs_with_data` y
-aplica `tmpfs mode=`/`size=` (`Tmpfs::with_mount_data`/`apply_mount_options`);
-`fsopen`/`fsconfig` (`fd/mount.rs`) sigue creando `Tmpfs::new()` sin aplicar las
-opciones de cadena, y así lo hace la ruta nueva de systemd.
+el montaje clásico `mount(2)` reenvía `data` con `mount_fs_with_data` y aplica
+`tmpfs mode=`/`size=` (`Tmpfs::with_mount_data`/`apply_mount_options`);
+`fsopen`/`fsconfig` (`fd/mount.rs`) acepta `tmpfs` y `proc` y aplica en
+`CMD_CREATE`/`CMD_RECONFIGURE` las opciones de cadena `mode=`, `size=`, `uid=`,
+`gid=` y `nr_inodes=` (y valida las de `proc`).
 
 Cada `MountPoint` recibe un `id` monotónico al construirse (nunca 0 y nunca
 reutilizado); `kernel_fs::mount::covering_mount` elige el target más largo y
@@ -275,10 +277,14 @@ necesita systemd 262 para el credentials fs y los montajes de unidades:
   `-EINVAL` para que systemd use su fallback de umount + move. El mount
   conserva su `MountPoint::id` y el descriptor lo consume: un segundo
   `move_mount` devuelve `-EINVAL` y un fd cerrado `-EBADF`.
-- `open_tree` (428), `fspick` (433) y `mount_setattr` (442) devuelven `-ENOSYS`
-  y se registran una sola vez. Es deliberado: `mount_new_api_supported()` de
-  systemd interpreta `ENOSYS`/`EOPNOTSUPP` como kernel sin soporte y elige sus
-  caminos clásicos; cualquier otro error haría que la sonda declarase soporte.
+- `open_tree` (428) referencia el montaje existente o clona un
+  `DetachedMountTree` con `OPEN_TREE_CLONE` (`CAP_SYS_ADMIN`), con
+  `OPEN_TREE_CLOEXEC`, `AT_RECURSIVE`, `AT_EMPTY_PATH` y
+  `AT_SYMLINK_NOFOLLOW`; `mount_setattr` (442) aplica `MOUNT_ATTR_*` por ruta o
+  fd de montaje (con recursión/`AT_EMPTY_PATH`/`AT_SYMLINK_NOFOLLOW`) y rechaza
+  `propagation`, `IDMAP`/`userns_fd` y atributos desconocidos con `-EINVAL`.
+  `fspick` (433) devuelve `-EOPNOTSUPP` honesto para que systemd use su
+  fallback clásico.
 
 Hasta que `move_mount` adjunta el montaje, el descriptor de `fsmount` vive en un
 target interno de un solo componente (`/@kavrion-mnt-<n>`, reservado por el
@@ -368,9 +374,9 @@ y solo los cambia `utimensat`/`set_times`; la forma de ruta con
 explícitos al inodo del descriptor sin pasar por el path walk. Overlay copia al upper el modo, owner y `atime`/`mtime`
 del lower y conserva el campo omitido por `UTIME_OMIT`; `ctime` es el que genera
 la operación en upper. El copy-up también copia los xattrs del lower y, si esa
-copia falla, retira la entrada superior para no dejar metadatos a medias. No hay
-resolución de symlinks en el path walk: `open`/`stat` operan sobre el inodo del
-enlace y solo `readlink` lee el payload. Los locks POSIX de `fcntl`
+copia falla, retira la entrada superior para no dejar metadatos a medias. El
+path walk sí resuelve symlinks (`MAX_SYMLINKS = 40`): `open`/`stat` siguen el
+enlace final y `lstat`/`readlink`/`O_NOFOLLOW` no. Los locks POSIX de `fcntl`
 (`F_SETLK`/`F_SETLKW`/`F_GETLK`) validan fd y `struct flock` pero aún no
 mantienen conflictos (`F_GETLK` responde `F_UNLCK`); `mknod`/FIFOs, `flock` y
 los xattrs se describen a continuación.
@@ -768,11 +774,11 @@ rename, write/truncate y metadatos, pero no tiene xattrs nativos (el adaptador
 del overlay persistente trata el listado no soportado como vacío) ni envía
 `Tfsync`: `fsync`/`fdatasync` validan el fd y devuelven 0. Cada
 operación usa un fid temporal, `UTIME_NOW` fija la época y la ruta de los
-wrappers creados antes de un rename queda obsoleta. Tampoco hay `openat2`,
-`faccessat2` ni `fchmodat2`. Los límites de pipes, terminal e IPC están en
-`04-ipc-terminal-proc.md`.
+wrappers creados antes de un rename queda obsoleta. `faccessat2` y
+`fchmodat2` ya están implementados; `openat2` sigue sin existir. Los límites
+de pipes, terminal e IPC están en `04-ipc-terminal-proc.md`.
 
-El heap es una arena estática de 64 MiB gestionada por el crate
+El heap es una arena estática de 128 MiB gestionada por el crate
 `libs/free-list-alloc`: lista libre ordenada por dirección, first-fit, split del
 sobrante y coalescing con los vecinos; `dealloc` devuelve los bloques a la
 lista. Está dimensionado para leer el initramfs completo con el fixture opcional
@@ -804,7 +810,8 @@ dividió DRM en `drm/{backend,backend/*,file,file/*,ioctl,ioctl/*,props,events}.
 la entrada en `input/{evdev,ioctl,tests_ioctl}.rs` y `syscall/f6*_tests.rs`.
 `process/mm/mremap.rs` añade 702 líneas al dominio mm. `fd/inotify.rs` tiene
 786 líneas. El VFS de `kernel` quedó partido en `src/vfs/{mod,state,mount,path,mutate,permissions,namespace,security,tests}.rs`
-(`namespace.rs` y `security.rs` en curso); `kernel-fs` separa VFS/mount/tmpfs
+(`namespace.rs` implementa namespaces de montaje por proceso y `security.rs`
+almacena `security.capability` y magics de namespace); `kernel-fs` separa VFS/mount/tmpfs
 en carpetas. Siguen por encima `syscall/io.rs` (~884),
 `syscall/fs.rs` (~918), `fd/tests.rs` (~1.1k) y `syscall/tests.rs`; `fd/ops.rs`
 (~1.4k) suma el read-through y el bypass de lecturas grandes; los cortes
@@ -887,8 +894,9 @@ submódulos por responsabilidad.
   incluida la raíz de un montaje (systemd hace `mkdir` sobre
   `/sys/fs/cgroup`). Así no consulta el montaje padre, que puede ser de solo
   lectura (sysfs).
-- La API nueva de montaje (`fsopen`/`fsconfig`/`fsmount`/`move_mount`) permite a
-  `systemd-executor` montar el tmpfs de credenciales (`/run/credentials/<unit>`)
-  con `nosuid,nodev,noexec`, aplicar `ro` con `CMD_RECONFIGURE`, abrir el
-  directorio con `openat(mount_fd, ".")` antes de moverlo y consumir el fd en
-  `move_mount`; `open_tree`/`fspick`/`mount_setattr` siguen en `-ENOSYS`.
+- La API nueva de montaje (`fsopen`/`fsconfig`/`fsmount`/`move_mount` y
+  `open_tree`/`mount_setattr`) permite a `systemd-executor` montar el tmpfs de
+  credenciales (`/run/credentials/<unit>`) con `nosuid,nodev,noexec`, aplicar
+  `ro` con `CMD_RECONFIGURE`, abrir el directorio con
+  `openat(mount_fd, ".")` antes de moverlo y consumir el fd en `move_mount`;
+  `fspick` queda en `-EOPNOTSUPP`.

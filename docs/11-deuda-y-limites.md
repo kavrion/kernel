@@ -13,10 +13,11 @@ estado verificado, en [docs/README.md](README.md).
   pendientes; `wait4`, los pipes, los PTY, eventfd, la red y el futex privado
   usan `Pending` y el hook de salida. La inanición está acotada por `vruntime`,
   no por una cota de latencia.
-- `futex` cubre `WAIT`/`WAKE` y bitsets dentro del mismo tgid; sin futex
-  compartido entre procesos, `REQUEUE`, `WAKE_OP`, prioridad heredada ni
-  timeouts (no hay hrtimers). La robust list se guarda pero no se procesa en
-  `exit`; los robust mutexes no se liberan todavía.
+- `futex` cubre `WAIT`/`WAKE` y bitsets dentro del mismo tgid, con timeouts
+  (`WAIT` relativo y `WAIT_BITSET` absoluto monótono/realtime); sin futex
+  compartido entre procesos, `REQUEUE`, `WAKE_OP` ni prioridad heredada. La
+  robust list se guarda pero no se procesa en `exit`; los robust mutexes no se
+  liberan todavía.
 - `clone`/`clone3` con `CLONE_VFORK` suspenden al padre en `Pending::Vfork`
   hasta el `execve`/exit del hijo; sin `CLONE_VFORK` el hijo es un fork normal
   (no comparte address space). La syscall `vfork` (58) sigue sirviéndose como
@@ -127,31 +128,33 @@ estado verificado, en [docs/README.md](README.md).
 - ACPI/AML cubre namespace mínimo y `\_S5`/`_CRS`/`_PRT`/`_DSM` simples; faltan
   Embedded Controller, power resources, `_PRT` completo y métodos AML
   arbitrarios. `_S5` y `_CRS` de QEMU/OVMF funcionan.
-- VT-d programa un dominio identidad global: root/context tables, SLPT de 48
-  bits, fault records e IOTLB por QI. Faltan interrupt remapping, ATS, dominios
+- VT-d programa un dominio identidad global y remapping de interrupciones:
+  root/context tables, SLPT de 48 bits, fault records, IOTLB por QI y dominios
+  por BDF para MSI (`iommu-ir-smoke.py`). Faltan ATS, aislamiento DMA estricto
   por dispositivo, reserva efectiva de RMRR y liberación dinámica de dominios.
-  Los drivers (virtio, NVMe, e1000e, xHCI) usan direcciones físicas, pero el
-  IOMMU las traduce en modo passthrough; `IOMMU=1` valida remapping real y
+  Los drivers (virtio, NVMe, e1000e, xHCI) usan direcciones físicas que el
+  IOMMU traduce en passthrough; `IOMMU=1` valida remapping real y
   `nvme+iommu` valida DMA traducido.
-- MSI-X está implementado y e1000e lo usa; NVMe y xHCI siguen en polling y
-  virtio no negocia MSI-X. El reparto de vectores es fijo (0x50-0x5F) y el
-  destino es el BSP.
+- MSI-X está implementado y lo usan e1000e (vector 0x50), NVMe (0x51) y xHCI
+  (0x52) con IRQ real; virtio no negocia MSI-X y sigue en polling. El reparto
+  de vectores es fijo (0x50-0x5F) y el destino es el BSP.
 - Las APs están online con IPIs y TLB shootdown, pero el scheduler y las
   runqueues siguen en el BSP, sin timer ni TSS/GS por CPU y con el root clonado
   de arranque (los mapeos nuevos no se propagan a las APs).
 - `munmap`/`mprotect` son reales en la región alta y `brk` al decrecer
   desmapea y libera las páginas completamente por encima del nuevo break. La
-  ventana baja es de 4 MiB (los documentos de tamaño de la región alta están
-  pendientes de sincronizar con 1 GiB), el
+  ventana baja es de 4 MiB, la región alta de 1 GiB, el
   intérprete de 8 MiB, el main alto de 16 MiB y `mmap` cubre el tramo hasta
-  `USER_HIGH_MMAP_TOP` (~216 MiB menos una guard page); la tabla de VMAs es de
-  256 entradas (`MAX_VMAS`), sin COW ni demanda de páginas. Los mapeos
+  `USER_HIGH_MMAP_TOP` (~984 MiB menos una guard page); la tabla de VMAs es de
+  1024 entradas (`MAX_VMAS`), sin COW ni demanda de páginas. Los mapeos
   `MAP_SHARED` escribibles existen solo para tmpfs (`shared_writable`) y hacen
   writeback al inodo al desmapear, al reapear o en `msync`, sin páginas sucias
   por página ni coherencia fuerte con `write(2)`/`truncate(2)` concurrentes.
-- `statfs` (137), `faccessat2` (439), `openat2` (437), `fchmodat2` (452),
-  `rt_sigtimedwait` (128), `kcmp` (312) y `rseq` (334) siguen devolviendo
-  `-ENOSYS`; `fchdir` (81), `mremap` (25) y `splice` (275) ya están
+- `openat2` (437) y `rseq` (334) siguen devolviendo `-ENOSYS`; `statfs` (137),
+  `faccessat2` (439), `fchmodat2` (452), `rt_sigtimedwait` (128), `kcmp` (312),
+  `fchdir` (81), `mremap` (25), `splice` (275), `ioprio_set`/`ioprio_get`
+  (251/252), `unshare`/`setns` (272/308), `seccomp` (317) y la API nueva de
+  montaje (`open_tree`/`mount_setattr`; `fspick` queda `-EOPNOTSUPP`) ya están
   implementados (con los límites de arriba).
   `statx` (332), `readlink`/`readlinkat` (89/267), `mkdir`/`rmdir`,
   `mknod`/`mknodat` (133/259), `symlink`/`link`/`rename`, `chmod`/`chown`,
@@ -181,10 +184,11 @@ estado verificado, en [docs/README.md](README.md).
   de hasta 64 KiB, presupuesto de 64 KiB por inodo, `ENODATA` si falta) y en
   overlay (get/list del backing efectivo, set/remove con copy-up y copia de los
   xattrs lower; el copy-up falla si el backing no los soporta). ext4, cpio,
-  devfs, procfs y 9p devuelven `-EOPNOTSUPP`/`-ENOSYS`. No hay permisos reales
-  (los ids de proceso siguen siendo 0) ni se aplica `umask` a
-  `open`/`create`/`mkdir`; tampoco `mknod` de char/block/socket, locks POSIX de
-  `fcntl` ni resolución de symlinks en el path walk.
+  devfs, procfs y 9p devuelven `-EOPNOTSUPP`/`-ENOSYS`. Los permisos POSIX DAC
+  se aplican con las credenciales del proceso (`vfs/permissions.rs`), igual que
+  sticky/rename/open; el `umask` general sigue pendiente (solo se aplica al
+  inodo `S_IFSOCK` de `AF_UNIX`), y faltan `mknod` de char/block/socket y la
+  tabla de conflictos de los locks POSIX de `fcntl`.
 - `wait4` bloquea sin `WNOHANG` con `Pending::Wait`, acepta `WUNTRACED` y
   `WCONTINUED`; `waitid` añade `Pending::WaitId` y `P_ALL`/`P_PID`/`P_PGID`/
   `P_PIDFD`, pero no hay restart con `SA_RESTART` (una señal
@@ -193,7 +197,7 @@ estado verificado, en [docs/README.md](README.md).
 - `int 0x80` no participa en el cambio de tarea; `fork`/`execve`/`exit` usan la
   entrada nativa `syscall`.
 - La pila de kernel por proceso es de 128 KiB y vive en el heap (32 pilas =
-  4 MiB en la arena de 64 MiB; se reservan una vez en `process::init` y no se
+  4 MiB en la arena de 128 MiB; se reservan una vez en `process::init` y no se
   liberan). El pool estático de `kernel-core` (pila de syscall de 16 KiB + 31
   pilas hijas de 16 KiB = 512 KiB de BSS) queda solo como respaldo temprano. El
   loader usa un mapeador out-of-line (`user::map_page`) para no materializar
@@ -240,27 +244,23 @@ Estado del arranque (2026-12-14, imagen **release**):
   `fchownat`/`utimensat` con `AT_EMPTY_PATH`, y las caches de inodos/bloques
   ext4 y el bulk DMA de virtio-blk.
 
-Pendiente (no bloqueante para multi-user/login):
+Validado en las oleadas posteriores (release KVM, logs en `cache/f6/logs/`):
 
-- **Servicios de usuario:** `dbus-broker.service` falla con status 1 y acaba
-  en `start-limit-hit`; `systemd-coredump.socket` sigue fallando al escuchar
-  (`EINVAL`); el symlink `/dev/log` devuelve `ENOSYS`; `dm-event.socket` ya
-  abre FIFOs `O_RDWR` en host y el lock de `/dev/console` ya está soportado en
-  host, ambos pendientes de validar en QEMU. `NETLINK_ROUTE` sigue sin responder, lo que
-  deja `Failed to open netlink` de `loopback_setup` (ignorado). `ldconfig`
-  (`ET_DYN` static PIE sin `PT_INTERP`) ya tiene soporte en el loader con bias,
-  W^X, stack alto y auxv `AT_BASE=0`; queda validar `ldconfig.service` en QEMU.
-- **Sandbox real de systemd:** la semantica clasica de `mount(2)`/`umount2(2)`
-  cubre `MS_BIND`/`MS_REC`/`MS_REMOUNT`/`MS_MOVE`/sobremontaje/`MNT_DETACH`, y
-  la API nueva minima para tmpfs (`fsopen`/`fsconfig`/`fsmount`/`move_mount`)
-  esta implementada. `kernel-fs` ya tiene VFS con permisos POSIX DAC
-  (`Credentials`/`AccessMode`/`InodeMeta`), `MountNamespace` clonable con
-  registro/initial/unshare, propagación validada no-op, `MountAttrUpdate`,
-  `DetachedMountTree`/`OpenTree` y parseo `tmpfs mode=`/`size=`. En `kernel`
-  ya hay glue DAC (`vfs/permissions.rs`) y el montaje clásico reenvía `data` a
-  tmpfs; faltan namespaces por proceso (`unshare`/`setns`), `open_tree`/`fspick`/
-  `mount_setattr` (siguen en `-ENOSYS` a propósito), las opciones de cadena de
-  `fsconfig`, seccomp y file capabilities.
+- **Servicios de usuario:** `dbus-broker`, `dm-event.socket`,
+  `systemd-coredump.socket`, `/dev/log`, `ldconfig -X`, el lock de consola y el
+  reloj/uptime calibrado funcionan; `shadow.service` dejó de fallar al añadir
+  `ioprio_set/get`. Quedan ENOSYS benignos no bloqueantes en la VM
+  (`settimeofday` 164, `fadvise64` 221, `add_key` 248, `name_to_handle_at` 303,
+  `bpf` 321, `copy_file_range` 326, `rseq` 334, `openat2` 437, `setxattrat`
+  463).
+- **Sandbox real de systemd:** namespace de montaje por proceso
+  (`unshare`/`setns` de `CLONE_NEWNS`), `open_tree` y `mount_setattr`, seccomp
+  BPF clásico, `security.capability`/file capabilities y permisos POSIX DAC en
+  VFS; `fsconfig` aplica `tmpfs mode=`/`size=`/`uid=`/`gid=`/`nr_inodes=`.
+  Quedan `fspick` en `-EOPNOTSUPP`, propagación de montajes no-op, otros
+  namespaces (`user`/`pid`/`net`/`uts`/`ipc`/`cgroup`) `EINVAL`, `IDMAP`/user
+  namespaces sin soporte y notificación de usuario de seccomp (`NEW_LISTENER`
+  `-EOPNOTSUPP`).
 - **cgroup2:** `memory.*`/`pids.*`/`cpu.*` basicos existen; `cgroup.events`
   emite transiciones `populated`/`frozen` por hook (`set_event_hook`) y `rmdir`
   avisa `Removed` antes de soltar el nodo (el VFS de `kernel` sintetiza
@@ -274,21 +274,27 @@ Pendiente (no bloqueante para multi-user/login):
   `ftruncate` como `MODIFY`. Faltan `IN_OPEN`/`IN_ACCESS`/`IN_CLOSE_NOWRITE`,
   `CLOSE_WRITE` en `close_range` y `dup2`/`dup3` sobre destino abierto, y
   `fchmod`/`fchown`/`futimens`/`fsetxattr` por fd no emiten `IN_ATTRIB` de
-  ruta. El shim de laboratorio ya no es necesario.
-- **Netlink:** sin productor hotplug real (replay al bind), `NETLINK_ROUTE`
-  sin atributos/respuestas, cola que descarta el mensaje nuevo al llenarse,
-  faltan `NETLINK_PKTINFO` y fuzzers.
+  ruta. El shim de laboratorio ya no es necesario (`F6_SYSTEMD_SHIM=0` y
+  `WAYLAND_SMOKE_SHIM=0` por defecto).
+- **Netlink:** `NETLINK_ROUTE` tiene provider conectado en
+  `kernel/src/net/route.rs` con inventario `lo` + interfaz activa,
+  `GETLINK`/`GETADDR`/`GETROUTE`, validación NEW/SET/DEL y hotplug multicast al
+  publicar la pila; no modela rutas reales ni `NETLINK_PKTINFO`; la cola
+  descarta el mensaje nuevo al llenarse y faltan fuzzers.
 - **DRM/KMS:** `/dev/dri/card0` y `/dev/dri/renderD128` (no master) con GEM,
   propiedades/blobs, plano primario, `MODE_ATOMIC` y eventos vblank; sin cursor,
   flip asíncrono, modifiers, PRIME (cap 0, `EOPNOTSUPP`), syncobj, leases ni más
   de un plano primario a pantalla completa.
-- **Entrada:** un solo `/dev/input/event0`, polling sin IRQ; evdev cubre
+- **Entrada:** un solo `/dev/input/event0`; virtio-input usa polling sin MSI-X y el fallback xHCI habilita MSI-X opcional (0x52) con IRQ y sondeo del event ring; evdev cubre
   `EVIOCGNAME/PHYS/UNIQ`, `PROP`, `GBIT` por tipo, estado key/LED/SW/SND/ABS,
   grab/ungrab y `EVIOCSCLOCKID`; sin repeat timer, LED output ni multitouch.
-- **Resto:** memfd sin hugetlb/`MFD_EXEC` real; KMA-M3, hardware real, scheduler
-  SMP real, aislamiento DMA estricto y CI del workspace. Secure Boot y TPM
-  tienen smokes de firmware (OVMF secboot + claves locales; ACPI TPM2 con
-  `swtpm`) pero el driver TPM del kernel sigue pendiente.
+- **Resto:** memfd sin hugetlb/`MFD_EXEC` real; KMA-M3 está integrado en el
+  arranque y TPM 2.0 CRB tiene driver (`ACPI TPM2`, PCR 16, `/dev/tpm0`,
+  `/sys/class/tpm/tpm0`); quedan hardware real, scheduler SMP real, aislamiento
+  DMA estricto y CI del workspace. Secure Boot/TPM tienen smokes en QEMU/OVMF
+  (`secureboot-smoke.py`, `tpm-smoke.py`); TPM 1.2, TIS, `/dev/tpmrm0`, log de
+  eventos y sellado/atestación quedan fuera. Mesa y Wayland pasan en el
+  laboratorio sin shim; no están cableados en `matrix-smoke.sh`.
 
 ## Login serie (`serial-getty@ttyS0`): hallazgos y estado (2026-12-14)
 
@@ -373,9 +379,9 @@ Pendiente para login serie (no bloqueante para autologin root):
   de usuario/idle.
 - `devtmpfs` no comparte metadata entre montajes distintos (cada `DevFs::mount`
   reconstruye los nodos fijos) y sigue sin `create`/`mkdir`/`unlink`/`rmdir`;
-  `pam_systemd` puede leer `/proc/sys/kernel/random/boot_id` (ausente),
-  `libaudit` usa `NETLINK_AUDIT` y la consola serie sigue sin line discipline
-  `ICANON`/`ECHO` para un login sin `--autologin`.
+  `/proc/sys/kernel/random/boot_id` ya existe; `libaudit` usa `NETLINK_AUDIT` y
+  la consola serie sigue sin line discipline `ICANON`/`ECHO` para un login sin
+  `--autologin`.
 
 Verificación: `cargo test -p kernel --offline`, `cargo test -p kernel-fs
 --offline` y `repos/kernel-tests/docs/login-serie.md` (comandos exactos de

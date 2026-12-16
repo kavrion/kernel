@@ -91,7 +91,7 @@ kernel>
 La aceptación F1
 (busybox/ash, señales, scheduler preemptivo, VFS/fds y virtio legacy) está
 cubierta por los smokes de `kernel-tests`; F2 cubre terminal, metadatos,
-`poll`/`ppoll`, la familia `epoll` básica, la región alta de usuario de 256 MiB
+`poll`/`ppoll`, la familia `epoll` básica, la región alta de usuario de 1 GiB
 (`USER_HIGH_SIZE`, `0x10_0000_0000`), `mmap`/`munmap`/`mprotect` con VMAs,
 validación por PTE y
 `SIGSEGV` en page faults de ring 3, page cache, `CpioFs`, `mmap` file-backed,
@@ -237,13 +237,15 @@ El cuelgue del executor/loader era un **auto-deadlock del VFS**: el backend de
 lock, al resolver `/proc/self/fdinfo/N`. Se corrigió con una instantánea
 `mount_table_try` no bloqueante y el executor ya no se cuelga.
 
-La API nueva de montaje mínima para tmpfs (`fsopen`/`fsconfig`/`fsmount`/
-`move_mount`, con `open_tree`/`fspick`/`mount_setattr` en `-ENOSYS` a propósito
-para la sonda de systemd) ya está implementada en `syscall/mount_api.rs` y
-`fd/mount.rs`: `systemd-executor` monta el credentials fs de journald, udev y
-tmpfiles sin errores `CREDENTIALS`, abre el directorio con `openat(mount_fd,
-".")` antes de moverlo y aplica `ro` con `CMD_RECONFIGURE`. El `mount`/`umount2`
-clásicos resuelven rutas dentro del `chroot`, y `/proc/self/mountinfo` tiene
+La API nueva de montaje (`fsopen`/`fsconfig`/`fsmount`/`move_mount` y
+`open_tree`/`mount_setattr`; `fspick` devuelve `-EOPNOTSUPP`) está implementada
+en `syscall/mount_api.rs` y `fd/mount.rs`: `systemd-executor` monta el
+credentials fs de journald, udev y tmpfiles sin errores `CREDENTIALS`, abre el
+directorio con `openat(mount_fd, ".")` antes de moverlo y aplica `ro` con
+`CMD_RECONFIGURE`; `fsconfig` aplica las opciones `tmpfs mode=`/`size=`/`uid=`/
+`gid=`/`nr_inodes=`. El `mount`/`umount2` clásicos resuelven rutas dentro del
+`chroot`, operan en el namespace de montaje del proceso (`unshare`/`setns` de
+`CLONE_NEWNS`) y `/proc/self/mountinfo` tiene
 notificación de cambios por generación para el monitor epoll edge-triggered de
 libmount. El primer campo de cada línea de `mountinfo` es el mismo
 `MountPoint::id()` que publica `statx(STX_MNT_ID)`, por lo que
@@ -268,19 +270,17 @@ DRM/KMS extendido con `/dev/dri/renderD128`, plano primario, propiedades/blob,
 `MODE_ATOMIC` y eventos vblank, y evdev extendido con grab por open y reloj.
 `kernel-fs` añadió permisos POSIX DAC, namespaces de montaje clonables,
 atributos/árboles de montaje y tmpfs `mode=`/`size=`; en `kernel` ya hay glue
-DAC (`vfs/permissions.rs`) y el montaje clásico reenvía `data` a tmpfs, mientras
-`fsconfig` (API nueva) aún no aplica las opciones de cadena. Los smokes de
-laboratorio `mesa`/`wayland` siguen bloqueados por la ventana de VA de 256 MiB,
-`MAX_VMAS = 256`, `rt_sigtimedwait`/`kcmp`, las opciones tmpfs de `fsconfig` y
-el nodo pathname de `AF_UNIX`.
+DAC (`vfs/permissions.rs`) y tanto el montaje clásico como `fsconfig` aplican
+las opciones de cadena.
 
-Quedan como deuda no bloqueante `dbus-broker.service` (status 1), el socket
-`systemd-coredump` (`EINVAL`) y el enlace `/dev/log` (`ENOSYS`); el soporte de
-FIFOs `O_RDWR` para `dm-event.socket` y del lock de `/dev/console` ya está en
-host y queda pendiente de validar en QEMU. El loader ya trata `/usr/bin/ldconfig`
-como static PIE (`ET_DYN` sin `PT_INTERP`) con bias y auxv; falta validar
-`ldconfig.service` en QEMU. El
-sandbox real de systemd sigue pendiente de namespaces (`unshare`/`setns`,
-tabla de montajes por proceso), `open_tree`/`fspick`/`mount_setattr`, seccomp,
-file capabilities y comprobación de permisos VFS. La deuda detallada está en
+Oleadas posteriores (2026-12-15): `unshare`/`setns` de montaje por proceso,
+`open_tree`/`mount_setattr`, seccomp BPF, file capabilities y permisos VFS;
+`cgroup.events` con `IN_MODIFY`, inotify real sin shim; netlink `ROUTE` con
+provider del kernel; `KmaManager` integrado en el arranque; TPM 2.0 CRB con
+PCR 16, `/dev/tpm0` y `/sys/class/tpm/tpm0`; y región alta de 1 GiB con
+`MAX_VMAS = 1024`. Mesa/Wayland y los smokes de laboratorio
+`mesa-smoke.py`/`wayland-smoke.py` pasan sin shim (`F6_SYSTEMD_SHIM=0`,
+`WAYLAND_SMOKE_SHIM=0`), igual que `sandbox-smoke.py`, `tpm-smoke.py` y
+`secureboot-smoke.py`; no están cableados en `matrix-smoke.sh` (salvo `KMA=1`
+opcional). La deuda detallada está en
 [`11-deuda-y-limites.md`](11-deuda-y-limites.md).

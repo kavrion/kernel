@@ -405,10 +405,13 @@ misma referencia compartida del `FdObject` (también cross-slot) con
 `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`, `SO_PASSRIGHTS`, `SO_PASSPIDFD`,
 `SO_PEERCRED`, timestamps, `SO_RCVBUF`/`SO_SNDBUF` duplicados, `*BUFFORCE` con
 `CAP_NET_ADMIN` y `SOL_NETLINK` ADD/DROP/LIST_MEMBERSHIPS.
-`ROUTE` comparte bind/cola/entrega usuario-usuario y sigue sin kernel
-input ni atributos; `loopback_setup` falla al abrir `NETLINK_ROUTE`
-porque el kernel no responde a sus mensajes y no se desbloquea para no
-dejar a PID1 esperando un ack.
+`ROUTE` comparte bind/cola/entrega usuario-usuario y el kernel instala un
+`RouteProvider` (`kernel/src/net/route.rs`) con inventario de `lo` y la
+interfaz activa: `RTM_GETLINK`/`GETADDR`/`GETROUTE` responden (rutas vacías),
+`RTM_NEWLINK`/`SETLINK` sobre `lo` y `NEWADDR`/`DELADDR` se validan, las
+mutaciones de enlace/addr devuelven `-EOPNOTSUPP` con el provider real y el
+hotplug multicast se emite al publicar la pila. No hay modelo de rutas real ni
+`NETLINK_PKTINFO`.
 
 La lectura de `used.idx` del virtqueue legacy pasó a ser una carga de 16 bits
 alineada en `kernel-core::dma`; la lectura byte a byte se conserva solo para

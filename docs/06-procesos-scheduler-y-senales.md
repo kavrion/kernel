@@ -25,15 +25,15 @@ las comparten `fork` (copia), `execve` (handlers capturados a `SIG_DFL`,
 PID 1 se crea en `process::init` con el root de arranque y una pila de kernel
 de 128 KiB en el heap; los hijos reciben otra pila de 128 KiB del mismo pool
 (`STACK_TOPS`, reservado una vez en `process::init` con 32 entradas, 4 MiB en
-la arena de 64 MiB). Las pilas estáticas de 16 KiB de `kernel-core` (una pila
+la arena de 128 MiB). Las pilas estáticas de 16 KiB de `kernel-core` (una pila
 de syscall y un pool de 31 pilas hijas, `CHILD_STACK_PROCESS_LIMIT = 32`)
 quedan como respaldo de la entrada temprana, pero el planificador ya no las
 usa: `clone_address_space` es demasiado profundo para ellas y desbordaba la
 zona GS adyacente.
 
-El coste estático de las tablas por proceso es de unos 1.3 MiB de BSS:
+El coste estático de las tablas por proceso es de unos 2.61 MiB de BSS:
 `PROCESSES` 51 200 B (32 × 1 600 B), `FD_TABLES` 256 KiB (32 × 512 × 16),
-`VMA_TABLES` 448 KiB (32 × 256 × 56), `SIG_ACTIONS` 64 KiB (32 × 64 × 32),
+`VMA_TABLES` 1 792 KiB (32 × 1024 × 56), `SIG_ACTIONS` 64 KiB (32 × 64 × 32),
 `PENDING` 1 536 B (32 × 48) y `STACK_TOPS` 256 B, más 512 KiB del pool estático
 de `kernel-core` (31 × 16 KiB + pila de syscall). En QEMU con 2 GiB de RAM es
 una fracción despreciable y deja margen para systemd, journald y udevd con
@@ -253,11 +253,14 @@ dominio; `fork` crea otro tgid y páginas privadas. `WAIT` lee el `u32` de
 `uaddr` (`-EFAULT`), devuelve `-EAGAIN` si ya no vale `val` y, si coincide,
 duerme con `Pending::Futex`; al despertar `complete_pending` pone `rax = 0`,
 salvo una señal entregable, que cancela con `-EINTR` como `wait4`/pipes.
-`WAIT_BITSET` exige `val3 != 0` (`-EINVAL`) y acepta un deadline nulo/cero sin
-usarlo. `WAKE`/`WAKE_BITSET` no leen el puntero, despiertan hasta `val` waiters
+`WAIT` acepta un timeout relativo y `WAIT_BITSET` exige `val3 != 0`
+(`-EINVAL`) y usa un deadline absoluto monótono (o realtime con
+`FUTEX_CLOCK_REALTIME`); ambos devuelven `-ETIMEDOUT` si vence antes de un
+wake, comprobado en el timer/los hooks existentes (sin hrtimers dedicados).
+`WAKE`/`WAKE_BITSET` no leen el puntero, despiertan hasta `val` waiters
 `Blocked` de la misma clave (`val == 0` no despierta a nadie), los marcan
-`Runnable` y devuelven cuántos despertó. No hay timeouts/hrtimers en `WAIT`
-(`timeout != 0` es `-ENOSYS`), `REQUEUE`, `WAKE_OP` ni prioridad heredada.
+`Runnable` y devuelven cuántos despertó. No hay `REQUEUE`, `WAKE_OP` ni
+prioridad heredada.
 `set_robust_list` guarda `head`/`len` (24) en el proceso y `get_robust_list`
 los devuelve; la lista no se recorre al salir, así que los robust mutexes aún
 no se liberan al morir.

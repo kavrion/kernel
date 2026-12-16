@@ -13,8 +13,9 @@
 //! failure falls back to a polling CQ (`IEN=0`), and completions are polled in
 //! both modes so a lost interrupt cannot stall the block layer. The block
 //! adapter splits 512-byte requests into chunks of at most [`MAX_IO_BYTES`].
-//! There is no IOMMU, no SGL and no partition scan; the whole namespace is one
-//! block device. A missing or failed device never blocks the boot path.
+//! There is no IOMMU and no SGL. The whole namespace is published as
+//! `/dev/nvme0n1` and primary MBR/GPT partitions are published as
+//! `/dev/nvme0n1p<N>`. A missing or failed device never blocks the boot path.
 //!
 //! The DMA windows are never freed: `kernel-core` has no frame free path yet.
 
@@ -34,8 +35,9 @@ use kernel_drivers::pci::{
     Bar, CAP_ID_MSIX, LegacyPciConfig, MAX_DEVICE, MsixCapability, PciAddress, PciConfig,
     find_capability, read_bars,
 };
-use kernel_fs::block::{BlockDevice, SECTOR_SIZE as BLOCK_SECTOR_SIZE};
+use kernel_fs::block::{BlockDevice, PartitionDevice, SECTOR_SIZE as BLOCK_SECTOR_SIZE};
 use kernel_fs::devfs;
+use kernel_fs::partition::read_partitions_with_capacity;
 
 use crate::mmio_mapper::ActivePageTablesMapper;
 
@@ -472,10 +474,10 @@ pub fn init() -> KernelResult<(u16, u16, u64)> {
     ))
 }
 
-/// Register `/dev/nvme0n1` in devfs.
+/// Register `/dev/nvme0n1` and its primary MBR/GPT partitions in devfs.
 ///
-/// The whole namespace is one block device; partitions are not scanned in
-/// this phase. Returns the registered names for the boot log.
+/// Returns the registered names for the boot log. A missing or corrupt
+/// partition table leaves the whole namespace available.
 pub fn register_block_devices(capacity_sectors: u64) -> KernelResult<Vec<String>> {
     if capacity_sectors == 0 {
         return Err(KernelError::InvalidArgument);
@@ -483,8 +485,33 @@ pub fn register_block_devices(capacity_sectors: u64) -> KernelResult<Vec<String>
     let size = capacity_sectors
         .checked_mul(BLOCK_SECTOR_SIZE)
         .ok_or(KernelError::InvalidArgument)?;
-    devfs::register_block_device("nvme0n1", Arc::new(NvmeBlockDevice), size, false)?;
-    Ok(alloc::vec![String::from("nvme0n1")])
+    let whole: Arc<dyn BlockDevice> = Arc::new(NvmeBlockDevice);
+    devfs::register_block_device("nvme0n1", Arc::clone(&whole), size, false)?;
+    let mut names = Vec::new();
+    names.push(String::from("nvme0n1"));
+    let partitions = match read_partitions_with_capacity(whole.as_ref(), Some(capacity_sectors)) {
+        Ok(partitions) => partitions,
+        Err(_) => {
+            log("kernel: nvme partition table error\n");
+            return Ok(names);
+        }
+    };
+    for partition in partitions {
+        let Ok(device) =
+            PartitionDevice::new(Arc::clone(&whole), partition.start_lba, partition.sectors)
+        else {
+            continue;
+        };
+        let Some(size) = partition.sectors.checked_mul(BLOCK_SECTOR_SIZE) else {
+            continue;
+        };
+        let name = alloc::format!("nvme0n1p{}", partition.index);
+        let block_device: Arc<dyn BlockDevice> = Arc::new(device);
+        if devfs::register_block_device(&name, block_device, size, false).is_ok() {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 /// Capacity of the initialized namespace in 512-byte sectors.

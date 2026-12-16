@@ -175,10 +175,13 @@ timestamping de hardware.
   `Pending::Futex` con la misma clave, despierta como máximo `val` slots
   `Blocked` (`val == 0` no despierta), los marca `Runnable` y devuelve cuántos
   cambió. Un waiter ya `Runnable` por un wake anterior no se cuenta dos veces.
-- `WAIT_BITSET` exige `val3 != 0` (`EINVAL`) y acepta el timeout pero no lo
-  usa; `WAKE_BITSET` usa el mismo wake que `WAKE`. `timeout != 0` en `WAIT`,
-  `REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/`FD`, prioridad heredada y flags
-  desconocidos devuelven `-ENOSYS`; `uaddr2` se ignora. No hay hrtimers.
+- `FUTEX_WAIT` acepta un timeout relativo y `WAIT_BITSET` exige `val3 != 0`
+  (`EINVAL`) y usa un deadline absoluto monótono (o realtime con
+  `FUTEX_CLOCK_REALTIME`); ambos guardan el deadline en `Pending::Futex` y
+  devuelven `-ETIMEDOUT` si vence antes de un wake. `WAKE_BITSET` usa el mismo
+  wake que `WAKE`. `REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/`FD`, prioridad heredada y
+  flags desconocidos devuelven `-ENOSYS`; `uaddr2` se ignora. No hay hrtimers
+  dedicados: el deadline se sondea en el timer/los hooks existentes.
 - El wake no completa la syscall: el hook de planificación llama a
   `complete_pending`, que fija `rax = 0` o `-EINTR` y limpia el pending.
 
@@ -338,10 +341,11 @@ externo modifica el framebuffer.
 
 ## Límites de IPC, red y terminal
 
-- `futex` solo cubre `WAIT`/`WAKE` y bitsets privados: sin futex compartido,
-  `REQUEUE`, `WAKE_OP`, prioridad heredada ni timeouts (no hay hrtimers). La
-  robust list se guarda pero no se procesa en `exit`; los hilos del mismo
-  `tgid` comparten dominio, pero dos procesos distintos no.
+- `futex` cubre `WAIT`/`WAKE` y bitsets privados con timeouts (`WAIT` relativo,
+  `WAIT_BITSET` absoluto); sin futex compartido entre procesos,
+  `REQUEUE`, `WAKE_OP` ni prioridad heredada. La robust list se guarda pero no
+  se procesa en `exit`; los hilos del mismo `tgid` comparten dominio, pero dos
+  procesos distintos no.
 - `poll`/`ppoll`/`epoll` bloquean con deadline, pero el timeout se mide en
   ticks del LAPIC sin calibrar (redondeo hacia arriba y hasta un tick de
   retraso); los `timerfd` usan el reloj monótono calibrado para sus

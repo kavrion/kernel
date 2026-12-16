@@ -1,16 +1,14 @@
 # 08 — Próximos pasos
 
-Hoja de ruta técnica tras F2.1 y estado de F3. F3.1 (metadatos, enlaces,
-`dirfd`, xattrs, `flock`, `mknod`/FIFOs y overlay), F3.2 (virtio-net, pila
-IPv4/ARP/ICMP/UDP/TCP cliente y sockets), F3.2-a (sincronización y búsqueda HTTP
-de la base de datos de `xpm`), F3.3-a/b/c (nodos de bloque, 9p RO y 9p RW) y
-F3.4 (xpm local y `/persist`) están cerrados; F5 integró NVMe, el fallback
-e1000e sin virtio-net y el inventario ACPI/DMAR (`AcpiTables` + `Dmar`). El
-siguiente bloque es ext4 RW, virtio-fs, la
-descarga/instalación de paquetes `xpm` por HTTP (hoy falla después de la
-extracción), TLS/GPG, `xpm-aur` y la deuda de red (renovación DHCP, DNS
-runtime, varias interfaces y ventana TCP). Los límites vigentes están en los
-archivos 01 a 07.
+Hoja de ruta técnica tras F6/F4.4. F3, F4 (hasta Mesa/Wayland de laboratorio),
+F5 (NVMe, xHCI, e1000e, MSI-X, VT-d con IR y dominios por BDF, AML mínimo,
+KMA-M0..M3) y F6 (systemd 262 multiplataforma y login serie) están cerrados;
+también las oleadas de sandbox, cgroup2/inotify/netlink ROUTE, TPM 2.0 CRB,
+Secure Boot/TPM en QEMU y Wayland genérico sin shim. Quedan virtio-fs, journal
+replay/consistencia de ext4 RW, el AUR real/builds en chroot, la deuda de red
+(renovación DHCP, DNS runtime, varias interfaces, retransmisión/ventana TCP),
+hardware físico, scheduler SMP real, aislamiento DMA estricto y CI. Los límites
+vigentes están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
 
 ## Syscalls y userland
 
@@ -44,10 +42,10 @@ archivos 01 a 07.
    montaje en `/host`; F3.3-c lo amplió a read-write con
    `Tlcreate`/`Twrite`/`Trenameat`/`Tsetattr`/`Tlink`/`Tmkdir`/`Tmknod`/
    `Tunlinkat` y `NinePInode` implementando las mutaciones. `fchdir` (81),
-   `mremap` (25), `splice` (275) e `ioprio_set`/`ioprio_get` (251/252) quedaron
-   cubiertos en wave-1; quedan `statfs` (137), `faccessat2` (439), `openat2`
-   (437), `fchmodat2` (452), `rt_sigtimedwait` (128), `kcmp` (312) y `rseq`
-   (334); la tabla real de conflictos de los locks POSIX de `fcntl`
+   `mremap` (25), `splice` (275), `ioprio_set`/`ioprio_get` (251/252),
+   `statfs`/`fstatfs` (137/138), `faccessat2` (439), `fchmodat2` (452),
+   `rt_sigtimedwait` (128) y `kcmp` (312) ya están; quedan `openat2` (437) y
+   `rseq` (334); la tabla real de conflictos de los locks POSIX de `fcntl`
    (`F_SETLK`/`F_SETLKW`/`F_GETLK`, hoy validados como no-op);
    `mknod` de char/block/socket; el rename de directorios en
    overlay, la unificación de los alias lower no copiados y el workdir
@@ -59,23 +57,25 @@ archivos 01 a 07.
    sin enviar `Tfsync`. El camino local de `xpm` está cerrado con el main
    `ET_DYN` alto, `fsync`/`futimens`, `getrandom` y el lock de colocación e
    inserción de VMAs; el smoke `xpm` instala un paquete en `/tmp/xpmsmoke/root`.
-   La sincronización y búsqueda HTTP de la base de datos (F3.2-a) está cerrada
-   con el smoke `xpm-net`; quedan la descarga/instalación de paquetes por HTTP
-   (falla después de la extracción), TLS/GPG y `xpm-aur`.
+   La sincronización y búsqueda HTTP (F3.2-a), la descarga/instalación de
+   paquetes por HTTP (F3.2-b), TLS/GPG y `xpm-aur` tier 0 están integrados;
+   quedan el AUR real y los builds en chroot.
 4. `fcntl` completo (tabla de conflictos de locks POSIX, flags) y pipes
    avanzados (`tee`, `vmsplice`, `F_SETPIPE_SZ`, `Pending::Splice` para pipes
    bloqueantes); `splice` ya cubre `pipe <-> fichero` y `pipe <-> pipe` (sin
    dormir: `EAGAIN`), y la tabla por proceso, los pipes básicos, los FIFOs con
    nombre, `flock`, la validación de `F_SETLK`/`F_SETLKW`/`F_GETLK` y los
    sockets ya están.
-5. Resolución de symlinks en el path walk (`MAX_SYMLINKS`), conectar los
-   permisos POSIX de `kernel-fs` en `kernel`, aplicación del `umask`,
-   `siginfo`/`sigaltstack` y señales síncronas de hardware. En overlay faltan
-   ACLs/opaque dirs/redirect, rename de directorios y workdir transaccional.
-   En `kernel-fs` ya están `Credentials`/`AccessMode`/`InodeMeta`,
-   `MountNamespace` clonable, `MountAttrUpdate`, `DetachedMountTree` y tmpfs
-   `mode=`/`size=`; falta cablearlos en `kernel` (`unshare`, `open_tree`,
-   `mount_setattr`, pasar `data` al driver).
+5. Permisos POSIX DAC y resolución de symlinks (`MAX_SYMLINKS`) ya están
+   cableados en el VFS; queda el `umask` general (hoy solo en el inodo de
+   socket `AF_UNIX`), `siginfo`/`sigaltstack`, señales síncronas de hardware y
+   el rename de directorios en overlay, ACLs/opaque dirs/redirect y workdir
+   transaccional. El sandbox de montaje ya tiene namespaces por proceso
+   (`unshare`/`setns` de `CLONE_NEWNS`), `open_tree`, `mount_setattr`, seccomp
+   BPF clásico, file capabilities y `fsconfig` con opciones tmpfs; quedan
+   `fspick` (`-EOPNOTSUPP`), propagación de montajes no-op, otros namespaces
+   (`user`/`pid`/`net`/`uts`/`ipc`/`cgroup`), `IDMAP`/user namespaces y la
+   notificación de usuario de seccomp.
 6. `copy_from_user`/`copy_to_user` con tratamiento de fallos de página.
 7. Inicialización ordenada de servicios (initcalls).
 
@@ -99,22 +99,24 @@ archivos 01 a 07.
   sola interfaz (virtio-net o e1000e) y configuración de arranque.
 - netlink `KOBJECT_UEVENT` (cola, grupos 1/2/3, envío usuario-usuario
   unicast/multicast, snapshot de inventario, membresía ADD/DROP/LIST y hook de
-  `/sys/.../uevent`) y `recvmsg` con `SCM_CREDENTIALS`/`SCM_RIGHTS`/timestamps; `ROUTE`
-  comparte bind/cola/entrega pero no tiene atributos ni kernel input; faltan
-  productor hotplug, `NETLINK_PKTINFO`, uevent escribible general y el fuzzing
-  de los parsers ARP/IPv4/TCP/pila.
+  `/sys/.../uevent`) y `recvmsg` con `SCM_CREDENTIALS`/`SCM_RIGHTS`/timestamps;
+  `ROUTE` tiene provider conectado en `kernel/src/net/route.rs` con inventario
+  `lo`/interfaz activa, `GETLINK`/`GETADDR`/`GETROUTE`, atributos/respuestas y
+  hotplug multicast al publicar la pila. Faltan modelo de rutas reales,
+  `NETLINK_PKTINFO`, uevent escribible general y el fuzzing de los parsers
+  ARP/IPv4/TCP/pila.
 
 ## Memoria y page cache
 
-- Región alta de 256 MiB (`USER_HIGH_SIZE`): 8 MiB de intérprete, 16 MiB de
+- Región alta de 1 GiB (`USER_HIGH_SIZE`): 8 MiB de intérprete, 16 MiB de
   main `ET_DYN` grande,
   `mmap` desde `USER_HIGH_MMAP_FLOOR` (el límite del main) hasta
-  `USER_HIGH_MMAP_TOP` (~216 MiB menos una guard page) y 8 MiB de pila
-  dinámica; la tabla es de 256 VMAs (`MAX_VMAS`). Un main alto conserva
+  `USER_HIGH_MMAP_TOP` (~984 MiB menos una guard page) y 8 MiB de pila
+  dinámica; la tabla es de 1024 VMAs (`MAX_VMAS`). Un main alto conserva
   `brk = USER_BASE`; la colocación y la inserción de la VMA comparten lock para
   que dos `mmap` concurrentes no reserven el mismo hueco.
-- Contabilidad del heap: arena fija de 64 MiB con free-list (sin crecimiento
-  ni compactación de fragmentos).
+- Contabilidad del heap: arena fija de 128 MiB (`HEAP_SIZE` del stub) con
+  free-list (sin crecimiento ni compactación de fragmentos).
 - Page cache: writeback básico para `MAP_SHARED` escribible de tmpfs
   (`shared_writable`) al desmapear/`exit`/`msync`; faltan páginas sucias por
   página y coherencia fuerte con `write(2)`/`truncate(2)` concurrentes; la
@@ -122,8 +124,8 @@ archivos 01 a 07.
 
 ## IPC, futex y terminal
 
-- Futex compartido, `REQUEUE`/`WAKE_OP`/timeouts y procesamiento de la robust
-  list en `exit`.
+- Futex compartido, `REQUEUE`/`WAKE_OP` y procesamiento de la robust list en
+  `exit`; los timeouts de `WAIT`/`WAIT_BITSET` ya existen.
 - `epoll` anidado y `EPOLLEXCLUSIVE`, `rseq`/`pselect` completos y calibración
   del tick para timeouts reales. `EPOLLET` y `EPOLLONESHOT` ya están
   soportados por registro (con contador de pipe/eventfd y rearme por
@@ -146,27 +148,22 @@ archivos 01 a 07.
 
 ## ACPI, DMAR e IOMMU (deuda F5)
 
-El inventario ACPI está integrado: `src/acpi.rs` conserva el recorrido
-MADT/MCFG/FACP del timer/APs y ejecuta `AcpiTables::parse` para publicar
-`kernel: acpi tables=N dsdt=yes|no ssdt=N` y el DMAR
-(`kernel: iommu dmar units=N|none`). `iommu-smoke.py` cubre QEMU q35 con y sin
-`-device intel-iommu`. Límites y siguiente trabajo:
+El inventario ACPI y la tabla TPM2 están integrados: `src/acpi.rs` conserva el
+recorrido MADT/MCFG/FACP del timer/APs, ejecuta `AcpiTables::parse` para
+publicar `kernel: acpi tables=N dsdt=yes|no ssdt=N`, la tabla `TPM2` y el DMAR
+(`kernel: iommu dmar units=N|none`). El IOMMU programa VT-d con dominio
+identidad, remapping de interrupciones y dominios por BDF; el AML mínimo
+resuelve `\_S5`/`_CRS`/`_PRT`/`_DSM`. Límites y siguiente trabajo:
 
-1. No hay intérprete AML: DSDT/SSDT solo aportan dirección y longitud. Faltan
-   namespace, `_CRS`/`_PRT`/`_DSM`, evaluación de métodos y reserva de regiones
-   desde `_CRS`.
-2. El IOMMU no se programa. El siguiente paso es mapear el MMIO de cada DRHD,
-   verificar la versión/capabilities, crear una unidad de dominio con context
-   tables y tablas de segundo nivel, habilitar translation y montar una fault
-   queue; después, IOTLB invalidation y remapping de interrupciones (con
-   `DMAR_FLAG_INTERRUPT_REMAP`), y reservar RMRR antes de asignar DMA.
-3. Los device scopes se parsean pero no se usan para identificar el BDF de cada
-   dispositivo ni para validar `include_pci_all`; hoy virtio, NVMe, e1000e y
-   xHCI siguen usando direcciones físicas directas. Tampoco hay
-   `IOMMU_FLAG`/passthrough por dispositivo, ni ATS/PRI, ni hotplug.
-4. `iommu-smoke.py` demuestra inventario, no aislamiento DMA: no inyecta
-   faults, no prueba IOTLB y no comprueba que un dispositivo no autorizado no
-   pueda escribir memoria.
+1. Ampliar el intérprete AML: Embedded Controller, power resources, `_PRT`
+   completo, métodos arbitrarios y reserva de regiones desde `_CRS`.
+2. ATS/PRI, aislamiento DMA estricto por dispositivo (hoy passthrough
+   traducido), reserva efectiva de RMRR y liberación dinámica de dominios.
+3. Los device scopes se usan para dominios de interrupción por BDF; falta
+   validar `include_pci_all`, `IOMMU_FLAG`/passthrough selectivo y hotplug.
+4. `iommu-smoke.py`/`iommu-ir-smoke.py` cubren inventario, remapping y
+   dominios; faltan inyección de faults, prueba de IOTLB y un test negativo de
+   dispositivo no autorizado.
 
 ## Virtio, block layer y F3.3
 
@@ -192,12 +189,11 @@ MADT/MCFG/FACP del timer/APs y ejecuta `AcpiTables::parse` para publicar
    lectura tras un reinicio. Faltan xattrs nativos, `mknod` de
    char/block/socket y los wrappers anteriores a un rename; `fsync`/`fdatasync`
    validan el fd y devuelven 0 sin enviar `Tfsync`.
-2. El siguiente bloque es ext4 RW con journal replay y caché; después,
-   virtio-fs. El camino local de `xpm` ya está cerrado con el main `ET_DYN`
-   alto, `fsync`/`futimens`, `getrandom` y el lock de VMAs, y F3.2-a cerró la
-   sincronización/búsqueda HTTP de la base de datos. La descarga/instalación de
-   paquetes por HTTP (F3.2-b), TLS/GPG y `xpm-aur` tier 0 están integrados;
-   quedan el AUR real/builds en chroot, virtio-fs, IPv6 y la deuda de red
+2. Quedan journal replay/consistencia de ext4 RW y virtio-fs. El camino local
+   de `xpm` está cerrado con el main `ET_DYN` alto, `fsync`/`futimens`,
+   `getrandom` y el lock de VMAs; también la sincronización/búsqueda HTTP, la
+   descarga/instalación de paquetes por HTTP, TLS/GPG y `xpm-aur` tier 0. Quedan
+   el AUR real/builds en chroot, virtio-fs, IPv6 y la deuda de red
    (retransmisión y ventana TCP).
 3. El overlay actual soporta whiteouts, copy-up de datos/metadatos/xattrs,
    symlink, hard links, rename de ficheros y `chmod`/`chown`/`utimensat`; no
@@ -208,11 +204,10 @@ MADT/MCFG/FACP del timer/APs y ejecuta `AcpiTables::parse` para publicar
    comparte esas limitaciones y añade una sola cola RX/TX, MTU 1500 y una sola
    interfaz; virtio-9p usa una cola y no soporta virtio-fs ni el transporte
    moderno `0x1049`.
-5. El block layer no tiene IRQ/MSI-X, transporte moderno, writeback/flush ni
-   liberación de los frames DMA; la page cache compartida ya cubre mmap RO/RX y
-   `MAP_SHARED` RO. Los nodos de bloque son de solo lectura y necesitan números
-   de dispositivo reales en `Metadata`/`Stat` (`st_dev`/`st_rdev` siguen siendo
-   0) para un hotplug o `mknod` completos.
+5. NVMe y e1000e/xHCI usan MSI-X con IRQ real; virtio sigue en transporte
+   legacy 0.9, polling y DMA sin liberación. `st_dev`/`st_rdev` ya se codifican
+   desde `Metadata`; los nodos de bloque siguen siendo de solo lectura y
+   necesitan hotplug/major-minor reales y `mknod` de bloque para completarse.
 
 
 ## F6 (2026-12-13): executor en marcha, cuelgue del fdinfo resuelto
@@ -250,21 +245,26 @@ El getty de `ttyS0` inicia sesion con autologin root y da shell interactiva;
 `filemap-smoke.py` es verde. La imagen debug es ~3x mas lenta y no cabe en el
 timeout del laboratorio: usar `cargo xtask image --release`.
 
-Pendiente:
+Estado posterior (2026-12-15):
 
-1. Servicios no bloqueantes: `dbus-broker`, socket `systemd-coredump` y symlink
-   `/dev/log`. `dm-event.socket` (FIFOs `O_RDWR`) y el lock de `/dev/console` ya
-   tienen soporte en host y quedan por validar en QEMU. El loader ya soporta
-   static PIE (`ldconfig`); queda validar `ldconfig.service` en QEMU.
-2. Sandbox real: cablear en `kernel` los namespaces de montaje clonables,
-   permisos DAC y árboles/atributos que ya expone `kernel-fs` (`MountNamespace`,
-   `Credentials`, `MountAttrUpdate`, `DetachedMountTree`), `open_tree`/`fspick`/
-   `mount_setattr`, `unshare`, seccomp y file capabilities.
-3. cgroup2 (`cpu.stat` real y límites), inotify (ya real por `(fs_key, ino)` sin
-   shim; faltan `IN_OPEN`/`IN_ACCESS`/`IN_CLOSE_NOWRITE` y `CLOSE_WRITE` en
-   `close_range`/`dup2`/`dup3`) y
-   netlink `ROUTE`/hotplug.
-4. KMA-M3, hardware real, scheduler SMP real, aislamiento DMA estricto y CI.
-   Secure Boot y TPM tienen smokes de firmware verificados (OVMF secboot con
-   claves locales; ACPI TPM2 con `swtpm`), pero el driver TPM del kernel sigue
-   pendiente (diseño en `kernel-packaging/docs/tpm2-diseno.md`).
+1. **Servicios de usuario:** `dbus-broker`, `dm-event.socket`,
+   `systemd-coredump.socket`, `/dev/log`, `ldconfig -X`, el lock de consola, el
+   reloj calibrado y `ioprio_set/get` funcionan en QEMU/OVMF. Quedan ENOSYS
+   benignos no bloqueantes (`settimeofday`, `fadvise64`, `add_key`,
+   `name_to_handle_at`, `bpf`, `copy_file_range`, `rseq`, `openat2`,
+   `setxattrat`).
+2. **Sandbox real:** namespaces de montaje por proceso (`unshare`/`setns`),
+   `open_tree`/`mount_setattr`, seccomp BPF, file capabilities, DAC y
+   `fsconfig` con opciones tmpfs implementados y cubiertos por
+   `sandbox-smoke.py`; quedan `fspick` (`-EOPNOTSUPP`), propagación no-op,
+   otros namespaces, `IDMAP` y notificación de seccomp.
+3. **cgroup2/inotify/netlink:** `cgroup.events` con `IN_MODIFY`, inotify real
+   por `(fs_key, ino)` sin shim y `NETLINK_ROUTE` con provider del kernel están
+   implementados; faltan límites reales de cgroup, `IN_OPEN`/`IN_ACCESS`/
+   `IN_CLOSE_NOWRITE`, `CLOSE_WRITE` en `close_range`/`dup2`/`dup3`, modelo de
+   rutas reales y `NETLINK_PKTINFO`.
+4. **Cierre:** KMA-M3 está integrado en el arranque y TPM 2.0 CRB tiene driver
+   (`ACPI TPM2`, PCR 16, `/dev/tpm0`, `/sys/class/tpm/tpm0`); Secure Boot/TPM
+   tienen smokes verdes y Mesa/Wayland pasan sin shim (no cableados en la
+   matriz). Quedan hardware real, scheduler SMP real, aislamiento DMA estricto,
+   TPM 1.2/TIS/`/dev/tpmrm0`/log de eventos/sellado y CI del workspace.
