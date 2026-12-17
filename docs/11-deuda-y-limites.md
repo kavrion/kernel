@@ -110,8 +110,10 @@ estado verificado, en [docs/README.md](README.md).
   `/dev/console`, los nodos de carácter y las FIFOs sin colisiones entre
   filesystems. Pipes anónimos, sockets, eventfd, epoll y PTY devuelven
   `-EINVAL`.
-- La consola tiene termios, winsize, `pgrp` y `sid` globales reales y cada PTY
-  su propio estado; los procesos tienen `pgid`/`sid` y un terminal de control
+- La consola tiene termios, winsize, `pgrp` y `sid` globales reales, disciplina
+  canónica (`ICANON`/`ECHO`/`ISIG` y `Pending::ConsoleRead` con sondeo UART) y
+  alias `/dev/tty0`/`/dev/tty1`/`/dev/ttyS0`; cada PTY tiene su propio estado;
+  los procesos tienen `pgid`/`sid` y un terminal de control
   por sesión (`src/process/tty.rs`). `TIOCGPGRP`/`TIOCSPGRP` mueven el grupo de
   primer plano, `TIOCSCTTY`/`TIOCNOTTY` lo instalan o retiran, `TIOCGSID`
   consulta la sesión, `TCFLSH` vacía colas (no-op en consola) y `TIOCVHANGUP`
@@ -150,8 +152,10 @@ estado verificado, en [docs/README.md](README.md).
   `MAP_SHARED` escribibles existen solo para tmpfs (`shared_writable`) y hacen
   writeback al inodo al desmapear, al reapear o en `msync`, sin páginas sucias
   por página ni coherencia fuerte con `write(2)`/`truncate(2)` concurrentes.
-- `openat2` (437) implementa el subconjunto `open_how` v0 con `resolve == 0`
-  (sin `RESOLVE_*`) y `rseq` (334) valida registro/desregistro pero devuelve
+- `openat2` (437) implementa `open_how` v0 y acepta la máscara `RESOLVE_*`
+  (0x3f) delegada al path walker existente, con contención/`NO_SYMLINKS`
+  best-effort y rechazo de `RESOLVE_BENEATH|RESOLVE_IN_ROOT` juntos; `rseq`
+  (334) valida registro/desregistro pero devuelve
   `-EOPNOTSUPP` al registrar (sin estado restartable real); `statfs` (137),
   `faccessat2` (439), `fchmodat2` (452), `rt_sigtimedwait` (128), `kcmp` (312),
   `fchdir` (81), `mremap` (25), `splice` (275), `ioprio_set`/`ioprio_get`
@@ -254,8 +258,9 @@ Validado en las oleadas posteriores (release KVM, logs en `cache/f6/logs/`):
   `ioprio_set/get`. `settimeofday` (164), `fadvise64` (221), `add_key` (248),
   `name_to_handle_at` (303), `bpf` (321), `copy_file_range` (326), `rseq`
   (334), `openat2` (437) y `setxattrat` (463) ya están despachados con
-  validación y errores honestos (sin log de `ENOSYS`). Límites: `openat2` solo
-  `open_how` v0 sin flags `RESOLVE_*`; `rseq` no registra estado real
+  validación y errores honestos (sin log de `ENOSYS`). Límites: `openat2`
+  acepta `RESOLVE_*` de forma best-effort (sin resolución por dentry);
+  `rseq` no registra estado real
   (`-EOPNOTSUPP`), `bpf`/`add_key`/`name_to_handle_at` responden
   `-EOPNOTSUPP`; `settimeofday` ajusta el epoch con granularidad de segundos y
   rechaza tiempos anteriores al origen monótono; `copy_file_range` trabaja solo
@@ -288,17 +293,22 @@ Validado en las oleadas posteriores (release KVM, logs en `cache/f6/logs/`):
   ruta. El shim de laboratorio ya no es necesario (`F6_SYSTEMD_SHIM=0` y
   `WAYLAND_SMOKE_SHIM=0` por defecto).
 - **Netlink:** `NETLINK_ROUTE` tiene provider conectado en
-  `kernel/src/net/route.rs` con inventario `lo` + interfaz activa, direcciones,
-  rutas derivadas de la configuración de arranque y vecinos ARP;
-  GETLINK/GETADDR/GETROUTE/GETNEIGH con filtros y ACK/DONE correctos,
-  NEW/SET/DEL de enlace/dirección/ruta/vecino con multicast a los grupos
-  rtnetlink, `SOL_NETLINK` booleano y `NETLINK_PKTINFO`/cmsg, `MSG_PEEK|
-  MSG_TRUNC` y `NETLINK_GENERIC` mínimo de controlador. El provider real no
-  aplica mutaciones de enlace/addr/ruta/vecino de la interfaz activa
-  (`-EOPNOTSUPP`; `lo` usa overlay) porque la pila no tiene FIB mutable ni
-  rutas por interfaz; sin multipath/`RTA_VIA`/`RTA_SRC`, TLVs de ACK extendido,
+  `kernel/src/net/route.rs` con inventario `lo` (ifindex 1, `ARPHRD_LOOPBACK`) +
+  la NIC activa (`eth0`, ifindex 2), direcciones, rutas derivadas de la
+  configuración de arranque y vecinos ARP; GETLINK/GETADDR/GETROUTE/GETNEIGH
+  con filtros, ACK/DONE y ACK con el `nlmsg_pid` del emisor; NEW/SET/DEL de
+  enlace/dirección/ruta/vecino con multicast a los grupos rtnetlink; el dispatch
+  tolera padding de ceros y un último frame no alineado (iproute2); Ethernet
+  físico ya no publica `IFLA_INFO_KIND=ether`; `SOL_NETLINK` booleano y
+  `NETLINK_PKTINFO`/cmsg, `MSG_PEEK|MSG_TRUNC` y `NETLINK_GENERIC` mínimo de
+  controlador; `IFINDEX` aparece en `/sys/class/net/*/uevent` y en el snapshot
+  `NETLINK_KOBJECT_UEVENT`. El provider mantiene `lo` con overlay de flags y
+  valida el enlace de la interfaz activa en las mutaciones, aunque el snapshot
+  sigue derivado de la NIC y no hay FIB mutable con persistencia de rutas ni
+  varias interfaces; sin multipath/`RTA_VIA`/`RTA_SRC`, TLVs de ACK extendido,
   rings RX/TX, `NETLINK_AUDIT` ni familias genéricas reales; la cola descarta
-  el mensaje nuevo al llenarse y faltan fuzzers.
+  el mensaje nuevo al llenarse; faltan sockets ICMP `SOCK_DGRAM`/`SOCK_RAW`
+  (por eso `ping` falla), DNS externo verificable en el entorno y fuzzers.
 - **DRM/KMS:** `/dev/dri/card0` y `/dev/dri/renderD128` (no master) con GEM,
   propiedades/blobs, plano primario, `MODE_ATOMIC` y eventos vblank; sin cursor,
   flip asíncrono, modifiers, PRIME (cap 0, `EOPNOTSUPP`), syncobj, leases ni más
@@ -398,9 +408,60 @@ Pendiente para login serie (no bloqueante para autologin root):
 - `devtmpfs` no comparte metadata entre montajes distintos (cada `DevFs::mount`
   reconstruye los nodos fijos) y sigue sin `create`/`mkdir`/`unlink`/`rmdir`;
   `/proc/sys/kernel/random/boot_id` ya existe; `libaudit` usa `NETLINK_AUDIT` y
-  la consola serie sigue sin line discipline `ICANON`/`ECHO` para un login sin
-  `--autologin`.
+  la consola ya aplica la disciplina canónica `ICANON`/`ECHO`/`ISIG` (incluido
+  `Pending::ConsoleRead`), por lo que un login sin `--autologin` dispone de
+  edición de línea y eco.
 
 Verificación: `cargo test -p kernel --offline`, `cargo test -p kernel-fs
 --offline` y `repos/kernel-tests/docs/login-serie.md` (comandos exactos de
 `f6-rootfs-smoke.py` y smoke planificado de login).
+
+## Oleada de red/arranque/integración: límites y pendientes (2026-12-17)
+
+Cerrado en esta oleada:
+
+- Netlink/route: dumps, ACK/DONE, mutaciones, grupos, opciones y
+  `NETLINK_GENERIC`, ACK con el `nlmsg_pid` del emisor, provider de la NIC
+  activa, tolerancia al padding de ceros/último frame no alineado de iproute2
+  y retirada de `IFLA_INFO_KIND=ether` en Ethernet físico.
+- Sysfs/uevent: `lo` (ifindex 1, `ARPHRD_LOOPBACK`) y `eth0` (ifindex 2) con
+  `IFINDEX` en `/sys/class/net/*/uevent` y en el snapshot
+  `NETLINK_KOBJECT_UEVENT`.
+- Poll/epoll en hilos: `complete.rs`/`deadline.rs` usan `resource_slot_for`
+  para resolver el líder; desaparecen el crash GLib/NetworkManager
+  (`iks->is_bored`) y los falsos `POLLNVAL`.
+- initramfs: `init.c` copia `/etc/resolv.conf` del initramfs a
+  `/mnt/etc/resolv.conf` y fija el terminador NULL de `argv` (antes `execve`
+  rc=-14).
+- Consola/login/UTS/syscalls: disciplina canónica de consola (`ICANON`/`ECHO`/
+  `ISIG`, `Pending::ConsoleRead`), `getrusage` (98), `openat2` con `RESOLVE_*`
+  best-effort, namespaces UTS/mnt en `/proc/<pid>/ns`, resolución de paths
+  mágicos/`access`, `/dev/tty0`, `fsopen` de `sysfs`, `getty@tty1`, hwdb
+  pregenerado/enmascarado, branding Kavrion en `os-release`/`issue`/systemd y
+  login x/kavrion con `zsh`.
+
+Límites vigentes:
+
+- `ping` falla por falta de sockets ICMP `SOCK_DGRAM`/`SOCK_RAW`; el DNS
+  externo no se puede verificar en el entorno.
+- LUKS y btrfs quedan fuera del MVP.
+- `uname` informa Linux 0.1.0 y provoca el taint old-kernel en systemd.
+- polkit y las ACL de journal tienen limitaciones.
+- `getrusage` devuelve un `struct rusage` a cero (sin contabilidad real);
+  `openat2` aplica `RESOLVE_*` de forma best-effort y sin dentry cache.
+- Validación local: `cargo test --workspace --offline`, `cargo fmt --check`,
+  clippy host+UEFI y tests de packaging OK; QEMU/OVMF final ~41 s hasta
+  Multi-User, 0 unidades fallidas, sin crash GLib y solo `kernel: enosys 467`
+  benigno (imagen `cache/live-test/target.qcow2`, log
+  `cache/live-test/final3-serial.log`).
+
+Pendientes obligatorios del propietario:
+
+1. Identidad del kernel: `uname`/`hostnamectl` muestran Linux 0.1.0; deben
+   mostrar Kavrion sin romper la compatibilidad Linux (systemd/glibc/
+   NetworkManager/iproute2).
+2. Reducir el tiempo de arranque del kernel: medir fases (~41 s totales,
+   userspace dominante, kernel ~0.2-0.25 s).
+3. Garantizar que `xinstall` instale todo lo que contempla (paquetes,
+   servicios, bootloader, usuario, NetworkManager, perfiles/autoinstall) sin
+   fallos silenciosos y con validación post-instalación.

@@ -72,6 +72,12 @@ un wake espurio vuelve a `Blocked`. Cualquier señal entregable, incluidas las
 que llegan mientras el proceso duerme en `poll`/`epoll`, cancela con `-EINTR`
 antes de ejecutar el handler.
 
+El completion de `poll`/`epoll` y los deadlines en `process/pending/complete.rs`
+y `process/pending/deadline.rs` usan `resource_slot_for` para resolver el slot
+de descriptores del líder del grupo; un hilo no consulta su propia tabla vacía
+ni produce falsos `POLLNVAL`, lo que eliminó el crash GLib/NetworkManager
+(`iks->is_bored`).
+
 El monitor de montajes de libmount 2.42 abre `/proc/self/mountinfo` y lo
 registra en `epoll_ctl` con `EPOLLIN|EPOLLET`: ese fichero concreto se acepta
 y reporta una sola readiness por cambio de `vfs::mount_generation()`; el resto
@@ -286,14 +292,20 @@ Job control del esclavo:
   (0/1/2) vacía la cola de entrada, salida o ambas; `TIOCVHANGUP` se acepta
   como no-op para systemd.
 
-La consola con `ISIG` consume `0x03`/`0x1c`/`0x1a` y envía
+La consola aplica la disciplina canónica (`ICANON`/`ECHO`/`ECHOE`/`ECHOK`/
+`ICRNL`, `VMIN=1`, `VTIME=0`) además de `ISIG`: edita la línea en el kernel,
+hace eco, completa la lectura al salir de `ICANON` o con `\n`, y sin bytes
+listos el lector duerme en `Pending::ConsoleRead` mientras el sondeo UART lo
+despierta. Con `ISIG` consume `0x03`/`0x1c`/`0x1a` y envía
 `SIGINT`/`SIGQUIT`/`SIGTSTP` al pgrp de consola (fallback al proceso actual);
 el byte no se devuelve y `read` falla con `-EINTR`, que el hook de salida usa
 para entregar la señal. `Ctrl-C` mata un `cat` por defecto y ash recupera el
 prompt con su handler. La consola es un singleton con `termios`, `winsize`,
 `pgrp` y `sid` globales: `TIOCSCTTY` actualiza `pgrp`/`sid` con la sesión del
 llamador, `TIOCGSID` los consulta, `TCFLSH` valida el selector sin colas
-propias y `TIOCVHANGUP` es no-op.
+propias y `TIOCVHANGUP` es no-op. `/dev/tty0`, `/dev/tty1` y `/dev/ttyS0` son
+alias de consola con los mismos callbacks y estado, para que `getty@tty1`
+pueda abrir su nodo.
 
 ## /proc dinámico
 
@@ -318,10 +330,10 @@ son aproximados o cero. `/proc/sys/kernel/hostname` y `domainname` leen y
 escriben el namespace UTS actual a través de métodos opcionales de
 `ProcBackend` (`hostname`/`domainname`/`set_hostname`/`set_domainname`); la
 escritura exige `CAP_SYS_ADMIN` y mantiene el fallback estático cuando no hay
-backend. Los enlaces mágicos `/proc/{self,pid}/ns/uts` (y `/ns/mnt`) se
-resuelven en el VFS con `readlink` `uts:[id]`/`mnt:[id]`, `stat`/`lstat` y
-`open` como descriptor de namespace para `setns`; `/proc/self/ns` no aparece en
-`readdir`.
+backend. Los enlaces mágicos `/proc/{self,pid}/ns/{mnt,uts}` se resuelven en el
+VFS con `readlink` `mnt:[id]`/`uts:[id]`, `stat`/`lstat`,
+`access`/`faccessat`/`faccessat2` y `open` como descriptor de namespace para
+`setns`; `/proc/<pid>/ns` aparece en `readdir` con las entradas `mnt` y `uts`.
 
 ## Consola de framebuffer (F4.0 preview)
 
@@ -365,8 +377,10 @@ externo modifica el framebuffer.
   `epoll_create` (213), `EPOLLEXCLUSIVE` y anidamiento; `eventfd`, `timerfd`,
   sockets, `pidfd` e inotify se pueden observar, y solo existen
   `epoll_create1`, `epoll_ctl` y `epoll_wait`/`epoll_pwait`/`epoll_pwait2`.
-- La red está limitada a una interfaz virtio-net legacy con configuración
-  estática de QEMU. `recv`/`read` bloquean con `Pending::NetRead` sin
+- La red está limitada a una interfaz (virtio-net legacy o el fallback e1000e)
+  con configuración DHCP/estática de QEMU user-mode; faltan sockets ICMP
+  `SOCK_DGRAM`/`SOCK_RAW` (por eso `ping` falla) y el DNS externo no se puede
+  verificar en el entorno. `recv`/`read` bloquean con `Pending::NetRead` sin
   `O_NONBLOCK` ni `MSG_DONTWAIT`; `send`/`write` no duermen y TCP acepta como
   mucho un MSS. Hay `listen`/`accept`/`accept4`, `socketpair`, `sendmsg`/
   `recvmsg` para todas las familias y `setsockopt`/`getsockopt` con timestamps,
@@ -374,10 +388,13 @@ externo modifica el framebuffer.
   general en UDP/TCP, IPv6, DHCP/DNS en kernel, `SCM_PIDFD`,
   timestamps de hardware y filtros BPF reales. netlink cubre
   `ROUTE`/`KOBJECT_UEVENT`/`GENERIC` mínimo con rutas, vecinos, multicast,
-  ACK/DONE, opciones booleanas y `NETLINK_PKTINFO`,
-  `ROUTE`/`KOBJECT_UEVENT` con grupos 1/2/3, unicast/multicast, `SCM_CREDENTIALS`
-  en `recvmsg` y hook de `/sys/.../uevent`. La pila descarta fragmentos IPv4 y no
-  calcula checksum UDP de salida.
+  ACK/DONE (ACK con el `nlmsg_pid` del emisor), opciones booleanas y
+  `NETLINK_PKTINFO`, `ROUTE`/`KOBJECT_UEVENT` con grupos 1/2/3,
+  unicast/multicast, `SCM_CREDENTIALS` en `recvmsg`, hook de `/sys/.../uevent` y
+  tolerancia al padding de ceros/último frame no alineado de iproute2; el
+  provider describe `lo` (ifindex 1) y `eth0` (ifindex 2) con `IFINDEX` en
+  sysfs/uevent y Ethernet físico no publica `IFLA_INFO_KIND=ether`. La pila
+  descarta fragmentos IPv4 y no calcula checksum UDP de salida.
 - Los pipes usan un buffer único de 4 KiB (no `PIPE_BUF` atómico por
   escritor), contadores de extremos, `Pending::PipeRead`/`PipeWrite` y
   escrituras parciales; `readv`/`writev` no duermen sobre pipes, mientras que

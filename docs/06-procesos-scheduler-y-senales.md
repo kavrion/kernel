@@ -56,7 +56,11 @@ con `FXRSTOR`; el kernel pudo usar SSE entre ambos puntos. Si el destino tiene
 una operación en la tabla `Pending`, `complete_pending` la termina justo
 después de activar CR3/TSS/FS y antes de `deliver_pending`: `wait4` cosecha al
 hijo y escribe el estado en la memoria del padre (CR3 ya activo) o cancela con
-`-EINTR`. Si el despertar era espurio el destino vuelve a `Blocked` y el hook
+`-EINTR`. El completion de `poll`/`epoll` resuelve el slot de recursos del
+líder con `resource_slot_for` (`process/table.rs`) en lugar del slot del hilo,
+tanto en `process/pending/complete.rs` como en `deadline.rs`; así un hilo
+observa los fds del grupo sin falsos `POLLNVAL` ni el crash GLib/NetworkManager.
+Si el despertar era espurio el destino vuelve a `Blocked` y el hook
 repite la selección con `next_runnable`; nunca devuelve el frame de un proceso
 bloqueado ni entra en busy-loop. Si la entrega
 mata al destino (acción por defecto terminante o `SIGKILL`), el hook lo deja
@@ -200,11 +204,13 @@ Si no queda nadie runnable, la CPU se detiene en `hlt`. El padre recibe
 `rt_sigsuspend` cuando tiene un handler real y el bit no está bloqueado, lo que
 conserva el ciclo actual de ash.
 
-La consola aplica `ISIG` cuando el termios global lo habilita: `0x03`
-(`Ctrl-C`) envía `SIGINT` al pgrp de consola (o al proceso actual si no hay),
-`0x1c` (`Ctrl-\`) envía `SIGQUIT` y `0x1a` (`Ctrl-Z`) envía `SIGTSTP`. El byte
-de control nunca se devuelve al lector: `read` termina con `-EINTR`
-(`KernelError::Interrupted`) y el hook de salida entrega la señal. Un `cat`
+La consola aplica la disciplina canónica (`ICANON`/`ECHO`/`ECHOE`/`ECHOK`/
+`ICRNL`) y `ISIG` cuando el termios global lo habilita: `0x03` (`Ctrl-C`) envía
+`SIGINT` al pgrp de consola (o al proceso actual si no hay), `0x1c` (`Ctrl-\`)
+envía `SIGQUIT` y `0x1a` (`Ctrl-Z`) envía `SIGTSTP`. El byte de control nunca
+se devuelve al lector: `read` termina con `-EINTR` (`KernelError::Interrupted`)
+y el hook de salida entrega la señal; sin bytes disponibles el lector duerme en
+`Pending::ConsoleRead` con sondeo UART desde los hooks. Un `cat`
 muere por `SIGINT` con la acción por defecto; ash, que instala handler, ejecuta
 su handler y recupera el prompt.
 
@@ -241,10 +247,11 @@ acepta al hijo que salió, lo marca `Runnable`. Si el padre no espera, el zombie
 permanece en la tabla hasta `wait4`. Una señal entregable cancela la espera con
 `-EINTR` (sin `SA_RESTART`); `SIGKILL` termina el proceso y limpia el pending.
 La tabla `Pending` está indexada por slot (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`, 32 × 48 B) y
-contiene `Wait`, `PipeRead`, `PipeWrite`, `EventfdRead`, `PtyRead`, `PtyWrite`,
-`NetRead`, `Poll`, `Epoll`, `Futex` y `Flock`; se vacía al reapear, en
-`exit`/muerte por señal y al reutilizar un slot en `fork`, para que un slot
-reutilizado no herede una espera.
+contiene `Wait`, `WaitId`, `Vfork`, `ConsoleRead`, `SignalWait`, `PipeRead`,
+`PipeWrite`, `EventfdRead`, `SignalfdRead`, `InotifyRead`, `TimerfdRead`,
+`PtyRead`, `PtyWrite`, `NetRead`, `NetAccept`, `Poll`, `Epoll`, `Futex` y
+`Flock`; se vacía al reapear, en `exit`/muerte por señal y al reutilizar un slot
+en `fork`, para que un slot reutilizado no herede una espera.
 
 `futex(uaddr, op, val, timeout, uaddr2, val3)` implementa `WAIT`/`WAKE` y sus
 variantes `WAIT_BITSET`/`WAKE_BITSET` (con o sin `FUTEX_PRIVATE_FLAG`). El

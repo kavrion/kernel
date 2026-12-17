@@ -31,6 +31,23 @@ Límites de esta vista previa: sin parpadeo de cursor, sin colores por celda ni
 SGR real, sin escalado de fuente, sin scrollback fuera de la banda y sin
 redibujado fuera de `write` (la banda se queda con el último estado impreso).
 
+## Consola canónica, login y userland del rootfs
+
+La consola serie usa la disciplina canónica (`ICANON`/`ECHO`/`ECHOE`/`ECHOK`/
+`ICRNL`/`ISIG`, `VMIN=1`, `VTIME=0`): edita la línea en el kernel, devuelve los
+bytes al completar la línea y convierte `Ctrl-C`/`Ctrl-\`/`Ctrl-Z` en
+`SIGINT`/`SIGQUIT`/`SIGTSTP`; sin bytes disponibles el lector duerme en
+`Pending::ConsoleRead` y el sondeo UART lo despierta. `/dev/console`, `/dev/tty`
+y los alias `/dev/tty0`, `/dev/tty1` y `/dev/ttyS0` comparten los mismos
+callbacks y estado de termios, por lo que `getty` puede abrir el alias que
+espere.
+
+En la imagen instalada, `xinstall` deja `getty@tty1` habilitado, el login de
+x/kavrion con `zsh`, el branding Kavrion en `os-release`/`issue`/systemd y el
+hwdb pregenerado con `systemd-hwdb-update.service` enmascarado. QEMU/OVMF
+alcanza Multi-User con 0 unidades fallidas y sin crash GLib; el único
+diagnóstico `kernel: enosys` es el 467 benigno.
+
 ## Fixture busybox opcional
 
 `repos/kernel-tests/userland/build.sh` empaqueta `build/busybox` como

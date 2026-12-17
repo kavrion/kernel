@@ -159,8 +159,9 @@ sin enviar `Tfsync` al servidor, y los wrappers creados antes de un rename
 quedan obsoletos. En la superficie local siguen `mknod` de
 char/block/socket, el rename de directorios overlay, la unificación de alias
 lower no copiados, el `dirfd` con ruta obsoleta tras rename de directorio, la
-tabla de conflictos de los locks POSIX de `fcntl` (la validación ya existe) y
-`faccessat2`/`fchmodat2` y `openat2` v0 (sin `RESOLVE_*`).
+  tabla de conflictos de los locks POSIX de `fcntl` (la validación ya existe) y
+  `faccessat2`/`fchmodat2`; `openat2` v0 ya acepta la máscara `RESOLVE_*` y la
+  delega al path walker existente (best-effort).
 
 ## Cierre de F2, F2.1 y F3
 
@@ -190,8 +191,9 @@ F3.3-c el 9p RW (`/host`, cliente 9P2000.L con create/write/rename y virtio-9p
 legacy); después se cerró el camino local de `xpm` (main `ET_DYN` alto,
 `fsync`/`futimens`, `getrandom` y lock de VMAs) y el overlay persistente
 `/persist`. Quedan ext4 RW con journal, virtio-fs, la descarga/instalación de
-paquetes `xpm` por HTTP (falla después de la extracción), TLS/GPG, `xpm-aur` y
-DHCP y el resto de la pila de red. El overlay mantiene `EXDEV`
+paquetes `xpm` ya está integrada (F3.2-b), TLS/GPG se validan con smokes y
+`xpm-aur` tiene tier 0; quedan el AUR real/builds en chroot y la deuda de red
+(renovación DHCP/DNS, retransmisión/ventana TCP, IPv6). El overlay mantiene `EXDEV`
 al renombrar directorios, no unifica alias lower que nunca se copiaron y no usa
 el workdir; los FIFOs admiten `O_RDWR` y `mknod` solo crea ficheros regulares y
 FIFOs.
@@ -285,3 +287,59 @@ PCR 16, `/dev/tpm0` y `/sys/class/tpm/tpm0`; y región alta de 1 GiB con
 `secureboot-smoke.py`; no están cableados en `matrix-smoke.sh` (salvo `KMA=1`
 opcional). La deuda detallada está en
 [`11-deuda-y-limites.md`](11-deuda-y-limites.md).
+
+## Oleada de red/arranque/integración (2026-12-17)
+
+**Red, netlink y sysfs.**
+
+- Netlink/route: dumps, ACK/DONE, mutaciones, grupos, opciones y
+  `NETLINK_GENERIC`; el ACK devuelve el `nlmsg_pid` del emisor; el provider
+  describe la NIC activa; el dispatch tolera padding de ceros y un último frame
+  no alineado (iproute2); Ethernet físico ya no publica
+  `IFLA_INFO_KIND=ether`.
+- Sysfs/uevent: `lo` (ifindex 1, `ARPHRD_LOOPBACK`) y `eth0` (ifindex 2);
+  `IFINDEX` aparece en `/sys/class/net/*/uevent` y en el snapshot
+  `NETLINK_KOBJECT_UEVENT`.
+
+**Arranque y hilos.**
+
+- Poll/epoll en hilos: el completion usaba el slot del hilo en lugar del líder;
+  corregido con `resource_slot_for` en `process/table.rs` y usado en
+  `process/pending/{complete.rs,deadline.rs}`. Eliminó el crash
+  GLib/NetworkManager (`iks->is_bored`) y falsos `POLLNVAL`.
+- initramfs (`kernel-packaging/initramfs/init.c`): copia `/etc/resolv.conf`
+  del initramfs a `/mnt/etc/resolv.conf`; el `argv` de `kavrion-init` lleva
+  terminador NULL (el defecto anterior causaba `execve` rc=-14).
+
+**Consola, login, UTS y syscalls.**
+
+- Disciplina canónica de consola (`ICANON`/`ECHO`/`ISIG` y `Pending::ConsoleRead`
+  con sondeo UART), `getrusage` (98, `struct rusage` de 144 bytes a cero para
+  `RUSAGE_SELF`/`CHILDREN`/`THREAD`), `openat2` con `RESOLVE_*` (máscara 0x3f
+  delegada, best-effort), namespaces UTS/mnt en `/proc/<pid>/ns`, resolución de
+  paths mágicos y `access`, alias `/dev/tty0`, `fsopen` de `sysfs`.
+- Instalación/live: `getty@tty1`, hwdb pregenerado y
+  `systemd-hwdb-update.service` enmascarado, branding Kavrion en
+  `os-release`/`issue`/systemd y login x/kavrion con `zsh`.
+
+**Validación local.** `cargo test --workspace --offline`, `cargo fmt --check`,
+clippy host+UEFI y tests de packaging en verde. QEMU/OVMF (imagen release, KVM)
+llega a Multi-User en ~41 s, con 0 unidades fallidas, sin crash GLib y solo
+`kernel: enosys 467` benigno; imagen `cache/live-test/target.qcow2`, log
+`cache/live-test/final3-serial.log`.
+
+**Limitaciones vigentes.** `ping` falla por falta de sockets ICMP `SOCK_DGRAM`/
+`SOCK_RAW`; el DNS externo no se puede verificar en el entorno; LUKS y btrfs
+quedan fuera del MVP; `uname` 0.1.0 provoca el taint old-kernel; polkit y las
+ACL de journal tienen limitaciones.
+
+**Pendientes obligatorios del propietario.**
+
+1. Identidad del kernel: `uname`/`hostnamectl` muestran Linux 0.1.0; deben
+   mostrar Kavrion sin romper la compatibilidad Linux (systemd/glibc/
+   NetworkManager/iproute2).
+2. Reducir el tiempo de arranque del kernel: medir fases (~41 s totales,
+   userspace dominante, kernel ~0.2-0.25 s).
+3. Garantizar que `xinstall` instale todo lo que contempla (paquetes,
+   servicios, bootloader, usuario, NetworkManager, perfiles/autoinstall) sin
+   fallos silenciosos y con validación post-instalación.

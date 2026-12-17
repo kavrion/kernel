@@ -57,7 +57,7 @@ solo se registra `kernel: vfs error` y el arranque continúa.
 | `/etc`, `/tmp` | directorio | 0o755 | vacíos |
 | `/bin` | directorio | 0o755 | metadatos ejecutables vacíos de busybox y sus applets; el ELF real se carga del initramfs |
 | `/usr`, `/lib`, `/lib64` | cpio | 0o755 | initramfs read-only (`CpioFs`); incluye la closure dinámica mínima si `cache/rootfs` está disponible |
-| `/dev` | devtmpfs | 0o755 | nodos fijos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx`, `pts/`, nodos de bloque del registro global (`vda`, `vda1`, ...) y nodos de carácter dinámicos (`dri/card0`) |
+| `/dev` | devtmpfs | 0o755 | nodos fijos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `tty0`, `tty1`, `ttyS0`, `ptmx`, `pts/`, `shm`, nodos de bloque del registro global (`vda`, `vda1`, ...) y nodos de carácter dinámicos (`dri/card0`) |
 | `/proc` | directorio | 0o555 | target de montaje; el `ProcFs` se adjunta con `mount` |
 | `/mnt` | directorio | 0o555 | target del ext4 read-only sobre virtio-blk (`vfs::mount_ext4`/`mount_ext4_disk`) |
 | `/host` | directorio | 0o755 | target del share 9P2000.L read-write (`vfs::mount_9p` con `MountFlags::empty`), montado al arrancar si hay virtio-9p |
@@ -68,8 +68,10 @@ solo se registra `kernel: vfs error` y el arranque continúa.
 oculta al montarse justo después del root. Los nodos de carácter son estáticos:
 `null` lee EOF y descarta escrituras, `zero` rellena con ceros, `full` devuelve
 `ENOSPC` al escribir, `random`/`urandom` usan xorshift64* (no criptográfico) y
-`console`/`tty` delegan en los callbacks. Los nodos son `S_IFCHR | 0o666`
-(salvo consola y tty, `0o600`) y su tamaño es 0.
+`console`/`tty` delegan en los callbacks; `tty0` (`4:0`), `tty1` (`4:1`) y
+`ttyS0` (`4:64`) son alias de consola con los mismos callbacks y estado de
+termios, para que `getty@tty1` y `serial-getty` abran su nodo. Los nodos son
+`S_IFCHR | 0o666` (salvo consola y alias, `0o600`) y su tamaño es 0.
 
 ### Nodos de bloque en `/dev`
 
@@ -211,9 +213,9 @@ el target sea absoluto y un directorio existente (`stat_path`), elige el driver
 target ya montado también se reemplaza en esta ruta (no hay `-EEXIST`). El
 el montaje clásico `mount(2)` reenvía `data` con `mount_fs_with_data` y aplica
 `tmpfs mode=`/`size=` (`Tmpfs::with_mount_data`/`apply_mount_options`);
-`fsopen`/`fsconfig` (`fd/mount.rs`) acepta `tmpfs` y `proc` y aplica en
-`CMD_CREATE`/`CMD_RECONFIGURE` las opciones de cadena `mode=`, `size=`, `uid=`,
-`gid=` y `nr_inodes=` (y valida las de `proc`).
+`fsopen`/`fsconfig` (`fd/mount.rs`) acepta `tmpfs`, `proc` y `sysfs` y aplica
+en `CMD_CREATE`/`CMD_RECONFIGURE` las opciones de cadena `mode=`, `size=`, `uid=`,
+`gid=` y `nr_inodes=` (y valida `hidepid`/`gid`/`subset` en `proc` y `sysfs`).
 
 Cada `MountPoint` recibe un `id` monotónico al construirse (nunca 0 y nunca
 reutilizado); `kernel_fs::mount::covering_mount` elige el target más largo y
@@ -245,29 +247,30 @@ documentación de `kernel-fs`).
 `syscall/mount_api.rs` y `fd/mount.rs` implementan el subconjunto mínimo que
 necesita systemd 262 para el credentials fs y los montajes de unidades:
 
-- `fsopen(name, flags)` (430): solo acepta `"tmpfs"` (`-ENODEV` para cualquier
-  otro `fstype`); `FSOPEN_CLOEXEC = 1`; devuelve un `FdObject::FsContext` con el
-  bit close-on-exec indicado.
+- `fsopen(name, flags)` (430): acepta `"tmpfs"`, `"proc"` y `"sysfs"` (`-ENODEV`
+  para cualquier otro `fstype`); `FSOPEN_CLOEXEC = 1`; devuelve un
+  `FdObject::FsContext` con el bit close-on-exec indicado.
 - `fsconfig(fd, cmd, key, value, aux)` (431): sigue el enum Linux
   `SET_FLAG=0`, `SET_STRING=1`, `SET_BINARY=2`, `SET_PATH=3`,
   `SET_PATH_EMPTY=4`, `SET_FD=5`, `CMD_CREATE=6`, `CMD_RECONFIGURE=7` y
   `CMD_CREATE_EXCL=8`. Valida los punteros de usuario (`user_cstr`/`user_slice`,
   máximos 256/4096/64 KiB) y los nombres de opción tmpfs (`source`, `size`,
   `mode`, `uid`, `gid`, `nr_inodes`, `nr_blocks`, `noswap`, `ro`/`rw`,
-  `nosuid`/`nodev`/`noexec`, variantes de atime, etc.); un nombre desconocido
+  `nosuid`/`nodev`/`noexec`, variantes de atime, etc.); `proc` y `sysfs` validan
+  `hidepid`/`gid`/`subset` y el resto de flags; un nombre desconocido
   devuelve `-EINVAL` (la sonda `mount_option_supported` de systemd lo usa). Los
   flags de montaje (`ro`, `nosuid`, `nodev`, `noexec`, atime) se registran en el
   contexto; el resto de opciones se valida y se ignora, como en `mount(2)`
-  clásico. `CMD_CREATE` crea el superbloque `Tmpfs::new().root()` y marca el
-  contexto listo; `CMD_RECONFIGURE` aplica los flags actuales a los montajes ya
-  creados por `fsmount`. Se tolera el número comprimido legado
+  clásico. `CMD_CREATE` crea el superbloque (`Tmpfs`, `ProcFs` o `SysFs`) y
+  marca el contexto listo; `CMD_RECONFIGURE` aplica los flags actuales a los
+  montajes ya creados por `fsmount`. Se tolera el número comprimido legado
   (`5` = create con punteros nulos, `6` = reconfigure tras crear).
 - `fsmount(fs_fd, flags, ms_flags)` (432): exige un contexto listo; valida
   `FSMOUNT_CLOEXEC = 1` y los bits `MOUNT_ATTR_*` (`RDONLY=1`, `NOSUID=2`,
   `NODEV=4`, `NOEXEC=8`, `NOATIME=0x10`, `STRICTATIME=0x20`, `NODIRATIME=0x80`,
   `NOSYMFOLLOW` aceptado; `IDMAP` y bits desconocidos `-EINVAL`, y
-  `NOATIME|STRICTATIME` juntos `-EINVAL`). Crea un `FdObject::Mount` sobre el
-  root tmpfs.
+  `NOATIME|STRICTATIME` juntos `-EINVAL`). Crea un `FdObject::Mount` sobre la
+  raíz del filesystem realizado (`tmpfs`, `proc` o `sysfs`).
 - `move_mount(from_dfd, from_path, to_dfd, to_path, flags)` (429): el origen
   normal es el fd de montaje con `from_path` vacío y `MOVE_MOUNT_F_EMPTY_PATH`
   (4); también acepta un origen por ruta. El destino se resuelve con
@@ -404,9 +407,18 @@ glibc pasa `AT_FDCWD` con la mitad alta a cero. `openat`, `newfstatat`, `statx`,
 `faccessat`, `unlinkat`, `readlinkat`, `mkdirat`, `symlinkat`, `linkat`,
 `renameat`, `fchmodat`, `fchownat` y `utimensat` de ruta usan esta resolución. La ruta
 se guarda al abrir: si el directorio se renombra o se mueve el montaje después,
-la resolución relativa puede quedar obsoleta. `openat2` cubre `open_how` v0
-con `resolve == 0` (delega en `openat`), `faccessat2`/`fchmodat2` existen y no
-hay resolución por dentry.
+la resolución relativa puede quedar obsoleta. `openat2` acepta `open_how` v0
+con la máscara `RESOLVE_*` 0x3f (rechaza bits desconocidos y
+`RESOLVE_BENEATH|RESOLVE_IN_ROOT` juntos) y la delega a `openat`/path walker con
+contención best-effort; `faccessat2`/`fchmodat2` existen y no hay resolución
+por dentry.
+
+Los paths mágicos `/proc/{self,<pid>}/ns/{mnt,uts}` se resuelven antes del path
+walk en `stat_path`/`lstat_path`, `readlink` y `access_path_mode` (también
+`access`/`faccessat`/`faccessat2`): la metadata es de symlink con ino del
+namespace, `readlink` devuelve `mnt:[id]`/`uts:[id]` y `fd_open` crea un
+`FdObject::Namespace(NamespaceFd)` para `setns`; `/proc/<pid>/ns` lista `mnt` y
+`uts`.
 
 ## xattrs
 
@@ -776,8 +788,8 @@ del overlay persistente trata el listado no soportado como vacío) ni envía
 `Tfsync`: `fsync`/`fdatasync` validan el fd y devuelven 0. Cada
 operación usa un fid temporal, `UTIME_NOW` fija la época y la ruta de los
 wrappers creados antes de un rename queda obsoleta. `faccessat2` y
-`fchmodat2` ya están implementados; `openat2` cubre solo `open_how` v0 sin
-`RESOLVE_*`. Los límites
+`fchmodat2` ya están implementados; `openat2` acepta `open_how` v0 con
+`RESOLVE_*` best-effort (sin dentry cache). Los límites
 de pipes, terminal e IPC están en `04-ipc-terminal-proc.md`.
 
 El heap es una arena estática de 128 MiB gestionada por el crate
@@ -820,7 +832,8 @@ en carpetas. Siguen por encima `syscall/io.rs` (~884),
 naturales siguen siendo un `syscall/fs/{path,stat,meta}.rs` para el
 dispatcher.
 `syscall/xattr.rs` (~306) y `syscall/flock.rs` (~42) ya están separados por
-dominio. `process/pending.rs` separó `pending/complete.rs` y
+dominio. `process/pending.rs` separó `pending/complete.rs`,
+`pending/deadline.rs`, `pending/accept.rs`, `pending/signal_wait.rs` y
 `pending/tests.rs`. Siguen por encima del límite duro `syscall/tests.rs`
 (~1.9k), `process/tests.rs` (~1.36k), `fd/ops.rs` (~1.4k), `signals.rs`
 (~894), `syscall/io.rs` (~884) y `process/vma/tests.rs` (~803); se dividirán al
@@ -897,7 +910,8 @@ submódulos por responsabilidad.
   `/sys/fs/cgroup`). Así no consulta el montaje padre, que puede ser de solo
   lectura (sysfs).
 - La API nueva de montaje (`fsopen`/`fsconfig`/`fsmount`/`move_mount` y
-  `open_tree`/`mount_setattr`) permite a `systemd-executor` montar el tmpfs de
+  `open_tree`/`mount_setattr`; `fsopen` acepta `tmpfs`/`proc`/`sysfs`) permite a
+  `systemd-executor` montar el tmpfs de
   credenciales (`/run/credentials/<unit>`) con `nosuid,nodev,noexec`, aplicar
   `ro` con `CMD_RECONFIGURE`, abrir el directorio con
   `openat(mount_fd, ".")` antes de moverlo y consumir el fd en `move_mount`;

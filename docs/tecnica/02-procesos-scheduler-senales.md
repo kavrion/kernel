@@ -149,6 +149,12 @@ contexto, que vive **por valor** en `Process::user` (un `InterruptFrame` de
    cuando `complete_pending` devuelve `PendingOutcome::Blocked`. Si no queda
    ninguno, suelta el lock, cierra los fds de los muertos y queda en `hlt`.
 
+El completion de `poll`/`epoll` resuelve el slot de descriptores del líder con
+`resource_slot_for(table, slot)` (`process/table.rs`) tanto en
+`pending/complete.rs` como en `pending/deadline.rs`; antes usaba el slot del
+hilo y provocaba falsos `POLLNVAL` y el crash GLib/NetworkManager
+(`iks->is_bored`).
+
 `on_timer` aplica la misma política mediante `timer_select`:
 
 1. Ignora punteros nulos, frames de kernel y la llamada antes de `init`.
@@ -680,8 +686,10 @@ queda nadie, el CPU se detiene.
 - Sin hijos devuelve `ECHILD`. `rusage` se ignora.
 
 La tabla `Pending` (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`, 32 × 48 B)
-contiene `Wait`, `PipeRead`, `PipeWrite`, `EventfdRead`, `PtyRead`, `PtyWrite`,
-`NetRead`, `Poll`, `Epoll`, `Futex` y `Flock`. Se vacía al reapear, en
+contiene `Wait`, `WaitId`, `Vfork`, `ConsoleRead`, `SignalWait`, `Futex`,
+`PipeRead`, `PipeWrite`, `EventfdRead`, `SignalfdRead`, `InotifyRead`,
+`TimerfdRead`, `PtyRead`, `PtyWrite`, `NetRead`, `NetAccept`, `Poll`, `Epoll`
+y `Flock`. Se vacía al reapear, en
 `exit`/muerte por señal y
 al reutilizar un
 slot en `fork`, para que un slot reutilizado no herede una espera.
@@ -716,6 +724,10 @@ que PID 1 conserva el comportamiento previo. `unshare(CLONE_NEWUTS)` y
 `fork`/`clone_thread` heredan la misma celda (compartida hasta que uno hace
 `unshare`) y `execve` la conserva; `exit`/`wait4`/`waitid` olvidan la celda del
 slot. `setns` sobre `/proc/.../ns/uts` instala un clon privado como en montajes.
+Los paths mágicos `/proc/{self,<pid>}/ns/{mnt,uts}` se resuelven en `stat`/
+`lstat`, `readlink` y `access`/`faccessat` con target `mnt:[id]`/`uts:[id]` y
+`open` devuelve un descriptor de namespace; `/proc/<pid>/ns` aparece en
+`readdir` con `mnt` y `uts`.
 `sethostname(2)`/`setdomainname(2)` y las escrituras en
 `/proc/sys/kernel/{hostname,domainname}` actualizan el namespace del llamante y
 exigen `CAP_SYS_ADMIN`; `uname` lee nodename/domainname del mismo namespace.

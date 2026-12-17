@@ -365,7 +365,9 @@ capacidad.
 Limitaciones de red: una sola interfaz (virtio-net o e1000e, nunca ambas),
 sin `O_NONBLOCK`/`MSG_DONTWAIT` generales para sockets, sin
 retransmisión/RTO/ventana dinámica, TCP con un MSS por `send`, sin IPv6, sin
-reensamblado de fragmentos IPv4 ni timestamps de hardware. `SCM_PIDFD`, los
+reensamblado de fragmentos IPv4 ni timestamps de hardware; tampoco hay sockets
+ICMP `SOCK_DGRAM`/`SOCK_RAW` (por eso `ping` falla) y el DNS externo no se
+puede verificar en el entorno. `SCM_PIDFD`, los
 filtros BPF reales siguen pendientes; `SCM_RIGHTS` comparte el mismo
 open-file-description también entre slots; `getsockopt` cubre
 `SOL_SOCKET` y `SOL_NETLINK`. e1000e usa MSI-X (vector 0x50) con contador de
@@ -404,20 +406,25 @@ misma referencia compartida del `FdObject` (también cross-slot) con
 `MSG_CMSG_CLOEXEC`, marca `MSG_CTRUNC` y cierra los no entregados. Las opciones soportadas incluyen
 `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`, `SO_PASSRIGHTS`, `SO_PASSPIDFD`,
 `SO_PEERCRED`, timestamps, `SO_RCVBUF`/`SO_SNDBUF` duplicados, `*BUFFORCE` con
-`CAP_NET_ADMIN` y `SOL_NETLINK` ADD/DROP/LIST_MEMBERSHIPS.
+`CAP_NET_ADMIN` y `SOL_NETLINK` ADD/DROP/LIST_MEMBERSHIPS, con `IFINDEX` también en el snapshot
+`KOBJECT_UEVENT` y en `/sys/class/net/*/uevent`.
 `ROUTE` comparte bind/cola/entrega usuario-usuario y el kernel instala un
-`RouteProvider` (`kernel/src/net/route.rs`) con inventario de `lo`, la interfaz
-activa, direcciones, rutas derivadas de la configuración de arranque (subred y
-default) y vecinos de la caché ARP: `RTM_GETLINK`/`GETADDR`/`GETROUTE`/
-`GETNEIGH` responden con `NLM_F_MULTI` y `NLMSG_DONE` (los dumps no emiten ACK
-adicional), `RTM_NEWLINK`/`SETLINK`/`NEWADDR`/`DELADDR`/`NEWROUTE`/`DELROUTE`/
-`NEWNEIGH`/`DELNEIGH` se validan con ACK/errores (`ENODEV`/`EINVAL`/`EEXIST`/
-`ESRCH`/`ENOENT`/`EOPNOTSUPP`) y difunden multicast a `RTNLGRP_LINK`,
-`RTNLGRP_IPV4_IFADDR`, `RTNLGRP_IPV6_IFADDR`, `RTNLGRP_IPV4_ROUTE`,
-`RTNLGRP_IPV6_ROUTE` y `RTNLGRP_NEIGH`. El provider real mantiene `lo`
-modificable mediante overlay y devuelve `-EOPNOTSUPP` en mutaciones de
-enlace/addr/ruta/vecino de la interfaz activa porque la pila no tiene FIB
-mutable. `SOL_NETLINK` añade `NETLINK_PKTINFO` (cmsg con el grupo de destino),
+`RouteProvider` (`kernel/src/net/route.rs`) con inventario de `lo` (ifindex 1,
+`ARPHRD_LOOPBACK`), la interfaz activa (`eth0`, ifindex 2), direcciones, rutas
+derivadas de la configuración de arranque (subred y default) y vecinos de la
+caché ARP: `RTM_GETLINK`/`GETADDR`/`GETROUTE`/`GETNEIGH` responden con
+`NLM_F_MULTI` y `NLMSG_DONE` (los dumps no emiten ACK adicional),
+`RTM_NEWLINK`/`SETLINK`/`NEWADDR`/`DELADDR`/`NEWROUTE`/`DELROUTE`/`NEWNEIGH`/
+`DELNEIGH` se validan con ACK/errores (`ENODEV`/`EINVAL`/`EEXIST`/`ESRCH`/
+`ENOENT`/`EOPNOTSUPP`), el ACK replica el `nlmsg_pid` del emisor y las
+mutaciones difunden multicast a `RTNLGRP_LINK`, `RTNLGRP_IPV4_IFADDR`,
+`RTNLGRP_IPV6_IFADDR`, `RTNLGRP_IPV4_ROUTE`, `RTNLGRP_IPV6_ROUTE` y
+`RTNLGRP_NEIGH`. El dispatch tolera padding de ceros y un último frame no
+alineado (iproute2); Ethernet físico ya no publica `IFLA_INFO_KIND=ether`. El
+provider real mantiene `lo` modificable mediante overlay y valida el enlace en
+las mutaciones de la interfaz activa con ACK; el snapshot sigue derivado de la
+NIC y no hay FIB mutable con persistencia de rutas/vecinos añadidos.
+`SOL_NETLINK` añade `NETLINK_PKTINFO` (cmsg con el grupo de destino),
 `BROADCAST_ERROR`, `NO_ENOBUFS`, `LISTEN_ALL_NSID`, `CAP_ACK`, `EXT_ACK` y
 `GET_STRICT_CHK`; `recvfrom`/`recvmsg` netlink admiten `MSG_PEEK|MSG_TRUNC`
 (devuelve `datagram_len` sin consumir). `NETLINK_GENERIC` (16) existe con
@@ -425,6 +432,9 @@ soporte mínimo de controlador (dump vacío con `NLMSG_DONE`, `ENOENT` al buscar
 familias y `EOPNOTSUPP` para el resto) para que NetworkManager no falle al
 abrir sus sockets. Límites: sin FIB mutable, rutas multipath/`RTA_VIA`/
 `RTA_SRC`, TLVs de ACK extendido, rings RX/TX ni familias nl80211/ethtool.
+En sysfs, `/sys/class/net/lo` y `/sys/class/net/eth0` publican `INTERFACE` e
+`IFINDEX` (`1` y `2`) en su `uevent`; el snapshot `NETLINK_KOBJECT_UEVENT`
+incluye también `IFINDEX` para `lo` y la interfaz activa.
 
 La lectura de `used.idx` del virtqueue legacy pasó a ser una carga de 16 bits
 alineada en `kernel-core::dma`; la lectura byte a byte se conserva solo para

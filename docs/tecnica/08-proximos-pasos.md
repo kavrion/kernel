@@ -4,11 +4,22 @@ Hoja de ruta técnica tras F6/F4.4. F3, F4 (hasta Mesa/Wayland de laboratorio),
 F5 (NVMe, xHCI, e1000e, MSI-X, VT-d con IR y dominios por BDF, AML mínimo,
 KMA-M0..M3) y F6 (systemd 262 multiplataforma y login serie) están cerrados;
 también las oleadas de sandbox, cgroup2/inotify/netlink ROUTE, TPM 2.0 CRB,
-Secure Boot/TPM en QEMU y Wayland genérico sin shim. Quedan virtio-fs, journal
-replay/consistencia de ext4 RW, el AUR real/builds en chroot, la deuda de red
-(renovación DHCP, DNS runtime, varias interfaces, retransmisión/ventana TCP),
-hardware físico, scheduler SMP real, aislamiento DMA estricto y CI. Los límites
-vigentes están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
+Secure Boot/TPM en QEMU y Wayland genérico sin shim. La oleada de
+red/arranque/integración (2026-12-17) cerró además netlink con ACK/DONE y
+`nlmsg_pid` del emisor, sysfs/uevent con `IFINDEX`, el completion de
+`poll`/`epoll` en hilos con `resource_slot_for`, la copia de `resolv.conf` y el
+`argv` con NULL en `init.c`, la consola canónica con `/dev/tty0`/`getty@tty1`,
+`getrusage`(98), `openat2` con `RESOLVE_*`, `fsopen` de `sysfs` y el branding
+Kavrion; la validación local (tests/formato/clippy/packaging y QEMU/OVMF
+~41 s hasta Multi-User) está registrada en `02-estado-y-hitos.md` y
+`10-build-y-testing.md`. Quedan virtio-fs, journal replay/consistencia de ext4
+RW, el AUR real/builds en chroot, la deuda de red (renovación DHCP, DNS
+runtime, varias interfaces, retransmisión/ventana TCP), hardware físico,
+scheduler SMP real, aislamiento DMA estricto y CI. Límites vigentes: `ping`
+falla por falta de sockets ICMP `SOCK_DGRAM`/`SOCK_RAW`, el DNS externo no se
+puede verificar en el entorno, LUKS/btrfs quedan fuera del MVP, `uname` 0.1.0
+provoca taint old-kernel y polkit/ACL de journal tienen limitaciones. Los
+límites por dominio están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
 
 ## Syscalls y userland
 
@@ -44,10 +55,11 @@ vigentes están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
    `Tunlinkat` y `NinePInode` implementando las mutaciones. `fchdir` (81),
    `mremap` (25), `splice` (275), `ioprio_set`/`ioprio_get` (251/252),
    `statfs`/`fstatfs` (137/138), `faccessat2` (439), `fchmodat2` (452),
-   `rt_sigtimedwait` (128), `kcmp` (312), `openat2` v0 (437) y la validación de
-   `rseq` (334, con `-EOPNOTSUPP` al registrar) ya están; falta el resto de
-   `RESOLVE_*`/`rseq` real y la tabla de conflictos de los locks POSIX de `fcntl`
-   (`F_SETLK`/`F_SETLKW`/`F_GETLK`, hoy validados como no-op);
+   `rt_sigtimedwait` (128), `kcmp` (312), `openat2` v0 con `RESOLVE_*`
+   best-effort (437), `getrusage` (98) y la validación de `rseq` (334, con
+   `-EOPNOTSUPP` al registrar) ya están; faltan la resolución por dentry de
+   `RESOLVE_*`, `rseq` real y la tabla de conflictos de los locks POSIX de
+   `fcntl` (`F_SETLK`/`F_SETLKW`/`F_GETLK`, hoy validados como no-op);
    `mknod` de char/block/socket; el rename de directorios en
    overlay, la unificación de los alias lower no copiados y el workdir
    transaccional. El `dirfd` actual guarda la ruta absoluta al abrir; un rename
@@ -71,12 +83,13 @@ vigentes están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
    cableados en el VFS; queda el `umask` general (hoy solo en el inodo de
    socket `AF_UNIX`), `siginfo`/`sigaltstack`, señales síncronas de hardware y
    el rename de directorios en overlay, ACLs/opaque dirs/redirect y workdir
-   transaccional. El sandbox de montaje ya tiene namespaces por proceso
-   (`unshare`/`setns` de `CLONE_NEWNS`), `open_tree`, `mount_setattr`, seccomp
-   BPF clásico, file capabilities y `fsconfig` con opciones tmpfs; quedan
-   `fspick` (`-EOPNOTSUPP`), propagación de montajes no-op, otros namespaces
-   (`user`/`pid`/`net`/`uts`/`ipc`/`cgroup`), `IDMAP`/user namespaces y la
-   notificación de usuario de seccomp.
+   transaccional. El sandbox de montaje ya tiene namespaces de montaje y UTS por
+   proceso (`unshare`/`setns` de `CLONE_NEWNS`/`CLONE_NEWUTS`, paths mágicos
+   `/proc/<pid>/ns/{mnt,uts}`), `open_tree`, `mount_setattr`, seccomp BPF
+   clásico, file capabilities y `fsconfig` con opciones tmpfs/proc/sysfs;
+   quedan `fspick` (`-EOPNOTSUPP`), propagación de montajes no-op, otros
+   namespaces (`user`/`pid`/`net`/`ipc`/`cgroup`/`time`), `IDMAP`/user
+   namespaces y la notificación de usuario de seccomp.
 6. `copy_from_user`/`copy_to_user` con tratamiento de fallos de página.
 7. Inicialización ordenada de servicios (initcalls).
 
@@ -99,16 +112,20 @@ vigentes están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
   `*BUFFORCE`, filtros estructurales) y `SOL_NETLINK`; la pila actual tiene una
   sola interfaz (virtio-net o e1000e) y configuración de arranque.
 - netlink `KOBJECT_UEVENT` (cola, grupos 1/2/3, envío usuario-usuario
-  unicast/multicast, snapshot de inventario, membresía ADD/DROP/LIST y hook de
-  `/sys/.../uevent`) y `recvmsg` con `SCM_CREDENTIALS`/`SCM_RIGHTS`/timestamps;
-  `ROUTE` tiene provider conectado en `kernel/src/net/route.rs` con inventario
-  `lo`/interfaz activa, direcciones, rutas derivadas (subred/default) y vecinos
-  ARP, GETLINK/GETADDR/GETROUTE/GETNEIGH con filtros y ACK/DONE, mutaciones
-  NEW/SET/DEL con multicast a los grupos rtnetlink, `SOL_NETLINK` booleano,
-  `NETLINK_PKTINFO`/cmsg y `MSG_PEEK|MSG_TRUNC`; `GENERIC` cubre el controlador
-  mínimo para NetworkManager. Faltan FIB mutable/rutas multipath, TLVs de ACK
-  extendido, rings RX/TX, uevent escribible general y el fuzzing de los parsers
-  ARP/IPv4/TCP/pila.
+  unicast/multicast, snapshot de inventario con `IFINDEX`, membresía
+  ADD/DROP/LIST y hook de `/sys/.../uevent`) y `recvmsg` con
+  `SCM_CREDENTIALS`/`SCM_RIGHTS`/timestamps; `ROUTE` tiene provider conectado en
+  `kernel/src/net/route.rs` con inventario `lo` (ifindex 1) / interfaz activa
+  (`eth0`, ifindex 2), direcciones, rutas derivadas (subred/default) y vecinos
+  ARP, GETLINK/GETADDR/GETROUTE/GETNEIGH con filtros, ACK/DONE y ACK con el
+  `nlmsg_pid` del emisor, mutaciones NEW/SET/DEL con multicast a los grupos
+  rtnetlink, `SOL_NETLINK` booleano, `NETLINK_PKTINFO`/cmsg,
+  `MSG_PEEK|MSG_TRUNC`, tolerancia al padding de ceros/último frame no alineado de
+  iproute2 y Ethernet físico sin `IFLA_INFO_KIND=ether`; `IFINDEX` en
+  `/sys/class/net/*/uevent`; `GENERIC` cubre el controlador mínimo para
+  NetworkManager. Faltan FIB mutable/rutas multipath, TLVs de ACK extendido,
+  rings RX/TX, uevent escribible general, sockets ICMP `SOCK_DGRAM`/`SOCK_RAW`
+  y el fuzzing de los parsers ARP/IPv4/TCP/pila.
 
 ## Memoria y page cache
 
@@ -253,18 +270,19 @@ Estado posterior (2026-12-15):
 
 1. **Servicios de usuario:** `dbus-broker`, `dm-event.socket`,
    `systemd-coredump.socket`, `/dev/log`, `ldconfig -X`, el lock de consola, el
-   reloj calibrado y `ioprio_set/get` funcionan en QEMU/OVMF. Quedan ENOSYS
-   benignos no bloqueantes (`settimeofday`, `fadvise64`, `add_key`,
-   `name_to_handle_at`, `bpf`, `copy_file_range`, `rseq`, `openat2`,
-   `setxattrat`) quedan despachados con validación y errores honestos; con
-   UTS namespaces (`CLONE_NEWUTS`, `sethostname`/`setdomainname`,
-   `/proc/.../ns/uts`) cerrado, siguen fuera el resto de namespaces y
+   reloj calibrado y `ioprio_set/get` funcionan en QEMU/OVMF. Las syscalls
+   `settimeofday`, `fadvise64`, `add_key`, `name_to_handle_at`, `bpf`,
+   `copy_file_range`, `rseq`, `openat2`, `setxattrat` y `getrusage` están
+   despachadas con validación y errores honestos; en la validación final solo
+   queda `kernel: enosys 467` benigno. Con UTS/mnt namespaces
+   (`CLONE_NEWUTS`/`CLONE_NEWNS`, `sethostname`/`setdomainname`,
+   `/proc/<pid>/ns/{mnt,uts}`) cerrados, siguen fuera el resto de namespaces y
    `rseq`/`bpf`/`add_key`/`name_to_handle_at` reales.
-2. **Sandbox real:** namespaces de montaje por proceso (`unshare`/`setns`),
-   `open_tree`/`mount_setattr`, seccomp BPF, file capabilities, DAC y
-   `fsconfig` con opciones tmpfs implementados y cubiertos por
-   `sandbox-smoke.py`; quedan `fspick` (`-EOPNOTSUPP`), propagación no-op,
-   otros namespaces, `IDMAP` y notificación de seccomp.
+2. **Sandbox real:** namespaces de montaje y UTS por proceso
+   (`unshare`/`setns`), `open_tree`/`mount_setattr`, seccomp BPF, file
+   capabilities, DAC y `fsconfig` con opciones tmpfs/proc/sysfs implementados y
+   cubiertos por `sandbox-smoke.py`; quedan `fspick` (`-EOPNOTSUPP`),
+   propagación no-op, otros namespaces, `IDMAP` y notificación de seccomp.
 3. **cgroup2/inotify/netlink:** `cgroup.events` con `IN_MODIFY`, inotify real
    por `(fs_key, ino)` sin shim y `NETLINK_ROUTE` con provider del kernel,
    rutas/vecinos, multicast, `SOL_NETLINK` booleano, `NETLINK_PKTINFO` y
@@ -277,3 +295,14 @@ Estado posterior (2026-12-15):
    tienen smokes verdes y Mesa/Wayland pasan sin shim (no cableados en la
    matriz). Quedan hardware real, scheduler SMP real, aislamiento DMA estricto,
    TPM 1.2/TIS/`/dev/tpmrm0`/log de eventos/sellado y CI del workspace.
+
+## Pendientes obligatorios del propietario
+
+1. Identidad del kernel: `uname`/`hostnamectl` muestran Linux 0.1.0; debe
+   mostrarse Kavrion sin romper la compatibilidad Linux (systemd/glibc/
+   NetworkManager/iproute2).
+2. Reducir el tiempo de arranque del kernel: medir fases (~41 s totales,
+   userspace dominante, kernel ~0.2-0.25 s).
+3. Garantizar la instalación completa de todo lo que contempla `xinstall`
+   (paquetes, servicios, bootloader, usuario, NetworkManager, perfiles/
+   autoinstall) sin fallos silenciosos y con validación post-instalación.

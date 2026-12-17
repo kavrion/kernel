@@ -16,24 +16,31 @@ el LAPIC/timer, monta el tmpfs raíz, inicializa virtio-blk, registra `vda` y
 virtio-rng, prueba virtio-net, publica la pila de red si hay NIC, monta el share
 9p en `/host` y el overlay persistente en `/persist` si existe, crea PID 1 en la
 tabla de 32 procesos con una pila de kernel de 128 KiB en el heap y entra en
-ring 3 a una shell interactiva. Antes de la primera sonda de driver, `kma` carga el
-módulo de demostración KMA-M1 (firma Ed25519 verificada) y lo descarga.
+ring 3 a una shell interactiva. Antes de la primera sonda de driver, `kma` usa
+`KmaManager` (KMA-M0..M3) para cargar, inicializar y descargar los módulos de
+demostración con firma Ed25519 verificada, imports y rechazo de manipulado. La
+DNS activa se escribe en `/etc/resolv.conf`; el initramfs (`init.c` de
+`kernel-packaging`) copia `/etc/resolv.conf` a `/mnt/etc/resolv.conf` y construye
+`argv` con terminador NULL (el defecto anterior causaba `execve` rc=-14).
 
-## KMA-M1: módulo de demostración
+## KMA-M0..M3 en el arranque
 
-El crate embebe `repos/kernel-libs/kma/fixtures/demo.kmod` y lo ejecuta una vez, después de
+El crate embebe `repos/kernel-libs/kma/fixtures/demo.kmod`,
+`demo-imports.kmod` y `demo-bad.kmod`, y usa `KmaManager` justo después de
 activar CR3 y aparcar las APs, antes de virtio-blk. `kernel-core::kma` parsea
-con `repos/kernel-libs/kma`, exige ABI 1.0, `vermagic = 0x4b4d4130`, cero imports y un único
-`kma_module`; mapea `.text` RX, `.rodata`/`.kma.meta` R y `.data`/`.bss` RW en
-una ventana propia (slot PML4 288), aplica las relocaciones locales, llama a
-`init` (debe devolver `0x4b4d41`), llama a `exit` y libera tablas y frames. No
-hay firmas Ed25519 (KMA-M1), imports, scheduling de módulos ni descarga en
-caliente real.
+con `repos/kernel-libs/kma`, exige ABI 1.0 y `vermagic = 0x4b4d4130`, verifica
+firma Ed25519/keyring/revocación, planifica `.text`/`.rodata`/`.data`/`.bss`/
+`.kma.meta` con W^X en un slot PML4 288, aplica las relocaciones locales y
+mapea la imagen. El demo se carga, inicializa (`0x4b4d41`), se referencia para
+comprobar `Busy`, se libera y se descarga con `exit`/teardown;
+`demo-imports.kmod` valida imports/exports y `demo-bad.kmod` se rechaza antes
+de mapear (`kernel: kma tampered=rejected`). No hay descarga en caliente SMP
+real ni exposición de stats por `/proc`/sysfs.
 
 Logs: `kernel: kma loaded name=kma-demo relocs=3`, `kernel: kma
 init=0x4b4d41`, `kernel: kma exit=ok`, `kernel: kma unload ok`; un fallo emite
 `kernel: kma error <motivo>` y el arranque continúa. Contrato completo en
-[`kernel-core/docs/tecnica/05-kma-m0.md`](../../kernel-core/docs/tecnica/05-kma-m0.md);
+[`kernel-core/docs/tecnica/06-kma-m3.md`](../../kernel-core/docs/tecnica/06-kma-m3.md);
 smoke en `repos/kernel-tests/qemu/kma-smoke.py`.
 
 ## Entrada y cobertura de syscalls
@@ -76,7 +83,8 @@ comporta como fork, `wait4` (61), `execve` (59), `exit`/`exit_group` (zombie y
 cambio de tarea), `getpid`/`gettid` (PID actual), `getppid` (PPID actual),
 `getuid`/`geteuid`/`getgid`/`getegid` (0), `capget`/`capset` (125/126,
 capability sets v3), `uname` (63), `prctl` (157, capabilities, securebits y
-no-ops), `arch_prctl` (158, FS base), `sysinfo` (99), `set_tid_address` (218),
+no-ops), `arch_prctl` (158, FS base), `sysinfo` (99), `getrusage` (98, `struct rusage` de
+144 bytes a cero para `RUSAGE_SELF`/`CHILDREN`/`THREAD`), `set_tid_address` (218),
 `set_robust_list`/`get_robust_list` (273/274),
 `futex` (202, `WAIT`/`WAKE` y bitsets privados), `getrandom` (318, acepta
 `GRND_NONBLOCK`/`GRND_RANDOM`/`GRND_INSECURE`),
@@ -109,9 +117,7 @@ canal (sin tope de 256 KiB), `sendmmsg` recorre `mmsghdr` y escribe `msg_len`,
 `sendmsg` AF_UNIX acepta `sockaddr_un` o el peer conectado y `SCM_RIGHTS`, y
 `recvmsg` entrega `SCM_CREDENTIALS` bajo `SO_PASSCRED`,
 `SCM_RIGHTS` (mismo `FdObject` compartido también cross-slot) con
-`MSG_CMSG_CLOEXEC`/cierre de no entregados y cmsgs de timestamp; netlink cubre `ROUTE`/`KOBJECT_UEVENT`/`GENERIC` mínimo con grupos, rutas/vecinos y multicast,
-unicast/multicast, snapshot al grupo 1, hook de `/sys/.../uevent` y
-`SOL_NETLINK` ADD/DROP/LIST y booleanas (`PKTINFO`/`BROADCAST_ERROR`/`NO_ENOBUFS`/`LISTEN_ALL_NSID`/`CAP_ACK`/`EXT_ACK`/`GET_STRICT_CHK`); `SO_RCVBUF`/`SO_SNDBUF` se duplican
+`MSG_CMSG_CLOEXEC`/cierre de no entregados y cmsgs de timestamp; netlink cubre `ROUTE`/`KOBJECT_UEVENT`/`GENERIC` mínimo con grupos, rutas/vecinos, dumps con ACK/DONE (el ACK devuelve el `nlmsg_pid` del emisor), mutaciones, multicast, snapshot al grupo 1 con `IFINDEX`, hook de `/sys/.../uevent` y tolerancia al padding de ceros de iproute2; el provider de `ROUTE` describe la NIC activa (`lo` ifindex 1, `eth0` ifindex 2) y Ethernet físico ya no publica `IFLA_INFO_KIND=ether`; `SOL_NETLINK` ADD/DROP/LIST y booleanas (`PKTINFO`/`BROADCAST_ERROR`/`NO_ENOBUFS`/`LISTEN_ALL_NSID`/`CAP_ACK`/`EXT_ACK`/`GET_STRICT_CHK`); `SO_RCVBUF`/`SO_SNDBUF` se duplican
 con topes, `*BUFFORCE` exige `CAP_NET_ADMIN`, `SO_PASSPIDFD` se almacena y
 `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` se validan como no-op; `socketpair` crea
 pares `AF_UNIX`), `getsockopt` (55, `SOL_SOCKET`: `SO_ERROR`, `SO_TYPE`,
@@ -120,7 +126,7 @@ opciones guardadas y timestamps; `SOL_NETLINK`: `NETLINK_LIST_MEMBERSHIPS` y boo
 `mount`/`umount2` (165/166, `proc`/`tmpfs`/`devtmpfs`/`sysfs`, namespace de
 montaje por proceso con `unshare`/`setns`), la API nueva de montaje
 (`fsopen`/`fsconfig`/`fsmount`/`move_mount`, `open_tree` y `mount_setattr`;
-`fspick` devuelve `-EOPNOTSUPP`), `seccomp` (317) y
+`fsopen` acepta `tmpfs`/`proc`/`sysfs` y `fspick` devuelve `-EOPNOTSUPP`), `seccomp` (317) y
 `sched_yield` (carga un quantum de `vruntime` y el hook de salida planifica);
 el resto devuelve `-ENOSYS` y registra
 `kernel: enosys <nr>` una sola vez por número (bitset estático de 512 números;
@@ -193,13 +199,13 @@ cambia el valor de retorno.
 | `umount2` | 166 | `MNT_DETACH` elimina el montaje y sus montajes hijos; `MNT_FORCE` se acepta como umount normal y `UMOUNT_NOFOLLOW` como no-op; flags desconocidos `-EINVAL`; `/` `-EBUSY`, target sin montaje `-ENOENT`, umount normal con hijos `-EBUSY` |
 | `open_tree` / `fspick` / `mount_setattr` | 428 / 433 / 442 | `open_tree` referencia o clona (`OPEN_TREE_CLONE`, requiere `CAP_SYS_ADMIN`) un árbol de montaje; `mount_setattr` aplica `MOUNT_ATTR_*` por ruta o fd de montaje (rechaza `propagation`/`IDMAP`/`userns_fd`); `fspick` devuelve `-EOPNOTSUPP` honesto |
 | `move_mount` | 429 | adjunta un montaje de `fsmount`/`open_tree` (fd + `MOVE_MOUNT_F_EMPTY_PATH=4`) o por ruta a un destino existente y directorio (`-ENOENT`/`-ENOTDIR`); soporta `AT_FDCWD`/dirfd y `MOVE_MOUNT_T_EMPTY_PATH=0x40`; consume el fd (segundo move `-EINVAL`); `MOVE_MOUNT_BENEATH`/flags desconocidos `-EINVAL` |
-| `fsopen` | 430 | acepta `"tmpfs"` y `"proc"` (`-ENODEV` para otro `fstype`); `FSOPEN_CLOEXEC=1`; requiere `CAP_SYS_ADMIN`; devuelve un `FdObject::FsContext` |
-| `fsconfig` | 431 | enum Linux `SET_FLAG=0`..`CMD_CREATE_EXCL=8`; valida punteros de usuario (`-EFAULT`) y opciones de `tmpfs` (`mode`/`size`/`uid`/`gid`/`nr_inodes`/flags) o `proc` (`hidepid`/`gid`/`subset`/flags); `CMD_CREATE` realiza el superbloque con las opciones aplicadas y `CMD_RECONFIGURE` las reaplica y actualiza flags de los montajes ya creados; tolera 5=create y 6=reconfigure legados |
+| `fsopen` | 430 | acepta `"tmpfs"`, `"proc"` y `"sysfs"` (`-ENODEV` para otro `fstype`); `FSOPEN_CLOEXEC=1`; requiere `CAP_SYS_ADMIN`; devuelve un `FdObject::FsContext` |
+| `fsconfig` | 431 | enum Linux `SET_FLAG=0`..`CMD_CREATE_EXCL=8`; valida punteros de usuario (`-EFAULT`) y opciones de `tmpfs` (`mode`/`size`/`uid`/`gid`/`nr_inodes`/flags), `proc` o `sysfs` (`hidepid`/`gid`/`subset`/flags); `CMD_CREATE` realiza el superbloque con las opciones aplicadas y `CMD_RECONFIGURE` las reaplica y actualiza flags de los montajes ya creados; tolera 5=create y 6=reconfigure legados |
 | `fsmount` | 432 | exige contexto listo; `FSMOUNT_CLOEXEC=1`; valida `MOUNT_ATTR_*` (`RDONLY=1`, `NOSUID=2`, `NODEV=4`, `NOEXEC=8`, atime, `NOSYMFOLLOW`); crea el `FdObject::Mount` sobre la raíz del contexto (tmpfs o proc) en un target interno oculto hasta `move_mount` |
 | `unshare` / `setns` | 272 / 308 | namespaces de montaje (`CLONE_NEWNS=0x20000`) y UTS (`CLONE_NEWUTS=0x04000000`); exigen `CAP_SYS_ADMIN`; `unshare` clona el namespace actual del llamante, `setns` lo sustituye por un clon del descriptor `/proc/.../ns/{mnt,uts}` (el `nstype` debe coincidir con el tipo del fd o ser 0); `unshare(0)` devuelve 0 y otros bits o `nstype` no soportados `-EINVAL` |
 | `sethostname` / `setdomainname` | 170 / 171 | `(name, len)`: longitud `0..=64`, `len` negativo o mayor que 64 `-EINVAL`, puntero inválido `-EFAULT`, exige `CAP_SYS_ADMIN`; actualiza solo el hostname/domainname del namespace UTS del llamante |
 | `settimeofday` | 164 | `(tv, tz)`: valida `timeval` (`tv_sec >= 0`, `tv_usec` en `0..1e6`) y `timezone` (`tz_dsttime == 0`, minutos oeste en ±24 h), exige `CAP_SYS_TIME`; `tz` se ignora; el par nulo es no-op; ajusta el epoch real de segundos (`tv_sec - monotonic_seconds`), por lo que el resto fraccionario sigue al reloj monótono y los tiempos anteriores al origen monótono dan `-EINVAL` |
-| `openat2` | 437 | `struct open_how` v0 (24 bytes; tamaños mayores con cola a cero), valida flags/modo Linux y `resolve == 0` (cualquier `RESOLVE_*` o bits desconocidos `-EINVAL`); delega en `openat`; `mode != 0` sin `O_CREAT`/`O_TMPFILE` o modo > `0o7777` `-EINVAL` |
+| `openat2` | 437 | `struct open_how` v0 (24 bytes; tamaños mayores con cola a cero), valida flags/modo Linux y la máscara `RESOLVE_*` 0x3f (bits desconocidos o `RESOLVE_BENEATH|RESOLVE_IN_ROOT` juntos `-EINVAL`); delega en `openat`, con contención/`NO_SYMLINKS` best-effort en el path walker; `mode != 0` sin `O_CREAT`/`O_TMPFILE` o modo > `0o7777` `-EINVAL` |
 | `fadvise64` | 221 | valida fd, `advice` 0..=5 y offsets no negativos; no-op para ficheros regulares y directorios; pipes/PTY/sockets/dispositivos de carácter `-ESPIPE`, objetos anónimos `-EINVAL`, fd cerrado `-EBADF` |
 | `copy_file_range` | 326 | copia entre ficheros regulares en trozos de 4 KiB vía `pread`/`pwrite`, con offsets explícitos (`loff_t *`, deben ser escribibles y no negativos) o cursores; `flags != 0` `-EINVAL`; fd no regular `-EINVAL`, sin permiso de lectura/escritura `-EBADF`, puntero inválido `-EFAULT`; actualiza cursores/offsets por los bytes transferidos |
 | `setxattrat` | 463 | `(dirfd, path, at_flags, name, args, size)` con `struct xattr_args` v0 (`value`, `size`, `flags`; `size >= 16` y cola a cero); acepta `AT_SYMLINK_NOFOLLOW`/`AT_EMPTY_PATH`; usa el mismo path resuelto y validación `XATTR_CREATE`/`XATTR_REPLACE` que `setxattr` |
@@ -243,6 +249,7 @@ cambia el valor de retorno.
 | `setfsuid`/`setfsgid` | 122/123 | devuelven siempre el `fsuid`/`fsgid` anterior; cambian solo con `euid == 0`/`CAP_SET*` o si el ID coincide con real/efectivo/salvado/fs actual; nunca fallan por permisos |
 | `uname` | 63 | rellena `struct utsname` (`Linux`, nodename/domainname del namespace UTS actual —por defecto `kavrion` y `(none)`—, release del crate, `x86_64`); puntero inválido `-EFAULT` |
 | `sysinfo` | 99 | `struct sysinfo` x86_64 de 112 bytes con offsets verificados: uptime en segundos del reloj monótono calibrado, `totalram`/`freeram` del frame allocator, `sharedram` de los bytes del page cache, `procs` del snapshot de procesos y `mem_unit = 1`; `loads`, swap, high y buffer quedan a 0; puntero nulo o corto `-EFAULT` |
+| `getrusage` | 98 | `(who, usage)`: acepta `RUSAGE_SELF` (0), `RUSAGE_CHILDREN` (-1) y `RUSAGE_THREAD` (1); el resto `-EINVAL`; escribe 144 bytes a cero (`struct rusage`) porque la contabilidad no está modelada; puntero inválido `-EFAULT` |
 | `prctl` | 157 | `PR_GET_DUMPABLE` (3) devuelve 1; `PR_SET_NAME` (15), `PR_SET_DUMPABLE` (4), `PR_SET_NO_NEW_PRIVS` (38), `PR_SET_PDEATHSIG` (1) y `PR_SET_CHILD_SUBREAPER` (36) devuelven 0 sin leer punteros; `PR_SET`/`GET_KEEPCAPS` (8/9), `PR_SET`/`GET_SECUREBITS` (28/27, no se pueden limpiar los `*_LOCKED`), `PR_CAPBSET_READ`/`DROP` (23/24) y `PR_CAP_AMBIENT` (47: `IS_SET`, `RAISE`, `LOWER`, `CLEAR_ALL`); el resto `-EINVAL`; las opciones de credenciales sin tabla de procesos `-EAGAIN` |
 | `arch_prctl` | 158 | `ARCH_SET_FS`/`ARCH_GET_FS`; GS no soportado (`-EINVAL`); puntero de `GET_FS` inválido `-EFAULT` |
 | `set_tid_address` | 218 | PID actual (no lee el puntero) |
