@@ -16,6 +16,7 @@ use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::vfs::Inode;
 
+use crate::process::uts::UtsNamespaceRef;
 use crate::vfs::namespace::NamespaceRef;
 use crate::vfs::path::identity_for_inode;
 use crate::vfs::permissions;
@@ -133,47 +134,99 @@ pub(crate) fn read_capability_inode(inode: &dyn Inode, path: Option<&str>) -> Op
     stored_capability(inode, path)
 }
 
-/// Target decoded from a `/proc/.../ns/mnt` magic path.
+/// Unified namespace descriptor target: mount or UTS namespace.
+#[derive(Clone)]
+pub(crate) enum NamespaceTarget {
+    Mount(NamespaceRef),
+    Uts(UtsNamespaceRef),
+}
+
+impl NamespaceTarget {
+    pub(crate) fn id(&self) -> u64 {
+        match self {
+            Self::Mount(reference) => reference.id(),
+            Self::Uts(reference) => reference.id(),
+        }
+    }
+
+    fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Mount(_) => "mnt",
+            Self::Uts(_) => "uts",
+        }
+    }
+}
+
+/// Target decoded from a `/proc/.../ns/<kind>` magic path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NamespaceMagic {
     Current,
     Pid(u64),
 }
 
-fn parse_proc_ns(path: &str) -> Option<NamespaceMagic> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NamespaceKind {
+    Mount,
+    Uts,
+}
+
+fn parse_proc_ns(path: &str) -> Option<(NamespaceMagic, NamespaceKind)> {
     let position = path.rfind("/proc/")?;
     let rest = &path[position + 6..];
     let mut parts = rest.split('/');
     let pid = parts.next()?;
-    if parts.next()? != "ns" || parts.next()? != "mnt" || parts.next().is_some() {
+    if parts.next()? != "ns" {
         return None;
     }
-    if pid == "self" || pid == "thread-self" {
-        return Some(NamespaceMagic::Current);
+    let kind = match parts.next()? {
+        "mnt" => NamespaceKind::Mount,
+        "uts" => NamespaceKind::Uts,
+        _ => return None,
+    };
+    if parts.next().is_some() {
+        return None;
     }
-    let pid = pid.parse::<u64>().ok()?;
-    (pid != 0).then_some(NamespaceMagic::Pid(pid))
+    let magic = if pid == "self" || pid == "thread-self" {
+        NamespaceMagic::Current
+    } else {
+        let pid = pid.parse::<u64>().ok()?;
+        if pid == 0 {
+            return None;
+        }
+        NamespaceMagic::Pid(pid)
+    };
+    Some((magic, kind))
 }
 
-/// Resolve a `/proc/.../ns/mnt` magic path to a namespace reference.
-pub(crate) fn namespace_magic_ref(path: &str) -> Option<KernelResult<NamespaceRef>> {
-    let magic = parse_proc_ns(path)?;
+/// Resolve a `/proc/.../ns/{mnt,uts}` magic path to a namespace reference.
+pub(crate) fn namespace_magic_ref(path: &str) -> Option<KernelResult<NamespaceTarget>> {
+    let (magic, kind) = parse_proc_ns(path)?;
     Some(match magic {
-        NamespaceMagic::Current => Ok(crate::vfs::current_reference()),
+        NamespaceMagic::Current => Ok(match kind {
+            NamespaceKind::Mount => NamespaceTarget::Mount(crate::vfs::current_reference()),
+            NamespaceKind::Uts => NamespaceTarget::Uts(crate::process::uts::current_reference()),
+        }),
         NamespaceMagic::Pid(pid) => {
             let Some(info) = crate::process::process_info(pid) else {
                 return Some(Err(KernelError::NotFound));
             };
-            Ok(crate::vfs::reference_for_slot(info.slot))
+            Ok(match kind {
+                NamespaceKind::Mount => {
+                    NamespaceTarget::Mount(crate::vfs::reference_for_slot(info.slot))
+                }
+                NamespaceKind::Uts => {
+                    NamespaceTarget::Uts(crate::process::uts::reference_for_slot(info.slot))
+                }
+            })
         }
     })
 }
 
-/// Metadata reported for `/proc/.../ns/mnt` magic entries.
+/// Metadata reported for `/proc/.../ns/{mnt,uts}` magic entries.
 pub(crate) fn namespace_magic_meta(path: &str) -> Option<KernelResult<Metadata>> {
     let reference = namespace_magic_ref(path)?;
     Some(reference.map(|reference| {
-        let target = format!("mnt:[{}]", reference.id());
+        let target = format!("{}:[{}]", reference.kind_name(), reference.id());
         Metadata {
             dev: u64::MAX,
             ino: reference.id(),
@@ -185,10 +238,14 @@ pub(crate) fn namespace_magic_meta(path: &str) -> Option<KernelResult<Metadata>>
     }))
 }
 
-/// Target string returned by `readlink` for `/proc/.../ns/mnt`.
+/// Target string returned by `readlink` for `/proc/.../ns/{mnt,uts}`.
 pub(crate) fn namespace_magic_link(path: &str) -> Option<KernelResult<Vec<u8>>> {
     let reference = namespace_magic_ref(path)?;
-    Some(reference.map(|reference| format!("mnt:[{}]", reference.id()).into_bytes()))
+    Some(
+        reference.map(|reference| {
+            format!("{}:[{}]", reference.kind_name(), reference.id()).into_bytes()
+        }),
+    )
 }
 
 /// Require `CAP_SETFCAP` before changing `security.capability`.

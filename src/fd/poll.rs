@@ -1,8 +1,9 @@
 //! Descriptor readiness used by `poll` and `epoll`.
 //!
 //! The returned bits use the Linux `poll`/`epoll` shared numbering. Console
-//! input is always readable, console output is always writable, regular files
-//! are ready in both directions, pipes expose buffered data, free space, EOF
+//! input reports `POLLIN` only while UART data is pending, console output is
+//! always writable, regular files are ready in both directions, pipes expose
+//! buffered data, free space, EOF
 //! and broken-peer conditions, eventfd counters report `POLLIN` while non-zero
 //! and `POLLOUT` until the counter reaches its maximum, PTY endpoints report
 //! queue readiness plus `POLLHUP`/`POLLERR` once the peer closes, and UDP/TCP
@@ -13,6 +14,7 @@
 
 use crate::pty::PtyReady;
 
+use super::ops::is_devfs_console_file;
 use super::table::{FdObject, fd_object};
 
 /// True for a file descriptor opened on `/proc/self/mountinfo`.
@@ -100,7 +102,7 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
     let revents = match &mut *entry {
         FdObject::Console { read, write } => {
             let mut revents = 0;
-            if *read && events & POLLIN != 0 {
+            if *read && events & POLLIN != 0 && crate::syscall::console_has_input() {
                 revents |= POLLIN;
             }
             if *write && events & POLLOUT != 0 {
@@ -109,7 +111,8 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
             revents
         }
         // Regular files and directories never block, except mountinfo which
-        // reports one readiness edge per visible mount-table change.
+        // reports one readiness edge per visible mount-table change and devfs
+        // console nodes which follow UART input readiness like `FdObject::Console`.
         FdObject::File(file) => {
             if file.path().is_some_and(is_mountinfo_path) {
                 let generation = crate::vfs::mount_generation();
@@ -119,6 +122,18 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
                 } else {
                     0
                 }
+            } else if file.path().is_some_and(is_hostname_sysctl_path) {
+                0
+            } else if is_devfs_console_file(file) {
+                let access = file.access_flags() & 0o3;
+                let mut revents = 0;
+                if access != 0o1 && events & POLLIN != 0 && crate::syscall::console_has_input() {
+                    revents |= POLLIN;
+                }
+                if access != 0o0 && events & POLLOUT != 0 {
+                    revents |= POLLOUT;
+                }
+                revents
             } else {
                 events & (POLLIN | POLLOUT)
             }
@@ -341,7 +356,7 @@ mod tests {
         let _guard = crate::vfs::TEST_LOCK.lock();
         setup();
 
-        assert_eq!(fd_poll(SLOT, 0, POLLIN | POLLOUT), POLLIN);
+        assert_eq!(fd_poll(SLOT, 0, POLLIN | POLLOUT), 0);
         assert_eq!(fd_poll(SLOT, 1, POLLIN | POLLOUT), POLLOUT);
         assert_eq!(fd_poll(SLOT, 2, POLLIN), 0);
 
@@ -350,6 +365,19 @@ mod tests {
         assert_eq!(fd_poll(SLOT, file, POLLOUT), POLLOUT);
         assert_eq!(fd_poll(SLOT, 63, POLLIN), POLLNVAL);
         assert_eq!(fd_poll(SLOT, u64::MAX, POLLIN), POLLNVAL);
+
+        cleanup();
+    }
+
+    #[test]
+    fn devfs_console_file_poll_is_writable_but_waits_for_input() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup();
+
+        let fd = fd_open(SLOT, "/dev/console", OpenFlags::RDWR, Mode::new(0)).unwrap();
+        assert_eq!(fd_poll(SLOT, fd, POLLIN), 0);
+        assert_eq!(fd_poll(SLOT, fd, POLLOUT), POLLOUT);
+        assert_eq!(fd_poll(SLOT, fd, POLLIN | POLLOUT), POLLOUT);
 
         cleanup();
     }

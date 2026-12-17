@@ -86,7 +86,7 @@ pub use mount::{
     fd_mount_fd_path, fd_mount_setattr, fd_move_mount_to, fd_open_tree_detached,
     fd_open_tree_reference,
 };
-pub use namespace::{CLONE_NEWNS, NamespaceFd, fd_setns};
+pub use namespace::{CLONE_NEWNS, CLONE_NEWUTS, NamespaceFd, fd_setns};
 pub use ops::{
     FdFsClass, LARGE_READ_BYPASS, fd_access, fd_add_seals, fd_close, fd_close_all,
     fd_close_cloexec, fd_console_readable, fd_copy, fd_dir_path, fd_fallocate, fd_flock_target,

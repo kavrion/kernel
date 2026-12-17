@@ -84,8 +84,8 @@ tipados (`NvmeError`) y se convierten a `KernelError` para el bloque.
 
 ## 4. Límites y deuda
 
-- polling, sin MSI-X ni interrupciones;
-- sin IOMMU (DMA físico directo sobre la identidad/direct map);
+- MSI-X (vector 0x51) con IRQ real cuando la función lo expone y polling de respaldo;
+- DMA traducido por el IOMMU del kernel (`kernel/src/iommu.rs`); el controlador usa direcciones físicas/direct map como backend;
 - sin SGL ni listas PRP de varias páginas;
 - un solo namespace (`NSID=1`) y solo bloques de 512 bytes;
 - una petición en vuelo, máximo 64 KiB por comando;

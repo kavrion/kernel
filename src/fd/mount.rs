@@ -5,7 +5,7 @@
 //! root into a detached mount (`FdObject::Mount`) which is attached to the
 //! visible VFS by `move_mount(2)`.
 //!
-//! Only tmpfs is accepted. Options are validated by name and their user
+//! Tmpfs, procfs and sysfs are accepted. Options are validated by name and their user
 //! pointers are copied by the syscall layer. Mount-flag options (`ro`, `rw`,
 //! `nosuid`, `nodev`, `noexec`, atime variants) and the tmpfs data options
 //! (`mode=`, `size=`, `uid=`, `gid=`, `nr_inodes=`) are forwarded and applied
@@ -18,11 +18,11 @@ use alloc::vec::Vec;
 
 use kernel_abi::Errno;
 use kernel_core::{KernelError, KernelResult};
-use kernel_fs::ProcFs;
 use kernel_fs::mount::{DetachedMountTree, MountFlags, MountPoint};
 use kernel_fs::tmpfs::Tmpfs;
 use kernel_fs::vfs::FileSystem;
 use kernel_fs::vfs::InodeRef;
+use kernel_fs::{ProcFs, SysFs};
 
 use crate::vfs;
 use crate::vfs::permissions;
@@ -34,6 +34,7 @@ use super::table::{FdObject, fd_insert, fd_object};
 enum FsKind {
     Tmpfs,
     Proc,
+    SysFs,
 }
 
 /// A pending or realized mount context behind an `fsopen(2)` descriptor.
@@ -108,6 +109,10 @@ impl FsContext {
             FsKind::Proc => {
                 crate::proc_backend::install();
                 let root = ProcFs::new().mount("", MountFlags::empty())?;
+                Ok(root)
+            }
+            FsKind::SysFs => {
+                let root = SysFs::new().mount("", MountFlags::empty())?;
                 Ok(root)
             }
         }
@@ -223,6 +228,7 @@ pub fn fd_fsopen(slot: usize, fs_name: &str, cloexec: bool) -> KernelResult<u64>
     let kind = match fs_name {
         "tmpfs" => FsKind::Tmpfs,
         "proc" => FsKind::Proc,
+        "sysfs" => FsKind::SysFs,
         _ => return Err(KernelError::Abi(Errno::ENODEV)),
     };
     fd_insert(slot, FdObject::FsContext(FsContext::new(kind)), cloexec)
@@ -351,7 +357,7 @@ fn apply_flag_option(flags: &mut MountFlags, key: &str) {
 fn validate_option_key(kind: FsKind, key: &str) -> KernelResult<()> {
     let accepted = match kind {
         FsKind::Tmpfs => is_tmpfs_option(key),
-        FsKind::Proc => is_proc_option(key),
+        FsKind::Proc | FsKind::SysFs => is_proc_option(key),
     };
     if key.is_empty() || !accepted {
         return Err(KernelError::Abi(Errno::EINVAL));
@@ -404,7 +410,7 @@ pub fn fd_fsconfig(slot: usize, fd: u64, command: FsConfigCommand<'_>) -> Kernel
                 if value.len() > 4096 {
                     return Err(KernelError::Abi(Errno::EINVAL));
                 }
-                if context.kind == FsKind::Proc {
+                if matches!(context.kind, FsKind::Proc | FsKind::SysFs) {
                     validate_proc_value(key, value)?;
                 } else {
                     match key {

@@ -72,9 +72,9 @@ instala un paquete pequeño en `/tmp/xpmsmoke/root` y exige `xpm 0.1.1`,
 y el paquete viven en la caché externa del workspace, no en este repo. El smoke
 HTTP (`xpm-net-smoke.py`) sirve un repositorio temporal por HTTP en
 `0.0.0.0:45680`, ejecuta `xpm -Sy` (descarga `xaudit.db`) y
-`xpm -Ss xaudit-hello`, y exige la entrada `xaudit/xaudit-hello 1.0.0-1`; no
-cubre la descarga/instalación de paquetes, que sigue fallando después de la
-extracción. El de persistencia (`persist-smoke.py`) arranca QEMU dos veces sobre
+`xpm -Ss xaudit-hello`, y exige la entrada `xaudit/xaudit-hello 1.0.0-1`; la
+descarga/instalación de paquetes `.xp` por HTTP está integrada (F3.2-b) y se
+valida con los smokes de `xpm`/`xpm-net`. El de persistencia (`persist-smoke.py`) arranca QEMU dos veces sobre
 el mismo share 9p y verifica `root/upper/file.txt` en el host y su lectura tras
 el reinicio. La matriz ejecuta `net`, `tcp`, `fsmeta`, `fsat`, `xattrflock`,
 `mknod`, `9p`, `xpm`, `xpm-net` y `persist` por defecto (`NET=1`, `TCP=1`,
@@ -83,3 +83,23 @@ el reinicio. La matriz ejecuta `net`, `tcp`, `fsmeta`, `fsat`, `xattrflock`,
 (por defecto 0 para no alargar la matriz); el valor `0` omite cada uno. La última matriz
 funcional completa (TCG y arranque KVM, incluidos `xpm`, `xpm-net`, `persist`,
 `net`, `tcp` y `9p`) quedó en verde; la captura de pantalla se valida aparte.
+
+## Validación local de la oleada (2026-12-17)
+
+```bash
+source scripts/env.sh
+
+cargo test --workspace --offline
+cargo fmt --check
+cargo clippy -p kernel --target x86_64-unknown-none -- -D warnings
+# clippy de host sobre el workspace, además del target UEFI
+cargo clippy --workspace --offline -- -D warnings
+# tests de packaging (kernel-packaging/tests/run.sh y kernel-sync-test.sh)
+```
+
+Resultado: `cargo test --workspace --offline`, `cargo fmt --check`, clippy
+host+UEFI y los tests de packaging terminaron sin errores. El arranque final
+QEMU/OVMF con la imagen release (KVM) llega a Multi-User en ~41 s, con 0
+unidades fallidas, sin crash GLib y solo `kernel: enosys 467` como diagnóstico
+benigno. Artefactos de laboratorio: imagen `cache/live-test/target.qcow2` y log
+`cache/live-test/final3-serial.log`.

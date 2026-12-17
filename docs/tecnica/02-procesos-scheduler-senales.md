@@ -38,15 +38,15 @@ Huella estática con `MAX_PROCESSES = 32` (medida con Rust 1.100.0, x86_64):
 |---|---|---|
 | `PROCESSES` (`Option<Process>` = 1 600 B) | 1 600 B | 51 200 B en BSS |
 | `FD_TABLES` (`FD_MAX = 512`, `Option<FdSlot>` = 16 B) | 8 192 B | 262 144 B = 256 KiB en BSS |
-| `VMA_TABLES` (`MAX_VMAS = 256`, `Option<Vma>` = 56 B) | 14 336 B | 458 752 B = 448 KiB en BSS |
+| `VMA_TABLES` (`MAX_VMAS = 1024`, `Option<Vma>` = 56 B) | 57 344 B | 1 835 008 B = 1 792 KiB en BSS |
 | `PENDING` (`Option<Pending>` = 48 B) | 48 B | 1 536 B en BSS |
 | `SIG_ACTIONS` (`64 × SigAction` de 32 B) | 2 048 B | 65 536 B = 64 KiB en BSS |
 | `STACK_TOPS` | 8 B | 256 B en BSS |
 | `CHILD_STACKS` + `SYSCALL_STACK` (`kernel-core`) | 31 × 16 KiB + 16 KiB | 512 KiB en BSS |
-| pilas de kernel del scheduler | 32 × 128 KiB | 4 MiB en la arena de 64 MiB (no BSS) |
+| pilas de kernel del scheduler | 32 × 128 KiB | 4 MiB en la arena de 128 MiB (no BSS) |
 
-La suma de las tablas listadas es 1 363 712 B (≈ 1.30 MiB, sin contar los
-bytes de los spinlocks), más la arena estática de 64 MiB que ya existía. En
+La suma de las tablas listadas es 2 739 968 B (≈ 2.61 MiB, sin contar los
+bytes de los spinlocks), más la arena estática de 128 MiB que ya existía. En
 QEMU con 2 GiB de RAM es despreciable y deja 31 slots de hijo para systemd,
 journald y udevd con workers; con 16 slots se ahorrarían ~0.7 MiB pero solo
 quedarían 15 hijos, un margen insuficiente para una ráfaga de udev.
@@ -148,6 +148,12 @@ contexto, que vive **por valor** en `Process::user` (un `InterruptFrame` de
    una muerte, el hook vuelve al paso 2 y elige otro proceso; lo mismo ocurre
    cuando `complete_pending` devuelve `PendingOutcome::Blocked`. Si no queda
    ninguno, suelta el lock, cierra los fds de los muertos y queda en `hlt`.
+
+El completion de `poll`/`epoll` resuelve el slot de descriptores del líder con
+`resource_slot_for(table, slot)` (`process/table.rs`) tanto en
+`pending/complete.rs` como en `pending/deadline.rs`; antes usaba el slot del
+hilo y provocaba falsos `POLLNVAL` y el crash GLib/NetworkManager
+(`iks->is_bored`).
 
 `on_timer` aplica la misma política mediante `timer_select`:
 
@@ -514,13 +520,13 @@ ambient vacíos.
   conserva su propia copia, de modo que una actualización solo afecta al slot
   seleccionado, y la lista de grupos se limita a 32 para mantener el tipo
   `Copy`. Las syscalls de identidad actualizan solo al llamante.
-- Tras un `execve` correcto, `Credentials::after_exec` conserva ambient e
-  inheritable, colapsa permitted/effective a ambient y, si `euid == 0` y no
-  está `SECBIT_NOROOT`, deja permitted/effective = bounding | ambient para
-  mantener root funcional. También limpia `SECBIT_KEEP_CAPS` y `keepcaps`.
-  Divergencia: todavía no se leen file capabilities ni bits setuid/setgid, así
-  que no hay elevación por fichero ni limpieza de ambient por set-id; el
-  atajo de root es la única vía de privilegio nueva en exec.
+- En un `execve` correcto se leen `security.capability` y los bits
+  setuid/setgid del ejecutable (`process/file_caps.rs`) y se aplican las reglas
+  Linux: setuid/setgid ignoran file capabilities; una file capability que eleva
+  `permitted` limpia ambient salvo que `no_new_privs` la suprima; sin file
+  capabilities se conserva el atajo de root (`euid == 0` y no
+  `SECBIT_NOROOT` deja permitted/effective = bounding | ambient). También se
+  limpia `SECBIT_KEEP_CAPS` y `keepcaps`.
 
 ## execve
 
@@ -680,8 +686,10 @@ queda nadie, el CPU se detiene.
 - Sin hijos devuelve `ECHILD`. `rusage` se ignora.
 
 La tabla `Pending` (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`, 32 × 48 B)
-contiene `Wait`, `PipeRead`, `PipeWrite`, `EventfdRead`, `PtyRead`, `PtyWrite`,
-`NetRead`, `Poll`, `Epoll`, `Futex` y `Flock`. Se vacía al reapear, en
+contiene `Wait`, `WaitId`, `Vfork`, `ConsoleRead`, `SignalWait`, `Futex`,
+`PipeRead`, `PipeWrite`, `EventfdRead`, `SignalfdRead`, `InotifyRead`,
+`TimerfdRead`, `PtyRead`, `PtyWrite`, `NetRead`, `NetAccept`, `Poll`, `Epoll`
+y `Flock`. Se vacía al reapear, en
 `exit`/muerte por señal y
 al reutilizar un
 slot en `fork`, para que un slot reutilizado no herede una espera.
@@ -705,6 +713,25 @@ tabla; su finalización específica se describe en `04-ipc-terminal-proc.md` y
 `05-vfs-y-descriptores.md`. `waitid` reutiliza la misma tabla con
 `Pending::WaitId` y añade los selectores `P_ALL`/`P_PID`/`P_PGID`/`P_PIDFD`
 (ver F6); los eventos `WUNTRACED`/`WCONTINUED` siguen viviendo en `wait.rs`.
+
+## Namespaces UTS
+
+`process/uts.rs` mantiene una tabla lateral por slot como la de montajes: los
+slots sin celda comparten el namespace inicial (`kavrion` / `(none)`), de modo
+que PID 1 conserva el comportamiento previo. `unshare(CLONE_NEWUTS)` y
+`clone(CLONE_NEWUTS)` (también en `clone3` por el camino de fork) exigen
+`CAP_SYS_ADMIN` y crean una celda con hostname/domainname copiados e id nuevo;
+`fork`/`clone_thread` heredan la misma celda (compartida hasta que uno hace
+`unshare`) y `execve` la conserva; `exit`/`wait4`/`waitid` olvidan la celda del
+slot. `setns` sobre `/proc/.../ns/uts` instala un clon privado como en montajes.
+Los paths mágicos `/proc/{self,<pid>}/ns/{mnt,uts}` se resuelven en `stat`/
+`lstat`, `readlink` y `access`/`faccessat` con target `mnt:[id]`/`uts:[id]` y
+`open` devuelve un descriptor de namespace; `/proc/<pid>/ns` aparece en
+`readdir` con `mnt` y `uts`.
+`sethostname(2)`/`setdomainname(2)` y las escrituras en
+`/proc/sys/kernel/{hostname,domainname}` actualizan el namespace del llamante y
+exigen `CAP_SYS_ADMIN`; `uname` lee nodename/domainname del mismo namespace.
+Los namespaces user/pid/net/ipc/cgroup/time siguen sin soporte (`EINVAL`).
 
 ## Límites de procesos y señales
 

@@ -63,7 +63,7 @@ pub(crate) use mount::{
     attach_detached_tree, mount_nosuid_for_path, open_tree_current, set_mount_attrs,
 };
 pub(crate) use namespace::{
-    NamespaceRef, current_reference, forget as namespace_forget, inherit as namespace_inherit,
+    current_reference, forget as namespace_forget, inherit as namespace_inherit,
     reference_for_slot, setns_current, unshare_current,
 };
 #[cfg(test)]
@@ -94,9 +94,9 @@ pub(crate) use permissions::{
     check_write as permissions_check_write,
 };
 pub(crate) use security::{
-    SECURITY_CAPABILITY, extend_xattr_list, namespace_magic_link, namespace_magic_meta,
-    namespace_magic_ref, read_capability_inode, remove_capability, require_setfcap,
-    store_capability, stored_capability,
+    NamespaceTarget, SECURITY_CAPABILITY, extend_xattr_list, namespace_magic_link,
+    namespace_magic_meta, namespace_magic_ref, read_capability_inode, remove_capability,
+    require_setfcap, store_capability, stored_capability,
 };
 #[cfg(test)]
 pub(crate) use state::TEST_LOCK;

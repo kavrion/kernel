@@ -24,6 +24,10 @@ use kernel_abi::structs::Ucred;
 
 /// `SOL_SOCKET` cmsg level as stored in `struct cmsghdr`.
 pub const SOL_SOCKET: i32 = 1;
+/// `SOL_NETLINK` cmsg level.
+pub const SOL_NETLINK: i32 = 270;
+/// `NETLINK_PKTINFO` cmsg type (struct nl_pktinfo, one u32 group).
+pub const NETLINK_PKTINFO: i32 = 3;
 /// `SCM_RIGHTS` cmsg type (file descriptor array, `AF_UNIX` only).
 pub const SCM_RIGHTS: i32 = 1;
 /// `SCM_CREDENTIALS` cmsg type.

@@ -16,7 +16,9 @@ Volver al [índice](../tecnica.md) · Ver también
 El protocolo y el controlador xHCI se detallan en
 [`10-xhci-input.md`](10-xhci-input.md). El backend comparte la cola
 `kernel_gfx::input::EventQueue` y la metadata evdev; el driver es polling
-(timer, salida de syscall, `read` y `poll`), sin MSI-X/IRQ.
+(timer, salida de syscall, `read` y `poll`). virtio-input no usa MSI-X/IRQ; el
+fallback xHCI habilita MSI-X opcional (0x52) con IRQ real y sigue sondeando el
+event ring.
 
 ## 2. Estado por descriptor y metadata
 
@@ -59,9 +61,10 @@ simulada en `tests_ioctl.rs`).
 
 - Un solo nodo y un solo dispositivo (`/dev/input/event0`); no hay namespace de
   eventos múltiple.
-- Polling sin IRQ; sin timer de repetición, cola de salida LED, force feedback
-  ni slots multitouch. No hay `EVIOCSFF`, `EVIOCGREP`/`EVIOCSREP` ni
-  `EVIOCGEFFECTS`.
+- virtio-input se sondea sin IRQ/MSI-X; el fallback xHCI habilita MSI-X
+  opcional (0x52) con IRQ y sigue sondeando el event ring; sin timer de
+  repetición, cola de salida LED, force feedback ni slots multitouch. No hay
+  `EVIOCSFF`, `EVIOCGREP`/`EVIOCSREP` ni `EVIOCGEFFECTS`.
 - El fallback xHCI solo cubre un teclado boot en un puerto root, sin hubs ni
   hot-unplug (ver `10-xhci-input.md`).
 - La cola de entrada es la `EventQueue` de `kernel-gfx` (capacidad 256, overflow

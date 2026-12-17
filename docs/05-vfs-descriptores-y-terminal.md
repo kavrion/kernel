@@ -34,8 +34,9 @@ que implementen sus propios metadatos.
 `stat_to_abi` rellena `st_ino` y `st_mode` desde el inodo (el modo incluye los
 bits de tipo `S_IF*`), `st_nlink`/`st_uid`/`st_gid` y los tres timestamps desde
 `Metadata`, `st_blksize = 4096` y `st_blocks = (size + 511) / 512`.
-`st_dev`/`st_rdev` siguen siendo 0: no hay números de dispositivo en el VFS
-todavía. `statx_to_abi` aplica el mismo criterio a `stx_nlink`, `stx_uid`,
+`st_dev` se codifica desde `Metadata::dev` (major sintético `0xfe` y minor del
+filesystem/montaje; 0 si el driver no aporta identidad) y `st_rdev` desde
+`Metadata::rdev` para nodos de dispositivo. `statx_to_abi` aplica el mismo criterio a `stx_nlink`, `stx_uid`,
 `stx_gid`, `stx_atime`, `stx_mtime` y `stx_ctime`; `fstat` sobre consola, PTY,
 pipe y epoll mantiene la metadata sintética con esos defaults.
 
@@ -77,11 +78,16 @@ contra `/` para llamadas directas y tests. El path vacío solo se resuelve con
 
 La ruta del `FileObject` se captura al abrir: si el directorio se renombra o se
 mueve el montaje después, la resolución relativa puede quedar obsoleta. Es la
-limitación conocida del `dirfd` actual; no hay `openat2` ni resolución por
-`dentry`. El path walk de `kernel-fs` sigue symlinks (`MAX_SYMLINKS = 40`,
-`ELOOP`) y tiene variantes `nofollow`; `stat`/`open` resuelven el enlace final,
-`lstat`/`readlink`/`O_NOFOLLOW` no, y `execve` usa el mismo walk del VFS.
-Tampoco hay `statfs` todavía.
+limitación conocida del `dirfd` actual; `openat2` acepta `open_how` v0 con la
+máscara `RESOLVE_*` 0x3f delegada al path walker (contención/`NO_SYMLINKS`
+best-effort) y no hay resolución por `dentry`. El path walk de `kernel-fs` sigue
+symlinks (`MAX_SYMLINKS = 40`, `ELOOP`) y tiene variantes `nofollow`;
+`stat`/`open` resuelven el enlace final, `lstat`/`readlink`/`O_NOFOLLOW` no, y
+`execve` usa el mismo walk del VFS. `statfs`/`fstatfs` (137/138) ya existen y
+sirven magics sintéticos coherentes con el tipo de filesystem. Los paths
+mágicos `/proc/{self,<pid>}/ns/{mnt,uts}` se resuelven antes del walk en
+`stat`/`lstat`, `readlink` y `access`/`faccessat` (`mnt:[id]`/`uts:[id]`) y
+`open` devuelve un descriptor de namespace para `setns`.
 
 Los relojes visibles usan el reloj monótono calibrado de `kernel-core`
 (`monotonic_nanos`, TSC calibrado contra el PIT; fallback a ticks nominales si
@@ -101,7 +107,7 @@ bloquean.
 | `/motd` | fichero | 0o644 | `welcome to kavrion\n` |
 | `/etc`, `/tmp`, `/bin` | directorio | 0o755 | `/bin` expone metadatos ejecutables vacíos de los applets; el ELF real se carga del initramfs |
 | `/usr`, `/lib`, `/lib64` | cpio | 0o755 | initramfs read-only (`CpioFs`); con `cache/rootfs` incluye `hello-dyn`, `ld-linux` y `libc` |
-| `/dev` | devtmpfs | 0o755 | `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx`, `pts/` |
+| `/dev` | devtmpfs | 0o755 | `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `tty0`, `tty1`, `ttyS0`, `ptmx`, `pts/`, `shm`; `ttyS0`/`tty0`/`tty1` son alias de consola (`4:64`, `4:0`, `4:1`) con los mismos callbacks |
 | `/proc` | directorio | 0o555 | target de montaje; el procfs estático se adjunta con `mount` |
 | `/overlay` | overlay | 0o755 | demo read/write: lower tmpfs con `hello.txt` y `dir/a`, upper y work tmpfs; los logs son `kernel: overlay ok` o `kernel: overlay error` |
 
@@ -120,7 +126,11 @@ y un dominio sintético por montaje para devtmpfs, procfs, sysfs y overlay.
 
 Cada proceso tiene su propia tabla de `FD_MAX = 512` descriptores; los hilos
 usan la tabla del líder del grupo (`current_resource_slot`), igual que sus VMAs
-y su root:
+y su root. El completion de `poll`/`epoll` en hilos usa
+`resource_slot_for(table, slot)` (`process/table.rs`, también en
+`process/pending/{complete.rs,deadline.rs}`) para consultar los fds del líder y
+no el slot del hilo, lo que elimina falsos `POLLNVAL` y el crash
+GLib/NetworkManager:
 
 | Rango | Uso |
 |---|---|
@@ -135,8 +145,9 @@ cerrado cuyo número se reutilizó. `FdObject` es `Console { read, write }`, `Fi
 `CharDevice(CharObject)`, `PipeRead(Arc<PipeReadEnd>)`,
 `PipeWrite(Arc<PipeWriteEnd>)`, `PipeDual(Arc<PipeDualEnd>)`,
 `PtyMaster`/`PtySlave(PtyEnd)`, `Epoll(Arc<EpollState>)`,
-`Eventfd(Arc<Eventfd>)`, `Socket(Arc<NetSocket>)`, `FsContext(FsContext)` o
-`Mount(MountFd)`. `FileObject` envuelve el `File` con su ruta absoluta (para
+`Eventfd(Arc<Eventfd>)`, `Inotify(Arc<Inotify>)`, `Signalfd(Arc<Signalfd>)`, `Timerfd(Arc<Timerfd>)`,
+`Socket(Arc<NetSocket>)`, `FsContext(FsContext)`, `Mount(MountFd)` o
+`Namespace(NamespaceFd)`. `FileObject` envuelve el `File` con su ruta absoluta (para
 `fd_dir_path`), su clave de inodo y su owner de `flock`; `CharObject` y los
 extremos de FIFO también guardan su owner, de modo que `dup`/`fork` comparten
 ruta, offset y lock; `fd_dup_from` instala el mismo `FdObject` compartido en
@@ -166,7 +177,7 @@ inodo (`cache_id`, `filesystem_id + ino` o dominio de montaje sintético); el
 owner se libera en el `Drop` del último objeto de descriptor (`FileObject` o
 `FdObject`).
 
-El heap es una arena estática de 64 MiB gestionada por `libs/free-list-alloc`
+El heap es una arena estática de 128 MiB gestionada por `libs/free-list-alloc`
 (lista libre ordenada, first-fit, split y coalescing; `alloc`/`dealloc` reales).
 Debe caber el initramfs completo (~1.2 MiB), las pilas de kernel (32 × 128 KiB =
 4 MiB) y las estructuras del VFS; los bloques liberados se reutilizan.
@@ -196,8 +207,10 @@ pero libc utmp/wtmp y `lckpwdf` dejan de recibir `-EINVAL`. `flock` (73) es
 una llamada aparte con su propia tabla.
 
 `ioctl` atiende los descriptores de consola (aunque 1/2 se hayan redirigido a
-un fichero, el objeto manda), los nodos devtmpfs `console`/`tty` y los PTY. El
-estado de la consola es global; cada par PTY tiene su propio `termios`,
+un fichero, el objeto manda), los nodos devtmpfs `console`/`tty`/`tty0`/`tty1`/
+`ttyS0` y los PTY. El estado de la consola es global y usa la disciplina
+canónica (`ICANON`/`ECHO`/`ICRNL`/`ISIG`, con edición de línea y
+`Pending::ConsoleRead` al no haber bytes); cada par PTY tiene su propio `termios`,
 `winsize`, pgrp y sesión. `TIOCGWINSZ`/`TIOCSWINSZ` leen o fijan el `winsize`
 (24x80 por defecto) y un cambio real emite `SIGWINCH` al pgrp de primer plano.
 `TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF` usan el `termios` x86_64 de 60 bytes;

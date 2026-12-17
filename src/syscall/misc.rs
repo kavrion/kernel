@@ -32,11 +32,14 @@ pub(super) fn sys_uname(ptr: u64) -> i64 {
 
     let mut uts = UtsName::default();
     set_uts_field(&mut uts.sysname, "Linux");
-    set_uts_field(&mut uts.nodename, "kavrion");
+    set_uts_bytes(&mut uts.nodename, &crate::process::uts::current_hostname());
     set_uts_field(&mut uts.release, crate::KERNEL_RELEASE);
     set_uts_field(&mut uts.version, "kavrion");
     set_uts_field(&mut uts.machine, "x86_64");
-    set_uts_field(&mut uts.domainname, "(none)");
+    set_uts_bytes(
+        &mut uts.domainname,
+        &crate::process::uts::current_domainname(),
+    );
 
     let fields = [
         &uts.sysname[..],
@@ -58,7 +61,10 @@ pub(super) fn sys_uname(ptr: u64) -> i64 {
 }
 
 fn set_uts_field(field: &mut [u8; 65], value: &str) {
-    let bytes = value.as_bytes();
+    set_uts_bytes(field, value.as_bytes());
+}
+
+fn set_uts_bytes(field: &mut [u8; 65], bytes: &[u8]) {
     let len = bytes.len().min(field.len() - 1);
     if let Some(slice) = field.get_mut(..len) {
         slice.copy_from_slice(&bytes[..len]);

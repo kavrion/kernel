@@ -51,7 +51,7 @@ initrd: file size=21504
 kernel-uefi: boot services exited
 kernel-uefi: handoff
 kernel: boot ok
-kernel: arch ok
+kernel: cpu ok
 kernel: syscall ok
 kernel: framebuffer 1280x800 stride=5120 format=2
 kernel: fbcon ok width=1280 height=800 cols=160 rows=16
@@ -91,7 +91,7 @@ kernel>
 La aceptación F1
 (busybox/ash, señales, scheduler preemptivo, VFS/fds y virtio legacy) está
 cubierta por los smokes de `kernel-tests`; F2 cubre terminal, metadatos,
-`poll`/`ppoll`, la familia `epoll` básica, la región alta de usuario de 256 MiB
+`poll`/`ppoll`, la familia `epoll` básica, la región alta de usuario de 1 GiB
 (`USER_HIGH_SIZE`, `0x10_0000_0000`), `mmap`/`munmap`/`mprotect` con VMAs,
 validación por PTE y
 `SIGSEGV` en page faults de ring 3, page cache, `CpioFs`, `mmap` file-backed,
@@ -159,8 +159,9 @@ sin enviar `Tfsync` al servidor, y los wrappers creados antes de un rename
 quedan obsoletos. En la superficie local siguen `mknod` de
 char/block/socket, el rename de directorios overlay, la unificación de alias
 lower no copiados, el `dirfd` con ruta obsoleta tras rename de directorio, la
-tabla de conflictos de los locks POSIX de `fcntl` (la validación ya existe) y
-`faccessat2`/`openat2`/`fchmodat2`.
+  tabla de conflictos de los locks POSIX de `fcntl` (la validación ya existe) y
+  `faccessat2`/`fchmodat2`; `openat2` v0 ya acepta la máscara `RESOLVE_*` y la
+  delega al path walker existente (best-effort).
 
 ## Cierre de F2, F2.1 y F3
 
@@ -190,8 +191,9 @@ F3.3-c el 9p RW (`/host`, cliente 9P2000.L con create/write/rename y virtio-9p
 legacy); después se cerró el camino local de `xpm` (main `ET_DYN` alto,
 `fsync`/`futimens`, `getrandom` y lock de VMAs) y el overlay persistente
 `/persist`. Quedan ext4 RW con journal, virtio-fs, la descarga/instalación de
-paquetes `xpm` por HTTP (falla después de la extracción), TLS/GPG, `xpm-aur` y
-DHCP y el resto de la pila de red. El overlay mantiene `EXDEV`
+paquetes `xpm` ya está integrada (F3.2-b), TLS/GPG se validan con smokes y
+`xpm-aur` tiene tier 0; quedan el AUR real/builds en chroot y la deuda de red
+(renovación DHCP/DNS, retransmisión/ventana TCP, IPv6). El overlay mantiene `EXDEV`
 al renombrar directorios, no unifica alias lower que nunca se copiaron y no usa
 el workdir; los FIFOs admiten `O_RDWR` y `mknod` solo crea ficheros regulares y
 FIFOs.
@@ -205,7 +207,8 @@ dinámicos, `/proc` dinámico,
 PTY/`/dev/pts` con bloqueo de E/S, job control completo de PTY y pthreads
 básicos. `clone3` (435) cubre el subconjunto de systemd: `clone_args` de
 64/80/88 bytes, fork/hilo y `CLONE_PIDFD`. Quedan `epoll` avanzado,
-`rseq`/`pselect` completos, robust list sin procesar y los namespaces/
+`rseq` real (`EOPNOTSUPP` tras validar), `pselect` completo, robust list sin
+procesar y los namespaces restantes/
 `CLONE_INTO_CGROUP` de `clone3`. Límites de hilos: máximo 32 slots (PID 1 y 31
 hijos), exec solo desde el líder. Higher-half y SMP siguen pendientes; el heap tiene
 `alloc`/`free` reales y el reaping/exec liberan address spaces.
@@ -237,13 +240,15 @@ El cuelgue del executor/loader era un **auto-deadlock del VFS**: el backend de
 lock, al resolver `/proc/self/fdinfo/N`. Se corrigió con una instantánea
 `mount_table_try` no bloqueante y el executor ya no se cuelga.
 
-La API nueva de montaje mínima para tmpfs (`fsopen`/`fsconfig`/`fsmount`/
-`move_mount`, con `open_tree`/`fspick`/`mount_setattr` en `-ENOSYS` a propósito
-para la sonda de systemd) ya está implementada en `syscall/mount_api.rs` y
-`fd/mount.rs`: `systemd-executor` monta el credentials fs de journald, udev y
-tmpfiles sin errores `CREDENTIALS`, abre el directorio con `openat(mount_fd,
-".")` antes de moverlo y aplica `ro` con `CMD_RECONFIGURE`. El `mount`/`umount2`
-clásicos resuelven rutas dentro del `chroot`, y `/proc/self/mountinfo` tiene
+La API nueva de montaje (`fsopen`/`fsconfig`/`fsmount`/`move_mount` y
+`open_tree`/`mount_setattr`; `fspick` devuelve `-EOPNOTSUPP`) está implementada
+en `syscall/mount_api.rs` y `fd/mount.rs`: `systemd-executor` monta el
+credentials fs de journald, udev y tmpfiles sin errores `CREDENTIALS`, abre el
+directorio con `openat(mount_fd, ".")` antes de moverlo y aplica `ro` con
+`CMD_RECONFIGURE`; `fsconfig` aplica las opciones `tmpfs mode=`/`size=`/`uid=`/
+`gid=`/`nr_inodes=`. El `mount`/`umount2` clásicos resuelven rutas dentro del
+`chroot`, operan en el namespace de montaje del proceso (`unshare`/`setns` de
+`CLONE_NEWNS`) y `/proc/self/mountinfo` tiene
 notificación de cambios por generación para el monitor epoll edge-triggered de
 libmount. El primer campo de cada línea de `mountinfo` es el mismo
 `MountPoint::id()` que publica `statx(STX_MNT_ID)`, por lo que
@@ -268,19 +273,73 @@ DRM/KMS extendido con `/dev/dri/renderD128`, plano primario, propiedades/blob,
 `MODE_ATOMIC` y eventos vblank, y evdev extendido con grab por open y reloj.
 `kernel-fs` añadió permisos POSIX DAC, namespaces de montaje clonables,
 atributos/árboles de montaje y tmpfs `mode=`/`size=`; en `kernel` ya hay glue
-DAC (`vfs/permissions.rs`) y el montaje clásico reenvía `data` a tmpfs, mientras
-`fsconfig` (API nueva) aún no aplica las opciones de cadena. Los smokes de
-laboratorio `mesa`/`wayland` siguen bloqueados por la ventana de VA de 256 MiB,
-`MAX_VMAS = 256`, `rt_sigtimedwait`/`kcmp`, las opciones tmpfs de `fsconfig` y
-el nodo pathname de `AF_UNIX`.
+DAC (`vfs/permissions.rs`) y tanto el montaje clásico como `fsconfig` aplican
+las opciones de cadena.
 
-Quedan como deuda no bloqueante `dbus-broker.service` (status 1), el socket
-`systemd-coredump` (`EINVAL`) y el enlace `/dev/log` (`ENOSYS`); el soporte de
-FIFOs `O_RDWR` para `dm-event.socket` y del lock de `/dev/console` ya está en
-host y queda pendiente de validar en QEMU. El loader ya trata `/usr/bin/ldconfig`
-como static PIE (`ET_DYN` sin `PT_INTERP`) con bias y auxv; falta validar
-`ldconfig.service` en QEMU. El
-sandbox real de systemd sigue pendiente de namespaces (`unshare`/`setns`,
-tabla de montajes por proceso), `open_tree`/`fspick`/`mount_setattr`, seccomp,
-file capabilities y comprobación de permisos VFS. La deuda detallada está en
+Oleadas posteriores (2026-12-15): `unshare`/`setns` de montaje por proceso,
+`open_tree`/`mount_setattr`, seccomp BPF, file capabilities y permisos VFS;
+`cgroup.events` con `IN_MODIFY`, inotify real sin shim; netlink `ROUTE` con
+provider del kernel; `KmaManager` integrado en el arranque; TPM 2.0 CRB con
+PCR 16, `/dev/tpm0` y `/sys/class/tpm/tpm0`; y región alta de 1 GiB con
+`MAX_VMAS = 1024`. Mesa/Wayland y los smokes de laboratorio
+`mesa-smoke.py`/`wayland-smoke.py` pasan sin shim (`F6_SYSTEMD_SHIM=0`,
+`WAYLAND_SMOKE_SHIM=0`), igual que `sandbox-smoke.py`, `tpm-smoke.py` y
+`secureboot-smoke.py`; no están cableados en `matrix-smoke.sh` (salvo `KMA=1`
+opcional). La deuda detallada está en
 [`11-deuda-y-limites.md`](11-deuda-y-limites.md).
+
+## Oleada de red/arranque/integración (2026-12-17)
+
+**Red, netlink y sysfs.**
+
+- Netlink/route: dumps, ACK/DONE, mutaciones, grupos, opciones y
+  `NETLINK_GENERIC`; el ACK devuelve el `nlmsg_pid` del emisor; el provider
+  describe la NIC activa; el dispatch tolera padding de ceros y un último frame
+  no alineado (iproute2); Ethernet físico ya no publica
+  `IFLA_INFO_KIND=ether`.
+- Sysfs/uevent: `lo` (ifindex 1, `ARPHRD_LOOPBACK`) y `eth0` (ifindex 2);
+  `IFINDEX` aparece en `/sys/class/net/*/uevent` y en el snapshot
+  `NETLINK_KOBJECT_UEVENT`.
+
+**Arranque y hilos.**
+
+- Poll/epoll en hilos: el completion usaba el slot del hilo en lugar del líder;
+  corregido con `resource_slot_for` en `process/table.rs` y usado en
+  `process/pending/{complete.rs,deadline.rs}`. Eliminó el crash
+  GLib/NetworkManager (`iks->is_bored`) y falsos `POLLNVAL`.
+- initramfs (`kernel-packaging/initramfs/init.c`): copia `/etc/resolv.conf`
+  del initramfs a `/mnt/etc/resolv.conf`; el `argv` de `kavrion-init` lleva
+  terminador NULL (el defecto anterior causaba `execve` rc=-14).
+
+**Consola, login, UTS y syscalls.**
+
+- Disciplina canónica de consola (`ICANON`/`ECHO`/`ISIG` y `Pending::ConsoleRead`
+  con sondeo UART), `getrusage` (98, `struct rusage` de 144 bytes a cero para
+  `RUSAGE_SELF`/`CHILDREN`/`THREAD`), `openat2` con `RESOLVE_*` (máscara 0x3f
+  delegada, best-effort), namespaces UTS/mnt en `/proc/<pid>/ns`, resolución de
+  paths mágicos y `access`, alias `/dev/tty0`, `fsopen` de `sysfs`.
+- Instalación/live: `getty@tty1`, hwdb pregenerado y
+  `systemd-hwdb-update.service` enmascarado, branding Kavrion en
+  `os-release`/`issue`/systemd y login x/kavrion con `zsh`.
+
+**Validación local.** `cargo test --workspace --offline`, `cargo fmt --check`,
+clippy host+UEFI y tests de packaging en verde. QEMU/OVMF (imagen release, KVM)
+llega a Multi-User en ~41 s, con 0 unidades fallidas, sin crash GLib y solo
+`kernel: enosys 467` benigno; imagen `cache/live-test/target.qcow2`, log
+`cache/live-test/final3-serial.log`.
+
+**Limitaciones vigentes.** `ping` falla por falta de sockets ICMP `SOCK_DGRAM`/
+`SOCK_RAW`; el DNS externo no se puede verificar en el entorno; LUKS y btrfs
+quedan fuera del MVP; `uname` 0.1.0 provoca el taint old-kernel; polkit y las
+ACL de journal tienen limitaciones.
+
+**Pendientes obligatorios del propietario.**
+
+1. Identidad del kernel: `uname`/`hostnamectl` muestran Linux 0.1.0; deben
+   mostrar Kavrion sin romper la compatibilidad Linux (systemd/glibc/
+   NetworkManager/iproute2).
+2. Reducir el tiempo de arranque del kernel: medir fases (~41 s totales,
+   userspace dominante, kernel ~0.2-0.25 s).
+3. Garantizar que `xinstall` instale todo lo que contempla (paquetes,
+   servicios, bootloader, usuario, NetworkManager, perfiles/autoinstall) sin
+   fallos silenciosos y con validación post-instalación.

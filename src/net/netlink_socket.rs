@@ -105,7 +105,13 @@ impl NetlinkSocket {
         creds: Ucred,
     ) -> KernelResult<usize> {
         let sent = self.inner.send_message(pid, groups, data, creds)?;
-        if pid != 0 || groups != 0 || self.inner.protocol() == NetlinkProtocol::Route {
+        if pid != 0
+            || groups != 0
+            || matches!(
+                self.inner.protocol(),
+                NetlinkProtocol::Route | NetlinkProtocol::Generic
+            )
+        {
             crate::process::wake_net_waiters();
         }
         Ok(sent)
@@ -115,15 +121,38 @@ impl NetlinkSocket {
     /// `write(2)` on a netlink descriptor.
     pub fn send(&self, data: &[u8]) -> KernelResult<usize> {
         let sent = self.inner.send_message(0, 0, data, Ucred::default())?;
-        if self.inner.protocol() == NetlinkProtocol::Route {
+        if matches!(
+            self.inner.protocol(),
+            NetlinkProtocol::Route | NetlinkProtocol::Generic
+        ) {
             crate::process::wake_net_waiters();
         }
         Ok(sent)
     }
 
+    /// Copy the next queued datagram without consuming it.
+    pub fn peek_message(&self, buf: &mut [u8]) -> KernelResult<NetlinkReceived> {
+        self.inner.peek_message(buf)
+    }
+
     /// Pop one queued datagram and return its source metadata and credentials.
     pub fn recv_message(&self, buf: &mut [u8]) -> KernelResult<NetlinkReceived> {
         self.inner.recv_message(buf)
+    }
+
+    /// Store a supported boolean `SOL_NETLINK` option.
+    pub fn set_netlink_option(&self, optname: u32, value: bool) -> KernelResult<()> {
+        self.inner.set_option_flag(optname, value)
+    }
+
+    /// Read a supported boolean `SOL_NETLINK` option.
+    pub fn netlink_option(&self, optname: u32) -> KernelResult<bool> {
+        self.inner.option_flag(optname)
+    }
+
+    /// Whether `NETLINK_PKTINFO` delivery is enabled.
+    pub fn pktinfo(&self) -> bool {
+        self.inner.pktinfo()
     }
 
     /// Length of the next queued datagram without consuming it.

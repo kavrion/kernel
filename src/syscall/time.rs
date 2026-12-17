@@ -21,6 +21,10 @@ use kernel_core::sync::SpinLock;
 use kernel_core::time::{realtime_epoch, realtime_seconds};
 
 use super::user::{read_user, user_slice_mut, write_user};
+mod settimeofday;
+
+pub(super) use settimeofday::sys_settimeofday;
+
 use super::{CLOCK_RESOLUTION_NS, TIMER_ABSTIME, TIMER_TICKS_PER_SEC};
 
 /// Linux `ITIMER_REAL`: wall-clock timer delivered as `SIGALRM`.
@@ -371,6 +375,23 @@ pub(super) fn sys_gettimeofday(ptr: u64) -> i64 {
         tv_usec: timespec.tv_nsec / 1_000,
     };
     write_user(ptr, timeval)
+}
+
+/// `getrusage(who, usage)`: returns a zeroed Linux `struct rusage`.
+///
+/// `RUSAGE_SELF` (0), `RUSAGE_CHILDREN` (-1) and `RUSAGE_THREAD` (1) are
+/// accepted; other selectors return `EINVAL`. Accounting is not modelled yet,
+/// so the 144-byte result is zeroed, matching an idle process.
+pub(super) fn sys_getrusage(who: u64, usage: u64) -> i64 {
+    let who = who as i32;
+    if !(-1..=1).contains(&who) {
+        return Errno::EINVAL.as_i64();
+    }
+    let Some(buffer) = user_slice_mut(usage, 144) else {
+        return Errno::EFAULT.as_i64();
+    };
+    buffer.fill(0);
+    0
 }
 
 /// `time(tloc)`: returns the current realtime seconds.

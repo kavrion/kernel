@@ -34,8 +34,17 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     }
     console.write_str("kernel: boot ok\n");
 
+    // SAFETY: `validate()` checked the command-line pointer when len is
+    // non-zero and the loader-owned bytes outlive this call (the kernel never
+    // returns to the loader).
+    let boot_cmdline = unsafe { boot.cmdline.as_slice() };
+    crate::proc_backend::set_boot_cmdline(boot_cmdline);
+    console.write_str("kernel: cmdline len=");
+    console.write_u64(boot_cmdline.len() as u64);
+    console.write_str("\n");
+
     kernel_core::arch::init();
-    console.write_str("kernel: arch ok\n");
+    console.write_str("kernel: cpu ok\n");
 
     // Native `syscall`/`iretq` entry plus the registered dispatcher. Must run
     // after the GDT/TSS and before any transition to ring 3.

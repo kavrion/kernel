@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
@@ -33,6 +34,8 @@ use uefi::table::cfg::ConfigTableEntry;
 
 /// Maximum UEFI descriptors copied into the kernel boot info.
 const MAX_REGIONS: usize = 256;
+/// Maximum loader command line bytes copied into the kernel boot info.
+const MAX_CMDLINE: usize = 512;
 /// Bootstrap heap used by the firmware side and by the kernel after the
 /// handoff. The initramfs is read into it before `ExitBootServices` (the
 /// busybox fixture pushes the cpio past 1 MiB) and the kernel later allocates
@@ -166,6 +169,7 @@ fn main() -> Status {
         len: len as u64,
     });
     let initrd = probe_initrd(loaded_image);
+    let cmdline = probe_cmdline();
 
     // SAFETY: after this call we never touch UEFI boot services again. The
     // stub only uses raw serial I/O, the framebuffer and the memory map.
@@ -218,7 +222,13 @@ fn main() -> Status {
             start: bytes.as_ptr() as u64,
             len: bytes.len() as u64,
         }),
-        cmdline: ByteSlice::empty(),
+        cmdline: match cmdline {
+            Some(bytes) => ByteSlice {
+                ptr: bytes.as_ptr(),
+                len: bytes.len(),
+            },
+            None => ByteSlice::empty(),
+        },
         efi_runtime: None,
         tpm_event_log: None,
     };
@@ -359,6 +369,58 @@ fn probe_loaded_image() -> Option<(u64, usize)> {
         return None;
     }
     Some((base as u64, usize::try_from(size).ok()?))
+}
+
+/// Copy the UEFI `LoadOptions` command line handed over by the boot loader.
+///
+/// `systemd-boot` and other EFI loaders pass the entry options as a
+/// NUL-terminated UCS-2 string, while direct firmware launches may use raw
+/// ASCII bytes. The result is leaked into the bootstrap heap so the pointer
+/// stays valid after `ExitBootServices` for the kernel lifetime.
+fn probe_cmdline() -> Option<&'static [u8]> {
+    let handle = uefi::boot::image_handle();
+    let loaded = uefi::boot::open_protocol_exclusive::<LoadedImage>(handle).ok()?;
+    let raw = loaded.load_options_as_bytes()?;
+    let text = decode_cmdline(raw);
+    if text.is_empty() {
+        return None;
+    }
+    serial_write(b"kernel-uefi: cmdline len=");
+    serial_write_u64(text.len() as u64);
+    serial_write(b"\n");
+    Some(Box::leak(text.into_boxed_slice()))
+}
+
+fn decode_cmdline(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let utf16 = raw.len() >= 2
+        && raw.len().is_multiple_of(2)
+        && raw.iter().skip(1).step_by(2).all(|&byte| byte == 0)
+        && raw.iter().step_by(2).any(|&byte| byte != 0);
+    if utf16 {
+        for pair in raw.as_chunks::<2>().0 {
+            let code = u16::from_le_bytes(*pair);
+            if code == 0 || out.len() >= MAX_CMDLINE {
+                break;
+            }
+            out.push(match code {
+                0x09 => b'\t',
+                0x20..=0x7e => code as u8,
+                _ => b'?',
+            });
+        }
+    } else {
+        for &byte in raw {
+            if byte == 0 || out.len() >= MAX_CMDLINE {
+                break;
+            }
+            out.push(match byte {
+                b'\t' | 0x20..=0x7e => byte,
+                _ => b'?',
+            });
+        }
+    }
+    out
 }
 
 fn serial_write_u64(mut value: u64) {

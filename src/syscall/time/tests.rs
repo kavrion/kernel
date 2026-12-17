@@ -156,3 +156,126 @@ fn itimer_syscalls_validate_selector_and_pointers() {
         Errno::EFAULT.as_i64()
     );
 }
+
+fn scratch_page() -> u64 {
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+    }
+    static PAGE: AtomicU64 = AtomicU64::new(0);
+    let current = PAGE.load(Ordering::Relaxed);
+    if current != 0 {
+        return current;
+    }
+    // SAFETY: test-only fixed anonymous mapping in the low user window.
+    let ptr = unsafe {
+        mmap(
+            0x006B_0000 as *mut c_void,
+            0x1000,
+            1 | 2,
+            0x02 | 0x20 | 0x10_0000,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(ptr as isize, -1);
+    PAGE.store(ptr as u64, Ordering::Relaxed);
+    ptr as u64
+}
+
+fn write_bytes(page: u64, offset: usize, bytes: &[u8]) {
+    // SAFETY: offset stays inside the mapped scratch page.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            (page + offset as u64) as *mut u8,
+            bytes.len(),
+        );
+    }
+}
+
+#[test]
+fn settimeofday_validates_arguments_and_updates_realtime_epoch() {
+    use crate::process::test_support::{self, TABLE_TEST_LOCK};
+    use crate::process::{CapabilitySets, Credentials};
+    use crate::syscall::dispatch;
+    use kernel_abi::syscall::nr;
+    use kernel_core::task::TaskState;
+
+    let _guard = TIMER_TEST_LOCK.lock();
+    let _vfs = crate::vfs::TEST_LOCK.lock();
+    let _table = TABLE_TEST_LOCK.lock();
+    test_support::clear();
+    test_support::install(0, 100, TaskState::Running);
+    test_support::set_credentials(0, Credentials::root());
+    test_support::set_current(0);
+    let page = scratch_page();
+    let previous_epoch = realtime_epoch();
+
+    assert_eq!(dispatch(nr::SETTIMEOFDAY, 0, 0, 0, 0, 0, 0), 0);
+    write_bytes(page, 0, &2_000_000_000i64.to_le_bytes());
+    write_bytes(page, 8, &0i64.to_le_bytes());
+    assert_eq!(dispatch(nr::SETTIMEOFDAY, page, 0, 0, 0, 0, 0), 0);
+    let now = nominal_timespec(CLOCK_REALTIME).expect("realtime");
+    assert!((now.tv_sec - 2_000_000_000).abs() < 5);
+
+    write_bytes(page, 8, &1_000_000i64.to_le_bytes());
+    assert_eq!(
+        dispatch(nr::SETTIMEOFDAY, page, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    write_bytes(page, 0, &(-1i64).to_le_bytes());
+    write_bytes(page, 8, &0i64.to_le_bytes());
+    assert_eq!(
+        dispatch(nr::SETTIMEOFDAY, page, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SETTIMEOFDAY, u64::MAX, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+
+    // Timezone pointer is validated and otherwise ignored.
+    write_bytes(page, 16, &0i32.to_le_bytes());
+    write_bytes(page, 20, &0i32.to_le_bytes());
+    assert_eq!(dispatch(nr::SETTIMEOFDAY, 0, page + 16, 0, 0, 0, 0), 0);
+    write_bytes(page, 20, &1i32.to_le_bytes());
+    assert_eq!(
+        dispatch(nr::SETTIMEOFDAY, 0, page + 16, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    write_bytes(page, 16, &2000i32.to_le_bytes());
+    write_bytes(page, 20, &0i32.to_le_bytes());
+    assert_eq!(
+        dispatch(nr::SETTIMEOFDAY, 0, page + 16, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SETTIMEOFDAY, 0, u64::MAX, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+
+    let mut nonroot = Credentials::root();
+    nonroot.uid = 1000;
+    nonroot.euid = 1000;
+    nonroot.suid = 1000;
+    nonroot.caps = CapabilitySets::empty();
+    test_support::set_credentials(0, nonroot);
+    write_bytes(page, 0, &2_000_000_000i64.to_le_bytes());
+    write_bytes(page, 8, &0i64.to_le_bytes());
+    assert_eq!(
+        dispatch(nr::SETTIMEOFDAY, page, 0, 0, 0, 0, 0),
+        Errno::EPERM.as_i64()
+    );
+
+    kernel_core::time::set_realtime_epoch(previous_epoch as u64);
+    test_support::clear();
+}

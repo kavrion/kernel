@@ -79,6 +79,21 @@ pub fn fork() -> KernelResult<u64> {
 /// `stack` is the initial `rsp` of the child (`None` keeps the parent's
 /// stack). An address outside the user windows is rejected with `EINVAL`.
 pub fn fork_with_stack(stack: Option<u64>) -> KernelResult<u64> {
+    fork_common(stack, false)
+}
+
+/// Clone the current address space into a new child, optionally creating a new
+/// UTS namespace (`CLONE_NEWUTS`). Creating the namespace requires
+/// `CAP_SYS_ADMIN`; the child starts with a private copy of the parent's UTS
+/// names and the parent keeps its own namespace.
+pub fn fork_with_stack_namespace(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
+    if new_uts {
+        crate::vfs::permissions::require_sys_admin()?;
+    }
+    fork_common(stack, new_uts)
+}
+
+fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
     let caller_seccomp_slot = crate::process::current_slot_lenient();
     if let Some(stack) = stack {
         let low = (USER_BASE..=USER_LIMIT).contains(&stack);
@@ -243,6 +258,11 @@ pub fn fork_with_stack(stack: Option<u64>) -> KernelResult<u64> {
         fpu::save_scratch_to(&mut child.fpu);
     }
     crate::vfs::namespace_inherit(parent_slot, slot);
+    if new_uts {
+        super::uts::inherit_isolated(parent_slot, slot);
+    } else {
+        super::uts::inherit(parent_slot, slot);
+    }
     crate::process::seccomp_inherit(caller_seccomp_slot, slot);
     drop(table);
     crate::syscall::inherit_priority(parent_pid, pid);
@@ -398,6 +418,7 @@ pub fn clone_thread(
     clear_pending(slot);
     super::vma::reset_slot(slot);
     crate::vfs::namespace_inherit(leader_index, slot);
+    super::uts::inherit(leader_index, slot);
     crate::process::seccomp_inherit(caller_seccomp_slot, slot);
     drop(table);
     crate::syscall::inherit_priority(parent_pid, pid);

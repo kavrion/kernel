@@ -89,13 +89,15 @@ pub fn fd_console_readable(slot: usize, fd: u64) -> bool {
 /// The path is checked by suffix because systemd runs chrooted and records
 /// `/mnt/dev/...` VFS paths. Mode bits cannot be used: udev changes
 /// `/dev/ttyS0` to `0660` (group `uucp`) and terminals must remain ttys.
-fn is_devfs_console_file(file: &FileObject) -> bool {
+pub(crate) fn is_devfs_console_file(file: &FileObject) -> bool {
     file.inode().file_type() == FileType::CharDevice
         && file.path().is_some_and(|path| {
-            ["console", "tty", "tty1", "ttyS0"].iter().any(|name| {
-                path.strip_suffix(name)
-                    .is_some_and(|prefix| prefix.ends_with("/dev/"))
-            })
+            ["console", "tty", "tty0", "tty1", "ttyS0"]
+                .iter()
+                .any(|name| {
+                    path.strip_suffix(name)
+                        .is_some_and(|prefix| prefix.ends_with("/dev/"))
+                })
         })
 }
 

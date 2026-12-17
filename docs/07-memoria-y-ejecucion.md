@@ -73,14 +73,14 @@ dinámicas grandes:
 0x007F_C000  USER_STACK_BOTTOM / pila SysV
 0x0080_0000  USER_LIMIT
 
-0x0010_0000_0000  USER_HIGH_BASE (región de 256 MiB; intérprete de 8 MiB)
+0x0010_0000_0000  USER_HIGH_BASE (región de 1 GiB; intérprete de 8 MiB)
 0x0010_0080_0000  USER_HIGH_INTERP_LIMIT
 0x0010_0100_0000  USER_HIGH_MAIN_BASE (main ET_DYN grande, ventana de 16 MiB)
 0x0010_0200_0000  USER_HIGH_MAIN_LIMIT / USER_HIGH_MMAP_FLOOR
                   mmap anónimo/file-backed -> crece hacia abajo desde MMAP_TOP
-0x0010_0F7F_F000  USER_HIGH_MMAP_TOP (guard page bajo la pila)
-0x0010_0F80_0000  USER_HIGH_STACK_BOTTOM (pila dinámica de 8 MiB)
-0x0010_1000_0000  USER_HIGH_LIMIT
+0x0010_3F7F_F000  USER_HIGH_MMAP_TOP (guard page bajo la pila)
+0x0010_3F80_0000  USER_HIGH_STACK_BOTTOM (pila dinámica de 8 MiB)
+0x0010_4000_0000  USER_HIGH_LIMIT
 ```
 
 Un `ET_DYN` que no cabe en la ventana baja se coloca con bias
@@ -138,9 +138,9 @@ Límites: sin COW, sin páginas sucias por página y sin coherencia fuerte de
 `write(2)`/`truncate(2)` concurrentes con páginas pinneadas; el writeback de
 `MAP_SHARED` escribible existe para tmpfs vía `shared_writable` y se hace al
 desmapear/`exit` o en `msync`. La ventana baja es de 4 MiB, la región alta de
-256 MiB, el intérprete tiene
+1 GiB, el intérprete tiene
 8 MiB, el main alto 16 MiB y `mmap` crece desde `USER_HIGH_MMAP_FLOOR` hasta
-`USER_HIGH_MMAP_TOP` (~216 MiB menos una guard page), con una guard page bajo la
-pila dinámica. La tabla de VMAs es de 256 entradas (`MAX_VMAS`): los tests usan
-esa constante y el tamaño cubre los más de 64 mappings que reqwest/tokio crean
-con sus hilos. El crecimiento de `brk` sigue limitado a la ventana baja.
+`USER_HIGH_MMAP_TOP` (~984 MiB menos una guard page), con una guard page bajo la
+pila dinámica. La tabla de VMAs es de 1024 entradas (`MAX_VMAS`): los tests usan
+esa constante y el tamaño cubre los mappings de Mesa llvmpipe (`libLLVM`,
+`libgallium` y su clausura). El crecimiento de `brk` sigue limitado a la ventana baja.

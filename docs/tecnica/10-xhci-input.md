@@ -76,8 +76,9 @@ se registra como
 
 ## 4. Límites
 
-- sin MSI-X ni IRQ: polling del event ring desde el hook de timer y el hook de
-  salida de syscall (100 Hz); un único TRB de interrupt IN en vuelo;
+- MSI-X opcional (vector 0x52) con IRQ real cuando la función lo expone; el
+  event ring también se sondea desde el hook de timer y el hook de salida de
+  syscall (100 Hz); un único TRB de interrupt IN en vuelo;
 - un solo teclado boot en un puerto root; sin hubs, sin varios dispositivos y
   sin hot-unplug recovery;
 - contexto de 32 o 64 B, un segmento ERST, un interrupter; sin streams,

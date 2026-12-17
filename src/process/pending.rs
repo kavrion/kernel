@@ -784,7 +784,10 @@ pub(super) fn wake_console_waiters_locked(table: &mut ProcessTable) {
     crate::fd::note_activity();
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {
-        if !matches!(entry, Some(Pending::ConsoleRead { .. })) {
+        if !matches!(
+            entry,
+            Some(Pending::ConsoleRead { .. }) | Some(Pending::Poll { .. } | Pending::Epoll { .. })
+        ) {
             continue;
         }
         if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())

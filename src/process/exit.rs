@@ -88,6 +88,7 @@ pub fn exit(status: i32) -> i32 {
             // actions because clear_actions_for_slot is deliberately physical.
             table.slots[index] = None;
             crate::vfs::namespace_forget(index);
+            super::uts::forget(index);
             crate::process::seccomp_reset(index);
             clear_pending(index);
             clear_actions_for_slot(index);
@@ -210,6 +211,7 @@ pub fn exit_group(status: i32) -> i32 {
         } else {
             *slot = None;
             crate::vfs::namespace_forget(slot_index);
+            super::uts::forget(slot_index);
             crate::process::seccomp_reset(slot_index);
             clear_pending(slot_index);
             clear_actions_for_slot(slot_index);
@@ -353,6 +355,7 @@ pub(super) fn terminate_slot(table: &mut ProcessTable, index: usize, signal: u64
         // only its slot and leave the leader untouched.
         table.slots[index] = None;
         crate::vfs::namespace_forget(index);
+        super::uts::forget(index);
         crate::process::seccomp_reset(index);
         free_thread = true;
     } else if live_others {

@@ -72,6 +72,12 @@ un wake espurio vuelve a `Blocked`. Cualquier señal entregable, incluidas las
 que llegan mientras el proceso duerme en `poll`/`epoll`, cancela con `-EINTR`
 antes de ejecutar el handler.
 
+El completion de `poll`/`epoll` y los deadlines en `process/pending/complete.rs`
+y `process/pending/deadline.rs` usan `resource_slot_for` para resolver el slot
+de descriptores del líder del grupo; un hilo no consulta su propia tabla vacía
+ni produce falsos `POLLNVAL`, lo que eliminó el crash GLib/NetworkManager
+(`iks->is_bored`).
+
 El monitor de montajes de libmount 2.42 abre `/proc/self/mountinfo` y lo
 registra en `epoll_ctl` con `EPOLLIN|EPOLLET`: ese fichero concreto se acepta
 y reporta una sola readiness por cambio de `vfs::mount_generation()`; el resto
@@ -116,7 +122,9 @@ pila (`kernel-net::NetStack`) no conoce procesos. El puente es
   `SO_PASSRIGHTS`, buffers/timeouts, timestamps OLD/NEW y
   `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`), `IPPROTO_IP`/`IPPROTO_TCP` y
   `SOL_NETLINK` (`NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/
-  `NETLINK_LIST_MEMBERSHIPS`). Validan tamaños y punteros (`-EINVAL`/`-EFAULT`),
+  `NETLINK_LIST_MEMBERSHIPS` y booleanas `PKTINFO`/`BROADCAST_ERROR`/
+  `NO_ENOBUFS`/`LISTEN_ALL_NSID`/`CAP_ACK`/`EXT_ACK`/`GET_STRICT_CHK`). Validan
+  tamaños y punteros (`-EINVAL`/`-EFAULT`),
   devuelven `-ENOPROTOOPT` para nivel/opción desconocidos y `-ENOTSOCK` para
   descriptores que no son socket; los filtros BPF se aceptan como no-op
   estructural.
@@ -175,10 +183,13 @@ timestamping de hardware.
   `Pending::Futex` con la misma clave, despierta como máximo `val` slots
   `Blocked` (`val == 0` no despierta), los marca `Runnable` y devuelve cuántos
   cambió. Un waiter ya `Runnable` por un wake anterior no se cuenta dos veces.
-- `WAIT_BITSET` exige `val3 != 0` (`EINVAL`) y acepta el timeout pero no lo
-  usa; `WAKE_BITSET` usa el mismo wake que `WAKE`. `timeout != 0` en `WAIT`,
-  `REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/`FD`, prioridad heredada y flags
-  desconocidos devuelven `-ENOSYS`; `uaddr2` se ignora. No hay hrtimers.
+- `FUTEX_WAIT` acepta un timeout relativo y `WAIT_BITSET` exige `val3 != 0`
+  (`EINVAL`) y usa un deadline absoluto monótono (o realtime con
+  `FUTEX_CLOCK_REALTIME`); ambos guardan el deadline en `Pending::Futex` y
+  devuelven `-ETIMEDOUT` si vence antes de un wake. `WAKE_BITSET` usa el mismo
+  wake que `WAKE`. `REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/`FD`, prioridad heredada y
+  flags desconocidos devuelven `-ENOSYS`; `uaddr2` se ignora. No hay hrtimers
+  dedicados: el deadline se sondea en el timer/los hooks existentes.
 - El wake no completa la syscall: el hook de planificación llama a
   `complete_pending`, que fija `rax = 0` o `-EINTR` y limpia el pending.
 
@@ -281,14 +292,20 @@ Job control del esclavo:
   (0/1/2) vacía la cola de entrada, salida o ambas; `TIOCVHANGUP` se acepta
   como no-op para systemd.
 
-La consola con `ISIG` consume `0x03`/`0x1c`/`0x1a` y envía
+La consola aplica la disciplina canónica (`ICANON`/`ECHO`/`ECHOE`/`ECHOK`/
+`ICRNL`, `VMIN=1`, `VTIME=0`) además de `ISIG`: edita la línea en el kernel,
+hace eco, completa la lectura al salir de `ICANON` o con `\n`, y sin bytes
+listos el lector duerme en `Pending::ConsoleRead` mientras el sondeo UART lo
+despierta. Con `ISIG` consume `0x03`/`0x1c`/`0x1a` y envía
 `SIGINT`/`SIGQUIT`/`SIGTSTP` al pgrp de consola (fallback al proceso actual);
 el byte no se devuelve y `read` falla con `-EINTR`, que el hook de salida usa
 para entregar la señal. `Ctrl-C` mata un `cat` por defecto y ash recupera el
 prompt con su handler. La consola es un singleton con `termios`, `winsize`,
 `pgrp` y `sid` globales: `TIOCSCTTY` actualiza `pgrp`/`sid` con la sesión del
 llamador, `TIOCGSID` los consulta, `TCFLSH` valida el selector sin colas
-propias y `TIOCVHANGUP` es no-op.
+propias y `TIOCVHANGUP` es no-op. `/dev/tty0`, `/dev/tty1` y `/dev/ttyS0` son
+alias de consola con los mismos callbacks y estado, para que `getty@tty1`
+pueda abrir su nodo.
 
 ## /proc dinámico
 
@@ -309,7 +326,14 @@ decimal o `-1`, y `truncate(0)`; guarda el último pid escritor),
 resto de nodos sigue rechazando escrituras con `-EROFS`.
 `meminfo` usa frames libres y page cache (`PageCachePages`, `PageCachePinned`,
 `PageCacheRefs`); algunos contadores (`PageTables`, `Buffers`, `starttime`, RSS)
-son aproximados o cero.
+son aproximados o cero. `/proc/sys/kernel/hostname` y `domainname` leen y
+escriben el namespace UTS actual a través de métodos opcionales de
+`ProcBackend` (`hostname`/`domainname`/`set_hostname`/`set_domainname`); la
+escritura exige `CAP_SYS_ADMIN` y mantiene el fallback estático cuando no hay
+backend. Los enlaces mágicos `/proc/{self,pid}/ns/{mnt,uts}` se resuelven en el
+VFS con `readlink` `mnt:[id]`/`uts:[id]`, `stat`/`lstat`,
+`access`/`faccessat`/`faccessat2` y `open` como descriptor de namespace para
+`setns`; `/proc/<pid>/ns` aparece en `readdir` con las entradas `mnt` y `uts`.
 
 ## Consola de framebuffer (F4.0 preview)
 
@@ -338,10 +362,11 @@ externo modifica el framebuffer.
 
 ## Límites de IPC, red y terminal
 
-- `futex` solo cubre `WAIT`/`WAKE` y bitsets privados: sin futex compartido,
-  `REQUEUE`, `WAKE_OP`, prioridad heredada ni timeouts (no hay hrtimers). La
-  robust list se guarda pero no se procesa en `exit`; los hilos del mismo
-  `tgid` comparten dominio, pero dos procesos distintos no.
+- `futex` cubre `WAIT`/`WAKE` y bitsets privados con timeouts (`WAIT` relativo,
+  `WAIT_BITSET` absoluto); sin futex compartido entre procesos,
+  `REQUEUE`, `WAKE_OP` ni prioridad heredada. La robust list se guarda pero no
+  se procesa en `exit`; los hilos del mismo `tgid` comparten dominio, pero dos
+  procesos distintos no.
 - `poll`/`ppoll`/`epoll` bloquean con deadline, pero el timeout se mide en
   ticks del LAPIC sin calibrar (redondeo hacia arriba y hasta un tick de
   retraso); los `timerfd` usan el reloj monótono calibrado para sus
@@ -352,17 +377,24 @@ externo modifica el framebuffer.
   `epoll_create` (213), `EPOLLEXCLUSIVE` y anidamiento; `eventfd`, `timerfd`,
   sockets, `pidfd` e inotify se pueden observar, y solo existen
   `epoll_create1`, `epoll_ctl` y `epoll_wait`/`epoll_pwait`/`epoll_pwait2`.
-- La red está limitada a una interfaz virtio-net legacy con configuración
-  estática de QEMU. `recv`/`read` bloquean con `Pending::NetRead` sin
+- La red está limitada a una interfaz (virtio-net legacy o el fallback e1000e)
+  con configuración DHCP/estática de QEMU user-mode; faltan sockets ICMP
+  `SOCK_DGRAM`/`SOCK_RAW` (por eso `ping` falla) y el DNS externo no se puede
+  verificar en el entorno. `recv`/`read` bloquean con `Pending::NetRead` sin
   `O_NONBLOCK` ni `MSG_DONTWAIT`; `send`/`write` no duermen y TCP acepta como
   mucho un MSS. Hay `listen`/`accept`/`accept4`, `socketpair`, `sendmsg`/
   `recvmsg` para todas las familias y `setsockopt`/`getsockopt` con timestamps,
   credenciales y `SOL_NETLINK`; faltan retransmisión/RTO/ventana dinámica, `O_NONBLOCK`
-  general en UDP/TCP, IPv6, DHCP/DNS en kernel, `SCM_PIDFD`, `NETLINK_PKTINFO`,
+  general en UDP/TCP, IPv6, DHCP/DNS en kernel, `SCM_PIDFD`,
   timestamps de hardware y filtros BPF reales. netlink cubre
-  `ROUTE`/`KOBJECT_UEVENT` con grupos 1/2/3, unicast/multicast, `SCM_CREDENTIALS`
-  en `recvmsg` y hook de `/sys/.../uevent`. La pila descarta fragmentos IPv4 y no
-  calcula checksum UDP de salida.
+  `ROUTE`/`KOBJECT_UEVENT`/`GENERIC` mínimo con rutas, vecinos, multicast,
+  ACK/DONE (ACK con el `nlmsg_pid` del emisor), opciones booleanas y
+  `NETLINK_PKTINFO`, `ROUTE`/`KOBJECT_UEVENT` con grupos 1/2/3,
+  unicast/multicast, `SCM_CREDENTIALS` en `recvmsg`, hook de `/sys/.../uevent` y
+  tolerancia al padding de ceros/último frame no alineado de iproute2; el
+  provider describe `lo` (ifindex 1) y `eth0` (ifindex 2) con `IFINDEX` en
+  sysfs/uevent y Ethernet físico no publica `IFLA_INFO_KIND=ether`. La pila
+  descarta fragmentos IPv4 y no calcula checksum UDP de salida.
 - Los pipes usan un buffer único de 4 KiB (no `PIPE_BUF` atómico por
   escritor), contadores de extremos, `Pending::PipeRead`/`PipeWrite` y
   escrituras parciales; `readv`/`writev` no duermen sobre pipes, mientras que

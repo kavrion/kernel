@@ -44,6 +44,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 mod tty;
+pub(crate) mod uts;
 mod vma;
 mod wait;
 mod waitid;
@@ -59,7 +60,7 @@ pub use exit::{exit, exit_group};
 pub use file_caps::{
     ExecImage, FileCapability, apply_exec_credentials, apply_exec_credentials_current,
 };
-pub use fork::{clone_thread, fork, fork_with_stack};
+pub use fork::{clone_thread, fork, fork_with_stack, fork_with_stack_namespace};
 pub use fpu::reset_fpu_for_exec;
 pub use futex::FutexKey;
 pub(crate) use futex::{block_on_futex, wake_futex};

@@ -7,6 +7,10 @@ use kernel_abi::caps::CAP_SYS_ADMIN;
 use kernel_abi::flags::OpenFlags;
 use kernel_abi::structs::{Termios, WinSize};
 use kernel_abi::types::seek;
+#[cfg(all(target_arch = "x86_64", not(test)))]
+use kernel_core::console::Console;
+#[cfg(all(target_arch = "x86_64", not(test)))]
+use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::pty::PtySide;
@@ -1159,7 +1163,93 @@ pub(crate) fn console_try_read(buffer: &mut [u8]) -> ConsoleReadOutcome {
     }
     #[cfg(all(target_arch = "x86_64", not(test)))]
     {
+        use crate::console::{ECHO, ECHOE, ECHOK, ICANON, ICRNL};
         let termios = crate::console::console_termios();
+        let mut state = CONSOLE_LINE.lock();
+        if termios.c_lflag & ICANON != 0 {
+            let mut read = 0usize;
+            while read < buffer.len() && state.line_pos < state.line_len {
+                buffer[read] = state.line[state.line_pos];
+                read += 1;
+                state.line_pos += 1;
+            }
+            if state.line_pos == state.line_len && state.line_len != 0 {
+                state.line_len = 0;
+                state.line_pos = 0;
+            }
+            if read != 0 {
+                return ConsoleReadOutcome::Read(read);
+            }
+            while let Some(byte) = uart_try_read() {
+                let byte = if termios.c_iflag & ICRNL != 0 && byte == b'\r' {
+                    b'\n'
+                } else {
+                    byte
+                };
+                if let Some(signal) = crate::console::isig_signal(&termios, byte) {
+                    state.edit_len = 0;
+                    return ConsoleReadOutcome::Signal(signal);
+                }
+                match byte {
+                    b'\x7f' | b'\x08' => {
+                        if state.edit_len != 0 {
+                            state.edit_len -= 1;
+                            if termios.c_lflag & ECHO != 0 {
+                                console_echo(if termios.c_lflag & ECHOE != 0 {
+                                    b"\x08 \x08"
+                                } else {
+                                    b"\x08"
+                                });
+                            }
+                        }
+                    }
+                    b'\x15' => {
+                        state.edit_len = 0;
+                        if termios.c_lflag & ECHO != 0 && termios.c_lflag & ECHOK != 0 {
+                            console_echo(b"\r\n");
+                        }
+                    }
+                    b'\n' => {
+                        if state.edit_len < CONSOLE_LINE_MAX {
+                            let index = state.edit_len;
+                            state.edit[index] = b'\n';
+                            state.edit_len += 1;
+                        }
+                        let line_len = state.edit_len;
+                        let ConsoleLineState { edit, line, .. } = &mut *state;
+                        line[..line_len].copy_from_slice(&edit[..line_len]);
+                        state.line_len = state.edit_len;
+                        state.line_pos = 0;
+                        state.edit_len = 0;
+                        if termios.c_lflag & ECHO != 0 {
+                            console_echo(b"\r\n");
+                        }
+                        let mut read = 0usize;
+                        while read < buffer.len() && state.line_pos < state.line_len {
+                            buffer[read] = state.line[state.line_pos];
+                            read += 1;
+                            state.line_pos += 1;
+                        }
+                        if state.line_pos == state.line_len {
+                            state.line_len = 0;
+                            state.line_pos = 0;
+                        }
+                        return ConsoleReadOutcome::Read(read);
+                    }
+                    _ => {
+                        if state.edit_len < CONSOLE_LINE_MAX {
+                            let index = state.edit_len;
+                            state.edit[index] = byte;
+                            state.edit_len += 1;
+                            if termios.c_lflag & ECHO != 0 {
+                                console_echo(&[byte]);
+                            }
+                        }
+                    }
+                }
+            }
+            return ConsoleReadOutcome::WouldBlock;
+        }
         let mut read = 0;
         while read < buffer.len() {
             let Some(byte) = uart_try_read() else {
@@ -1167,6 +1257,9 @@ pub(crate) fn console_try_read(buffer: &mut [u8]) -> ConsoleReadOutcome {
             };
             if let Some(signal) = crate::console::isig_signal(&termios, byte) {
                 return ConsoleReadOutcome::Signal(signal);
+            }
+            if termios.c_lflag & ECHO != 0 {
+                console_echo(&[byte]);
             }
             buffer[read] = byte;
             read += 1;
@@ -1183,6 +1276,39 @@ pub(crate) fn console_try_read(buffer: &mut [u8]) -> ConsoleReadOutcome {
         let _ = buffer;
         ConsoleReadOutcome::Read(0)
     }
+}
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+const CONSOLE_LINE_MAX: usize = 1024;
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+struct ConsoleLineState {
+    edit: [u8; CONSOLE_LINE_MAX],
+    edit_len: usize,
+    line: [u8; CONSOLE_LINE_MAX + 1],
+    line_len: usize,
+    line_pos: usize,
+}
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+impl ConsoleLineState {
+    const fn new() -> Self {
+        Self {
+            edit: [0; CONSOLE_LINE_MAX],
+            edit_len: 0,
+            line: [0; CONSOLE_LINE_MAX + 1],
+            line_len: 0,
+            line_pos: 0,
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+static CONSOLE_LINE: SpinLock<ConsoleLineState> = SpinLock::new(ConsoleLineState::new());
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn console_echo(bytes: &[u8]) {
+    crate::console::EARLY_CONSOLE.write(bytes);
 }
 
 /// Whether the COM1 receive register holds at least one byte.

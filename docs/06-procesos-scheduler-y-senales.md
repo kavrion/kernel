@@ -25,15 +25,15 @@ las comparten `fork` (copia), `execve` (handlers capturados a `SIG_DFL`,
 PID 1 se crea en `process::init` con el root de arranque y una pila de kernel
 de 128 KiB en el heap; los hijos reciben otra pila de 128 KiB del mismo pool
 (`STACK_TOPS`, reservado una vez en `process::init` con 32 entradas, 4 MiB en
-la arena de 64 MiB). Las pilas estáticas de 16 KiB de `kernel-core` (una pila
+la arena de 128 MiB). Las pilas estáticas de 16 KiB de `kernel-core` (una pila
 de syscall y un pool de 31 pilas hijas, `CHILD_STACK_PROCESS_LIMIT = 32`)
 quedan como respaldo de la entrada temprana, pero el planificador ya no las
 usa: `clone_address_space` es demasiado profundo para ellas y desbordaba la
 zona GS adyacente.
 
-El coste estático de las tablas por proceso es de unos 1.3 MiB de BSS:
+El coste estático de las tablas por proceso es de unos 2.61 MiB de BSS:
 `PROCESSES` 51 200 B (32 × 1 600 B), `FD_TABLES` 256 KiB (32 × 512 × 16),
-`VMA_TABLES` 448 KiB (32 × 256 × 56), `SIG_ACTIONS` 64 KiB (32 × 64 × 32),
+`VMA_TABLES` 1 792 KiB (32 × 1024 × 56), `SIG_ACTIONS` 64 KiB (32 × 64 × 32),
 `PENDING` 1 536 B (32 × 48) y `STACK_TOPS` 256 B, más 512 KiB del pool estático
 de `kernel-core` (31 × 16 KiB + pila de syscall). En QEMU con 2 GiB de RAM es
 una fracción despreciable y deja margen para systemd, journald y udevd con
@@ -56,7 +56,11 @@ con `FXRSTOR`; el kernel pudo usar SSE entre ambos puntos. Si el destino tiene
 una operación en la tabla `Pending`, `complete_pending` la termina justo
 después de activar CR3/TSS/FS y antes de `deliver_pending`: `wait4` cosecha al
 hijo y escribe el estado en la memoria del padre (CR3 ya activo) o cancela con
-`-EINTR`. Si el despertar era espurio el destino vuelve a `Blocked` y el hook
+`-EINTR`. El completion de `poll`/`epoll` resuelve el slot de recursos del
+líder con `resource_slot_for` (`process/table.rs`) en lugar del slot del hilo,
+tanto en `process/pending/complete.rs` como en `deadline.rs`; así un hilo
+observa los fds del grupo sin falsos `POLLNVAL` ni el crash GLib/NetworkManager.
+Si el despertar era espurio el destino vuelve a `Blocked` y el hook
 repite la selección con `next_runnable`; nunca devuelve el frame de un proceso
 bloqueado ni entra en busy-loop. Si la entrega
 mata al destino (acción por defecto terminante o `SIGKILL`), el hook lo deja
@@ -200,11 +204,13 @@ Si no queda nadie runnable, la CPU se detiene en `hlt`. El padre recibe
 `rt_sigsuspend` cuando tiene un handler real y el bit no está bloqueado, lo que
 conserva el ciclo actual de ash.
 
-La consola aplica `ISIG` cuando el termios global lo habilita: `0x03`
-(`Ctrl-C`) envía `SIGINT` al pgrp de consola (o al proceso actual si no hay),
-`0x1c` (`Ctrl-\`) envía `SIGQUIT` y `0x1a` (`Ctrl-Z`) envía `SIGTSTP`. El byte
-de control nunca se devuelve al lector: `read` termina con `-EINTR`
-(`KernelError::Interrupted`) y el hook de salida entrega la señal. Un `cat`
+La consola aplica la disciplina canónica (`ICANON`/`ECHO`/`ECHOE`/`ECHOK`/
+`ICRNL`) y `ISIG` cuando el termios global lo habilita: `0x03` (`Ctrl-C`) envía
+`SIGINT` al pgrp de consola (o al proceso actual si no hay), `0x1c` (`Ctrl-\`)
+envía `SIGQUIT` y `0x1a` (`Ctrl-Z`) envía `SIGTSTP`. El byte de control nunca
+se devuelve al lector: `read` termina con `-EINTR` (`KernelError::Interrupted`)
+y el hook de salida entrega la señal; sin bytes disponibles el lector duerme en
+`Pending::ConsoleRead` con sondeo UART desde los hooks. Un `cat`
 muere por `SIGINT` con la acción por defecto; ash, que instala handler, ejecuta
 su handler y recupera el prompt.
 
@@ -241,10 +247,11 @@ acepta al hijo que salió, lo marca `Runnable`. Si el padre no espera, el zombie
 permanece en la tabla hasta `wait4`. Una señal entregable cancela la espera con
 `-EINTR` (sin `SA_RESTART`); `SIGKILL` termina el proceso y limpia el pending.
 La tabla `Pending` está indexada por slot (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`, 32 × 48 B) y
-contiene `Wait`, `PipeRead`, `PipeWrite`, `EventfdRead`, `PtyRead`, `PtyWrite`,
-`NetRead`, `Poll`, `Epoll`, `Futex` y `Flock`; se vacía al reapear, en
-`exit`/muerte por señal y al reutilizar un slot en `fork`, para que un slot
-reutilizado no herede una espera.
+contiene `Wait`, `WaitId`, `Vfork`, `ConsoleRead`, `SignalWait`, `PipeRead`,
+`PipeWrite`, `EventfdRead`, `SignalfdRead`, `InotifyRead`, `TimerfdRead`,
+`PtyRead`, `PtyWrite`, `NetRead`, `NetAccept`, `Poll`, `Epoll`, `Futex` y
+`Flock`; se vacía al reapear, en `exit`/muerte por señal y al reutilizar un slot
+en `fork`, para que un slot reutilizado no herede una espera.
 
 `futex(uaddr, op, val, timeout, uaddr2, val3)` implementa `WAIT`/`WAKE` y sus
 variantes `WAIT_BITSET`/`WAKE_BITSET` (con o sin `FUTEX_PRIVATE_FLAG`). El
@@ -253,11 +260,14 @@ dominio; `fork` crea otro tgid y páginas privadas. `WAIT` lee el `u32` de
 `uaddr` (`-EFAULT`), devuelve `-EAGAIN` si ya no vale `val` y, si coincide,
 duerme con `Pending::Futex`; al despertar `complete_pending` pone `rax = 0`,
 salvo una señal entregable, que cancela con `-EINTR` como `wait4`/pipes.
-`WAIT_BITSET` exige `val3 != 0` (`-EINVAL`) y acepta un deadline nulo/cero sin
-usarlo. `WAKE`/`WAKE_BITSET` no leen el puntero, despiertan hasta `val` waiters
+`WAIT` acepta un timeout relativo y `WAIT_BITSET` exige `val3 != 0`
+(`-EINVAL`) y usa un deadline absoluto monótono (o realtime con
+`FUTEX_CLOCK_REALTIME`); ambos devuelven `-ETIMEDOUT` si vence antes de un
+wake, comprobado en el timer/los hooks existentes (sin hrtimers dedicados).
+`WAKE`/`WAKE_BITSET` no leen el puntero, despiertan hasta `val` waiters
 `Blocked` de la misma clave (`val == 0` no despierta a nadie), los marcan
-`Runnable` y devuelven cuántos despertó. No hay timeouts/hrtimers en `WAIT`
-(`timeout != 0` es `-ENOSYS`), `REQUEUE`, `WAKE_OP` ni prioridad heredada.
+`Runnable` y devuelven cuántos despertó. No hay `REQUEUE`, `WAKE_OP` ni
+prioridad heredada.
 `set_robust_list` guarda `head`/`len` (24) en el proceso y `get_robust_list`
 los devuelve; la lista no se recorre al salir, así que los robust mutexes aún
 no se liberan al morir.

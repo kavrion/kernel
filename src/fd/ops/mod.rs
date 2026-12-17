@@ -13,6 +13,7 @@ mod open;
 
 pub use file::{fd_add_seals, fd_fallocate, fd_get_seals, fd_memfd_alloc, fd_truncate};
 pub use io::{LARGE_READ_BYPASS, fd_lseek, fd_pread, fd_pwrite, fd_read, fd_write};
+pub(crate) use meta::is_devfs_console_file;
 pub use meta::{
     FdFsClass, fd_access, fd_console_readable, fd_fs_class, fd_get_cloexec, fd_getdents,
     fd_getdents_classic, fd_inode, fd_is_console, fd_is_tty, fd_pipe_read, fd_pipe_write,

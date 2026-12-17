@@ -1044,7 +1044,8 @@ fn complete_poll(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
-    match crate::syscall::poll_scan_for(root, slot, fds_ptr, nfds) {
+    let fd_slot = crate::process::table::resource_slot_for(table, slot);
+    match crate::syscall::poll_scan_for(root, fd_slot, fds_ptr, nfds) {
         Ok(ready) if ready > 0 => {
             set_frame_result(frame, ready);
             set_slot_state(table, slot, TaskState::Running);
@@ -1092,7 +1093,8 @@ fn complete_epoll(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
-    let ready = crate::fd::epoll_collect(slot, state, maxevents);
+    let fd_slot = crate::process::table::resource_slot_for(table, slot);
+    let ready = crate::fd::epoll_collect(fd_slot, state, maxevents);
     if !ready.is_empty() {
         match crate::syscall::write_epoll_events_for(root, events_ptr, maxevents, &ready) {
             Ok(count) => {
