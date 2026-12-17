@@ -97,9 +97,24 @@ cargo clippy --workspace --offline -- -D warnings
 # tests de packaging (kernel-packaging/tests/run.sh y kernel-sync-test.sh)
 ```
 
-Resultado: `cargo test --workspace --offline`, `cargo fmt --check`, clippy
-host+UEFI y los tests de packaging terminaron sin errores. El arranque final
-QEMU/OVMF con la imagen release (KVM) llega a Multi-User en ~41 s, con 0
-unidades fallidas, sin crash GLib y solo `kernel: enosys 467` como diagnóstico
-benigno. Artefactos de laboratorio: imagen `cache/live-test/target.qcow2` y log
-`cache/live-test/final3-serial.log`.
+Resultado: `cargo test --workspace --offline` OK (kernel 940 tests lib,
+kernel-fs 340, kernel-abi 45, ext4-ro 31), `cargo fmt --check` y clippy
+workspace+UEFI limpios, y los tests de packaging sin errores. El arranque final
+QEMU/OVMF con la imagen release (KVM) sobre imagen instalada baja de ~41 s a
+~28 s de pared; línea final de systemd: `Startup finished in 250ms (kernel) +
+24.897s (userspace) = 25.148s` (kernel ~0.25 s, userspace dominante). Fases
+medidas: firmware load 0.506s, kernel-uefi start 0.633s, kernel boot ok 0.640s,
+entering userland 0.816s, systemd start 1.163s, local-fs target 11.793s,
+sysinit target 22.375s, basic target 22.881s, multi-user target 25.879s, login
+prompt 26.288s. Con validación post-instalación superada (`polkit.service` falla
+en el perfil `core` mínimo, limitación conocida), sin crash GLib y solo
+`kernel: enosys 467` benigno; la identidad verificada es `Linux kavrion
+0.1.0-kavrion #1 Kavrion 0.1.0 x86_64 GNU/Linux` (`hostnamectl`: `Operating
+System: Kavrion`, `Kernel: Linux 0.1.0-kavrion`). Artefactos de laboratorio:
+imagen `cache/live-test/install-target.qcow2` y log
+`cache/live-test/final4-serial.log` (ignorados por git). La mejora de arranque
+viene de `kernel-fs/src/ext4_fs/dir_cache.rs` (16384 entradas LRU, invalidación
+en mutaciones) y de `readdir_inode` en `ext4-ro`; en VM, `os.stat /usr/bin/ls`
+pasa de 1.004 ms a 0.068 ms y `scandir+stat` de `/usr/bin` de 1365.6 ms a 186.7
+ms. El Warning/taint old-kernel de systemd sigue apareciendo por la versión
+numérica `0.1.0` (< 5.14), en modo benigno.

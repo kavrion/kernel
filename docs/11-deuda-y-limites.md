@@ -222,8 +222,9 @@ Cerrado:
   el bucle, mientras el camino byte a byte solo queda para offsets impares.
   Stress de 10 rondas por virtio (KVM) y NVMe limpios. virtio-blk admite
   además peticiones de hasta 32 KiB mediante un búfer bulk opcional (layout de
-  anillos intacto) y el adaptador ext4 cachea bloques de 4 KiB con read-ahead;
-  las lecturas regulares por descriptor usan el page cache read-through si son
+  anillos intacto) y el adaptador ext4 cachea bloques de 4 KiB con read-ahead,
+  inodos con `Weak<InodeSlot>` y directorios por montaje (`dir_cache.rs`, LRU de
+  16384 entradas invalidada en mutaciones); las lecturas regulares por descriptor usan el page cache read-through si son
   menores de 128 KiB y leen directas del inodo si son mayores o iguales
   (`LARGE_READ_BYPASS`), sin poblar el page cache.
 - systemd 262 monta `/proc`, `/sys`, `/dev`, `/dev/pts`, `/dev/shm`, `/run` y
@@ -235,7 +236,8 @@ Cerrado:
   con 0 y `systemd-executor` executa `/proc/self/fd/9`. Antes de estos cambios
   los servicios morían en `EINVAL` antes de arrancar.
 
-Estado del arranque (2026-12-14, imagen **release**):
+Estado del arranque (2026-12-14, imagen **release**; histórico: el corte
+2026-12-17 baja a ~28 s de pared con `ext4_fs/dir_cache.rs`):
 
 - `systemd 262` alcanza **Multi-User System** en KVM (~42 s de pared en
   contenedor) y `serial-getty@ttyS0` da login autologin root con shell
@@ -445,23 +447,35 @@ Límites vigentes:
 - `ping` falla por falta de sockets ICMP `SOCK_DGRAM`/`SOCK_RAW`; el DNS
   externo no se puede verificar en el entorno.
 - LUKS y btrfs quedan fuera del MVP.
-- `uname` informa Linux 0.1.0 y provoca el taint old-kernel en systemd.
+- `uname`/`hostnamectl` ya muestran Kavrion (`SYSNAME="Linux"`, release
+  `0.1.0-kavrion`, `hostnamectl`: `Operating System: Kavrion`, `Kernel: Linux
+  0.1.0-kavrion`; `uname -a` -> `Linux kavrion 0.1.0-kavrion #1 Kavrion 0.1.0
+  x86_64 GNU/Linux`); systemd conserva el Warning/taint old-kernel benigno por
+  la versión numérica `0.1.0` (< 5.14), con `sysname` fijo en `Linux` por
+  compatibilidad.
 - polkit y las ACL de journal tienen limitaciones.
 - `getrusage` devuelve un `struct rusage` a cero (sin contabilidad real);
-  `openat2` aplica `RESOLVE_*` de forma best-effort y sin dentry cache.
-- Validación local: `cargo test --workspace --offline`, `cargo fmt --check`,
-  clippy host+UEFI y tests de packaging OK; QEMU/OVMF final ~41 s hasta
-  Multi-User, 0 unidades fallidas, sin crash GLib y solo `kernel: enosys 467`
-  benigno (imagen `cache/live-test/target.qcow2`, log
-  `cache/live-test/final3-serial.log`).
+  `openat2` aplica `RESOLVE_*` de forma best-effort y sin dentry cache global
+  (ext4 tiene `DirCache` por montaje).
+- Validación local: `cargo test --workspace --offline` (kernel 940, kernel-fs
+  340, kernel-abi 45, ext4-ro 31), `cargo fmt --check`, clippy host+UEFI y tests
+  de packaging OK; QEMU/OVMF final ~28 s hasta Multi-User, validación
+  post-instalación superada (`polkit.service` falla en el perfil `core` mínimo
+  por falta de `polkitd`, limitación conocida), sin crash GLib y solo
+  `kernel: enosys 467` benigno (imagen
+  `cache/live-test/install-target.qcow2`, log `cache/live-test/final4-serial.log`,
+  ignorados por git); línea final de systemd `Startup finished in 250ms (kernel)
+  + 24.897s (userspace) = 25.148s`.
 
 Pendientes obligatorios del propietario:
 
-1. Identidad del kernel: `uname`/`hostnamectl` muestran Linux 0.1.0; deben
-   mostrar Kavrion sin romper la compatibilidad Linux (systemd/glibc/
-   NetworkManager/iproute2).
-2. Reducir el tiempo de arranque del kernel: medir fases (~41 s totales,
-   userspace dominante, kernel ~0.2-0.25 s).
+1. Identidad del kernel: cerrada el 2026-12-17 (`kernel-abi/src/identity.rs`).
+2. Reducir el tiempo de arranque del kernel: cerrado el 2026-12-17 con la caché
+   de directorios de ext4 (`kernel-fs/src/ext4_fs/dir_cache.rs`, 16384 entradas
+   LRU, invalidación en mutaciones; `Weak<InodeSlot>` y `readdir_inode`); QEMU
+   pasa de ~41 s a ~28 s de pared (kernel ~0.25 s, userspace dominante).
 3. Garantizar que `xinstall` instale todo lo que contempla (paquetes,
    servicios, bootloader, usuario, NetworkManager, perfiles/autoinstall) sin
-   fallos silenciosos y con validación post-instalación.
+   fallos silenciosos y con validación post-instalación: cerrado el 2026-12-17
+   con `installer/validate.sh`, fallos fatales, NetworkManager por defecto y E2E
+   `core` + autoinstalación `cidata` superadas.

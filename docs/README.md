@@ -204,29 +204,54 @@ valida DMA traducido. Faltan ATS y aislamiento DMA estricto por dispositivo.
     `sysfs`, `getty@tty1`, hwdb pregenerado y `systemd-hwdb-update.service`
     enmascarado, branding Kavrion en `os-release`/`issue`/systemd y login
     x/kavrion con `zsh`.
+  - Identidad del kernel (2026-12-17): `repos/kernel-abi/src/identity.rs`
+    define `SYSNAME="Linux"` (compatibilidad glibc/systemd/userland),
+    `PRODUCT="Kavrion"`, `PRODUCT_VERSION="0.1.0"`, `RELEASE="0.1.0-kavrion"`,
+    `VERSION="#1 Kavrion 0.1.0"`, `MACHINE="x86_64"`, `VERSION_LINE="Linux
+    version 0.1.0-kavrion (Kavrion) #1 Kavrion 0.1.0"`, `OS_RELEASE=RELEASE` y
+    `VERSION_SYSCTL=VERSION`. `uname` (misc.rs), `KERNEL_NAME`/`KERNEL_RELEASE`
+    (lib.rs) y procfs (`/proc/version` y `/proc/sys/kernel/{ostype,osrelease,
+    version}`) usan esas constantes. Verificado en VM: `uname -a` -> `Linux
+    kavrion 0.1.0-kavrion #1 Kavrion 0.1.0 x86_64 GNU/Linux`; `hostnamectl` ->
+    `Operating System: Kavrion`, `Kernel: Linux 0.1.0-kavrion`;
+    `/proc/sys/kernel/osrelease` -> `0.1.0-kavrion`.
+  - Rendimiento de arranque (2026-12-17): `kernel-fs/src/ext4_fs/dir_cache.rs`
+    añade una caché de directorios por montaje (LRU acotada a 16384 entradas,
+    invalidada en create/mkdir/unlink/rmdir/symlink/hard_link/rename); la tabla
+    de inodos guarda `Weak<InodeSlot>` y `lookup` usa `readdir_inode`. Medido en
+    VM: `os.stat /usr/bin/ls` 1.004 ms -> 0.068 ms; `scandir+stat` de `/usr/bin`
+    1365.6 ms -> 186.7 ms. QEMU/OVMF/KVM instalado baja de ~41 s de pared a ~28 s;
+    línea final de systemd: `Startup finished in 250ms (kernel) + 24.897s
+    (userspace) = 25.148s`; fases: firmware load 0.506s, kernel-uefi start
+    0.633s, kernel boot ok 0.640s, entering userland 0.816s, systemd start
+    1.163s, local-fs target 11.793s, sysinit target 22.375s, basic target
+    22.881s, multi-user target 25.879s, login prompt 26.288s.
   - Validación local: `cargo test --workspace --offline`, `cargo fmt --check`,
-    clippy host+UEFI y tests de packaging en verde; QEMU/OVMF final ~41 s hasta
-    Multi-User, 0 unidades fallidas, sin crash GLib y solo `kernel: enosys 467`
-    benigno; imagen `cache/live-test/target.qcow2` y log
-    `cache/live-test/final3-serial.log`.
+    clippy host+UEFI y tests de packaging en verde; QEMU/OVMF final ~28 s hasta
+    Multi-User, validación post-instalación superada (`polkit.service` falla en el
+    perfil `core` mínimo, limitación conocida), sin crash GLib y solo `kernel:
+    enosys 467`
+    benigno; imagen `cache/live-test/install-target.qcow2` y log
+    `cache/live-test/final4-serial.log` (ignorados por git).
   - Límites actuales: `ping` falla por falta de sockets ICMP `SOCK_DGRAM`/
     `SOCK_RAW`; el DNS externo no se puede verificar en el entorno; LUKS y
-    btrfs quedan fuera del MVP; `uname` 0.1.0 provoca el taint old-kernel;
-    polkit y las ACL de journal tienen limitaciones.
-  - Pendientes obligatorios del propietario: (1) identidad Kavrion en
-    `uname`/`hostnamectl` sin romper compatibilidad Linux (systemd/glibc/
-    NetworkManager/iproute2); (2) reducir el tiempo de arranque del kernel
-    (~41 s totales, userspace dominante, kernel ~0.2-0.25 s); (3) instalación
-    completa y validada de todo lo que contempla `xinstall` (paquetes,
-    servicios, bootloader, usuario, NetworkManager, perfiles/autoinstall) sin
-    fallos silenciosos.
+    btrfs quedan fuera del MVP; systemd aún registra el Warning/taint old-kernel
+    benigno porque la versión numérica `0.1.0` < 5.14, aunque la identidad es
+    Kavrion y `sysname` sigue `Linux` por compatibilidad; polkit y las ACL de
+    journal tienen limitaciones.
+  - Pendientes obligatorios del propietario: (1) identidad Kavrion: cerrada el
+    2026-12-17 (ver arriba); (2) tiempo de arranque: cerrado el 2026-12-17 con
+    la caché de directorios de ext4 (~28 s de pared, kernel ~0.25 s, userspace
+    dominante); (3) instalación completa de `xinstall`: pendiente obligatorio
+    restante, en curso en `kernel-packaging` (E2E core+autoinstalación con
+    validación post-instalación superada).
 - **Aparcado**: scheduling SMP/per-CPU, higher-half y contabilidad del heap
   dinámica.
 
-Los conteos de host cambian con cada bloque. En este corte `kernel-fs` suma
-330 tests, `kernel-gfx` 106 y `kernel-abi` 40 (el total de 2091 del workspace
-corresponde al corte 2026-12-14); ejecuta `cargo test --workspace --offline` o
-`cargo test -p kernel` para el número vigente.
+Los conteos de host cambian con cada bloque. En el corte 2026-12-17 `kernel`
+suma 940 tests lib, `kernel-fs` 340 y `kernel-abi` 45 (`kernel-gfx` 106);
+ejecuta `cargo test --workspace --offline` o `cargo test -p kernel` para el
+número vigente. `ext4-ro` suma 31 tests en total.
 
 ## Mapa por tarea
 

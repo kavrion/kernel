@@ -10,16 +10,26 @@ red/arranque/integración (2026-12-17) cerró además netlink con ACK/DONE y
 `poll`/`epoll` en hilos con `resource_slot_for`, la copia de `resolv.conf` y el
 `argv` con NULL en `init.c`, la consola canónica con `/dev/tty0`/`getty@tty1`,
 `getrusage`(98), `openat2` con `RESOLVE_*`, `fsopen` de `sysfs` y el branding
-Kavrion; la validación local (tests/formato/clippy/packaging y QEMU/OVMF
-~41 s hasta Multi-User) está registrada en `02-estado-y-hitos.md` y
-`10-build-y-testing.md`. Quedan virtio-fs, journal replay/consistencia de ext4
-RW, el AUR real/builds en chroot, la deuda de red (renovación DHCP, DNS
-runtime, varias interfaces, retransmisión/ventana TCP), hardware físico,
-scheduler SMP real, aislamiento DMA estricto y CI. Límites vigentes: `ping`
-falla por falta de sockets ICMP `SOCK_DGRAM`/`SOCK_RAW`, el DNS externo no se
-puede verificar en el entorno, LUKS/btrfs quedan fuera del MVP, `uname` 0.1.0
-provoca taint old-kernel y polkit/ACL de journal tienen limitaciones. Los
-límites por dominio están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
+Kavrion. El cierre del 2026-12-17 añadió la identidad propia
+(`kernel-abi/src/identity.rs`: `SYSNAME="Linux"`, `PRODUCT="Kavrion"`, release
+`0.1.0-kavrion`, `VERSION_LINE` de Kavrion, usada por `uname`, `lib.rs` y
+procfs) y la caché de directorios por montaje de ext4
+(`kernel-fs/src/ext4_fs/dir_cache.rs`, LRU de 16384 entradas, invalidación en
+mutaciones, tabla de inodos con `Weak<InodeSlot>`, `readdir_inode`), que baja el
+arranque QEMU/OVMF/KVM de ~41 s a ~28 s de pared (kernel ~0.25 s, userspace
+dominante) y mejora `os.stat /usr/bin/ls` de 1.004 ms a 0.068 ms. La validación
+local (tests/formato/clippy/packaging y QEMU/OVMF ~28 s hasta Multi-User) está
+registrada en `02-estado-y-hitos.md` y `10-build-y-testing.md`. Quedan
+virtio-fs, journal replay/consistencia de ext4 RW, el AUR real/builds en chroot,
+la deuda de red (renovación DHCP, DNS runtime, varias interfaces,
+retransmisión/ventana TCP), hardware físico, scheduler SMP real, aislamiento DMA
+estricto y CI. Límites vigentes: `ping` falla por falta de sockets ICMP
+`SOCK_DGRAM`/`SOCK_RAW`, el DNS externo no se puede verificar en el entorno,
+LUKS/btrfs quedan fuera del MVP, systemd mantiene el Warning/taint old-kernel
+benigno por la versión numérica `0.1.0` (< 5.14) aunque la identidad sea Kavrion
+y `sysname` siga `Linux` por compatibilidad, y polkit/ACL de journal tienen
+limitaciones. Los límites por dominio están en los archivos 01 a 07 y en
+`11-deuda-y-limites.md`.
 
 ## Syscalls y userland
 
@@ -298,11 +308,26 @@ Estado posterior (2026-12-15):
 
 ## Pendientes obligatorios del propietario
 
-1. Identidad del kernel: `uname`/`hostnamectl` muestran Linux 0.1.0; debe
-   mostrarse Kavrion sin romper la compatibilidad Linux (systemd/glibc/
-   NetworkManager/iproute2).
-2. Reducir el tiempo de arranque del kernel: medir fases (~41 s totales,
-   userspace dominante, kernel ~0.2-0.25 s).
-3. Garantizar la instalación completa de todo lo que contempla `xinstall`
-   (paquetes, servicios, bootloader, usuario, NetworkManager, perfiles/
-   autoinstall) sin fallos silenciosos y con validación post-instalación.
+1. Identidad del kernel: **cerrada** el 2026-12-17 con
+   `repos/kernel-abi/src/identity.rs` (`SYSNAME="Linux"`,
+   `PRODUCT="Kavrion"`, `PRODUCT_VERSION="0.1.0"`, `RELEASE="0.1.0-kavrion"`,
+   `VERSION="#1 Kavrion 0.1.0"`, `MACHINE="x86_64"`, `VERSION_LINE="Linux
+   version 0.1.0-kavrion (Kavrion) #1 Kavrion 0.1.0"`, `OS_RELEASE=RELEASE`,
+   `VERSION_SYSCTL=VERSION`). Verificado en VM: `uname -a` ->
+   `Linux kavrion 0.1.0-kavrion #1 Kavrion 0.1.0 x86_64 GNU/Linux`;
+   `hostnamectl` -> `Operating System: Kavrion`, `Kernel: Linux 0.1.0-kavrion`;
+   `/proc/sys/kernel/osrelease` -> `0.1.0-kavrion`. El Warning/taint old-kernel
+   de systemd sigue apareciendo por la versión numérica `0.1.0` < 5.14 (benigno).
+2. Tiempo de arranque: **cerrado** el 2026-12-17 con la caché de directorios de
+   ext4 (`kernel-fs/src/ext4_fs/dir_cache.rs`, 16384 entradas LRU, invalidación
+   en mutaciones; `inode_cache.rs` con `Weak<InodeSlot>`; `readdir_inode` en
+   `ext4-ro`); QEMU/OVMF/KVM instalado pasa de ~41 s a ~28 s de pared y la línea
+   final de systemd es `Startup finished in 250ms (kernel) + 24.897s
+   (userspace) = 25.148s` (kernel ~0.25 s, userspace dominante). Evidencia:
+   `cache/live-test/install-target.qcow2` y `cache/live-test/final4-serial.log`
+   (ignorados por git).
+3. Instalación completa de `xinstall`: pendiente obligatorio restante; se está
+   gestionando en `kernel-packaging` (E2E core+autoinstalación con validación
+   post-instalación superada). Debe cubrir paquetes, servicios, bootloader,
+   usuario, NetworkManager y perfiles/autoinstall sin fallos silenciosos y con
+   validación post-instalación.

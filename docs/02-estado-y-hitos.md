@@ -261,8 +261,10 @@ El smoke **Multi-User System** está **verde en imagen release** (KVM):
 snapshot de uevents y crea `dev-ttyS0.device` (`Found device /dev/ttyS0`),
 `serial-getty@ttyS0.service` inicia sesión con autologin root y `/dev/ttyS0`
 da una shell interactiva (`uid=0`, `tty` = `/dev/ttyS0`, prompt
-`[root@kavrion ~]#`). Tiempos de referencia: ~42 s de pared en modo contenedor
-y ~60 s en `F6_SYSTEMD_NOCONTAINER=1` con login. `filemap-smoke.py` también es
+`[root@kavrion ~]#`). Tiempos de referencia del corte 2026-12-14: ~42 s de
+pared en modo contenedor y ~60 s en `F6_SYSTEMD_NOCONTAINER=1` con login (el
+corte vigente 2026-12-17 baja a ~28 s con la caché de directorios de ext4).
+`filemap-smoke.py` también es
 verde. La imagen debe compilarse con `cargo xtask image --release`: en debug el
 kernel es demasiado lento para el arranque completo.
 
@@ -322,24 +324,56 @@ opcional). La deuda detallada está en
   `systemd-hwdb-update.service` enmascarado, branding Kavrion en
   `os-release`/`issue`/systemd y login x/kavrion con `zsh`.
 
+**Identidad del kernel (2026-12-17).** `repos/kernel-abi/src/identity.rs`
+define `SYSNAME="Linux"` (compatibilidad glibc/systemd/userland),
+`PRODUCT="Kavrion"`, `PRODUCT_VERSION="0.1.0"`, `RELEASE="0.1.0-kavrion"`,
+`VERSION="#1 Kavrion 0.1.0"`, `MACHINE="x86_64"`, `VERSION_LINE="Linux version
+0.1.0-kavrion (Kavrion) #1 Kavrion 0.1.0"`, `OS_RELEASE=RELEASE` y
+`VERSION_SYSCTL=VERSION`. `uname` en `syscall/misc.rs`, `KERNEL_NAME`/
+`KERNEL_RELEASE` en `lib.rs` y procfs (`/proc/version` y
+`/proc/sys/kernel/{ostype,osrelease,version}`) usan esas constantes. Verificado
+en VM instalada: `uname -a` -> `Linux kavrion 0.1.0-kavrion #1 Kavrion 0.1.0
+x86_64 GNU/Linux`; `hostnamectl` -> `Operating System: Kavrion`, `Kernel: Linux
+0.1.0-kavrion`; `/proc/sys/kernel/osrelease` -> `0.1.0-kavrion`.
+
+**Rendimiento de arranque (2026-12-17).** `kernel-fs/src/ext4_fs/dir_cache.rs`
+añade una caché de directorios por montaje (LRU acotada a 16384 entradas;
+`BTreeMap<String, Arc<InodeSlot>>` por inodo de directorio; se invalida en
+create/mkdir/unlink/rmdir/symlink/hard_link/rename). `inode_cache.rs` guarda
+`Weak<InodeSlot>` en la tabla; los slots los poseen handles vivos y entradas de
+la caché de directorios. `lookup` consulta/llena la caché con `readdir_inode`
+(`ext4-ro/src/path.rs`). Medido en VM: `os.stat /usr/bin/ls` 1.004 ms -> 0.068
+ms; `scandir+stat` de todo `/usr/bin` 1365.6 ms -> 186.7 ms. QEMU/OVMF/KVM sobre
+imagen instalada baja de ~41 s de pared (37.3-37.7 s userspace) a ~28 s; línea
+final de systemd: `Startup finished in 250ms (kernel) + 24.897s (userspace) =
+25.148s`. Fases: firmware load 0.506s, kernel-uefi start 0.633s, kernel boot ok
+0.640s, entering userland 0.816s, systemd start 1.163s, local-fs target 11.793s,
+sysinit target 22.375s, basic target 22.881s, multi-user target 25.879s, login
+prompt 26.288s. El kernel pesa ~0.25 s; userspace es dominante.
+
 **Validación local.** `cargo test --workspace --offline`, `cargo fmt --check`,
-clippy host+UEFI y tests de packaging en verde. QEMU/OVMF (imagen release, KVM)
-llega a Multi-User en ~41 s, con 0 unidades fallidas, sin crash GLib y solo
-`kernel: enosys 467` benigno; imagen `cache/live-test/target.qcow2`, log
-`cache/live-test/final3-serial.log`.
+clippy host+UEFI y tests de packaging en verde (kernel 940 tests lib, kernel-fs
+340, kernel-abi 45, ext4-ro 31). QEMU/OVMF (imagen release, KVM) llega a
+Multi-User en ~28 s, con validación post-instalación superada (`polkit.service`
+falla en el perfil `core` mínimo, limitación conocida), sin crash GLib y solo
+`kernel: enosys 467` benigno; imagen `cache/live-test/install-target.qcow2` y log
+`cache/live-test/final4-serial.log` (ignorados por git).
 
 **Limitaciones vigentes.** `ping` falla por falta de sockets ICMP `SOCK_DGRAM`/
 `SOCK_RAW`; el DNS externo no se puede verificar en el entorno; LUKS y btrfs
-quedan fuera del MVP; `uname` 0.1.0 provoca el taint old-kernel; polkit y las
-ACL de journal tienen limitaciones.
+quedan fuera del MVP; systemd mantiene el Warning/taint old-kernel benigno por
+la versión numérica `0.1.0` (< 5.14) aunque la identidad ya es Kavrion y
+`sysname` sigue `Linux` por compatibilidad; polkit y las ACL de journal tienen
+limitaciones.
 
 **Pendientes obligatorios del propietario.**
 
-1. Identidad del kernel: `uname`/`hostnamectl` muestran Linux 0.1.0; deben
-   mostrar Kavrion sin romper la compatibilidad Linux (systemd/glibc/
-   NetworkManager/iproute2).
-2. Reducir el tiempo de arranque del kernel: medir fases (~41 s totales,
-   userspace dominante, kernel ~0.2-0.25 s).
-3. Garantizar que `xinstall` instale todo lo que contempla (paquetes,
-   servicios, bootloader, usuario, NetworkManager, perfiles/autoinstall) sin
-   fallos silenciosos y con validación post-instalación.
+1. Identidad del kernel: cerrada el 2026-12-17 con `kernel-abi::identity`
+   (`SYSNAME="Linux"`, `PRODUCT="Kavrion"`, release `0.1.0-kavrion`).
+2. Tiempo de arranque: cerrado el 2026-12-17 con la caché de directorios de
+   ext4 (~28 s de pared, kernel ~0.25 s, userspace dominante).
+3. `xinstall`: pendiente obligatorio restante; garantizar la instalación completa
+   (paquetes, servicios, bootloader, usuario, NetworkManager, perfiles/
+   autoinstall) sin fallos silenciosos y con validación post-instalación. En
+   curso en `kernel-packaging` (E2E core+autoinstalación con validación
+   post-instalación superada).

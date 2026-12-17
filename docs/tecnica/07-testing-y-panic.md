@@ -11,9 +11,10 @@ no se compila el handler (evita conflicto con `std`).
 ## Tests de host
 
 **El recuento exacto cambia con cada bloque**: ejecuta `cargo test -p kernel`
-para el número vigente de este crate. En la última revisión documentada había
-757 tests de host en este crate (2091 en el workspace a fecha de
-2026-12-14). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
+para el número vigente de este crate. En el corte 2026-12-17 había 940 tests
+lib en este crate (`kernel-fs` 340, `kernel-abi` 45, `kernel-gfx` 106 y
+`ext4-ro` 31; el total del workspace se obtiene con
+`cargo test --workspace --offline`). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
 eventfd, red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
 punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
@@ -22,10 +23,10 @@ punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 de punteros inválidos de `stat`/`fstat`/`newfstatat`/`access`/`faccessat`,
 los valores de los relojes (monótono calibrado o fallback nominal) y sus
 errores (`-EINVAL`/`-EFAULT`), y
-número desconocido (`-ENOSYS`). El total de 2091 corresponde al corte
-2026-12-14; en este corte `kernel-fs` suma 330 tests, `kernel-gfx` 106 y
-`kernel-abi` 40. Los tests de los demás crates se ejecutan aparte y no forman
-parte de los de este crate.
+número desconocido (`-ENOSYS`). En el corte 2026-12-17 `kernel` suma 940 tests
+lib, `kernel-fs` 340, `kernel-gfx` 106, `kernel-abi` 45 y `ext4-ro` 31. Los
+tests de los demás crates se ejecutan aparte y no forman parte de los de este
+crate.
 
 ### Scheduler y procesos
 

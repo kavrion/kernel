@@ -150,6 +150,18 @@ fn sethostname_setdomainname_and_uname_reflect_current_namespace() {
     assert_eq!(field(&uts.nodename), b"labhost");
     assert_eq!(field(&uts.domainname), b"lab.test");
     assert_eq!(field(&uts.sysname), b"Linux");
+    assert_eq!(
+        field(&uts.release),
+        kernel_abi::identity::RELEASE.as_bytes()
+    );
+    assert_eq!(
+        field(&uts.version),
+        kernel_abi::identity::VERSION.as_bytes()
+    );
+    assert_eq!(
+        field(&uts.machine),
+        kernel_abi::identity::MACHINE.as_bytes()
+    );
 
     let too_long = [b'x'; 65];
     assert_eq!(

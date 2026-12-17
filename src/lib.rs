@@ -51,5 +51,5 @@ pub use kernel_gfx as gfx_api;
 pub use kernel_net as net_api;
 
 /// Kernel identity reported by `uname`.
-pub const KERNEL_NAME: &str = "kernel";
-pub const KERNEL_RELEASE: &str = env!("CARGO_PKG_VERSION");
+pub const KERNEL_NAME: &str = kernel_abi::identity::PRODUCT;
+pub const KERNEL_RELEASE: &str = kernel_abi::identity::RELEASE;

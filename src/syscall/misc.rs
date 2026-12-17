@@ -31,11 +31,11 @@ pub(super) fn sys_uname(ptr: u64) -> i64 {
     };
 
     let mut uts = UtsName::default();
-    set_uts_field(&mut uts.sysname, "Linux");
+    set_uts_field(&mut uts.sysname, kernel_abi::identity::SYSNAME);
     set_uts_bytes(&mut uts.nodename, &crate::process::uts::current_hostname());
-    set_uts_field(&mut uts.release, crate::KERNEL_RELEASE);
-    set_uts_field(&mut uts.version, "kavrion");
-    set_uts_field(&mut uts.machine, "x86_64");
+    set_uts_field(&mut uts.release, kernel_abi::identity::RELEASE);
+    set_uts_field(&mut uts.version, kernel_abi::identity::VERSION);
+    set_uts_field(&mut uts.machine, kernel_abi::identity::MACHINE);
     set_uts_bytes(
         &mut uts.domainname,
         &crate::process::uts::current_domainname(),

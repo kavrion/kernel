@@ -45,7 +45,8 @@ espere.
 En la imagen instalada, `xinstall` deja `getty@tty1` habilitado, el login de
 x/kavrion con `zsh`, el branding Kavrion en `os-release`/`issue`/systemd y el
 hwdb pregenerado con `systemd-hwdb-update.service` enmascarado. QEMU/OVMF
-alcanza Multi-User con 0 unidades fallidas y sin crash GLib; el único
+alcanza Multi-User con validación post-instalación superada (`polkit.service`
+falla en el perfil `core` mínimo, limitación conocida) y sin crash GLib; el único
 diagnóstico `kernel: enosys` es el 467 benigno.
 
 ## Fixture busybox opcional
