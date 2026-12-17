@@ -56,18 +56,16 @@ const CLONE_THREAD: u64 = 0x0001_0000;
 const CLONE_CLEAR_SIGHAND: u64 = 0x0000_0001_0000_0000;
 /// `CLONE_INTO_CGROUP` (bit 33): spawn in the cgroup referenced by `cgroup`.
 const CLONE_INTO_CGROUP: u64 = 0x0000_0002_0000_0000;
-/// Namespace-creation flags, rejected like the legacy `clone` path.
-const CLONE_NAMESPACE_FLAGS: u64 = 0x0000_0080
-    | 0x0002_0000
-    | 0x0200_0000
-    | 0x0400_0000
-    | 0x0800_0000
-    | 0x1000_0000
-    | 0x2000_0000
-    | 0x4000_0000;
+/// `CLONE_NEWUTS`: fork-like children may start in a fresh UTS namespace.
+const CLONE_NEWUTS: u64 = 0x0400_0000;
+/// Namespace-creation flags not modelled, rejected like the legacy `clone`
+/// path.
+const CLONE_NAMESPACE_FLAGS: u64 =
+    0x0000_0080 | 0x0002_0000 | 0x0200_0000 | 0x0800_0000 | 0x1000_0000 | 0x2000_0000 | 0x4000_0000;
 /// Flags the fork path can serve. The rest of the sharing/settid bits are
 /// `EINVAL` instead of being silently dropped.
-const CLONE_FORK_SUPPORTED: u64 = CLONE_VM | CLONE_VFORK | CLONE_CLEAR_SIGHAND | CLONE_PIDFD;
+const CLONE_FORK_SUPPORTED: u64 =
+    CLONE_VM | CLONE_VFORK | CLONE_CLEAR_SIGHAND | CLONE_PIDFD | CLONE_NEWUTS;
 /// Highest accepted `exit_signal` (`_NSIG`).
 const SIGNAL_MAX: u64 = 64;
 /// `CLONE_PIDFD` marks the new descriptor close-on-exec, as Linux does.
@@ -198,6 +196,9 @@ fn validate_args(args: &CloneArgs) -> Result<(), Errno> {
         return Err(Errno::EINVAL);
     }
     let thread = flags & CLONE_THREAD != 0;
+    if thread && flags & CLONE_NEWUTS != 0 {
+        return Err(Errno::EINVAL);
+    }
     if thread && args.exit_signal != 0 {
         return Err(Errno::EINVAL);
     }

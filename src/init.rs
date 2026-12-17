@@ -44,7 +44,7 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     console.write_str("\n");
 
     kernel_core::arch::init();
-    console.write_str("kernel: arch ok\n");
+    console.write_str("kernel: cpu ok\n");
 
     // Native `syscall`/`iretq` entry plus the registered dispatcher. Must run
     // after the GDT/TSS and before any transition to ring 3.

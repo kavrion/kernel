@@ -298,15 +298,12 @@ const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 /// `CLONE_CHILD_SETTID`: store the child PID in `ctid`.
 const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
-/// Flags that create a new kernel namespace; none are supported in F2.
-const CLONE_NAMESPACE_FLAGS: u64 = 0x0000_0080
-    | 0x0002_0000
-    | 0x0200_0000
-    | 0x0400_0000
-    | 0x0800_0000
-    | 0x1000_0000
-    | 0x2000_0000
-    | 0x4000_0000;
+/// `CLONE_NEWUTS`: child starts in a fresh copy of the UTS namespace.
+const CLONE_NEWUTS: u64 = 0x0400_0000;
+/// Namespace flags not modelled yet (time, mount, cgroup, ipc, user, pid and
+/// net); `CLONE_NEWUTS` is handled by the fork path below.
+const CLONE_NAMESPACE_FLAGS: u64 =
+    0x0000_0080 | 0x0002_0000 | 0x0200_0000 | 0x0800_0000 | 0x1000_0000 | 0x2000_0000 | 0x4000_0000;
 /// Thread flags understood by this kernel. glibc's pthread_create uses this
 /// set; anything else is rejected instead of silently ignored.
 const CLONE_THREAD_SUPPORTED: u64 = CLONE_VM
@@ -343,17 +340,26 @@ pub(super) fn clone_is_fork(flags: u64) -> bool {
 /// creates a sibling slot that shares the leader address space, descriptors,
 /// VMAs, cwd, umask and signal actions. `CLONE_SETTLS` sets the child FS base,
 /// `CLONE_PARENT_SETTID`/`CLONE_CHILD_SETTID` write the new PID to `ptid`/`ctid`
-/// and `CLONE_CHILD_CLEARTID` remembers `ctid` for exit. Namespace flags are
-/// `EINVAL`; the call without `CLONE_THREAD` keeps the fork-like behavior.
+/// and `CLONE_CHILD_CLEARTID` remembers `ctid` for exit. `CLONE_NEWUTS` gives a
+/// fork-like child a fresh UTS namespace (`CAP_SYS_ADMIN`); every other
+/// namespace flag is `EINVAL`. The call without `CLONE_THREAD` keeps the
+/// fork-like behavior.
 pub(super) fn sys_clone(flags: u64, child_stack: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     if flags & CLONE_NAMESPACE_FLAGS != 0 {
         return Errno::EINVAL.as_i64();
     }
     if clone_is_fork(flags) {
-        let pid = if child_stack == 0 {
+        let new_uts = flags & CLONE_NEWUTS != 0;
+        let stack = (child_stack != 0).then_some(child_stack);
+        let pid = if new_uts {
+            match crate::process::fork_with_stack_namespace(stack, true) {
+                Ok(pid) => pid as i64,
+                Err(error) => error.as_errno().as_i64(),
+            }
+        } else if child_stack == 0 {
             sys_fork()
         } else {
-            match crate::process::fork_with_stack(Some(child_stack)) {
+            match crate::process::fork_with_stack(stack) {
                 Ok(pid) => pid as i64,
                 Err(error) => error.as_errno().as_i64(),
             }

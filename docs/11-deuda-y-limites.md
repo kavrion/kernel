@@ -150,7 +150,9 @@ estado verificado, en [docs/README.md](README.md).
   `MAP_SHARED` escribibles existen solo para tmpfs (`shared_writable`) y hacen
   writeback al inodo al desmapear, al reapear o en `msync`, sin páginas sucias
   por página ni coherencia fuerte con `write(2)`/`truncate(2)` concurrentes.
-- `openat2` (437) y `rseq` (334) siguen devolviendo `-ENOSYS`; `statfs` (137),
+- `openat2` (437) implementa el subconjunto `open_how` v0 con `resolve == 0`
+  (sin `RESOLVE_*`) y `rseq` (334) valida registro/desregistro pero devuelve
+  `-EOPNOTSUPP` al registrar (sin estado restartable real); `statfs` (137),
   `faccessat2` (439), `fchmodat2` (452), `rt_sigtimedwait` (128), `kcmp` (312),
   `fchdir` (81), `mremap` (25), `splice` (275), `ioprio_set`/`ioprio_get`
   (251/252), `unshare`/`setns` (272/308), `seccomp` (317) y la API nueva de
@@ -249,17 +251,26 @@ Validado en las oleadas posteriores (release KVM, logs en `cache/f6/logs/`):
 - **Servicios de usuario:** `dbus-broker`, `dm-event.socket`,
   `systemd-coredump.socket`, `/dev/log`, `ldconfig -X`, el lock de consola y el
   reloj/uptime calibrado funcionan; `shadow.service` dejó de fallar al añadir
-  `ioprio_set/get`. Quedan ENOSYS benignos no bloqueantes en la VM
-  (`settimeofday` 164, `fadvise64` 221, `add_key` 248, `name_to_handle_at` 303,
-  `bpf` 321, `copy_file_range` 326, `rseq` 334, `openat2` 437, `setxattrat`
-  463).
+  `ioprio_set/get`. `settimeofday` (164), `fadvise64` (221), `add_key` (248),
+  `name_to_handle_at` (303), `bpf` (321), `copy_file_range` (326), `rseq`
+  (334), `openat2` (437) y `setxattrat` (463) ya están despachados con
+  validación y errores honestos (sin log de `ENOSYS`). Límites: `openat2` solo
+  `open_how` v0 sin flags `RESOLVE_*`; `rseq` no registra estado real
+  (`-EOPNOTSUPP`), `bpf`/`add_key`/`name_to_handle_at` responden
+  `-EOPNOTSUPP`; `settimeofday` ajusta el epoch con granularidad de segundos y
+  rechaza tiempos anteriores al origen monótono; `copy_file_range` trabaja solo
+  entre ficheros regulares; `setxattrat` hereda la resolución de xattrs
+  existente.
 - **Sandbox real de systemd:** namespace de montaje por proceso
   (`unshare`/`setns` de `CLONE_NEWNS`), `open_tree` y `mount_setattr`, seccomp
   BPF clásico, `security.capability`/file capabilities y permisos POSIX DAC en
   VFS; `fsconfig` aplica `tmpfs mode=`/`size=`/`uid=`/`gid=`/`nr_inodes=`.
-  Quedan `fspick` en `-EOPNOTSUPP`, propagación de montajes no-op, otros
-  namespaces (`user`/`pid`/`net`/`uts`/`ipc`/`cgroup`) `EINVAL`, `IDMAP`/user
-  namespaces sin soporte y notificación de usuario de seccomp (`NEW_LISTENER`
+  UTS (`CLONE_NEWUTS`, `unshare`/`setns`, `/proc/.../ns/uts`,
+  `sethostname`/`setdomainname`, hostname/domainname por namespace en
+  `/proc/sys/kernel/`) está soportado; quedan `fspick` en `-EOPNOTSUPP`,
+  propagación de montajes no-op, otros namespaces
+  (`user`/`pid`/`net`/`ipc`/`cgroup`/`time`) `EINVAL`, `IDMAP`/user namespaces
+  sin soporte y notificación de usuario de seccomp (`NEW_LISTENER`
   `-EOPNOTSUPP`).
 - **cgroup2:** `memory.*`/`pids.*`/`cpu.*` basicos existen; `cgroup.events`
   emite transiciones `populated`/`frozen` por hook (`set_event_hook`) y `rmdir`
@@ -277,10 +288,17 @@ Validado en las oleadas posteriores (release KVM, logs en `cache/f6/logs/`):
   ruta. El shim de laboratorio ya no es necesario (`F6_SYSTEMD_SHIM=0` y
   `WAYLAND_SMOKE_SHIM=0` por defecto).
 - **Netlink:** `NETLINK_ROUTE` tiene provider conectado en
-  `kernel/src/net/route.rs` con inventario `lo` + interfaz activa,
-  `GETLINK`/`GETADDR`/`GETROUTE`, validación NEW/SET/DEL y hotplug multicast al
-  publicar la pila; no modela rutas reales ni `NETLINK_PKTINFO`; la cola
-  descarta el mensaje nuevo al llenarse y faltan fuzzers.
+  `kernel/src/net/route.rs` con inventario `lo` + interfaz activa, direcciones,
+  rutas derivadas de la configuración de arranque y vecinos ARP;
+  GETLINK/GETADDR/GETROUTE/GETNEIGH con filtros y ACK/DONE correctos,
+  NEW/SET/DEL de enlace/dirección/ruta/vecino con multicast a los grupos
+  rtnetlink, `SOL_NETLINK` booleano y `NETLINK_PKTINFO`/cmsg, `MSG_PEEK|
+  MSG_TRUNC` y `NETLINK_GENERIC` mínimo de controlador. El provider real no
+  aplica mutaciones de enlace/addr/ruta/vecino de la interfaz activa
+  (`-EOPNOTSUPP`; `lo` usa overlay) porque la pila no tiene FIB mutable ni
+  rutas por interfaz; sin multipath/`RTA_VIA`/`RTA_SRC`, TLVs de ACK extendido,
+  rings RX/TX, `NETLINK_AUDIT` ni familias genéricas reales; la cola descarta
+  el mensaje nuevo al llenarse y faltan fuzzers.
 - **DRM/KMS:** `/dev/dri/card0` y `/dev/dri/renderD128` (no master) con GEM,
   propiedades/blobs, plano primario, `MODE_ATOMIC` y eventos vblank; sin cursor,
   flip asíncrono, modifiers, PRIME (cap 0, `EOPNOTSUPP`), syncobj, leases ni más

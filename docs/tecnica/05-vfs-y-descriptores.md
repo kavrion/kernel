@@ -404,8 +404,9 @@ glibc pasa `AT_FDCWD` con la mitad alta a cero. `openat`, `newfstatat`, `statx`,
 `faccessat`, `unlinkat`, `readlinkat`, `mkdirat`, `symlinkat`, `linkat`,
 `renameat`, `fchmodat`, `fchownat` y `utimensat` de ruta usan esta resolución. La ruta
 se guarda al abrir: si el directorio se renombra o se mueve el montaje después,
-la resolución relativa puede quedar obsoleta. No hay `openat2`, `faccessat2`,
-`fchmodat2` ni resolución por dentry.
+la resolución relativa puede quedar obsoleta. `openat2` cubre `open_how` v0
+con `resolve == 0` (delega en `openat`), `faccessat2`/`fchmodat2` existen y no
+hay resolución por dentry.
 
 ## xattrs
 
@@ -653,9 +654,9 @@ Operaciones sobre el descriptor:
 | Operación | Comportamiento |
 |---|---|
 | `read`/`write` | `fd_read`/`fd_write` delegan en `NetSocket::read`/`write`; `read` sin datos duerme con `Pending::NetRead`, TCP devuelve 0 tras FIN/RST y `write` TCP acepta un MSS; UDP `write` usa el peer conectado |
-| `recvfrom`/`sendto` | UDP: el primero devuelve el origen y el segundo exige `sockaddr`; TCP: dirección nula usa el stream conectado y `sendto` no nula da `-EISCONN`; AF_UNIX soporta pathname/abstract/`socketpair` y `SOCK_SEQPACKET` (conexión con límites de mensaje, `sendto` con dirección en seqpacket da `-EISCONN`), netlink usa `sockaddr_nl`; `flags` acepta `MSG_DONTWAIT`/`MSG_NOSIGNAL`/`MSG_CMSG_CLOEXEC` y netlink la sonda `MSG_PEEK|MSG_TRUNC` con `len=0` |
-| `recvmsg`/`sendmsg` | iovecs y control en todas las familias; `sendmsg` AF_UNIX datagram/stream/seqpacket con `sockaddr_un` o peer y `SCM_RIGHTS` (seqpacket adjunta metadatos a cada mensaje); `recvmsg` entrega `SCM_CREDENTIALS` (netlink/AF_UNIX con `SO_PASSCRED`; en streams son las credenciales del primer byte), `SCM_RIGHTS` (instala el mismo `FdObject` compartido, también cross-slot, `MSG_CMSG_CLOEXEC`, cierra no entregados y marca `MSG_CTRUNC`) y cmsgs de timestamp OLD/NEW; `MSG_TRUNC`/`MSG_CTRUNC` (seqpacket consume el mensaje y marca `MSG_TRUNC` si no cabe) |
-| `setsockopt`/`getsockopt` | `SOL_SOCKET` (timestamps OLD/NEW, `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` estructurales, `SO_RCVBUF`/`SO_SNDBUF` duplicados con topes y mínimos Linux, `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` con `CAP_NET_ADMIN`, `SO_PEERCRED` en `AF_UNIX`), `IPPROTO_IP`/`TCP_NODELAY` y `SOL_NETLINK` ADD/DROP/LIST_MEMBERSHIPS; `SO_TYPE` devuelve `SOCK_SEQPACKET` en UNIX seqpacket, `SO_ACCEPTCONN` refleja `listen`; tamaños/punteros inválidos `-EINVAL`/`-EFAULT`, opción desconocida `-ENOPROTOOPT` |
+| `recvfrom`/`sendto` | UDP: el primero devuelve el origen y el segundo exige `sockaddr`; TCP: dirección nula usa el stream conectado y `sendto` no nula da `-EISCONN`; AF_UNIX soporta pathname/abstract/`socketpair` y `SOCK_SEQPACKET` (conexión con límites de mensaje, `sendto` con dirección en seqpacket da `-EISCONN`), netlink usa `sockaddr_nl`; `flags` acepta `MSG_DONTWAIT`/`MSG_NOSIGNAL`/`MSG_CMSG_CLOEXEC`; en netlink `MSG_PEEK`/`MSG_PEEK|MSG_TRUNC` no consumen y devuelven `datagram_len` |
+| `recvmsg`/`sendmsg` | iovecs y control en todas las familias; `sendmsg` AF_UNIX datagram/stream/seqpacket con `sockaddr_un` o peer y `SCM_RIGHTS` (seqpacket adjunta metadatos a cada mensaje); `recvmsg` entrega `SCM_CREDENTIALS` (netlink/AF_UNIX con `SO_PASSCRED`; en streams son las credenciales del primer byte), `SCM_RIGHTS` (instala el mismo `FdObject` compartido, también cross-slot, `MSG_CMSG_CLOEXEC`, cierra no entregados y marca `MSG_CTRUNC`), cmsgs de timestamp OLD/NEW y `NETLINK_PKTINFO` en netlink; `MSG_PEEK`/`MSG_TRUNC` netlink no consumen y reportan `datagram_len`; `MSG_TRUNC`/`MSG_CTRUNC` (seqpacket consume el mensaje y marca `MSG_TRUNC` si no cabe) |
+| `setsockopt`/`getsockopt` | `SOL_SOCKET` (timestamps OLD/NEW, `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` estructurales, `SO_RCVBUF`/`SO_SNDBUF` duplicados con topes y mínimos Linux, `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` con `CAP_NET_ADMIN`, `SO_PEERCRED` en `AF_UNIX`), `IPPROTO_IP`/`TCP_NODELAY` y `SOL_NETLINK` ADD/DROP/LIST más booleanas `PKTINFO`/`BROADCAST_ERROR`/`NO_ENOBUFS`/`LISTEN_ALL_NSID`/`CAP_ACK`/`EXT_ACK`/`GET_STRICT_CHK`; `SO_TYPE` devuelve `SOCK_SEQPACKET` en UNIX seqpacket, `SO_ACCEPTCONN` refleja `listen`; tamaños/punteros inválidos `-EINVAL`/`-EFAULT`, opción desconocida `-ENOPROTOOPT` |
 | `lseek` | `-ESPIPE` (no hay cursor) |
 | `ioctl` | `-ENOTTY` (no es tty) |
 | `getdents` | `-ENOTDIR` |
@@ -775,7 +776,8 @@ del overlay persistente trata el listado no soportado como vacío) ni envía
 `Tfsync`: `fsync`/`fdatasync` validan el fd y devuelven 0. Cada
 operación usa un fid temporal, `UTIME_NOW` fija la época y la ruta de los
 wrappers creados antes de un rename queda obsoleta. `faccessat2` y
-`fchmodat2` ya están implementados; `openat2` sigue sin existir. Los límites
+`fchmodat2` ya están implementados; `openat2` cubre solo `open_how` v0 sin
+`RESOLVE_*`. Los límites
 de pipes, terminal e IPC están en `04-ipc-terminal-proc.md`.
 
 El heap es una arena estática de 128 MiB gestionada por el crate

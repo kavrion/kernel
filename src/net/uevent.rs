@@ -55,8 +55,8 @@ struct Inventory {
     chars: Vec<(String, u32, u32)>,
     /// `(name, major, minor)` of the fixed terminal nodes.
     ttys: Vec<(String, u32, u32)>,
-    /// Active network interface name, if the stack is up.
-    net: Option<String>,
+    /// Network interfaces and their kernel ifindex values.
+    net: Vec<(String, u32)>,
 }
 
 /// Read the live registries without blocking or touching hardware.
@@ -79,7 +79,10 @@ fn live_inventory() -> Inventory {
             inventory.ttys.push((String::from(name), major, minor));
         }
     }
-    inventory.net = super::interface_name();
+    inventory.net.push((String::from("lo"), 1));
+    if let Some(interface) = super::interface_name() {
+        inventory.net.push((interface, 2));
+    }
     inventory
 }
 
@@ -214,9 +217,13 @@ fn snapshot_messages(inventory: &Inventory) -> Vec<Vec<u8>> {
             &extras,
         ));
     }
-    if let Some(interface) = &inventory.net {
+    for (interface, ifindex) in &inventory.net {
         let devpath = format!("/devices/virtual/net/{interface}");
-        let extras = [("INTERFACE", interface.as_str())];
+        let ifindex = ifindex.to_string();
+        let extras = [
+            ("INTERFACE", interface.as_str()),
+            ("IFINDEX", ifindex.as_str()),
+        ];
         messages.push(format_uevent(
             "add",
             &devpath,
@@ -302,7 +309,7 @@ mod tests {
             ],
             chars: alloc::vec![(String::from("input/event0"), 13, 64)],
             ttys: alloc::vec![(String::from("ttyS0"), 4, 64)],
-            net: Some(String::from("eth0")),
+            net: alloc::vec![(String::from("eth0"), 2), (String::from("lo"), 1)],
         }
     }
 
@@ -335,7 +342,7 @@ mod tests {
     #[test]
     fn uevent_formatter_encodes_lab_devices() {
         let messages = snapshot_messages(&inventory());
-        assert_eq!(messages.len(), 6);
+        assert_eq!(messages.len(), 7);
 
         let disk = find(&messages, "DEVPATH=/devices/virtual/block/vda\0");
         assert_eq!(first_token(disk), b"add@/devices/virtual/block/vda");
@@ -366,6 +373,11 @@ mod tests {
         let net = find(&messages, "DEVPATH=/devices/virtual/net/eth0\0");
         assert_eq!(property(net, "SUBSYSTEM"), b"net");
         assert_eq!(property(net, "INTERFACE"), b"eth0");
+        assert_eq!(property(net, "IFINDEX"), b"2");
+
+        let loopback = find(&messages, "DEVPATH=/devices/virtual/net/lo\0");
+        assert_eq!(property(loopback, "INTERFACE"), b"lo");
+        assert_eq!(property(loopback, "IFINDEX"), b"1");
     }
 
     #[test]

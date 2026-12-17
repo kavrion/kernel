@@ -116,7 +116,9 @@ pila (`kernel-net::NetStack`) no conoce procesos. El puente es
   `SO_PASSRIGHTS`, buffers/timeouts, timestamps OLD/NEW y
   `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`), `IPPROTO_IP`/`IPPROTO_TCP` y
   `SOL_NETLINK` (`NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/
-  `NETLINK_LIST_MEMBERSHIPS`). Validan tamaños y punteros (`-EINVAL`/`-EFAULT`),
+  `NETLINK_LIST_MEMBERSHIPS` y booleanas `PKTINFO`/`BROADCAST_ERROR`/
+  `NO_ENOBUFS`/`LISTEN_ALL_NSID`/`CAP_ACK`/`EXT_ACK`/`GET_STRICT_CHK`). Validan
+  tamaños y punteros (`-EINVAL`/`-EFAULT`),
   devuelven `-ENOPROTOOPT` para nivel/opción desconocidos y `-ENOTSOCK` para
   descriptores que no son socket; los filtros BPF se aceptan como no-op
   estructural.
@@ -312,7 +314,14 @@ decimal o `-1`, y `truncate(0)`; guarda el último pid escritor),
 resto de nodos sigue rechazando escrituras con `-EROFS`.
 `meminfo` usa frames libres y page cache (`PageCachePages`, `PageCachePinned`,
 `PageCacheRefs`); algunos contadores (`PageTables`, `Buffers`, `starttime`, RSS)
-son aproximados o cero.
+son aproximados o cero. `/proc/sys/kernel/hostname` y `domainname` leen y
+escriben el namespace UTS actual a través de métodos opcionales de
+`ProcBackend` (`hostname`/`domainname`/`set_hostname`/`set_domainname`); la
+escritura exige `CAP_SYS_ADMIN` y mantiene el fallback estático cuando no hay
+backend. Los enlaces mágicos `/proc/{self,pid}/ns/uts` (y `/ns/mnt`) se
+resuelven en el VFS con `readlink` `uts:[id]`/`mnt:[id]`, `stat`/`lstat` y
+`open` como descriptor de namespace para `setns`; `/proc/self/ns` no aparece en
+`readdir`.
 
 ## Consola de framebuffer (F4.0 preview)
 
@@ -362,8 +371,10 @@ externo modifica el framebuffer.
   mucho un MSS. Hay `listen`/`accept`/`accept4`, `socketpair`, `sendmsg`/
   `recvmsg` para todas las familias y `setsockopt`/`getsockopt` con timestamps,
   credenciales y `SOL_NETLINK`; faltan retransmisión/RTO/ventana dinámica, `O_NONBLOCK`
-  general en UDP/TCP, IPv6, DHCP/DNS en kernel, `SCM_PIDFD`, `NETLINK_PKTINFO`,
+  general en UDP/TCP, IPv6, DHCP/DNS en kernel, `SCM_PIDFD`,
   timestamps de hardware y filtros BPF reales. netlink cubre
+  `ROUTE`/`KOBJECT_UEVENT`/`GENERIC` mínimo con rutas, vecinos, multicast,
+  ACK/DONE, opciones booleanas y `NETLINK_PKTINFO`,
   `ROUTE`/`KOBJECT_UEVENT` con grupos 1/2/3, unicast/multicast, `SCM_CREDENTIALS`
   en `recvmsg` y hook de `/sys/.../uevent`. La pila descarta fragmentos IPv4 y no
   calcula checksum UDP de salida.

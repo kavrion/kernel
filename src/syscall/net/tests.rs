@@ -754,7 +754,7 @@ mod netlink {
         );
         fd_close(0, socket).unwrap();
 
-        for protocol in [1u32, 16, u32::MAX] {
+        for protocol in [1u32, 17, u32::MAX] {
             assert_eq!(
                 dispatch(
                     nr::SOCKET,

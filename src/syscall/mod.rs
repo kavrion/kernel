@@ -16,11 +16,13 @@ mod cred;
 mod fchdir;
 mod flock;
 mod fs;
+mod fs_extra;
 mod futex;
 mod inotify;
 mod io;
 mod ioprio;
 mod misc;
+mod misc_extra;
 mod mm;
 mod mount_api;
 mod namespace;
@@ -80,6 +82,7 @@ use fs::{
     sys_rmdir, sys_stat, sys_statfs, sys_statx, sys_symlinkat, sys_sync, sys_truncate, sys_umount2,
     sys_unlink, sys_unlinkat, sys_utimensat,
 };
+use fs_extra::{sys_copy_file_range, sys_fadvise64, sys_openat2, sys_setxattrat};
 use futex::{sys_futex, sys_get_robust_list, sys_set_robust_list};
 use inotify::{sys_inotify_add_watch, sys_inotify_init, sys_inotify_init1, sys_inotify_rm_watch};
 use io::{
@@ -91,12 +94,13 @@ use misc::{
     sys_arch_prctl, sys_eventfd, sys_eventfd2, sys_getrandom, sys_keyctl, sys_memfd_create,
     sys_prctl, sys_reboot, sys_sysinfo, sys_uname,
 };
+use misc_extra::{sys_add_key, sys_bpf, sys_name_to_handle_at, sys_rseq};
 use mm::{sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_msync, sys_munmap};
 use mount_api::{
     sys_fsconfig, sys_fsmount, sys_fsopen, sys_fspick, sys_mount_setattr, sys_move_mount,
     sys_open_tree,
 };
-use namespace::{sys_setns, sys_unshare};
+use namespace::{sys_setdomainname, sys_sethostname, sys_setns, sys_unshare};
 use net::{
     sys_accept, sys_bind, sys_connect, sys_getpeername, sys_getsockname, sys_getsockopt,
     sys_listen, sys_recvfrom, sys_recvmsg, sys_sendmmsg, sys_sendmsg, sys_sendto, sys_setsockopt,
@@ -125,8 +129,8 @@ pub(crate) use time::{
 };
 use time::{
     sys_alarm, sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_getitimer,
-    sys_gettimeofday, sys_nanosleep, sys_setitimer, sys_time, sys_timerfd_create,
-    sys_timerfd_gettime, sys_timerfd_settime,
+    sys_getrusage, sys_gettimeofday, sys_nanosleep, sys_setitimer, sys_settimeofday, sys_time,
+    sys_timerfd_create, sys_timerfd_gettime, sys_timerfd_settime,
 };
 use xattr::{
     sys_fgetxattr, sys_flistxattr, sys_fremovexattr, sys_fsetxattr, sys_getxattr, sys_lgetxattr,
@@ -287,6 +291,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::PWRITEV => sys_pwritev(a1, a2, a3, a4),
         nr::OPEN => sys_openat(at::FDCWD as i64, a1, a2, a3),
         nr::OPENAT => sys_openat(a1 as i64, a2, a3, a4),
+        nr::OPENAT2 => sys_openat2(a1, a2, a3, a4),
         nr::CLOSE => sys_close(a1),
         nr::CLOSE_RANGE => sys_close_range(a1, a2, a3),
         nr::DUP => sys_dup(a1),
@@ -301,7 +306,15 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::LSEEK => sys_lseek(a1, a2, a3),
         nr::NANOSLEEP => sys_nanosleep(a1),
         nr::GETTIMEOFDAY => sys_gettimeofday(a1),
+        nr::GETRUSAGE => sys_getrusage(a1, a2),
+        nr::SETTIMEOFDAY => sys_settimeofday(a1, a2),
         nr::TIME => sys_time(a1),
+        nr::FADVISE64 => sys_fadvise64(a1, a2, a3, a4),
+        nr::COPY_FILE_RANGE => sys_copy_file_range(a1, a2, a3, a4, a5, a6),
+        nr::ADD_KEY => sys_add_key(a1, a2, a3, a4, a5),
+        nr::NAME_TO_HANDLE_AT => sys_name_to_handle_at(a1, a2, a3, a4, a5),
+        nr::BPF => sys_bpf(a1, a2, a3),
+        nr::RSEQ => sys_rseq(a1, a2, a3, a4),
         nr::CLOCK_GETTIME => sys_clock_gettime(a1, a2),
         nr::CLOCK_GETRES => sys_clock_getres(a1, a2),
         nr::CLOCK_NANOSLEEP => sys_clock_nanosleep(a1, a2, a3),
@@ -411,6 +424,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::SYNC => sys_sync(),
         nr::UTIMENSAT => sys_utimensat(a1, a2, a3, a4),
         nr::SETXATTR => sys_setxattr(a1, a2, a3, a4, a5),
+        nr::SETXATTRAT => sys_setxattrat(a1, a2, a3, a4, a5, a6),
         nr::LSETXATTR => sys_lsetxattr(a1, a2, a3, a4, a5),
         nr::FSETXATTR => sys_fsetxattr(a1, a2, a3, a4, a5),
         nr::GETXATTR => sys_getxattr(a1, a2, a3, a4),
@@ -423,6 +437,8 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::LREMOVEXATTR => sys_lremovexattr(a1, a2),
         nr::FREMOVEXATTR => sys_fremovexattr(a1, a2),
         nr::UNAME => sys_uname(a1),
+        nr::SETHOSTNAME => sys_sethostname(a1, a2),
+        nr::SETDOMAINNAME => sys_setdomainname(a1, a2),
         nr::SYSINFO => sys_sysinfo(a1),
         nr::PRCTL => sys_prctl(a1, a2, a3, a4, a5),
         nr::ARCH_PRCTL => sys_arch_prctl(a1, a2),

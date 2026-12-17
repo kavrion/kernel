@@ -5,8 +5,8 @@
 //! `shutdown`,
 //! `getsockname`, `getpeername`, `setsockopt` y `getsockopt` sobre `AF_INET`,
 //! `AF_UNIX` (stream/datagram/seqpacket, pathname y abstract) y `AF_NETLINK`
-//! (`NETLINK_ROUTE` y `NETLINK_KOBJECT_UEVENT`). `socket(AF_NETLINK,
-//! SOCK_RAW|SOCK_DGRAM, 0|15)` crea un socket netlink; `bind` valida un
+//! (`NETLINK_ROUTE`, `NETLINK_KOBJECT_UEVENT` y `NETLINK_GENERIC` mínimo).
+//! `socket(AF_NETLINK, SOCK_RAW|SOCK_DGRAM, 0|15|16)` crea un socket netlink; `bind` valida un
 //! `sockaddr_nl` y guarda pid/grupos, `getsockname` los devuelve y
 //! `sendto`/`sendmsg` reparten unicast por `nl_pid` y multicast por
 //! `nl_groups` (el kernel uevent recibe solo grupo 1, con pid 0 y credenciales
@@ -45,7 +45,10 @@
 //! `SO_PASSRIGHTS` se acepta y `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` validan
 //! el `sock_fprog` y lo aceptan como no-op (el filtrado BPF real queda en
 //! userspace). `SOL_NETLINK` implementa `NETLINK_ADD_MEMBERSHIP`,
-//! `NETLINK_DROP_MEMBERSHIP` y `NETLINK_LIST_MEMBERSHIPS`.
+//! `NETLINK_DROP_MEMBERSHIP`, `NETLINK_LIST_MEMBERSHIPS` y las opciones
+//! booleanas `PKTINFO`/`BROADCAST_ERROR`/`NO_ENOBUFS`/`LISTEN_ALL_NSID`/
+//! `CAP_ACK`/`EXT_ACK`/`GET_STRICT_CHK`; `recvmsg` netlink admite
+//! `MSG_PEEK`/`MSG_TRUNC` y añade `NETLINK_PKTINFO` cuando está activo.
 //!
 //! Cambios sintéticos en `/sys/.../uevent` se reenvían al grupo kernel 1
 //! mediante el hook instalado por `crate::net::uevent`.
@@ -155,8 +158,22 @@ const SOL_NETLINK: u64 = 270;
 const NETLINK_ADD_MEMBERSHIP: u64 = 1;
 /// `NETLINK_DROP_MEMBERSHIP`.
 const NETLINK_DROP_MEMBERSHIP: u64 = 2;
+/// `NETLINK_PKTINFO`.
+const NETLINK_PKTINFO: u64 = 3;
+/// `NETLINK_BROADCAST_ERROR`.
+const NETLINK_BROADCAST_ERROR: u64 = 4;
+/// `NETLINK_NO_ENOBUFS`.
+const NETLINK_NO_ENOBUFS: u64 = 5;
+/// `NETLINK_LISTEN_ALL_NSID`.
+const NETLINK_LISTEN_ALL_NSID: u64 = 8;
 /// `NETLINK_LIST_MEMBERSHIPS`.
 const NETLINK_LIST_MEMBERSHIPS: u64 = 9;
+/// `NETLINK_CAP_ACK`.
+const NETLINK_CAP_ACK: u64 = 10;
+/// `NETLINK_EXT_ACK`.
+const NETLINK_EXT_ACK: u64 = 11;
+/// `NETLINK_GET_STRICT_CHK`.
+const NETLINK_GET_STRICT_CHK: u64 = 12;
 
 /// Resuelve el slot de descriptores del proceso actual.
 ///
@@ -720,10 +737,24 @@ fn collect_send_payload(iov_ptr: u64, iov_len: u64) -> Result<alloc::vec::Vec<u8
 /// cmsg. `MSG_PEEK` is intentionally still `EINVAL`: the receive queues do
 /// not expose a non-destructive peek yet.
 fn recv_flags(flags: u64) -> Result<(bool, bool), Errno> {
-    if flags & !(RECV_FLAGS | MSG_PEEK) != 0 {
+    if flags & !(RECV_FLAGS | MSG_PEEK | u64::from(MSG_TRUNC)) != 0 {
         return Err(Errno::EINVAL);
     }
     Ok((flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0))
+}
+
+/// Decode the supported boolean `SOL_NETLINK` options.
+fn is_netlink_bool_option(optname: u64) -> bool {
+    matches!(
+        optname,
+        NETLINK_PKTINFO
+            | NETLINK_BROADCAST_ERROR
+            | NETLINK_NO_ENOBUFS
+            | NETLINK_LISTEN_ALL_NSID
+            | NETLINK_CAP_ACK
+            | NETLINK_EXT_ACK
+            | NETLINK_GET_STRICT_CHK
+    )
 }
 
 /// Validate `accept4` flags and return `(cloexec, nonblock)`.
@@ -1054,6 +1085,7 @@ pub(super) fn sys_recvfrom(
         Ok(flags) => flags,
         Err(errno) => return errno.as_i64(),
     };
+    let trunc_flag = flags & u64::from(MSG_TRUNC) != 0;
     let socket = match socket_for(fd) {
         Ok(socket) => socket,
         Err(errno) => return errno.as_i64(),
@@ -1115,14 +1147,16 @@ pub(super) fn sys_recvfrom(
             Err(error) => error.as_errno().as_i64(),
         };
     }
-    if peek {
-        return Errno::EINVAL.as_i64();
-    }
     if let NetSocket::Netlink(netlink) = &*socket {
         if let Err(errno) = prepare_sockaddr_nl_out(addr, addrlen_ptr, true) {
             return errno.as_i64();
         }
-        return match netlink.recv_message(buffer) {
+        let received = if peek {
+            netlink.peek_message(buffer)
+        } else {
+            netlink.recv_message(buffer)
+        };
+        return match received {
             Ok(received) => {
                 if let Err(errno) = store_sockaddr_nl(
                     addr,
@@ -1132,19 +1166,25 @@ pub(super) fn sys_recvfrom(
                 ) {
                     return errno.as_i64();
                 }
-                match i64::try_from(received.len) {
+                let length = if trunc_flag {
+                    received.datagram_len
+                } else {
+                    received.len
+                };
+                match i64::try_from(length) {
                     Ok(read) => read,
                     Err(_) => Errno::EOVERFLOW.as_i64(),
                 }
             }
-            // An empty netlink queue has no wake source for later uevents
-            // yet; poll-driven callers retry instead of parking forever.
             Err(KernelError::WouldBlock) if nonblock || netlink.nonblock() => {
                 Errno::EAGAIN.as_i64()
             }
             Err(KernelError::WouldBlock) => Errno::EAGAIN.as_i64(),
             Err(error) => error.as_errno().as_i64(),
         };
+    }
+    if peek {
+        return Errno::EINVAL.as_i64();
     }
     if matches!(&*socket, NetSocket::Tcp(_)) {
         // TCP has no datagram source: `addr`/`addrlen_ptr` may be null and
@@ -1270,18 +1310,31 @@ pub(super) fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
         let NetSocket::Netlink(netlink) = &*socket else {
             return Errno::ENOPROTOOPT.as_i64();
         };
-        if !matches!(optname, NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP) {
+        if matches!(optname, NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP) {
+            if optlen < 4 {
+                return Errno::EINVAL.as_i64();
+            }
+            let group = match read_user::<i32>(optval) {
+                Ok(group) if group > 0 => group as u32,
+                Ok(_) => return Errno::EINVAL.as_i64(),
+                Err(errno) => return errno.as_i64(),
+            };
+            return match netlink.set_membership(group, optname == NETLINK_ADD_MEMBERSHIP) {
+                Ok(()) => 0,
+                Err(error) => error.as_errno().as_i64(),
+            };
+        }
+        if !is_netlink_bool_option(optname) {
             return Errno::ENOPROTOOPT.as_i64();
         }
         if optlen < 4 {
             return Errno::EINVAL.as_i64();
         }
-        let group = match read_user::<i32>(optval) {
-            Ok(group) if group > 0 => group as u32,
-            Ok(_) => return Errno::EINVAL.as_i64(),
+        let value = match read_user::<i32>(optval) {
+            Ok(value) => value != 0,
             Err(errno) => return errno.as_i64(),
         };
-        return match netlink.set_membership(group, optname == NETLINK_ADD_MEMBERSHIP) {
+        return match netlink.set_netlink_option(optname as u32, value) {
             Ok(()) => 0,
             Err(error) => error.as_errno().as_i64(),
         };
@@ -1363,20 +1416,43 @@ pub(super) fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
         let NetSocket::Netlink(netlink) = &*socket else {
             return Errno::ENOPROTOOPT.as_i64();
         };
-        if optname != NETLINK_LIST_MEMBERSHIPS {
+        if optname == NETLINK_LIST_MEMBERSHIPS {
+            let capacity: u32 = match read_user(optlen) {
+                Ok(capacity) => capacity,
+                Err(errno) => return errno.as_i64(),
+            };
+            if capacity >= SOCKOPT_INT_LEN {
+                if optval == 0 {
+                    return Errno::EFAULT.as_i64();
+                }
+                if write_user(optval, netlink.groups_mask()) != 0 {
+                    return Errno::EFAULT.as_i64();
+                }
+            }
+            if write_user(optlen, SOCKOPT_INT_LEN) != 0 {
+                return Errno::EFAULT.as_i64();
+            }
+            return 0;
+        }
+        if !is_netlink_bool_option(optname) {
             return Errno::ENOPROTOOPT.as_i64();
         }
+        let value = match netlink.netlink_option(optname as u32) {
+            Ok(value) => i32::from(value),
+            Err(error) => return error.as_errno().as_i64(),
+        };
         let capacity: u32 = match read_user(optlen) {
             Ok(capacity) => capacity,
             Err(errno) => return errno.as_i64(),
         };
-        if capacity >= SOCKOPT_INT_LEN {
-            if optval == 0 {
-                return Errno::EFAULT.as_i64();
-            }
-            if write_user(optval, netlink.groups_mask()) != 0 {
-                return Errno::EFAULT.as_i64();
-            }
+        if capacity < SOCKOPT_INT_LEN {
+            return Errno::EINVAL.as_i64();
+        }
+        if optval == 0 {
+            return Errno::EFAULT.as_i64();
+        }
+        if write_user(optval, value) != 0 {
+            return Errno::EFAULT.as_i64();
         }
         if write_user(optlen, SOCKOPT_INT_LEN) != 0 {
             return Errno::EFAULT.as_i64();
@@ -1941,6 +2017,7 @@ struct RecvmsgControl<'a> {
     rights: &'a [kernel_net::unix::UnixRights],
     cloexec: bool,
     base_flags: u32,
+    pktinfo_group: Option<u32>,
 }
 
 /// Emit the enabled ancillary cmsgs (credentials, timestamps and received
@@ -1960,6 +2037,7 @@ fn write_recvmsg_control(control_msg: RecvmsgControl<'_>) -> Result<(), Errno> {
         rights,
         cloexec,
         base_flags,
+        pktinfo_group,
     } = control_msg;
     let mut empty_control: [u8; 0] = [];
     let control: &mut [u8] = if control_ptr != 0 && control_len >= cmsg::CMSG_HDR_LEN as u64 {
@@ -1976,6 +2054,13 @@ fn write_recvmsg_control(control_msg: RecvmsgControl<'_>) -> Result<(), Errno> {
         crate::net::SOF_TIMESTAMPING_RX_SOFTWARE | crate::net::SOF_TIMESTAMPING_SOFTWARE;
     if timestamp_state.enabled || timestamp_state.timestamping_flags & need_flags == need_flags {
         append_timestamp_cmsgs(&mut writer, timestamp_state, receive_timestamp_now());
+    }
+    if let Some(group) = pktinfo_group {
+        writer.put(
+            cmsg::SOL_NETLINK,
+            cmsg::NETLINK_PKTINFO,
+            &group.to_ne_bytes(),
+        );
     }
     if !rights.is_empty() {
         let remaining = writer.remaining();
@@ -2019,9 +2104,7 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
         Ok(flags) => flags,
         Err(errno) => return errno.as_i64(),
     };
-    if peek {
-        return Errno::EINVAL.as_i64();
-    }
+    let trunc_flag = flags & u64::from(MSG_TRUNC) != 0;
     let socket = match socket_for(fd) {
         Ok(socket) => socket,
         Err(errno) => return errno.as_i64(),
@@ -2059,7 +2142,7 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
         };
     }
     let total = total.min(RECVMSG_MAX_BYTES);
-    if total == 0 && !matches!(&*socket, NetSocket::Unix(_)) {
+    if total == 0 && !matches!(&*socket, NetSocket::Unix(_) | NetSocket::Netlink(_)) {
         return 0;
     }
 
@@ -2072,14 +2155,16 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
                 return Errno::EFAULT.as_i64();
             }
             let mut buffer = alloc::vec![0u8; total];
-            let received = match netlink.recv_message(&mut buffer) {
+            let received = if peek {
+                netlink.peek_message(&mut buffer)
+            } else {
+                netlink.recv_message(&mut buffer)
+            };
+            let received = match received {
                 Ok(received) => received,
                 Err(KernelError::WouldBlock) if nonblock || netlink.nonblock() => {
                     return Errno::EAGAIN.as_i64();
                 }
-                // No hotplug producer wakes a parked netlink reader yet:
-                // follow the recvfrom contract and let poll-based callers
-                // retry.
                 Err(KernelError::WouldBlock) => return Errno::EAGAIN.as_i64(),
                 Err(error) => return error.as_errno().as_i64(),
             };
@@ -2104,6 +2189,7 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
             }
             let creds = netlink.passcred().then_some(received.creds);
             let base_flags = if received.truncated { MSG_TRUNC } else { 0 };
+            let pktinfo_group = netlink.pktinfo().then_some(received.source_groups);
             if let Err(errno) = write_recvmsg_control(RecvmsgControl {
                 msg,
                 control_ptr,
@@ -2113,12 +2199,20 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
                 rights: &[],
                 cloexec: false,
                 base_flags,
+                pktinfo_group,
             }) {
                 return errno.as_i64();
             }
-            copied
+            if trunc_flag {
+                received.datagram_len
+            } else {
+                copied
+            }
         }
         NetSocket::Unix(unix) => {
+            if peek {
+                return Errno::EINVAL.as_i64();
+            }
             let mut buffer = alloc::vec![0u8; total];
             let received = match unix.recv_with_metadata(&mut buffer) {
                 Ok(Some(value)) => value,
@@ -2147,12 +2241,16 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
                 rights: &received.rights,
                 cloexec,
                 base_flags,
+                pktinfo_group: None,
             }) {
                 return errno.as_i64();
             }
             copied
         }
         NetSocket::Udp(udp) => {
+            if peek {
+                return Errno::EINVAL.as_i64();
+            }
             let mut buffer = alloc::vec![0u8; total];
             let (source_ip, source_port, read) = match udp.recv_from(&mut buffer) {
                 Ok(Some(value)) => value,
@@ -2178,12 +2276,16 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
                 rights: &[],
                 cloexec: false,
                 base_flags: 0,
+                pktinfo_group: None,
             }) {
                 return errno.as_i64();
             }
             copied
         }
         NetSocket::Tcp(tcp) => {
+            if peek {
+                return Errno::EINVAL.as_i64();
+            }
             let mut buffer = alloc::vec![0u8; total];
             let read = match tcp.read(&mut buffer) {
                 Ok(read) => read,
@@ -2206,6 +2308,7 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
                 rights: &[],
                 cloexec: false,
                 base_flags: 0,
+                pktinfo_group: None,
             }) {
                 return errno.as_i64();
             }
@@ -2292,6 +2395,9 @@ mod unterminated_tests;
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64", not(miri)))]
 mod rights_tests;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64", not(miri)))]
+mod route_tests;
 
 /// Host integration tests for the `AF_UNIX` syscall surface.
 ///

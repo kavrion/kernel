@@ -33,6 +33,7 @@ pub(crate) fn next_io_deadline(table: &ProcessTable) -> Option<u64> {
                 nfds,
                 deadline,
             }) => {
+                let fd_slot = crate::process::table::resource_slot_for(table, slot);
                 let timerfd = table
                     .slots
                     .get(slot)
@@ -40,7 +41,7 @@ pub(crate) fn next_io_deadline(table: &ProcessTable) -> Option<u64> {
                     .and_then(|process| {
                         crate::syscall::poll_timerfd_deadline_for(
                             process.root,
-                            slot,
+                            fd_slot,
                             *fds_ptr,
                             *nfds,
                         )
@@ -51,7 +52,10 @@ pub(crate) fn next_io_deadline(table: &ProcessTable) -> Option<u64> {
                 state, deadline, ..
             }) => min_deadline(
                 *deadline,
-                crate::fd::timerfd_epoll_next_deadline(slot, state),
+                crate::fd::timerfd_epoll_next_deadline(
+                    crate::process::table::resource_slot_for(table, slot),
+                    state,
+                ),
             ),
             Some(Pending::TimerfdRead { timerfd, .. }) => timerfd.next_tick_deadline(),
             Some(Pending::Futex {
@@ -110,6 +114,7 @@ pub(crate) fn wake_expired_io(table: &mut ProcessTable) {
                 nfds,
                 deadline,
             }) => {
+                let fd_slot = crate::process::table::resource_slot_for(table, slot);
                 let timerfd = table
                     .slots
                     .get(slot)
@@ -117,7 +122,7 @@ pub(crate) fn wake_expired_io(table: &mut ProcessTable) {
                     .and_then(|process| {
                         crate::syscall::poll_timerfd_deadline_for(
                             process.root,
-                            slot,
+                            fd_slot,
                             *fds_ptr,
                             *nfds,
                         )
@@ -127,7 +132,10 @@ pub(crate) fn wake_expired_io(table: &mut ProcessTable) {
             Some(Pending::Epoll {
                 state, deadline, ..
             }) => {
-                let timerfd = crate::fd::timerfd_epoll_next_deadline(slot, state);
+                let timerfd = crate::fd::timerfd_epoll_next_deadline(
+                    crate::process::table::resource_slot_for(table, slot),
+                    state,
+                );
                 min_deadline(*deadline, timerfd).is_some_and(|deadline| deadline <= now_ticks)
             }
             Some(Pending::TimerfdRead { timerfd, .. }) => timerfd

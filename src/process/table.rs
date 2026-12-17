@@ -623,6 +623,23 @@ fn current_ids() -> (u64, u64) {
 /// The group leader is accepted only while its slot is occupied. A stale
 /// leader falls back to the running slot so a malformed table cannot make the
 /// kernel index another process by accident.
+pub(crate) fn resource_slot_for(table: &ProcessTable, slot: usize) -> usize {
+    let Some(process) = table.slots.get(slot).and_then(|slot| slot.as_ref()) else {
+        return slot;
+    };
+    let leader = process.group_leader;
+    if table
+        .slots
+        .get(leader)
+        .and_then(|slot| slot.as_ref())
+        .is_some_and(|leader| leader.tgid == process.tgid)
+    {
+        leader
+    } else {
+        slot
+    }
+}
+
 pub(super) fn resource_index(table: &ProcessTable) -> Option<usize> {
     let process = current_process(table)?;
     let leader = process.group_leader;

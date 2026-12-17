@@ -184,6 +184,7 @@ fn waitid_exited(
             }
             slots[index] = None;
             crate::vfs::namespace_forget(index);
+            super::uts::forget(index);
             crate::process::seccomp_reset(index);
             if session_leader {
                 super::tty::clear_slot(index);

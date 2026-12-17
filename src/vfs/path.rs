@@ -275,6 +275,20 @@ pub(crate) fn resolve_root_path(
     path: &str,
     follow_final: bool,
 ) -> KernelResult<String> {
+    if path.starts_with('/') {
+        let normalized = path::normalize(path)?;
+        let global = if root == "/" {
+            normalized
+        } else {
+            let mut combined = String::with_capacity(root.len() + normalized.len());
+            combined.push_str(root);
+            combined.push_str(&normalized);
+            combined
+        };
+        if crate::vfs::namespace_magic_ref(&global).is_some() {
+            return Ok(global);
+        }
+    }
     let cwd = logical_cwd(root, cwd);
     let creds = current_fs_credentials();
     with_vfs_read(|vfs| {

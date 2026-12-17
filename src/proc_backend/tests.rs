@@ -322,3 +322,50 @@ fn readlink_reports_the_real_file_path() {
     assert_eq!(BACKEND.readlink(7, &format!("fd/{fd}")), None);
     crate::process::test_support::clear();
 }
+
+#[test]
+fn proc_backend_hostname_follows_current_uts_namespace() {
+    use crate::process::test_support::{self, TABLE_TEST_LOCK};
+    use crate::process::{CapabilitySets, Credentials};
+    use kernel_core::task::TaskState;
+
+    let _vfs = crate::vfs::TEST_LOCK.lock();
+    let _table = TABLE_TEST_LOCK.lock();
+    test_support::clear();
+    crate::process::uts::reset_namespaces();
+    test_support::install(0, 100, TaskState::Running);
+    test_support::set_credentials(0, Credentials::root());
+    test_support::set_current(0);
+    let backend: &dyn kernel_fs::procfs::ProcBackend = &BACKEND;
+
+    assert_eq!(backend.hostname(), Some(b"kavrion".to_vec()));
+    assert_eq!(backend.domainname(), Some(b"(none)".to_vec()));
+    assert_eq!(backend.set_hostname("node-a"), Some(Ok(())));
+    assert_eq!(backend.hostname(), Some(b"node-a".to_vec()));
+    assert_eq!(backend.set_domainname("example.test"), Some(Ok(())));
+    assert_eq!(backend.domainname(), Some(b"example.test".to_vec()));
+
+    let mut nonroot = Credentials::root();
+    nonroot.uid = 1000;
+    nonroot.euid = 1000;
+    nonroot.suid = 1000;
+    nonroot.caps = CapabilitySets::empty();
+    test_support::set_credentials(0, nonroot);
+    assert_eq!(
+        backend.set_hostname("denied"),
+        Some(Err(kernel_core::KernelError::Abi(kernel_abi::Errno::EPERM)))
+    );
+
+    test_support::set_credentials(0, Credentials::root());
+    assert_eq!(crate::process::uts::unshare_current(), Ok(()));
+    assert_eq!(backend.set_hostname("private"), Some(Ok(())));
+    assert_eq!(backend.hostname(), Some(b"private".to_vec()));
+
+    test_support::install(1, 101, TaskState::Running);
+    test_support::set_credentials(1, Credentials::root());
+    test_support::set_current(1);
+    assert_eq!(backend.hostname(), Some(b"node-a".to_vec()));
+
+    test_support::clear();
+    crate::process::uts::reset_namespaces();
+}

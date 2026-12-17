@@ -706,6 +706,21 @@ tabla; su finalización específica se describe en `04-ipc-terminal-proc.md` y
 `Pending::WaitId` y añade los selectores `P_ALL`/`P_PID`/`P_PGID`/`P_PIDFD`
 (ver F6); los eventos `WUNTRACED`/`WCONTINUED` siguen viviendo en `wait.rs`.
 
+## Namespaces UTS
+
+`process/uts.rs` mantiene una tabla lateral por slot como la de montajes: los
+slots sin celda comparten el namespace inicial (`kavrion` / `(none)`), de modo
+que PID 1 conserva el comportamiento previo. `unshare(CLONE_NEWUTS)` y
+`clone(CLONE_NEWUTS)` (también en `clone3` por el camino de fork) exigen
+`CAP_SYS_ADMIN` y crean una celda con hostname/domainname copiados e id nuevo;
+`fork`/`clone_thread` heredan la misma celda (compartida hasta que uno hace
+`unshare`) y `execve` la conserva; `exit`/`wait4`/`waitid` olvidan la celda del
+slot. `setns` sobre `/proc/.../ns/uts` instala un clon privado como en montajes.
+`sethostname(2)`/`setdomainname(2)` y las escrituras en
+`/proc/sys/kernel/{hostname,domainname}` actualizan el namespace del llamante y
+exigen `CAP_SYS_ADMIN`; `uname` lee nodename/domainname del mismo namespace.
+Los namespaces user/pid/net/ipc/cgroup/time siguen sin soporte (`EINVAL`).
+
 ## Límites de procesos y señales
 
 Los límites del scheduler están al final de la sección de fórmulas CFS-like.

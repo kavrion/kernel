@@ -277,6 +277,10 @@ pub fn access_path_mode(path: &str, mode: Mode) -> KernelResult<()> {
         return Err(KernelError::InvalidArgument);
     }
     let absolute = path::resolve_at("/", path)?;
+    if let Some(result) = crate::vfs::namespace_magic_meta(&absolute) {
+        result?;
+        return Ok(());
+    }
     if dev_virtual_path(&absolute).is_some() {
         crate::vfs::stat_path(&absolute)?;
         return Ok(());
@@ -293,6 +297,10 @@ pub(crate) fn access_path_mode_nofollow(path: &str, mode: Mode) -> KernelResult<
         return Err(KernelError::InvalidArgument);
     }
     let absolute = path::resolve_at("/", path)?;
+    if let Some(result) = crate::vfs::namespace_magic_meta(&absolute) {
+        result?;
+        return Ok(());
+    }
     if let Some(meta) = crate::vfs::path::dev_virtual_meta(&absolute) {
         let _ = meta;
         return Ok(());

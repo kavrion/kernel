@@ -44,8 +44,9 @@ vigentes están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
    `Tunlinkat` y `NinePInode` implementando las mutaciones. `fchdir` (81),
    `mremap` (25), `splice` (275), `ioprio_set`/`ioprio_get` (251/252),
    `statfs`/`fstatfs` (137/138), `faccessat2` (439), `fchmodat2` (452),
-   `rt_sigtimedwait` (128) y `kcmp` (312) ya están; quedan `openat2` (437) y
-   `rseq` (334); la tabla real de conflictos de los locks POSIX de `fcntl`
+   `rt_sigtimedwait` (128), `kcmp` (312), `openat2` v0 (437) y la validación de
+   `rseq` (334, con `-EOPNOTSUPP` al registrar) ya están; falta el resto de
+   `RESOLVE_*`/`rseq` real y la tabla de conflictos de los locks POSIX de `fcntl`
    (`F_SETLK`/`F_SETLKW`/`F_GETLK`, hoy validados como no-op);
    `mknod` de char/block/socket; el rename de directorios en
    overlay, la unificación de los alias lower no copiados y el workdir
@@ -101,9 +102,12 @@ vigentes están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
   unicast/multicast, snapshot de inventario, membresía ADD/DROP/LIST y hook de
   `/sys/.../uevent`) y `recvmsg` con `SCM_CREDENTIALS`/`SCM_RIGHTS`/timestamps;
   `ROUTE` tiene provider conectado en `kernel/src/net/route.rs` con inventario
-  `lo`/interfaz activa, `GETLINK`/`GETADDR`/`GETROUTE`, atributos/respuestas y
-  hotplug multicast al publicar la pila. Faltan modelo de rutas reales,
-  `NETLINK_PKTINFO`, uevent escribible general y el fuzzing de los parsers
+  `lo`/interfaz activa, direcciones, rutas derivadas (subred/default) y vecinos
+  ARP, GETLINK/GETADDR/GETROUTE/GETNEIGH con filtros y ACK/DONE, mutaciones
+  NEW/SET/DEL con multicast a los grupos rtnetlink, `SOL_NETLINK` booleano,
+  `NETLINK_PKTINFO`/cmsg y `MSG_PEEK|MSG_TRUNC`; `GENERIC` cubre el controlador
+  mínimo para NetworkManager. Faltan FIB mutable/rutas multipath, TLVs de ACK
+  extendido, rings RX/TX, uevent escribible general y el fuzzing de los parsers
   ARP/IPv4/TCP/pila.
 
 ## Memoria y page cache
@@ -252,17 +256,22 @@ Estado posterior (2026-12-15):
    reloj calibrado y `ioprio_set/get` funcionan en QEMU/OVMF. Quedan ENOSYS
    benignos no bloqueantes (`settimeofday`, `fadvise64`, `add_key`,
    `name_to_handle_at`, `bpf`, `copy_file_range`, `rseq`, `openat2`,
-   `setxattrat`).
+   `setxattrat`) quedan despachados con validación y errores honestos; con
+   UTS namespaces (`CLONE_NEWUTS`, `sethostname`/`setdomainname`,
+   `/proc/.../ns/uts`) cerrado, siguen fuera el resto de namespaces y
+   `rseq`/`bpf`/`add_key`/`name_to_handle_at` reales.
 2. **Sandbox real:** namespaces de montaje por proceso (`unshare`/`setns`),
    `open_tree`/`mount_setattr`, seccomp BPF, file capabilities, DAC y
    `fsconfig` con opciones tmpfs implementados y cubiertos por
    `sandbox-smoke.py`; quedan `fspick` (`-EOPNOTSUPP`), propagación no-op,
    otros namespaces, `IDMAP` y notificación de seccomp.
 3. **cgroup2/inotify/netlink:** `cgroup.events` con `IN_MODIFY`, inotify real
-   por `(fs_key, ino)` sin shim y `NETLINK_ROUTE` con provider del kernel están
-   implementados; faltan límites reales de cgroup, `IN_OPEN`/`IN_ACCESS`/
-   `IN_CLOSE_NOWRITE`, `CLOSE_WRITE` en `close_range`/`dup2`/`dup3`, modelo de
-   rutas reales y `NETLINK_PKTINFO`.
+   por `(fs_key, ino)` sin shim y `NETLINK_ROUTE` con provider del kernel,
+   rutas/vecinos, multicast, `SOL_NETLINK` booleano, `NETLINK_PKTINFO` y
+   `GENERIC` mínimo están implementados; faltan límites reales de cgroup,
+   `IN_OPEN`/`IN_ACCESS`/`IN_CLOSE_NOWRITE`, `CLOSE_WRITE` en
+   `close_range`/`dup2`/`dup3`, FIB mutable/rutas multipath y TLVs de ACK
+   extendido.
 4. **Cierre:** KMA-M3 está integrado en el arranque y TPM 2.0 CRB tiene driver
    (`ACPI TPM2`, PCR 16, `/dev/tpm0`, `/sys/class/tpm/tpm0`); Secure Boot/TPM
    tienen smokes verdes y Mesa/Wayland pasan sin shim (no cableados en la

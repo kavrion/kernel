@@ -78,7 +78,8 @@ contra `/` para llamadas directas y tests. El path vacío solo se resuelve con
 
 La ruta del `FileObject` se captura al abrir: si el directorio se renombra o se
 mueve el montaje después, la resolución relativa puede quedar obsoleta. Es la
-limitación conocida del `dirfd` actual; no hay `openat2` ni resolución por
+limitación conocida del `dirfd` actual; `openat2` solo cubre `open_how` v0 sin
+`RESOLVE_*` y no hay resolución por
 `dentry`. El path walk de `kernel-fs` sigue symlinks (`MAX_SYMLINKS = 40`,
 `ELOOP`) y tiene variantes `nofollow`; `stat`/`open` resuelven el enlace final,
 `lstat`/`readlink`/`O_NOFOLLOW` no, y `execve` usa el mismo walk del VFS.

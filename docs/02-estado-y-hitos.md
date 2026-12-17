@@ -51,7 +51,7 @@ initrd: file size=21504
 kernel-uefi: boot services exited
 kernel-uefi: handoff
 kernel: boot ok
-kernel: arch ok
+kernel: cpu ok
 kernel: syscall ok
 kernel: framebuffer 1280x800 stride=5120 format=2
 kernel: fbcon ok width=1280 height=800 cols=160 rows=16
@@ -160,7 +160,7 @@ quedan obsoletos. En la superficie local siguen `mknod` de
 char/block/socket, el rename de directorios overlay, la unificación de alias
 lower no copiados, el `dirfd` con ruta obsoleta tras rename de directorio, la
 tabla de conflictos de los locks POSIX de `fcntl` (la validación ya existe) y
-`faccessat2`/`openat2`/`fchmodat2`.
+`faccessat2`/`fchmodat2` y `openat2` v0 (sin `RESOLVE_*`).
 
 ## Cierre de F2, F2.1 y F3
 
@@ -205,7 +205,8 @@ dinámicos, `/proc` dinámico,
 PTY/`/dev/pts` con bloqueo de E/S, job control completo de PTY y pthreads
 básicos. `clone3` (435) cubre el subconjunto de systemd: `clone_args` de
 64/80/88 bytes, fork/hilo y `CLONE_PIDFD`. Quedan `epoll` avanzado,
-`rseq`/`pselect` completos, robust list sin procesar y los namespaces/
+`rseq` real (`EOPNOTSUPP` tras validar), `pselect` completo, robust list sin
+procesar y los namespaces restantes/
 `CLONE_INTO_CGROUP` de `clone3`. Límites de hilos: máximo 32 slots (PID 1 y 31
 hijos), exec solo desde el líder. Higher-half y SMP siguen pendientes; el heap tiene
 `alloc`/`free` reales y el reaping/exec liberan address spaces.

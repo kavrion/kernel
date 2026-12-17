@@ -379,6 +379,22 @@ impl ProcBackend for KernelProcBackend {
         }
         Some(format!("file:[{fd}]").into_bytes())
     }
+
+    fn hostname(&self) -> Option<Vec<u8>> {
+        Some(crate::process::uts::current_hostname())
+    }
+
+    fn domainname(&self) -> Option<Vec<u8>> {
+        Some(crate::process::uts::current_domainname())
+    }
+
+    fn set_hostname(&self, name: &str) -> Option<kernel_core::KernelResult<()>> {
+        Some(crate::process::uts::set_current_hostname(name.as_bytes()))
+    }
+
+    fn set_domainname(&self, name: &str) -> Option<kernel_core::KernelResult<()>> {
+        Some(crate::process::uts::set_current_domainname(name.as_bytes()))
+    }
 }
 
 fn info_for(pid: u64) -> Option<ProcessInfo> {

@@ -28,7 +28,7 @@ use super::user::{user_cstr, user_slice, user_slice_mut};
 /// Empty names are rejected with `EINVAL`; names longer than
 /// [`xattr::NAME_MAX`] return `ERANGE` after being copied (the copy bound is
 /// `PATH_MAX`, which is well above the attribute-name limit).
-fn read_name(ptr: u64) -> Result<String, Errno> {
+pub(super) fn read_name(ptr: u64) -> Result<String, Errno> {
     let name = user_cstr(ptr, MAX_PATH_LEN)?;
     if name.is_empty() {
         return Err(Errno::EINVAL);
@@ -43,7 +43,7 @@ fn read_name(ptr: u64) -> Result<String, Errno> {
 ///
 /// A zero length is valid with a null pointer and yields an empty slice. The
 /// size limit is checked before the pointer is touched, matching Linux.
-fn read_value(ptr: u64, size: u64) -> Result<&'static [u8], Errno> {
+pub(super) fn read_value(ptr: u64, size: u64) -> Result<&'static [u8], Errno> {
     if size > xattr::SIZE_MAX as u64 {
         return Err(Errno::E2BIG);
     }
@@ -62,16 +62,21 @@ fn read_inode(path_ptr: u64) -> Result<(InodeRef, String), Errno> {
     Ok((inode, absolute))
 }
 
+/// Resolve an absolute path to an inode on a writable mount.
+pub(super) fn write_inode_path(absolute: &str) -> Result<(InodeRef, String), Errno> {
+    let inode = crate::vfs::target_for_mutation(absolute).map_err(KernelError::as_errno)?;
+    Ok((inode, String::from(absolute)))
+}
+
 /// Resolve a user path to an inode on a writable mount.
 fn write_inode(path_ptr: u64) -> Result<(InodeRef, String), Errno> {
     let path = user_cstr(path_ptr, MAX_PATH_LEN)?;
     let absolute = resolve_user_path(&path)?;
-    let inode = crate::vfs::target_for_mutation(&absolute).map_err(KernelError::as_errno)?;
-    Ok((inode, absolute))
+    write_inode_path(&absolute)
 }
 
 /// Resolve a descriptor to its inode and recorded path.
-fn fd_inode(fd: u64) -> Result<(InodeRef, Option<String>), Errno> {
+pub(super) fn fd_inode(fd: u64) -> Result<(InodeRef, Option<String>), Errno> {
     let slot = crate::process::current_resource_slot()
         .or_else(crate::process::current_index)
         .unwrap_or(0);
@@ -83,7 +88,7 @@ fn fd_inode(fd: u64) -> Result<(InodeRef, Option<String>), Errno> {
     Ok((inode, path))
 }
 
-fn set_xattr_inode(
+pub(super) fn set_xattr_inode(
     inode: &InodeRef,
     path: Option<&str>,
     name: &str,

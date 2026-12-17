@@ -15,8 +15,8 @@ use super::signal::{
 use super::table::{
     INIT, PROCESSES, Process, ProcessTable, free_slot, kernel_stack_top, process_brk, process_cwd,
     process_fs_base, process_fs_root, process_ids, process_mmap_base, process_root, process_tgid,
-    process_umask, resource_index, set_brk, set_cwd, set_fs_base, set_fs_root, set_mmap_base,
-    set_root, update_umask,
+    process_umask, resource_index, resource_slot_for, set_brk, set_cwd, set_fs_base, set_fs_root,
+    set_mmap_base, set_root, update_umask,
 };
 use super::wait::{note_child_exit, wait_child, wake_for_sigchld};
 use super::*;
@@ -1527,4 +1527,18 @@ fn sigkill_wakes_a_stopped_group_for_delivery() {
         child.sig_pending & crate::signals::signal_bit(crate::signals::SIGKILL),
         0
     );
+}
+
+#[test]
+fn thread_resource_slot_resolves_the_group_leader() {
+    let _guard = test_support::TABLE_TEST_LOCK.lock();
+    test_support::clear();
+    test_support::install(0, 10, TaskState::Running);
+    test_support::install_thread(1, 11, 10, 0, TaskState::Running);
+    let table = PROCESSES.lock();
+    assert_eq!(resource_slot_for(&table, 0), 0);
+    assert_eq!(resource_slot_for(&table, 1), 0);
+    assert_eq!(resource_slot_for(&table, 7), 7);
+    drop(table);
+    test_support::clear();
 }

@@ -301,7 +301,8 @@ break y su `mprotect` sigue siendo no-op como en el resto de mapeos bajos.
 
 Syscalls añadidas para glibc/ld.so: `pread64`, `madvise`, `readlink`/
 `readlinkat`, `getrlimit`/`prlimit64`, `sched_getaffinity`, `select`/`pselect6`.
-`rseq` sigue devolviendo `ENOSYS` (glibc lo tolera).
+`rseq` valida registro/desregistro y devuelve `EOPNOTSUPP` al registrar (glibc
+lo trata como no disponible), sin el log genérico de `ENOSYS`.
 
 `execve` (`src/exec/mod.rs`) valida el ELF con `Elf64Header::validate_image`,
 clasifica `ET_DYN` sin `PT_INTERP` como static PIE y lo manda a
