@@ -181,6 +181,15 @@ fn snapshot_messages(inventory: &Inventory) -> Vec<Vec<u8>> {
             &extras,
         ));
     }
+    // Parent input device shared by the evdev nodes; logind/libseat use it to
+    // authorize TakeDevice for the child event nodes.
+    messages.push(format_uevent(
+        "add",
+        "/devices/virtual/input",
+        "input",
+        next_seqnum(),
+        &[],
+    ));
     for (name, major, minor) in &inventory.chars {
         let (subsystem, devpath, devtype) = match name.strip_prefix("input/") {
             Some(leaf) => ("input", format!("/devices/virtual/input/{leaf}"), None),
@@ -353,7 +362,10 @@ mod tests {
     #[test]
     fn uevent_formatter_encodes_lab_devices() {
         let messages = snapshot_messages(&inventory());
-        assert_eq!(messages.len(), 7);
+        assert_eq!(messages.len(), 8);
+
+        let input_parent = find(&messages, "DEVPATH=/devices/virtual/input\0");
+        assert_eq!(property(input_parent, "SUBSYSTEM"), b"input");
 
         let disk = find(&messages, "DEVPATH=/devices/virtual/block/vda\0");
         assert_eq!(first_token(disk), b"add@/devices/virtual/block/vda");

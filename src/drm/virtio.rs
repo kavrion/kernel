@@ -189,6 +189,10 @@ impl<Q: GpuQueue + Send> VirtioGpuBackend<Q> {
             .map_err(Self::drm_error)?;
         state
             .gpu
+            .transfer_to_host(resource, Rect::new(0, 0, width, height), 0)
+            .map_err(Self::drm_error)?;
+        state
+            .gpu
             .flush(resource, Rect::new(0, 0, width, height))
             .map_err(Self::drm_error)
     }
@@ -199,6 +203,10 @@ impl<Q: GpuQueue + Send> VirtioGpuBackend<Q> {
         let format = self.inner.get_fb2(fb_id)?.pixel_format;
         let (width, height, _, _) = self.inner.dumb_info(handle).ok_or(DrmError::NotFound)?;
         let resource = Self::ensure_resource(state, &self.inner, handle, format)?;
+        state
+            .gpu
+            .transfer_to_host(resource, Rect::new(0, 0, width, height), 0)
+            .map_err(Self::drm_error)?;
         state
             .gpu
             .flush(resource, Rect::new(0, 0, width, height))

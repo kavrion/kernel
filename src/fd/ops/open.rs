@@ -107,13 +107,15 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
             Some(device) => device,
             None => node,
         };
-        let metadata = crate::vfs::metadata_for(&**file.inode_ref());
+        let mut metadata = crate::vfs::metadata_for(&**file.inode_ref());
+        crate::vfs::apply_devfs_rdev(&mut metadata, &absolute);
         let access = flags.bits() & 0o3;
         let key = super::super::flock::key_for_inode(&**file.inode_ref(), Some(&absolute));
         FdObject::CharDevice(CharObject {
             device,
             ino: metadata.ino,
             mode: metadata.mode,
+            rdev: metadata.rdev,
             read: access != 0o1,
             write: access != 0,
             nonblock: flags.contains(OpenFlags::NONBLOCK),

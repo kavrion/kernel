@@ -418,8 +418,15 @@ pub fn fd_lseek(slot: usize, fd: u64, offset: i64, whence: i32) -> KernelResult<
         | FdObject::Socket(_)
         | FdObject::FsContext(_)
         | FdObject::Mount(_)
-        | FdObject::Namespace(_)
-        | FdObject::DmaBuf(_) => Err(KernelError::Abi(Errno::ESPIPE)),
+        | FdObject::Namespace(_) => Err(KernelError::Abi(Errno::ESPIPE)),
+        FdObject::DmaBuf(object) => match whence {
+            // Linux dma-buf supports only a zero-offset cursor and SEEK_END
+            // reporting the buffer size (Mesa kms_swrast queries it).
+            0 if offset == 0 => Ok(0),
+            1 if offset == 0 => Ok(0),
+            2 if offset == 0 => Ok(object.size()),
+            _ => Err(KernelError::Abi(Errno::EINVAL)),
+        },
         FdObject::File(file) => {
             if file.path_only() {
                 return Err(KernelError::Abi(Errno::EBADF));

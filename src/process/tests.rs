@@ -592,6 +592,7 @@ fn fs_root_accessors_fall_back_before_init() {
 
 #[test]
 fn fs_root_is_per_process_and_shared_by_threads_across_exec_reset() {
+    let _vma = crate::process::vma::VMA_TEST_LOCK.lock();
     let mut table = ProcessTable::new();
     assert_eq!(process_fs_root(&table).as_str(), "/");
     assert_eq!(
@@ -1191,8 +1192,10 @@ fn process_tables_fit_the_documented_static_footprint() {
 
     assert_eq!(size_of::<Vma>(), 56);
     assert_eq!(size_of::<Option<Vma>>(), 56);
-    let vma_table = MAX_PROCESSES * size_of::<VmaTable>();
-    assert_eq!(vma_table, 1_835_008);
+    // VMA tables are heap-backed and created lazily per process slot; only
+    // the 32 optional Vec headers live in the static table.
+    let vma_table = MAX_PROCESSES * size_of::<Option<VmaTable>>();
+    assert_eq!(vma_table, 768);
 
     assert_eq!(size_of::<Option<Pending>>(), 48);
     let pending_table = MAX_PROCESSES * size_of::<Option<Pending>>();
@@ -1214,9 +1217,8 @@ fn process_tables_fit_the_documented_static_footprint() {
     let syscall_stack = kernel_core::arch::x86_64::syscall::SYSCALL_STACK_SIZE;
 
     // FD_TABLES is 32 * 512 * 16 = 256 KiB (asserted in fd/table.rs). The
-    // selected static tables stay around 2.6 MiB with 1024 VMAs per slot, a
-    // tiny fraction of the 2 GiB QEMU guest even with the 64 MiB bootstrap
-    // heap.
+    // static tables stay below 1 MiB; the per-process VMA storage is allocated
+    // lazily on the heap so 8192 mappings fit without bloating the image.
     let total = process_table
         + 256 * 1024
         + vma_table
@@ -1225,7 +1227,7 @@ fn process_tables_fit_the_documented_static_footprint() {
         + stack_tops
         + child_stacks
         + syscall_stack;
-    assert_eq!(total, 2_740_992);
+    assert_eq!(total, 906_752);
 }
 
 #[test]
@@ -1341,6 +1343,7 @@ fn setsid_starts_a_session_and_rejects_leaders() {
 
 #[test]
 fn threads_share_leader_resources_and_keep_their_tid() {
+    let _vma = crate::process::vma::VMA_TEST_LOCK.lock();
     let mut table = ProcessTable::new();
     table.slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
     table.slots[1] = Some(thread_process(2, 1, 0, TaskState::Runnable));

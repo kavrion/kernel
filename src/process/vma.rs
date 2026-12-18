@@ -25,9 +25,9 @@ use super::MAX_PROCESSES;
 ///
 /// Mesa llvmpipe maps `libLLVM`, `libgallium` and their dependency closure
 /// through many small `mmap` calls with guard gaps (the previous 256-entry
-/// table filled after ~251 mappings); 1024 entries leave headroom without
-/// growing the per-process static table beyond a couple of MiB.
-pub const MAX_VMAS: usize = 1024;
+/// table filled after ~251 mappings); Hyprland and Mesa llvmpipe exceed a
+/// thousand mappings during startup, so keep generous headroom here.
+pub const MAX_VMAS: usize = 8192;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 const PROT_READ_BIT: u8 = 1 << 0;
@@ -216,10 +216,10 @@ impl Vma {
     }
 }
 
-/// Fixed, sorted, non-overlapping VMA table.
-#[derive(Clone, Copy, Debug)]
+/// Sorted, non-overlapping VMA table backed by a heap vector.
+#[derive(Clone, Debug)]
 pub struct VmaTable {
-    slots: [Option<Vma>; MAX_VMAS],
+    slots: Vec<Option<Vma>>,
 }
 
 /// Collect transformed entries without a second 64 KiB array on the stack.
@@ -237,9 +237,9 @@ fn transformed_builder(capacity: usize) -> KernelResult<Vec<Option<Vma>>> {
 
 impl VmaTable {
     /// Create an empty table.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            slots: [None; MAX_VMAS],
+            slots: alloc::vec![None; MAX_VMAS],
         }
     }
 
@@ -381,7 +381,7 @@ impl VmaTable {
 
     /// Copy a transformed prefix back into the fixed slot array and clear the
     /// rest, leaving no stale entries behind.
-    fn replace_slots(slots: &mut [Option<Vma>; MAX_VMAS], out: &[Option<Vma>]) {
+    fn replace_slots(slots: &mut [Option<Vma>], out: &[Option<Vma>]) {
         for (index, slot) in slots.iter_mut().enumerate() {
             *slot = out.get(index).copied().flatten();
         }
@@ -569,8 +569,11 @@ fn highest_start(upper: u64, lower: u64, len: u64) -> Option<u64> {
 ///
 /// Lock order is `PROCESSES -> VMA_TABLES`; never acquire `PROCESSES` while
 /// holding this lock.
-pub(super) static VMA_TABLES: SpinLock<[VmaTable; MAX_PROCESSES]> =
-    SpinLock::new([VmaTable::new(); MAX_PROCESSES]);
+#[cfg(test)]
+pub(crate) static VMA_TEST_LOCK: SpinLock<()> = SpinLock::new(());
+
+pub(super) static VMA_TABLES: SpinLock<[Option<VmaTable>; MAX_PROCESSES]> =
+    SpinLock::new([const { None }; MAX_PROCESSES]);
 
 /// Release the backing reference held by one VMA piece.
 ///
@@ -621,7 +624,7 @@ pub(crate) fn release_vma(vma: &Vma) {
 pub fn reset_slot(slot: usize) {
     let mut released = Vec::new();
     let mut tables = VMA_TABLES.lock();
-    if let Some(table) = tables.get_mut(slot) {
+    if let Some(table) = tables.get_mut(slot).and_then(|table| table.as_mut()) {
         for vma in table.as_slice().iter().flatten() {
             released.push(*vma);
         }
@@ -650,6 +653,12 @@ pub fn copy_slot(parent: usize, child: usize) {
         let (left, right) = tables.split_at_mut(parent);
         (&right[0], &mut left[child])
     };
+    let Some(source) = source.as_ref() else {
+        if let Some(destination) = destination.as_mut() {
+            destination.reset();
+        }
+        return;
+    };
     for vma in source.slots.iter().flatten() {
         if vma.kind == VmaKind::Device
             && let Some((token, _)) = vma.file
@@ -661,6 +670,7 @@ pub fn copy_slot(parent: usize, child: usize) {
             );
         }
     }
+    let destination = destination.get_or_insert_with(VmaTable::new);
     for (destination_slot, source_slot) in destination.slots.iter_mut().zip(source.slots.iter()) {
         *destination_slot = *source_slot;
     }
@@ -672,7 +682,8 @@ pub fn copy_slot(parent: usize, child: usize) {
 /// if both locks are needed, preserving `PROCESSES -> VMA_TABLES`.
 pub fn with_table<R>(slot: usize, f: impl FnOnce(&mut VmaTable) -> R) -> Option<R> {
     let mut tables = VMA_TABLES.lock();
-    tables.get_mut(slot).map(f)
+    let table = tables.get_mut(slot)?.get_or_insert_with(VmaTable::new);
+    Some(f(table))
 }
 
 /// Decide how a file mapping interacts with the page cache.

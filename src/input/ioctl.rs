@@ -298,11 +298,13 @@ pub(super) fn dispatch_with<U: UserCopy>(
                         let mut copy = [0u8; KEY_BITS_BYTES];
                         let copy_len = len.min(bits.len()).min(copy.len());
                         copy[..copy_len].copy_from_slice(&bits[..copy_len]);
-                        Ok((copy, copy_len))
+                        (copy, copy_len)
                     }
-                    None => Err(KernelError::Abi(Errno::EINVAL)),
+                    // libevdev probes every event type through EV_MAX; types
+                    // without a bitmap must report zero bits, not EINVAL.
+                    None => ([0u8; KEY_BITS_BYTES], KEY_BITS_BYTES),
                 }
-            })??;
+            })?;
             copy_bitmap(&source[..len], len, dir, size, arg, user)
         }
         0x40..=0x7f => {

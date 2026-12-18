@@ -247,10 +247,13 @@ fn bitmaps_filter_by_type_and_request_size() {
 
     let mut user = FakeUser::new();
     let mut clock = ioctl::DEFAULT_CLOCK;
+    // Unsupported-but-valid event types report zero bits (libevdev probes
+    // every type through EV_MAX) instead of EINVAL.
     assert_eq!(
         call(1, &mut clock, ioc(2, 0x3e, 4), FAKE_BASE, &mut user),
-        Err(KernelError::Abi(Errno::EINVAL))
+        Ok(0)
     );
+    assert_eq!(user.read_bytes(0, 4), vec![0, 0, 0, 0]);
     assert_eq!(
         call(1, &mut clock, ioc(2, 0x21, 0), FAKE_BASE, &mut user),
         Err(KernelError::Abi(Errno::EINVAL))

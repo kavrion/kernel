@@ -496,7 +496,12 @@ pub(crate) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let absolute = match resolve_dirfd(dirfd, &path) {
+    let resolved = if flags.contains(OpenFlags::NOFOLLOW) {
+        resolve_dirfd_nofollow(dirfd, &path)
+    } else {
+        resolve_dirfd(dirfd, &path)
+    };
+    let absolute = match resolved {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };

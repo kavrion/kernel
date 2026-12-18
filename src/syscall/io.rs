@@ -35,6 +35,29 @@ const TIOCGPTPEER: u64 = 0x5441;
 const O_NOCTTY: u32 = 0o400;
 /// `SIOCOUTQ` (`TIOCOUTQ`): bytes queued for transmission on a socket.
 const SIOCOUTQ: u64 = 0x5411;
+/// Virtual-terminal ioctls used by logind/libseat to hand a session its VT.
+const VT_OPENQRY: u64 = 0x5600;
+const VT_GETMODE: u64 = 0x5601;
+const VT_SETMODE: u64 = 0x5602;
+const VT_GETSTATE: u64 = 0x5603;
+const VT_RELDISP: u64 = 0x5605;
+const VT_ACTIVATE: u64 = 0x5606;
+const VT_WAITACTIVE: u64 = 0x5607;
+const VT_DISALLOCATE: u64 = 0x5608;
+const VT_LOCKSWITCH: u64 = 0x560b;
+const VT_UNLOCKSWITCH: u64 = 0x560c;
+const KDGKBMODE: u64 = 0x4b44;
+const KDSKBMODE: u64 = 0x4b45;
+const KDGETMODE: u64 = 0x4b3b;
+const KDSETMODE: u64 = 0x4b3a;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VtStat {
+    active: u16,
+    signal: u16,
+    state: u16,
+}
 
 /// `fcntl` POSIX record-lock commands.
 const F_GETLK: u64 = 5;
@@ -950,6 +973,47 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         // The serial line cannot be hung up in hardware; systemd's
         // `TTYVHangup=yes` only needs the request to succeed.
         TIOCVHANGUP => 0,
+        // systemd-logind prepares the session VT with KDSKBMODE, KDSETMODE
+        // and VT_SETMODE before libseat TakeControl can succeed.
+        KDGKBMODE => write_user(arg, crate::console::console_kbmode() as i32),
+        KDSKBMODE => {
+            crate::console::set_console_kbmode(arg as u32);
+            0
+        }
+        KDGETMODE => write_user(arg, i32::from(crate::console::console_vt_graphics())),
+        KDSETMODE => {
+            if arg > 3 {
+                return Errno::EINVAL.as_i64();
+            }
+            crate::console::set_console_vt_graphics(arg == 1);
+            0
+        }
+        VT_GETMODE => write_user(arg, crate::console::console_vt_mode()),
+        VT_SETMODE => {
+            let mode = match read_user::<[u8; 8]>(arg) {
+                Ok(mode) => mode,
+                Err(errno) => return errno.as_i64(),
+            };
+            if mode[0] > 2 {
+                return Errno::EINVAL.as_i64();
+            }
+            crate::console::set_console_vt_mode(mode);
+            0
+        }
+        VT_GETSTATE => write_user(
+            arg,
+            VtStat {
+                active: crate::console::console_vt_active(),
+                signal: 0,
+                state: 1,
+            },
+        ),
+        VT_OPENQRY => write_user(arg, 1i32),
+        VT_ACTIVATE => {
+            crate::console::set_console_vt_active(arg as u16);
+            0
+        }
+        VT_WAITACTIVE | VT_RELDISP | VT_DISALLOCATE | VT_LOCKSWITCH | VT_UNLOCKSWITCH => 0,
         _ => Errno::ENOTTY.as_i64(),
     }
 }

@@ -79,6 +79,7 @@ pub fn fd_pidfd_open(pid: i64, flags: u64) -> KernelResult<u64> {
     let device: Arc<dyn CharDevice> = Arc::new(PidfdDevice { pid });
     let object = FdObject::CharDevice(CharObject {
         device,
+        rdev: 0,
         ino: PIDFD_INO_BASE | pid,
         mode: PIDFD_MODE,
         read: false,

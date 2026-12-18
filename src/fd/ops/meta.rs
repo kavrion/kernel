@@ -292,6 +292,7 @@ pub fn fd_stat(slot: usize, fd: u64) -> KernelResult<Metadata> {
         FdObject::CharDevice(object) => Ok(Metadata {
             ino: object.ino,
             mode: object.mode,
+            rdev: object.rdev,
             size: 0,
             ..Metadata::default()
         }),

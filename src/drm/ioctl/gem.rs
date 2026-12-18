@@ -162,7 +162,7 @@ pub(super) fn prime_handle_to_fd<U: UserCopy>(
     user: &mut U,
 ) -> KernelResult<i64> {
     let mut request = read_arg::<U, DrmPrimeHandle>(user, arg)?;
-    if request.flags & !DRM_CLOEXEC != 0 {
+    if request.flags & !(DRM_CLOEXEC | DRM_RDWR) != 0 {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
     let cloexec = request.flags & DRM_CLOEXEC != 0;
@@ -179,7 +179,7 @@ pub(super) fn prime_fd_to_handle<U: UserCopy>(
     user: &mut U,
 ) -> KernelResult<i64> {
     let mut request = read_arg::<U, DrmPrimeHandle>(user, arg)?;
-    if request.flags & !DRM_CLOEXEC != 0 {
+    if request.flags & !(DRM_CLOEXEC | DRM_RDWR) != 0 {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
     if request.fd < 0 {

@@ -3633,3 +3633,21 @@ fn inotify_init_and_watch_dispatch_validate_flags() {
         Errno::EINVAL.as_i64()
     );
 }
+
+#[test]
+fn sysfs_dev_link_o_path_nofollow_stays_a_symlink() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    crate::vfs::mount("/sys", "sysfs", "sysfs", 0).unwrap();
+    let fd = crate::vfs::open(
+        "/sys/dev/char/226:0",
+        OpenFlags::PATH | OpenFlags::NOFOLLOW,
+        Mode::new(0),
+    )
+    .unwrap();
+    let meta = crate::vfs::stat_fd(fd).unwrap();
+    println!("META {:o}", meta.mode);
+    assert_eq!(meta.mode & 0o170000, 0o120000, "mode {:o}", meta.mode);
+    crate::vfs::close(fd).unwrap();
+    crate::vfs::umount("/sys").unwrap();
+}

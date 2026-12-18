@@ -181,7 +181,10 @@ impl BackendState {
             return Err(DrmError::InvalidArgument);
         }
         let dumb = self.dumbs.get(&handle).ok_or(DrmError::NotFound)?;
-        if dumb.width != width || dumb.height != height || dumb.pitch != pitch {
+        let needed = u64::from(pitch)
+            .checked_mul(u64::from(height))
+            .ok_or(DrmError::InvalidArgument)?;
+        if pitch < width.saturating_mul(4) || needed > dumb.size {
             return Err(DrmError::InvalidArgument);
         }
         Ok(())

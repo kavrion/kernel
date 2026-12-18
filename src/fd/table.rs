@@ -210,6 +210,8 @@ pub struct CharObject {
     pub device: Arc<dyn CharDevice>,
     pub ino: u64,
     pub mode: u32,
+    /// Device major/minor numbers (`st_rdev`) for this node.
+    pub rdev: u64,
     pub read: bool,
     pub write: bool,
     /// `O_NONBLOCK` is honoured by stream-like devices such as evdev.

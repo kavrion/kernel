@@ -98,6 +98,10 @@ struct ConsoleState {
     winsize: WinSize,
     pgrp: i32,
     sid: i32,
+    vt_active: u16,
+    vt_graphics: bool,
+    vt_kbmode: u32,
+    vt_mode: [u8; 8],
 }
 
 impl ConsoleState {
@@ -107,6 +111,10 @@ impl ConsoleState {
             winsize: DEFAULT_WINSIZE,
             pgrp: INITIAL_CONSOLE_PGRP,
             sid: INITIAL_CONSOLE_SID,
+            vt_active: 1,
+            vt_graphics: false,
+            vt_kbmode: 0,
+            vt_mode: [0; 8],
         }
     }
 }
@@ -164,6 +172,38 @@ pub fn clear_console_controlling_terminal() {
     let mut state = CONSOLE_STATE.lock();
     state.pgrp = 0;
     state.sid = 0;
+}
+
+pub fn console_vt_active() -> u16 {
+    CONSOLE_STATE.lock().vt_active
+}
+
+pub fn set_console_vt_active(active: u16) {
+    CONSOLE_STATE.lock().vt_active = active;
+}
+
+pub fn console_vt_graphics() -> bool {
+    CONSOLE_STATE.lock().vt_graphics
+}
+
+pub fn set_console_vt_graphics(graphics: bool) {
+    CONSOLE_STATE.lock().vt_graphics = graphics;
+}
+
+pub fn console_kbmode() -> u32 {
+    CONSOLE_STATE.lock().vt_kbmode
+}
+
+pub fn set_console_kbmode(mode: u32) {
+    CONSOLE_STATE.lock().vt_kbmode = mode;
+}
+
+pub fn console_vt_mode() -> [u8; 8] {
+    CONSOLE_STATE.lock().vt_mode
+}
+
+pub fn set_console_vt_mode(mode: [u8; 8]) {
+    CONSOLE_STATE.lock().vt_mode = mode;
 }
 
 /// Restore the boot terminal state. Used by host tests.

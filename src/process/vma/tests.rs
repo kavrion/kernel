@@ -1,7 +1,6 @@
 //! Host tests for the minimal VMA table.
 
 use kernel_core::KernelError;
-use kernel_core::sync::SpinLock;
 
 use crate::process::MAX_PROCESSES;
 
@@ -13,7 +12,7 @@ pub(super) const WRITE: u8 = 0x2;
 const EXEC: u8 = 0x4;
 
 /// Serializes tests that touch the global per-slot table.
-pub(super) static VMA_TEST_LOCK: SpinLock<()> = SpinLock::new(());
+pub(crate) use super::VMA_TEST_LOCK;
 
 const FILE_ID: (u64, u64) = (7, 42);
 
