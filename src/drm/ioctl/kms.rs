@@ -317,3 +317,56 @@ pub(super) fn set_plane<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> 
     file.set_plane(&request).map_err(kernel_error)?;
     Ok(0)
 }
+
+/// `MODE_CLOSEFB`: drop this file's framebuffer reference. The framebuffer
+/// stays alive while scanout still uses it and is reclaimed afterwards.
+pub(super) fn close_fb<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> KernelResult<i64> {
+    let request = read_arg::<U, DrmModeCloseFb>(user, arg)?;
+    if request.pad != 0 {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    file.close_fb(request.fb_id).map_err(kernel_error)?;
+    Ok(0)
+}
+
+/// `CRTC_GET_SEQUENCE`: expose the CRTC active flag, vblank sequence and
+/// monotonic timestamp in nanoseconds.
+pub(super) fn crtc_get_sequence<U: UserCopy>(
+    file: &DrmFile,
+    arg: u64,
+    user: &mut U,
+) -> KernelResult<i64> {
+    let mut request = read_arg::<U, DrmCrtcGetSequence>(user, arg)?;
+    let (active, sequence, sequence_ns) =
+        file.crtc_sequence(request.crtc_id).map_err(kernel_error)?;
+    request.active = active;
+    request.sequence = sequence;
+    request.sequence_ns = sequence_ns;
+    write_arg(user, arg, request)
+}
+
+/// `MODE_LIST_LESSEES`: leases are not issued, so the list is always empty.
+pub(super) fn list_lessees<U: UserCopy>(arg: u64, user: &mut U) -> KernelResult<i64> {
+    let mut request = read_arg::<U, DrmModeListLessees>(user, arg)?;
+    request.count_lessees = 0;
+    write_arg(user, arg, request)
+}
+
+/// `MODE_CREATE_LEASE`: recognised but unsupported; Aquamarine treats
+/// `EOPNOTSUPP` as a signal to reopen the primary node instead of leasing.
+pub(super) fn create_lease_unsupported<U: UserCopy>(arg: u64, user: &mut U) -> KernelResult<i64> {
+    let _request = read_arg::<U, DrmModeCreateLease>(user, arg)?;
+    Err(KernelError::Abi(Errno::EOPNOTSUPP))
+}
+
+/// `MODE_GET_LEASE`: no active lease can exist.
+pub(super) fn get_lease_unsupported<U: UserCopy>(arg: u64, user: &mut U) -> KernelResult<i64> {
+    let _request = read_arg::<U, DrmModeGetLease>(user, arg)?;
+    Err(KernelError::Abi(Errno::EOPNOTSUPP))
+}
+
+/// `MODE_REVOKE_LEASE`: no active lease can exist.
+pub(super) fn revoke_lease_unsupported<U: UserCopy>(arg: u64, user: &mut U) -> KernelResult<i64> {
+    let _request = read_arg::<U, DrmModeRevokeLease>(user, arg)?;
+    Err(KernelError::Abi(Errno::EOPNOTSUPP))
+}

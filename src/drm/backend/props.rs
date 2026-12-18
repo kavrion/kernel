@@ -8,15 +8,18 @@
 
 use alloc::vec::Vec;
 
-use kernel_gfx::drm::{DrmError, MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID};
+use kernel_gfx::drm::{
+    DRM_MODE_OBJECT_ANY, DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC, DRM_MODE_OBJECT_ENCODER,
+    DRM_MODE_OBJECT_PLANE, DrmError, MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID,
+};
 
 use crate::drm::props::{
     PRIMARY_PLANE_ID, PROP_ACTIVE, PROP_CRTC_H, PROP_CRTC_ID, PROP_CRTC_W, PROP_CRTC_X,
     PROP_CRTC_Y, PROP_DPMS, PROP_FB_ID, PROP_MODE_ID, PROP_SRC_H, PROP_SRC_W, PROP_SRC_X,
-    PROP_SRC_Y, PROP_TYPE, connector_properties, crtc_properties,
+    PROP_SRC_Y, PROP_TYPE, connector_properties, crtc_properties, plane_properties,
 };
 
-use super::state::BlobEntry;
+use super::state::{BackendState, BlobEntry};
 use super::{AtomicProp, DrmBackend};
 
 /// Plane metadata returned by `MODE_GETPLANE`.
@@ -38,74 +41,58 @@ impl DrmBackend {
     ) -> Result<Vec<(u32, u64)>, DrmError> {
         let state = self.state.lock();
         match obj_type {
-            kernel_gfx::drm::DRM_MODE_OBJECT_CRTC => {
+            DRM_MODE_OBJECT_CRTC => {
                 if obj_id != MOCK_CRTC_ID {
                     return Err(DrmError::NotFound);
                 }
-                let active = u64::from(state.scanout.enabled);
-                let mode_blob = u64::from(state.crtc_mode_blob);
-                let mut out = Vec::with_capacity(crtc_properties().len());
-                for id in crtc_properties() {
-                    let value = match *id {
-                        PROP_ACTIVE => active,
-                        PROP_MODE_ID => mode_blob,
-                        _ => 0,
-                    };
-                    out.push((*id, value));
-                }
-                Ok(out)
+                Ok(crtc_property_values(&state))
             }
-            kernel_gfx::drm::DRM_MODE_OBJECT_CONNECTOR => {
+            DRM_MODE_OBJECT_CONNECTOR => {
                 if obj_id != MOCK_CONNECTOR_ID {
                     return Err(DrmError::NotFound);
                 }
-                let crtc_id =
-                    if state.scanout.enabled && state.scanout.connector_id == MOCK_CONNECTOR_ID {
-                        u64::from(MOCK_CRTC_ID)
-                    } else {
-                        0
-                    };
-                let mut out = Vec::with_capacity(connector_properties().len());
-                for id in connector_properties() {
-                    let value = match *id {
-                        PROP_DPMS => u64::from(state.connector_dpms),
-                        PROP_CRTC_ID => crtc_id,
-                        _ => 0,
-                    };
-                    out.push((*id, value));
-                }
-                Ok(out)
+                Ok(connector_property_values(&state))
             }
-            kernel_gfx::drm::DRM_MODE_OBJECT_PLANE => {
+            DRM_MODE_OBJECT_PLANE => {
                 if obj_id != PRIMARY_PLANE_ID {
                     return Err(DrmError::NotFound);
                 }
-                let plane = state.plane;
-                let mut out = Vec::with_capacity(crate::drm::props::plane_properties().len());
-                for id in crate::drm::props::plane_properties() {
-                    let value = match *id {
-                        PROP_TYPE => 1,
-                        PROP_CRTC_ID => u64::from(plane.crtc_id),
-                        PROP_FB_ID => u64::from(plane.fb_id),
-                        PROP_CRTC_X => (i64::from(plane.crtc_x)) as u64,
-                        PROP_CRTC_Y => (i64::from(plane.crtc_y)) as u64,
-                        PROP_CRTC_W => u64::from(plane.crtc_w),
-                        PROP_CRTC_H => u64::from(plane.crtc_h),
-                        PROP_SRC_X => u64::from(plane.src_x),
-                        PROP_SRC_Y => u64::from(plane.src_y),
-                        PROP_SRC_W => u64::from(plane.src_w),
-                        PROP_SRC_H => u64::from(plane.src_h),
-                        _ => 0,
-                    };
-                    out.push((*id, value));
-                }
-                Ok(out)
+                Ok(plane_property_values(&state))
             }
-            kernel_gfx::drm::DRM_MODE_OBJECT_ENCODER => {
+            DRM_MODE_OBJECT_ENCODER => {
                 if obj_id != MOCK_ENCODER_ID {
                     return Err(DrmError::NotFound);
                 }
                 Ok(Vec::new())
+            }
+            DRM_MODE_OBJECT_ANY => {
+                // libdrm clients (Aquamarine's getDRMProp) query properties
+                // without naming the object type. Resolve the id across all
+                // object families. The legacy fixtures reuse id 1 for CRTC,
+                // connector and encoder, so their property lists are merged
+                // and deduplicated by property id.
+                let mut matched = false;
+                let mut out = Vec::new();
+                if obj_id == MOCK_CRTC_ID {
+                    matched = true;
+                    push_unique(&mut out, crtc_property_values(&state));
+                }
+                if obj_id == MOCK_CONNECTOR_ID {
+                    matched = true;
+                    push_unique(&mut out, connector_property_values(&state));
+                }
+                if obj_id == MOCK_ENCODER_ID {
+                    matched = true;
+                }
+                if obj_id == PRIMARY_PLANE_ID {
+                    matched = true;
+                    push_unique(&mut out, plane_property_values(&state));
+                }
+                if matched {
+                    Ok(out)
+                } else {
+                    Err(DrmError::NotFound)
+                }
             }
             _ => Err(DrmError::InvalidArgument),
         }
@@ -189,6 +176,70 @@ impl DrmBackend {
             return Err(DrmError::NotFound);
         }
         Ok(())
+    }
+}
+
+fn crtc_property_values(state: &BackendState) -> Vec<(u32, u64)> {
+    let active = u64::from(state.scanout.enabled);
+    let mode_blob = u64::from(state.crtc_mode_blob);
+    let mut out = Vec::with_capacity(crtc_properties().len());
+    for id in crtc_properties() {
+        let value = match *id {
+            PROP_ACTIVE => active,
+            PROP_MODE_ID => mode_blob,
+            _ => 0,
+        };
+        out.push((*id, value));
+    }
+    out
+}
+
+fn connector_property_values(state: &BackendState) -> Vec<(u32, u64)> {
+    let crtc_id = if state.scanout.enabled && state.scanout.connector_id == MOCK_CONNECTOR_ID {
+        u64::from(MOCK_CRTC_ID)
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(connector_properties().len());
+    for id in connector_properties() {
+        let value = match *id {
+            PROP_DPMS => u64::from(state.connector_dpms),
+            PROP_CRTC_ID => crtc_id,
+            _ => 0,
+        };
+        out.push((*id, value));
+    }
+    out
+}
+
+fn plane_property_values(state: &BackendState) -> Vec<(u32, u64)> {
+    let plane = state.plane;
+    let mut out = Vec::with_capacity(plane_properties().len());
+    for id in plane_properties() {
+        let value = match *id {
+            PROP_TYPE => 1,
+            PROP_CRTC_ID => u64::from(plane.crtc_id),
+            PROP_FB_ID => u64::from(plane.fb_id),
+            PROP_CRTC_X => (i64::from(plane.crtc_x)) as u64,
+            PROP_CRTC_Y => (i64::from(plane.crtc_y)) as u64,
+            PROP_CRTC_W => u64::from(plane.crtc_w),
+            PROP_CRTC_H => u64::from(plane.crtc_h),
+            PROP_SRC_X => u64::from(plane.src_x),
+            PROP_SRC_Y => u64::from(plane.src_y),
+            PROP_SRC_W => u64::from(plane.src_w),
+            PROP_SRC_H => u64::from(plane.src_h),
+            _ => 0,
+        };
+        out.push((*id, value));
+    }
+    out
+}
+
+fn push_unique(out: &mut Vec<(u32, u64)>, entries: Vec<(u32, u64)>) {
+    for entry in entries {
+        if !out.iter().any(|(id, _)| *id == entry.0) {
+            out.push(entry);
+        }
     }
 }
 

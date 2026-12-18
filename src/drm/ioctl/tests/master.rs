@@ -62,23 +62,6 @@ fn master_semantics_and_render_node_permissions() {
     assert!(dumb.handle != 0);
     let fb = add_fb2(&render, &dumb);
     assert!(fb != 0);
-    // PRIME is recognised on the render node and fails honestly.
-    user.write_struct(
-        0,
-        DrmPrimeHandle {
-            handle: dumb.handle,
-            flags: 0,
-            fd: 0,
-        },
-    );
-    assert_eq!(
-        dispatch_with(&render, DRM_IOCTL_PRIME_HANDLE_TO_FD, arg, &mut user),
-        Err(KernelError::Abi(Errno::EOPNOTSUPP))
-    );
-    assert_eq!(
-        dispatch_with(&render, DRM_IOCTL_PRIME_FD_TO_HANDLE, arg, &mut user),
-        Err(KernelError::Abi(Errno::EOPNOTSUPP))
-    );
     let mut user = FakeUser::new();
     user.write_struct(
         0,

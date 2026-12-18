@@ -19,6 +19,7 @@
 //! and releases it on `munmap`, `exec` and `exit`.
 
 pub(crate) mod backend;
+mod dma_buf;
 pub(crate) mod events;
 pub(crate) mod file;
 pub(crate) mod ioctl;

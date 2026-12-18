@@ -42,9 +42,10 @@ fn next_seqnum() -> u32 {
 /// Fixed terminal nodes published by devtmpfs.
 ///
 /// `ptmx` is included because udev needs its `add` event to create
-/// `/dev/ptmx`; `tty`, `tty1`, `ttyS0` and `console` cover the serial and
-/// virtual consoles exposed by this kernel.
-const TTY_NODES: [&str; 5] = ["console", "ptmx", "tty", "tty1", "ttyS0"];
+/// `/dev/ptmx`; `tty`, `tty0`, `tty1`, `ttyS0` and `console` cover the serial
+/// and virtual consoles exposed by this kernel. `tty0` is the active virtual
+/// console whose sysfs `active` attribute systemd-logind opens.
+const TTY_NODES: [&str; 6] = ["console", "ptmx", "tty", "tty0", "tty1", "ttyS0"];
 
 /// Devices replayed when a socket binds the uevent kernel group.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -181,17 +182,27 @@ fn snapshot_messages(inventory: &Inventory) -> Vec<Vec<u8>> {
         ));
     }
     for (name, major, minor) in &inventory.chars {
-        let (subsystem, devpath) = match name.strip_prefix("input/") {
-            Some(leaf) => ("input", format!("/devices/virtual/input/{leaf}")),
-            None => ("char", format!("/devices/virtual/{name}")),
+        let (subsystem, devpath, devtype) = match name.strip_prefix("input/") {
+            Some(leaf) => ("input", format!("/devices/virtual/input/{leaf}"), None),
+            None => match name.strip_prefix("dri/") {
+                Some(leaf) => (
+                    "drm",
+                    format!("/devices/virtual/drm/{leaf}"),
+                    Some("drm_minor"),
+                ),
+                None => ("char", format!("/devices/virtual/{name}"), None),
+            },
         };
         let major = major.to_string();
         let minor = minor.to_string();
-        let extras = [
+        let mut extras = alloc::vec![
             ("DEVNAME", name.as_str()),
             ("MAJOR", major.as_str()),
             ("MINOR", minor.as_str()),
         ];
+        if let Some(devtype) = devtype {
+            extras.push(("DEVTYPE", devtype));
+        }
         messages.push(format_uevent(
             "add",
             &devpath,
@@ -405,6 +416,17 @@ mod tests {
     }
 
     #[test]
+    fn uevent_live_snapshot_replays_tty0() {
+        let messages = snapshot_messages(&live_inventory());
+        let tty = find(&messages, "DEVPATH=/devices/virtual/tty/tty0\0");
+        assert_eq!(first_token(tty), b"add@/devices/virtual/tty/tty0");
+        assert_eq!(property(tty, "SUBSYSTEM"), b"tty");
+        assert_eq!(property(tty, "DEVNAME"), b"tty0");
+        assert_eq!(property(tty, "MAJOR"), b"4");
+        assert_eq!(property(tty, "MINOR"), b"0");
+    }
+
+    #[test]
     fn partition_names_match_linux_conventions() {
         assert!(!is_partition_name("vda"));
         assert!(is_partition_name("vda1"));
@@ -490,5 +512,18 @@ mod tests {
         assert_eq!(property(message, "SYNTH_UUID"), uuid.as_bytes());
         assert_eq!(received.source_pid, 0);
         assert_eq!(received.source_groups, KOBJECT_UEVENT_KERNEL_GROUP);
+    }
+
+    #[test]
+    fn input_event1_replays_canonical_sysfs_devpath() {
+        let mut inventory = inventory();
+        inventory.chars.push((String::from("input/event1"), 13, 65));
+        let messages = snapshot_messages(&inventory);
+        let event = find(&messages, "DEVPATH=/devices/virtual/input/event1\0");
+        assert_eq!(first_token(event), b"add@/devices/virtual/input/event1");
+        assert_eq!(property(event, "SUBSYSTEM"), b"input");
+        assert_eq!(property(event, "DEVNAME"), b"input/event1");
+        assert_eq!(property(event, "MAJOR"), b"13");
+        assert_eq!(property(event, "MINOR"), b"65");
     }
 }

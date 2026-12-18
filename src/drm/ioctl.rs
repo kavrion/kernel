@@ -5,7 +5,7 @@
 //! kernel touches it; the backend itself only sees plain `repr(C)` values and
 //! caller-provided slices. Unsupported requests return `ENOTTY` so libdrm
 //! probes fail predictably, while recognised-but-unsupported operations such
-//! as PRIME dma-buf transfer return `EOPNOTSUPP`.
+//! as DRM leases return `EOPNOTSUPP`.
 //!
 //! The two-call array pattern (`GETRESOURCES`, `GETCONNECTOR`, `GETPLANE`,
 //! `GETPROPERTY`, `GETPROPBLOB`, `OBJ_GETPROPERTIES`) caps every capacity at a
@@ -59,6 +59,7 @@ fn render_allowed(request: u32) -> bool {
             | DRM_IOCTL_MODE_RMFB
             | DRM_IOCTL_MODE_ADDFB2
             | DRM_IOCTL_MODE_GETFB2
+            | DRM_IOCTL_MODE_CLOSEFB
     )
 }
 
@@ -111,10 +112,10 @@ pub(in crate::drm::ioctl) fn dispatch_with<U: UserCopy>(
         DRM_IOCTL_GEM_CLOSE => gem::gem_close(file, arg, user),
         DRM_IOCTL_GEM_FLINK => gem::gem_flink(file, arg, user),
         DRM_IOCTL_GEM_OPEN => gem::gem_open(file, arg, user),
-        DRM_IOCTL_PRIME_HANDLE_TO_FD | DRM_IOCTL_PRIME_FD_TO_HANDLE => {
-            gem::prime_unsupported(arg, user)
-        }
+        DRM_IOCTL_PRIME_HANDLE_TO_FD => gem::prime_handle_to_fd(file, arg, user),
+        DRM_IOCTL_PRIME_FD_TO_HANDLE => gem::prime_fd_to_handle(file, arg, user),
         DRM_IOCTL_WAIT_VBLANK => kms::wait_vblank(file, arg, user),
+        DRM_IOCTL_CRTC_GET_SEQUENCE => kms::crtc_get_sequence(file, arg, user),
         DRM_IOCTL_MODE_GETRESOURCES => kms::get_resources(file, arg, user),
         DRM_IOCTL_MODE_GETCRTC => kms::get_crtc(file, arg, user),
         DRM_IOCTL_MODE_SETCRTC => {
@@ -149,6 +150,11 @@ pub(in crate::drm::ioctl) fn dispatch_with<U: UserCopy>(
         DRM_IOCTL_MODE_GETPROPBLOB => props::get_property_blob(file, arg, user),
         DRM_IOCTL_MODE_CREATEPROPBLOB => props::create_property_blob(file, arg, user),
         DRM_IOCTL_MODE_DESTROYPROPBLOB => props::destroy_property_blob(file, arg, user),
+        DRM_IOCTL_MODE_CLOSEFB => kms::close_fb(file, arg, user),
+        DRM_IOCTL_MODE_CREATE_LEASE => kms::create_lease_unsupported(arg, user),
+        DRM_IOCTL_MODE_LIST_LESSEES => kms::list_lessees(arg, user),
+        DRM_IOCTL_MODE_GET_LEASE => kms::get_lease_unsupported(arg, user),
+        DRM_IOCTL_MODE_REVOKE_LEASE => kms::revoke_lease_unsupported(arg, user),
         DRM_IOCTL_MODE_OBJ_GETPROPERTIES => props::object_get_properties(file, arg, user),
         DRM_IOCTL_MODE_OBJ_SETPROPERTY => {
             require_master(file)?;

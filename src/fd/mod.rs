@@ -41,6 +41,7 @@
 
 mod char;
 mod dirent;
+mod dma_buf;
 mod dup;
 mod epoll;
 mod eventfd;
@@ -66,6 +67,8 @@ mod tests;
 pub use char::{fd_char_ioctl, fd_char_mmap};
 #[cfg(test)]
 pub(crate) use dirent::{DIRENT_ALIGN, DIRENT_HEADER, DIRENT64_ALIGN, DIRENT64_HEADER};
+pub(crate) use dma_buf::{DmaBufObject, fd_dma_buf_get_active, fd_dma_buf_install_active};
+pub use dma_buf::{fd_dma_buf_get, fd_dma_buf_install, fd_is_dma_buf};
 pub use dup::{fd_dup, fd_dup_from, fd_dup2, fd_dup3};
 pub use epoll::{
     EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EpollEvent, EpollState, MAX_EPOLL_EVENTS,
@@ -91,10 +94,11 @@ pub use ops::{
     FdFsClass, LARGE_READ_BYPASS, fd_access, fd_add_seals, fd_close, fd_close_all,
     fd_close_cloexec, fd_console_readable, fd_copy, fd_dir_path, fd_fallocate, fd_flock_target,
     fd_flock_unlock, fd_fs_class, fd_get_cloexec, fd_get_seals, fd_getdents, fd_getdents_classic,
-    fd_init, fd_inode, fd_is_console, fd_is_open, fd_is_tty, fd_lseek, fd_memfd_alloc, fd_open,
-    fd_pipe, fd_pipe_read, fd_pipe_write, fd_pread, fd_pty, fd_pty_nonblock, fd_pwrite, fd_read,
-    fd_recorded_path, fd_set_cloexec, fd_set_status_flags, fd_socket, fd_socket_alloc, fd_stat,
-    fd_status_flags, fd_tcp_socket_alloc, fd_truncate, fd_unix_socket_alloc, fd_write,
+    fd_init, fd_inode, fd_install_pty_slave, fd_is_console, fd_is_open, fd_is_tty, fd_lseek,
+    fd_memfd_alloc, fd_open, fd_pipe, fd_pipe_read, fd_pipe_write, fd_pread, fd_pty,
+    fd_pty_nonblock, fd_pwrite, fd_read, fd_recorded_path, fd_set_cloexec, fd_set_status_flags,
+    fd_socket, fd_socket_alloc, fd_stat, fd_status_flags, fd_tcp_socket_alloc, fd_truncate,
+    fd_unix_socket_alloc, fd_write,
 };
 pub use pidfd::{fd_pidfd_open, fd_pidfd_pid};
 pub use pipe::{PIPE_CAPACITY, Pipe, PipeReadEnd, PipeWriteEnd};

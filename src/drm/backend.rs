@@ -29,11 +29,11 @@ use kernel_gfx::drm::{
     DRM_CAP_SYNCOBJ_TIMELINE, DRM_CAP_TIMESTAMP_MONOTONIC, DRM_CAP_VBLANK_HIGH_CRTC,
     DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_MAX_DUMB_HEIGHT, DRM_MAX_DUMB_WIDTH,
     DRM_MODE_CONNECTED, DRM_MODE_CONNECTOR_VIRTUAL, DRM_MODE_ENCODER_VIRTUAL,
-    DRM_MODE_PAGE_FLIP_EVENT, DRM_MODE_PAGE_FLIP_FLAGS, DRM_VBLANK_ABSOLUTE, DRM_VBLANK_RELATIVE,
-    DriverVersion, DrmDevice, DrmError, DrmModeFbCmd, DrmModeFbCmd2, DrmModeModeInfo,
-    DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer, DumbLimits, EncoderInfo,
-    MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID, MOCK_MAGIC, PageFlip, ResourceInfo,
-    ScanoutInfo, SetCrtcRequest,
+    DRM_MODE_PAGE_FLIP_EVENT, DRM_MODE_PAGE_FLIP_FLAGS, DRM_PRIME_CAP_EXPORT, DRM_PRIME_CAP_IMPORT,
+    DRM_VBLANK_ABSOLUTE, DRM_VBLANK_RELATIVE, DriverVersion, DrmDevice, DrmError, DrmModeFbCmd,
+    DrmModeFbCmd2, DrmModeModeInfo, DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer,
+    DumbLimits, EncoderInfo, MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID, MOCK_MAGIC,
+    PageFlip, ResourceInfo, ScanoutInfo, SetCrtcRequest,
 };
 
 use super::memory::DumbMemory;
@@ -81,11 +81,13 @@ impl DrmBackend {
             // Flip/vblank events carry calibrated monotonic timestamps and the
             // CRTC id in every event.
             DRM_CAP_TIMESTAMP_MONOTONIC | DRM_CAP_CRTC_IN_VBLANK_EVENT => Ok(1),
-            // No dma-buf PRIME, async flips, cursor plane, modifiers, syncobj
-            // or targeted flips are implemented; report them as absent.
+            // GEM objects can be exported to and imported from dma-buf/PRIME
+            // descriptors (card0 and renderD128 share the same backend).
+            DRM_CAP_PRIME => Ok(DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT),
+            // No async flips, cursor plane, modifiers, syncobj or targeted
+            // flips are implemented; report them as absent.
             DRM_CAP_VBLANK_HIGH_CRTC
             | DRM_CAP_DUMB_PREFER_SHADOW
-            | DRM_CAP_PRIME
             | DRM_CAP_ASYNC_PAGE_FLIP
             | DRM_CAP_CURSOR_WIDTH
             | DRM_CAP_CURSOR_HEIGHT

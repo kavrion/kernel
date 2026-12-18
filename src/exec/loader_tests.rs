@@ -129,7 +129,7 @@ fn et_dyn_prefers_the_low_window_when_it_fits() {
 
 #[test]
 fn large_et_dyn_is_biased_to_the_high_main_window() {
-    // 6 MiB does not fit in the 4 MiB low window but fits the 16 MiB high
+    // 6 MiB does not fit in the 4 MiB low window but fits the 64 MiB high
     // main window; the break must stay at USER_BASE for malloc/brk.
     let image = build_image(
         ET_DYN,
@@ -155,7 +155,7 @@ fn large_et_dyn_is_biased_to_the_high_main_window() {
     assert_eq!(plan.brk, USER_BASE);
     assert_eq!(plan.phdr, USER_HIGH_MAIN_BASE + EHDR_SIZE as u64);
     assert_eq!(plan.phnum, 1);
-    assert_eq!(USER_HIGH_MMAP_FLOOR - USER_HIGH_MAIN_BASE, 16 * 1024 * 1024);
+    assert_eq!(USER_HIGH_MMAP_FLOOR - USER_HIGH_MAIN_BASE, 64 * 1024 * 1024);
     assert_eq!(USER_HIGH_MMAP_FLOOR, USER_HIGH_MAIN_LIMIT);
 }
 

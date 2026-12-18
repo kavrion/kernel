@@ -275,6 +275,14 @@ pub fn fd_pty(slot: usize, fd: u64) -> Option<(Arc<crate::pty::PtyPair>, crate::
     meta::fd_pty(slot, fd)
 }
 
+/// Install the slave end of the unlocked PTY pair `number` in `slot`.
+///
+/// Used by `ioctl(TIOCGPTPEER)` to obtain a slave descriptor without walking
+/// `/dev/pts/N`; the same lock check as opening the devpts path applies.
+pub fn fd_install_pty_slave(slot: usize, number: u32, flags: OpenFlags) -> KernelResult<u64> {
+    install_pty(slot, PtyPath::Slave(number), flags)
+}
+
 /// Install a PTY object selected by `node` in `slot`.
 pub(super) fn install_pty(slot: usize, node: PtyPath, flags: OpenFlags) -> KernelResult<u64> {
     let object = match node {

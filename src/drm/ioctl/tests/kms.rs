@@ -327,16 +327,34 @@ fn resources_connector_planes_and_properties_are_exposed() {
     assert_eq!(count, 11);
     assert!(ids.contains(&PROP_TYPE));
     assert!(ids.contains(&PROP_FB_ID));
+    // Any-typed queries used by libdrm/Aquamarine's getDRMProp resolve the
+    // object id across CRTC, connector, encoder and plane. The legacy ids
+    // collide on 1, so CRTC and connector properties are merged.
+    let (ids, values, count) = object_properties(&file, MOCK_CRTC_ID, DRM_MODE_OBJECT_ANY);
+    assert_eq!(count, 4);
+    assert!(ids.contains(&PROP_ACTIVE));
+    assert!(ids.contains(&PROP_MODE_ID));
+    assert!(ids.contains(&PROP_DPMS));
+    assert!(ids.contains(&PROP_CRTC_ID));
+    assert_eq!(values, vec![0, 0, 0, 0]);
+    let (ids, values_plane, _) = object_properties(&file, PRIMARY_PLANE_ID, DRM_MODE_OBJECT_ANY);
+    let type_index = ids.iter().position(|id| *id == PROP_TYPE).unwrap();
+    assert_eq!(values_plane[type_index], 1);
+
+    let mut user = FakeUser::new();
     user.write_struct(
         0,
         DrmModeObjGetProperties {
-            obj_id: MOCK_CRTC_ID,
-            obj_type: DRM_MODE_OBJECT_CRTC,
+            obj_id: 99,
+            obj_type: DRM_MODE_OBJECT_ANY,
             ..Default::default()
         },
     );
-    let _ = user;
-    let mut user = FakeUser::new();
+    let arg = user.ptr(0);
+    assert_eq!(
+        dispatch_with(&file, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, arg, &mut user),
+        Err(KernelError::Abi(Errno::ENOENT))
+    );
     user.write_struct(
         0,
         DrmModeObjGetProperties {
@@ -345,7 +363,6 @@ fn resources_connector_planes_and_properties_are_exposed() {
             ..Default::default()
         },
     );
-    let arg = user.ptr(0);
     assert_eq!(
         dispatch_with(&file, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, arg, &mut user),
         Err(KernelError::Abi(Errno::ENOENT))

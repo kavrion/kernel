@@ -25,7 +25,11 @@ impl DrmFile {
         if request.fb_id != 0 && !self.owned.lock().fbs.contains(&request.fb_id) {
             return Err(DrmError::NotFound);
         }
-        self.backend.set_crtc(request)
+        let result = self.backend.set_crtc(request);
+        if result.is_ok() {
+            self.flush_closing_fbs();
+        }
+        result
     }
 
     /// `MODE_PAGE_FLIP`; an `EVENT` flag queues a synchronous flip-complete
@@ -35,6 +39,7 @@ impl DrmFile {
             return Err(DrmError::NotFound);
         }
         self.backend.page_flip(flip)?;
+        self.flush_closing_fbs();
         if flip.flags & DRM_MODE_PAGE_FLIP_EVENT != 0 {
             let sequence = self.backend.vblank_sequence();
             let (tv_sec, tv_usec) = Self::now_timestamp();
@@ -90,7 +95,11 @@ impl DrmFile {
         if request.fb_id == 0 && request.crtc_id != 0 {
             return Err(DrmError::InvalidArgument);
         }
-        self.backend.set_plane(request)
+        let result = self.backend.set_plane(request);
+        if result.is_ok() {
+            self.flush_closing_fbs();
+        }
+        result
     }
 
     /// `MODE_ATOMIC`: validate ownership, run the backend commit and queue a
@@ -104,6 +113,9 @@ impl DrmFile {
     ) -> Result<(), DrmError> {
         self.check_atomic_ownership(props)?;
         let result = self.backend.atomic_commit(props, test_only)?;
+        if !test_only {
+            self.flush_closing_fbs();
+        }
         if !test_only && page_flip_event {
             let sequence = self.backend.vblank_sequence();
             let (tv_sec, tv_usec) = Self::now_timestamp();
@@ -118,5 +130,14 @@ impl DrmFile {
         }
         let _ = result;
         Ok(())
+    }
+
+    /// `CRTC_GET_SEQUENCE`: `(active, vblank sequence, monotonic ns)`.
+    pub(crate) fn crtc_sequence(&self, crtc_id: u32) -> Result<(u32, u64, i64), DrmError> {
+        let crtc = self.backend.get_crtc(crtc_id)?;
+        let sequence = u64::from(self.backend.vblank_sequence());
+        let nanos = kernel_core::arch::monotonic_nanos();
+        let nanos = i64::try_from(nanos).unwrap_or(i64::MAX);
+        Ok((u32::from(crtc.is_enabled()), sequence, nanos))
     }
 }

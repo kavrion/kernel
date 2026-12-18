@@ -14,6 +14,7 @@ mod events;
 mod gem;
 mod kms;
 mod master;
+mod prime;
 mod support;
 
 #[test]
@@ -99,6 +100,13 @@ fn wire_codecs_match_struct_sizes() {
         DrmModeObjSetProperty,
         DrmModeConnectorSetProperty,
         DrmModeAtomic,
+        DrmModeCloseFb,
+        DrmCrtcGetSequence,
+        DrmCrtcQueueSequence,
+        DrmModeCreateLease,
+        DrmModeListLessees,
+        DrmModeGetLease,
+        DrmModeRevokeLease,
     );
 }
 
@@ -151,6 +159,12 @@ fn null_user_pointers_report_efault() {
         DRM_IOCTL_MODE_GETPROPBLOB,
         DRM_IOCTL_MODE_CREATEPROPBLOB,
         DRM_IOCTL_MODE_DESTROYPROPBLOB,
+        DRM_IOCTL_MODE_CLOSEFB,
+        DRM_IOCTL_MODE_CREATE_LEASE,
+        DRM_IOCTL_MODE_LIST_LESSEES,
+        DRM_IOCTL_MODE_GET_LEASE,
+        DRM_IOCTL_MODE_REVOKE_LEASE,
+        DRM_IOCTL_CRTC_GET_SEQUENCE,
         DRM_IOCTL_MODE_GETPLANERESOURCES,
         DRM_IOCTL_MODE_GETPLANE,
         DRM_IOCTL_MODE_SETPLANE,

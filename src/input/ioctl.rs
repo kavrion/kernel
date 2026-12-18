@@ -202,6 +202,7 @@ fn copy_bitmap<U: UserCopy>(
 
 /// Dispatch one evdev ioctl against an explicit file id and clock.
 pub(super) fn dispatch_with<U: UserCopy>(
+    device: usize,
     file_id: u64,
     clock: &mut i32,
     request: u32,
@@ -231,13 +232,13 @@ pub(super) fn dispatch_with<U: UserCopy>(
             if size != 8 {
                 return Err(KernelError::Abi(Errno::EINVAL));
             }
-            let ids = with_input(|input| input.info.ids)?;
+            let ids = with_input(device, |input| input.info.ids)?;
             user.copy_out(arg, &encode_id(ids))
                 .map_err(KernelError::Abi)?;
             Ok(0)
         }
         0x06 => {
-            let (source, len) = with_input(|input| {
+            let (source, len) = with_input(device, |input| {
                 let mut copy = [0u8; 128];
                 let len = input.info.name_len.min(copy.len());
                 copy[..len].copy_from_slice(&input.info.name[..len]);
@@ -246,7 +247,7 @@ pub(super) fn dispatch_with<U: UserCopy>(
             copy_string(&source[..len], dir, size, arg, user)
         }
         0x07 => {
-            let (source, len) = with_input(|input| {
+            let (source, len) = with_input(device, |input| {
                 let mut copy = [0u8; 64];
                 let len = input.info.phys_len.min(copy.len());
                 copy[..len].copy_from_slice(&input.info.phys[..len]);
@@ -255,7 +256,7 @@ pub(super) fn dispatch_with<U: UserCopy>(
             copy_string(&source[..len], dir, size, arg, user)
         }
         0x08 => {
-            let (source, len) = with_input(|input| {
+            let (source, len) = with_input(device, |input| {
                 let mut copy = [0u8; 64];
                 let len = input.info.uniq_len.min(copy.len());
                 copy[..len].copy_from_slice(&input.info.uniq[..len]);
@@ -264,24 +265,25 @@ pub(super) fn dispatch_with<U: UserCopy>(
             copy_string(&source[..len], dir, size, arg, user)
         }
         0x09 => {
-            let (source, len) =
-                with_input(|input| (input.info.prop_bits, input.info.prop_bits_len))?;
+            let (source, len) = with_input(device, |input| {
+                (input.info.prop_bits, input.info.prop_bits_len)
+            })?;
             copy_bitmap(&source, len, dir, size, arg, user)
         }
         0x18 => {
-            let (source, len) = with_input(|input| (input.state.key, KEY_BITS_BYTES))?;
+            let (source, len) = with_input(device, |input| (input.state.key, KEY_BITS_BYTES))?;
             copy_bitmap(&source, len, dir, size, arg, user)
         }
         0x19 => {
-            let (source, len) = with_input(|input| (input.state.led, LED_BITS_BYTES))?;
+            let (source, len) = with_input(device, |input| (input.state.led, LED_BITS_BYTES))?;
             copy_bitmap(&source, len, dir, size, arg, user)
         }
         0x1a => {
-            let (source, len) = with_input(|input| (input.state.snd, SND_BITS_BYTES))?;
+            let (source, len) = with_input(device, |input| (input.state.snd, SND_BITS_BYTES))?;
             copy_bitmap(&source, len, dir, size, arg, user)
         }
         0x1b => {
-            let (source, len) = with_input(|input| (input.state.sw, SW_BITS_BYTES))?;
+            let (source, len) = with_input(device, |input| (input.state.sw, SW_BITS_BYTES))?;
             copy_bitmap(&source, len, dir, size, arg, user)
         }
         0x20..=0x3f => {
@@ -290,8 +292,8 @@ pub(super) fn dispatch_with<U: UserCopy>(
             if !valid_event_type(event_type) {
                 return Err(KernelError::Abi(Errno::EINVAL));
             }
-            let (source, len) =
-                with_input(|input| match bitmap_for_type(&input.info, event_type) {
+            let (source, len) = with_input(device, |input| {
+                match bitmap_for_type(&input.info, event_type) {
                     Some((bits, len)) => {
                         let mut copy = [0u8; KEY_BITS_BYTES];
                         let copy_len = len.min(bits.len()).min(copy.len());
@@ -299,7 +301,8 @@ pub(super) fn dispatch_with<U: UserCopy>(
                         Ok((copy, copy_len))
                     }
                     None => Err(KernelError::Abi(Errno::EINVAL)),
-                })??;
+                }
+            })??;
             copy_bitmap(&source[..len], len, dir, size, arg, user)
         }
         0x40..=0x7f => {
@@ -308,7 +311,7 @@ pub(super) fn dispatch_with<U: UserCopy>(
             if size != 24 {
                 return Err(KernelError::Abi(Errno::EINVAL));
             }
-            let info = with_input(|input| {
+            let info = with_input(device, |input| {
                 if input.info.supports_abs(axis) {
                     Ok(input.info.abs_info[axis])
                 } else {
@@ -324,8 +327,10 @@ pub(super) fn dispatch_with<U: UserCopy>(
             if size != 4 {
                 return Err(KernelError::Abi(Errno::EINVAL));
             }
-            let mut guard = super::INPUT.lock();
-            let input = guard.as_mut().ok_or(KernelError::Abi(Errno::ENODEV))?;
+            let mut guard = super::INPUTS.lock();
+            let input = guard
+                .get_mut(device)
+                .ok_or(KernelError::Abi(Errno::ENODEV))?;
             if arg != 0 {
                 if input.grab.is_some() {
                     return Err(KernelError::Abi(Errno::EBUSY));
@@ -360,8 +365,10 @@ pub(super) fn dispatch_with<U: UserCopy>(
             let mut bytes = [0u8; 24];
             user.copy_in(arg, &mut bytes).map_err(KernelError::Abi)?;
             let mut incoming = decode_abs(&bytes);
-            let mut guard = super::INPUT.lock();
-            let input = guard.as_mut().ok_or(KernelError::Abi(Errno::ENODEV))?;
+            let mut guard = super::INPUTS.lock();
+            let input = guard
+                .get_mut(device)
+                .ok_or(KernelError::Abi(Errno::ENODEV))?;
             if !input.info.supports_abs(axis) {
                 return Err(KernelError::Abi(Errno::EINVAL));
             }
@@ -373,17 +380,23 @@ pub(super) fn dispatch_with<U: UserCopy>(
     }
 }
 
-/// Run `f` with the installed input state immutably.
-fn with_input<R>(f: impl FnOnce(&super::Input) -> R) -> KernelResult<R> {
-    let guard = super::INPUT.lock();
-    let input = guard.as_ref().ok_or(KernelError::Abi(Errno::ENODEV))?;
+/// Run `f` with the installed input state of `device` immutably.
+fn with_input<R>(device: usize, f: impl FnOnce(&super::Input) -> R) -> KernelResult<R> {
+    let guard = super::INPUTS.lock();
+    let input = guard.get(device).ok_or(KernelError::Abi(Errno::ENODEV))?;
     Ok(f(input))
 }
 
 /// Production dispatch with the syscall user-copy backend.
-pub(super) fn dispatch(file_id: u64, clock: &mut i32, request: u32, arg: u64) -> KernelResult<i64> {
+pub(super) fn dispatch(
+    device: usize,
+    file_id: u64,
+    clock: &mut i32,
+    request: u32,
+    arg: u64,
+) -> KernelResult<i64> {
     let mut user = KernelUser;
-    dispatch_with(file_id, clock, request, arg, &mut user)
+    dispatch_with(device, file_id, clock, request, arg, &mut user)
 }
 
 /// Helper used by tests to decode an absolute info record.

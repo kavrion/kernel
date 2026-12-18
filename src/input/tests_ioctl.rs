@@ -129,7 +129,9 @@ fn install_rich() {
     state.key[3] = 0x40;
     state.led[0] = 0x01;
     state.sw[0] = 0x03;
-    *INPUT.lock() = Some(Input {
+    let mut guard = INPUTS.lock();
+    guard.clear();
+    guard.push(Input {
         backend: None,
         queue: EventQueue::with_who(INPUT_WHO),
         info,
@@ -139,7 +141,7 @@ fn install_rich() {
 }
 
 fn clear() {
-    *INPUT.lock() = None;
+    INPUTS.lock().clear();
 }
 
 fn call(
@@ -149,7 +151,7 @@ fn call(
     arg: u64,
     user: &mut FakeUser,
 ) -> KernelResult<i64> {
-    ioctl::dispatch_with(file_id, clock, request, arg, user)
+    ioctl::dispatch_with(0, file_id, clock, request, arg, user)
 }
 
 fn ok_request(file_id: u64, request: u32, arg: u64) -> FakeUser {
@@ -351,8 +353,8 @@ fn grab_and_clock_selection_follow_file_ownership() {
     );
     // Other clients receive no events while grabbed.
     {
-        let mut guard = INPUT.lock();
-        let input = guard.as_mut().unwrap();
+        let mut guard = INPUTS.lock();
+        let input = guard.first_mut().unwrap();
         assert_eq!(
             input.queue.push_at(1, 2, InputEvent::raw(1, 30, 1)),
             PushOutcome::Queued
@@ -360,12 +362,12 @@ fn grab_and_clock_selection_follow_file_ownership() {
     }
     let mut buffer = [0u8; INPUT_EVENT_BYTES];
     assert_eq!(
-        read_events_for(Some(2), ioctl::CLOCK_MONOTONIC, &mut buffer),
+        read_events_for(0, Some(2), ioctl::CLOCK_MONOTONIC, &mut buffer),
         Err(KernelError::WouldBlock)
     );
-    assert_eq!(poll_ready_for(Some(2), POLLIN), 0);
+    assert_eq!(poll_ready_for(0, Some(2), POLLIN), 0);
     assert_eq!(
-        read_events_for(Some(1), ioctl::CLOCK_MONOTONIC, &mut buffer).unwrap(),
+        read_events_for(0, Some(1), ioctl::CLOCK_MONOTONIC, &mut buffer).unwrap(),
         INPUT_EVENT_BYTES
     );
     assert_eq!(call(1, &mut clock, ioctl::EVIOCGRAB, 0, &mut user), Ok(0));
@@ -374,9 +376,9 @@ fn grab_and_clock_selection_follow_file_ownership() {
         Err(KernelError::Abi(Errno::EINVAL))
     );
     assert_eq!(call(2, &mut clock, ioctl::EVIOCGRAB, 1, &mut user), Ok(0));
-    release_grab(2);
+    release_grab(0, 2);
     assert_eq!(call(1, &mut clock, ioctl::EVIOCGRAB, 1, &mut user), Ok(0));
-    release_grab(1);
+    release_grab(0, 1);
 
     // Clock selection is validated and stored per file.
     let mut user = FakeUser::new();
@@ -405,16 +407,16 @@ fn grab_and_clock_selection_follow_file_ownership() {
     );
 
     // Dropping a per-open file releases its grab.
-    let file = super::InputFile::new();
+    let file = super::InputFile::new(0);
     let mut user = FakeUser::new();
     let mut clock = ioctl::DEFAULT_CLOCK;
     assert_eq!(
         call(file.id(), &mut clock, ioctl::EVIOCGRAB, 1, &mut user),
         Ok(0)
     );
-    assert!(INPUT.lock().as_ref().unwrap().grab.is_some());
+    assert!(INPUTS.lock().first().unwrap().grab.is_some());
     drop(file);
-    assert!(INPUT.lock().as_ref().unwrap().grab.is_none());
+    assert!(INPUTS.lock().first().unwrap().grab.is_none());
 }
 
 #[test]

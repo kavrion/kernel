@@ -16,7 +16,7 @@
 //! USER_HIGH_BASE          interpreter window start (ld.so)
 //! USER_HIGH_INTERP_LIMIT  interpreter window end (8 MiB)
 //! USER_HIGH_MAIN_BASE     large ET_DYN main start (+16 MiB)
-//! USER_HIGH_MAIN_LIMIT    large ET_DYN main end (+32 MiB)
+//! USER_HIGH_MAIN_LIMIT    large ET_DYN main end (+80 MiB)
 //! USER_HIGH_MMAP_FLOOR    anonymous mmap floor (= main limit)
 //! USER_HIGH_MMAP_TOP      anonymous mmap ceiling (guard page below stack)
 //! USER_HIGH_STACK_BOTTOM  8 MiB dynamic stack reserve start
@@ -63,9 +63,10 @@ pub const USER_HIGH_INTERP_LIMIT: u64 = USER_HIGH_BASE + 8 * 1024 * 1024;
 pub const USER_HIGH_MAIN_BASE: u64 = USER_HIGH_BASE + 16 * 1024 * 1024;
 /// One past the top of the high main-image window.
 ///
-/// Large PIE binaries such as `xpm`/`xpkg` need up to 16 MiB; the window is
+/// Large PIE binaries need room for their LOAD segments: Hyprland's main image
+/// is ~16.5 MiB and Mesa-based tools keep growing. The 64 MiB window stays
 /// disjoint from the interpreter below and from anonymous `mmap` above.
-pub const USER_HIGH_MAIN_LIMIT: u64 = USER_HIGH_BASE + 32 * 1024 * 1024;
+pub const USER_HIGH_MAIN_LIMIT: u64 = USER_HIGH_BASE + 80 * 1024 * 1024;
 /// Highest address the anonymous high mmap region may use.
 ///
 /// One guard page is kept between the mmap ceiling and the dynamic stack so a
@@ -736,7 +737,7 @@ mod tests {
 
         assert_eq!(USER_HIGH_INTERP_LIMIT, USER_HIGH_BASE + 8 * 1024 * 1024);
         assert_eq!(USER_HIGH_MAIN_BASE, USER_HIGH_BASE + 16 * 1024 * 1024);
-        assert_eq!(USER_HIGH_MAIN_LIMIT, USER_HIGH_BASE + 32 * 1024 * 1024);
+        assert_eq!(USER_HIGH_MAIN_LIMIT, USER_HIGH_BASE + 80 * 1024 * 1024);
         assert_eq!(USER_HIGH_MMAP_FLOOR, USER_HIGH_MAIN_LIMIT);
 
         assert_eq!(USER_HIGH_INTERP_LIMIT - USER_HIGH_BASE, 8 * 1024 * 1024);
@@ -744,8 +745,8 @@ mod tests {
             USER_HIGH_MAIN_BASE - USER_HIGH_INTERP_LIMIT,
             8 * 1024 * 1024
         );
-        assert_eq!(USER_HIGH_MAIN_LIMIT - USER_HIGH_MAIN_BASE, 16 * 1024 * 1024);
-        assert_eq!(USER_HIGH_MMAP_FLOOR - USER_HIGH_MAIN_BASE, 16 * 1024 * 1024);
+        assert_eq!(USER_HIGH_MAIN_LIMIT - USER_HIGH_MAIN_BASE, 64 * 1024 * 1024);
+        assert_eq!(USER_HIGH_MMAP_FLOOR - USER_HIGH_MAIN_BASE, 64 * 1024 * 1024);
         assert_eq!(
             USER_HIGH_STACK_BOTTOM - USER_HIGH_MMAP_TOP,
             PAGE_SIZE as u64

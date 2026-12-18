@@ -118,12 +118,15 @@ const MSG_TRUNC: u32 = 0x20;
 const MSG_DONTWAIT: u64 = 0x40;
 /// `MSG_NOSIGNAL`: accepted and ignored on this kernel.
 const MSG_NOSIGNAL: u64 = 0x4000;
+/// `MSG_WAITALL`: block until the requested buffer is filled (accepted; the
+/// current blocking receive path completes once queued data is available).
+const MSG_WAITALL: u64 = 0x100;
 /// `MSG_CMSG_CLOEXEC`: install received `SCM_RIGHTS` descriptors close-on-exec.
 const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
 /// Flags accepted by `sendto` and `sendmsg`.
 const SEND_FLAGS: u64 = MSG_DONTWAIT | MSG_NOSIGNAL;
 /// Flags accepted by `recvfrom` and `recvmsg` (`MSG_PEEK` stays rejected).
-const RECV_FLAGS: u64 = MSG_DONTWAIT | MSG_NOSIGNAL | MSG_CMSG_CLOEXEC;
+const RECV_FLAGS: u64 = MSG_DONTWAIT | MSG_NOSIGNAL | MSG_CMSG_CLOEXEC | MSG_WAITALL;
 /// `sizeof(struct sockaddr_in)`.
 const SOCKADDR_IN_LEN: usize = 16;
 /// La misma longitud como argumento `socklen`.

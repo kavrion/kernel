@@ -197,7 +197,9 @@ pub fn fd_read(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
             drop(entry);
             socket.read(buffer)
         }
-        FdObject::FsContext(_) | FdObject::Mount(_) => Err(KernelError::Abi(Errno::EINVAL)),
+        FdObject::FsContext(_) | FdObject::Mount(_) | FdObject::DmaBuf(_) => {
+            Err(KernelError::Abi(Errno::EINVAL))
+        }
     }
 }
 
@@ -240,7 +242,8 @@ pub fn fd_pread(slot: usize, fd: u64, buffer: &mut [u8], offset: u64) -> KernelR
         FdObject::Epoll(_)
         | FdObject::FsContext(_)
         | FdObject::Mount(_)
-        | FdObject::Namespace(_) => Err(KernelError::Abi(Errno::EINVAL)),
+        | FdObject::Namespace(_)
+        | FdObject::DmaBuf(_) => Err(KernelError::Abi(Errno::EINVAL)),
     }
 }
 
@@ -291,7 +294,8 @@ pub fn fd_pwrite(slot: usize, fd: u64, data: &[u8], offset: u64) -> KernelResult
         FdObject::Epoll(_)
         | FdObject::FsContext(_)
         | FdObject::Mount(_)
-        | FdObject::Namespace(_) => Err(KernelError::Abi(Errno::EINVAL)),
+        | FdObject::Namespace(_)
+        | FdObject::DmaBuf(_) => Err(KernelError::Abi(Errno::EINVAL)),
     }
 }
 
@@ -387,7 +391,9 @@ pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
             drop(entry);
             socket.write(data)
         }
-        FdObject::FsContext(_) | FdObject::Mount(_) => Err(KernelError::Abi(Errno::EINVAL)),
+        FdObject::FsContext(_) | FdObject::Mount(_) | FdObject::DmaBuf(_) => {
+            Err(KernelError::Abi(Errno::EINVAL))
+        }
     }
 }
 
@@ -412,7 +418,8 @@ pub fn fd_lseek(slot: usize, fd: u64, offset: i64, whence: i32) -> KernelResult<
         | FdObject::Socket(_)
         | FdObject::FsContext(_)
         | FdObject::Mount(_)
-        | FdObject::Namespace(_) => Err(KernelError::Abi(Errno::ESPIPE)),
+        | FdObject::Namespace(_)
+        | FdObject::DmaBuf(_) => Err(KernelError::Abi(Errno::ESPIPE)),
         FdObject::File(file) => {
             if file.path_only() {
                 return Err(KernelError::Abi(Errno::EBADF));

@@ -48,6 +48,8 @@ fn allocate_file_id() -> u64 {
 struct OwnedHandles {
     dumbs: BTreeSet<u32>,
     fbs: BTreeSet<u32>,
+    /// Framebuffers closed with `MODE_CLOSEFB` while still used by scanout.
+    closing_fbs: BTreeSet<u32>,
     blobs: BTreeSet<u32>,
 }
 
@@ -150,6 +152,11 @@ impl DrmFile {
 
     pub(crate) fn is_master(&self) -> bool {
         !self.render && self.backend.is_master(self.id)
+    }
+
+    /// Stable identity of the shared backend instance.
+    pub(crate) fn backend_key(&self) -> usize {
+        super::dma_buf::backend_key_of(&self.backend)
     }
 
     pub(crate) fn acquire_master(&self) -> Result<(), DrmError> {
@@ -328,15 +335,16 @@ impl CharDevice for DrmFile {
 
 impl Drop for DrmFile {
     fn drop(&mut self) {
-        let (dumbs, fbs, blobs) = {
+        let (dumbs, fbs, closing, blobs) = {
             let mut owned = self.owned.lock();
             (
                 core::mem::take(&mut owned.dumbs),
                 core::mem::take(&mut owned.fbs),
+                core::mem::take(&mut owned.closing_fbs),
                 core::mem::take(&mut owned.blobs),
             )
         };
-        for fb in fbs {
+        for fb in fbs.into_iter().chain(closing) {
             if self.backend.remove_fb(fb).is_err() {
                 // A closing file may still own the active scanout; disable
                 // the CRTC and retry so framebuffers do not leak.

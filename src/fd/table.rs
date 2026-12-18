@@ -20,6 +20,7 @@ use crate::net::NetSocket;
 use crate::process::MAX_PROCESSES;
 use crate::pty::PtyEnd;
 
+use super::dma_buf::DmaBufObject;
 use super::epoll::EpollState;
 use super::eventfd::Eventfd;
 use super::inotify::Inotify;
@@ -255,6 +256,8 @@ pub enum FdObject {
     Mount(MountFd),
     /// Mount namespace descriptor from `/proc/.../ns/mnt`.
     Namespace(NamespaceFd),
+    /// DRM dma-buf descriptor exported through PRIME.
+    DmaBuf(Arc<dyn DmaBufObject>),
 }
 
 impl Drop for FdObject {

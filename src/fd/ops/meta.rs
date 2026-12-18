@@ -49,7 +49,8 @@ pub fn fd_inode(slot: usize, fd: u64) -> KernelResult<InodeRef> {
         | FdObject::PtySlave(_)
         | FdObject::Socket(_)
         | FdObject::FsContext(_)
-        | FdObject::Namespace(_) => return Err(KernelError::Abi(Errno::EINVAL)),
+        | FdObject::Namespace(_)
+        | FdObject::DmaBuf(_) => return Err(KernelError::Abi(Errno::EINVAL)),
     };
     drop(entry);
     Ok(inode)
@@ -273,7 +274,10 @@ pub fn fd_stat(slot: usize, fd: u64) -> KernelResult<Metadata> {
             size: 0,
             ..Metadata::default()
         }),
-        FdObject::Inotify(_) | FdObject::Signalfd(_) | FdObject::Timerfd(_) => Ok(Metadata {
+        FdObject::Inotify(_)
+        | FdObject::Signalfd(_)
+        | FdObject::Timerfd(_)
+        | FdObject::DmaBuf(_) => Ok(Metadata {
             ino: fd + 1,
             mode: S_IFREG | 0o600,
             size: 0,
@@ -438,7 +442,8 @@ pub fn fd_is_tty(slot: usize, fd: u64) -> Option<bool> {
         | FdObject::Socket(_)
         | FdObject::FsContext(_)
         | FdObject::Mount(_)
-        | FdObject::Namespace(_) => false,
+        | FdObject::Namespace(_)
+        | FdObject::DmaBuf(_) => false,
     })
 }
 
@@ -469,6 +474,7 @@ pub fn fd_access(slot: usize, fd: u64) -> Option<(bool, bool)> {
         FdObject::FsContext(_) | FdObject::Mount(_) | FdObject::Namespace(_) => {
             Some((false, false))
         }
+        FdObject::DmaBuf(_) => Some((true, true)),
     }
 }
 
@@ -532,5 +538,8 @@ pub fn fd_fs_class(slot: usize, fd: u64) -> KernelResult<FdFsClass> {
         FdObject::Mount(_) => FdFsClass::Mount,
         FdObject::FsContext(_) => FdFsClass::FsContext,
         FdObject::Namespace(_) => FdFsClass::Namespace,
+        // dma-buf descriptors live on an anonymous inode file; the synthetic
+        // class shares the anon_inodefs reporting of the other anon fds.
+        FdObject::DmaBuf(_) => FdFsClass::Signalfd,
     })
 }

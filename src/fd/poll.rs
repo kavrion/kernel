@@ -35,6 +35,18 @@ pub(crate) fn is_hostname_sysctl_path(path: &str) -> bool {
     path == "/proc/sys/kernel/hostname" || path.ends_with("/proc/sys/kernel/hostname")
 }
 
+/// True for `/sys/class/tty/tty0/active`.
+///
+/// systemd-logind registers this attribute with epoll; it only needs a
+/// pollable descriptor to accept the registration (VT changes are polled from
+/// the seat state in this kernel).
+pub(crate) fn is_console_active_path(path: &str) -> bool {
+    path == "/sys/class/tty/tty0/active"
+        || path.ends_with("/sys/class/tty/tty0/active")
+        || path.ends_with("/devices/virtual/tty/tty0/active")
+        || path.ends_with("/tty0/active")
+}
+
 /// Data may be read.
 pub const POLLIN: i16 = 0x0001;
 /// Data may be written.
@@ -122,7 +134,9 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
                 } else {
                     0
                 }
-            } else if file.path().is_some_and(is_hostname_sysctl_path) {
+            } else if file.path().is_some_and(is_hostname_sysctl_path)
+                || file.path().is_some_and(is_console_active_path)
+            {
                 0
             } else if is_devfs_console_file(file) {
                 let access = file.access_flags() & 0o3;
@@ -229,8 +243,9 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
             }
             revents
         }
-        // Filesystem-context and mount descriptors have no poll readiness.
-        FdObject::FsContext(_) | FdObject::Mount(_) => 0,
+        // Filesystem-context, mount and dma-buf descriptors have no poll
+        // readiness.
+        FdObject::FsContext(_) | FdObject::Mount(_) | FdObject::DmaBuf(_) => 0,
     };
     PollState { revents, counter }
 }
@@ -455,6 +470,7 @@ mod pty_tests {
     #[test]
     fn classify_ptmx_and_pts_numbers() {
         assert_eq!(classify_path("/dev/ptmx"), Some(PtyPath::Master));
+        assert_eq!(classify_path("/dev/pts/ptmx"), Some(PtyPath::Master));
         assert_eq!(classify_path("/dev/pts/0"), Some(PtyPath::Slave(0)));
         assert_eq!(classify_path("/dev/pts/12"), Some(PtyPath::Slave(12)));
         assert_eq!(classify_path("/dev/pts/"), None);

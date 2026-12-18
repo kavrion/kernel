@@ -20,7 +20,8 @@ use kernel_core::{KernelError, KernelResult};
 
 use super::ops::fd_is_open;
 use super::poll::{
-    POLLIN, POLLNVAL, POLLOUT, fd_poll_state, is_hostname_sysctl_path, is_mountinfo_path,
+    POLLIN, POLLNVAL, POLLOUT, fd_poll_state, is_console_active_path, is_hostname_sysctl_path,
+    is_mountinfo_path,
 };
 use super::table::{FdObject, fd_insert, fd_object, fd_slot_token};
 
@@ -149,7 +150,11 @@ fn epoll_target_is_pollable(slot: usize, fd: u64) -> bool {
     match crate::fd::fd_fs_class(slot, fd) {
         Ok(crate::fd::FdFsClass::File(path)) => match path {
             None => true,
-            Some(path) => is_mountinfo_path(&path) || is_hostname_sysctl_path(&path),
+            Some(path) => {
+                is_mountinfo_path(&path)
+                    || is_hostname_sysctl_path(&path)
+                    || is_console_active_path(&path)
+            }
         },
         Ok(crate::fd::FdFsClass::Mount | crate::fd::FdFsClass::FsContext) => false,
         Ok(_) => true,

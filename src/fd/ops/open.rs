@@ -60,10 +60,16 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
             flags.contains(OpenFlags::CLOEXEC),
         );
     }
+    // Systemd runs after the initramfs chroot, so syscalls arrive with
+    // canonical global paths such as `/mnt/dev/ptmx`. Match PTY nodes relative
+    // to the process's logical root as well as the root `/` used by early boot
+    // and host tests.
+    let fs_root = crate::process::current_fs_root();
+    let dev_path = pty::dev_path_in_root(fs_root.as_str(), path);
     // /dev/tty resolves to the controlling terminal of the current session
     // when one is installed; without a controlling PTY it keeps falling back
     // to the serial console node provided by devtmpfs.
-    if path == "/dev/tty"
+    if dev_path == Some("/dev/tty")
         && let Some(pair) = crate::process::current_tty()
     {
         return fd_insert(
@@ -76,7 +82,7 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
     // /dev/ptmx must allocate a fresh pair and /dev/pts/N needs the slave of an
     // existing unlocked pair. Character-device I/O through InodeFile cannot
     // express either operation.
-    if let Some(node) = pty::classify_path(path) {
+    if let Some(node) = dev_path.and_then(pty::classify_path) {
         return install_pty(slot, node, flags);
     }
     let cwd = crate::process::current_cwd();

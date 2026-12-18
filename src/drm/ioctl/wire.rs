@@ -512,3 +512,37 @@ wire_fields!(DrmModeAtomic {
     reserved: u64,
     user_data: u64,
 });
+wire_fields!(DrmModeCloseFb {
+    fb_id: u32,
+    pad: u32,
+});
+wire_fields!(DrmCrtcGetSequence {
+    crtc_id: u32,
+    active: u32,
+    sequence: u64,
+    sequence_ns: i64,
+});
+wire_fields!(DrmCrtcQueueSequence {
+    crtc_id: u32,
+    flags: u32,
+    sequence: u64,
+    user_data: u64,
+});
+wire_fields!(DrmModeCreateLease {
+    object_ids: u64,
+    object_count: u32,
+    flags: u32,
+    lessee_id: u32,
+    fd: u32,
+});
+wire_fields!(DrmModeListLessees {
+    count_lessees: u32,
+    pad: u32,
+    lessees_ptr: u64,
+});
+wire_fields!(DrmModeGetLease {
+    count_objects: u32,
+    pad: u32,
+    objects_ptr: u64,
+});
+wire_fields!(DrmModeRevokeLease { lessee_id: u32 });

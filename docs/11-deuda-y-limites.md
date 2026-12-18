@@ -312,9 +312,11 @@ Validado en las oleadas posteriores (release KVM, logs en `cache/f6/logs/`):
   el mensaje nuevo al llenarse; faltan sockets ICMP `SOCK_DGRAM`/`SOCK_RAW`
   (por eso `ping` falla), DNS externo verificable en el entorno y fuzzers.
 - **DRM/KMS:** `/dev/dri/card0` y `/dev/dri/renderD128` (no master) con GEM,
-  propiedades/blobs, plano primario, `MODE_ATOMIC` y eventos vblank; sin cursor,
-  flip asíncrono, modifiers, PRIME (cap 0, `EOPNOTSUPP`), syncobj, leases ni más
-  de un plano primario a pantalla completa.
+  PRIME/dma-buf (`DRM_CAP_PRIME=IMPORT|EXPORT`, fds reales, mmap y handles
+  compartidos), propiedades/blobs con `DRM_MODE_OBJECT_ANY`, plano primario,
+  `MODE_ATOMIC`, `MODE_CLOSEFB`, `CRTC_GET_SEQUENCE`, `LIST_LESSEES` vacío y
+  eventos vblank; sin cursor, flip asíncrono, modifiers, syncobj, leases
+  operativas ni más de un plano primario a pantalla completa.
 - **Entrada:** un solo `/dev/input/event0`; virtio-input usa polling sin MSI-X y el fallback xHCI habilita MSI-X opcional (0x52) con IRQ y sondeo del event ring; evdev cubre
   `EVIOCGNAME/PHYS/UNIQ`, `PROP`, `GBIT` por tipo, estado key/LED/SW/SND/ABS,
   grab/ungrab y `EVIOCSCLOCKID`; sin repeat timer, LED output ni multitouch.

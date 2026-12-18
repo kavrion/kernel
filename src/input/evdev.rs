@@ -63,6 +63,31 @@ pub(crate) const MAX_PHYS_BYTES: usize = 64;
 pub(crate) const MAX_UNIQ_BYTES: usize = 64;
 /// Maximum user buffer processed for string ioctls.
 pub(crate) const STRING_IOCTL_MAX: usize = 256;
+/// First keyboard key code (`KEY_ESC`); standard keys live below `0x100`.
+const KEY_ESC: u16 = 0x01;
+/// Last standard keyboard key considered for classification (`KEY_MAX` of the
+/// classic PC keyboard range).
+const KEY_LAST: u16 = 0x7f;
+/// `BTN_LEFT`/`BTN_MOUSE`, the primary pointer button.
+const BTN_LEFT: u16 = 0x110;
+/// `BTN_TOUCH`, present on tablets and touchpads.
+const BTN_TOUCH: u16 = 0x14a;
+/// `REL_X`.
+const REL_X: u16 = 0x00;
+/// `REL_Y`.
+const REL_Y: u16 = 0x01;
+/// `ABS_X`.
+const ABS_X: u16 = 0x00;
+/// `ABS_Y`.
+const ABS_Y: u16 = 0x01;
+
+/// Coarse evdev class used to pick the primary keyboard and pointer nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputClass {
+    Keyboard,
+    Pointer,
+    Other,
+}
 
 /// Linux `struct input_absinfo` (24 bytes).
 #[repr(C)]
@@ -175,6 +200,58 @@ impl InputInfo {
         self.abs_bits
             .get(axis / 8)
             .is_some_and(|byte| byte & (1 << (axis % 8)) != 0)
+    }
+
+    /// Whether event type `event_type` is advertised in `EV_BITS`.
+    pub(crate) fn supports_ev(&self, event_type: u16) -> bool {
+        let index = usize::from(event_type / 8);
+        self.ev_bits
+            .get(index)
+            .is_some_and(|byte| byte & (1 << (event_type % 8)) != 0)
+    }
+
+    /// Whether key/button code `code` is advertised in `KEY_BITS`.
+    pub(crate) fn supports_key(&self, code: u16) -> bool {
+        let index = usize::from(code / 8);
+        self.key_bits
+            .get(index)
+            .is_some_and(|byte| byte & (1 << (code % 8)) != 0)
+    }
+
+    /// Whether relative axis `code` is advertised in `REL_BITS`.
+    pub(crate) fn supports_rel(&self, code: u16) -> bool {
+        let index = usize::from(code / 8);
+        self.rel_bits
+            .get(index)
+            .is_some_and(|byte| byte & (1 << (code % 8)) != 0)
+    }
+
+    /// Whether this device exposes standard keyboard keys.
+    pub(crate) fn has_keyboard_keys(&self) -> bool {
+        self.supports_ev(EV_KEY) && (KEY_ESC..=KEY_LAST).any(|code| self.supports_key(code))
+    }
+
+    /// Whether this device exposes pointer axes or buttons.
+    pub(crate) fn is_pointer(&self) -> bool {
+        let buttons = self.supports_ev(EV_KEY)
+            && (self.supports_key(BTN_LEFT) || self.supports_key(BTN_TOUCH));
+        let axes = (self.supports_ev(EV_REL)
+            && (self.supports_rel(REL_X) || self.supports_rel(REL_Y)))
+            || (self.supports_ev(EV_ABS)
+                && (self.supports_abs(usize::from(ABS_X))
+                    || self.supports_abs(usize::from(ABS_Y))));
+        buttons || axes
+    }
+
+    /// Classify the device from its evdev capability bitmaps.
+    pub(crate) fn classify(&self) -> InputClass {
+        if self.has_keyboard_keys() {
+            InputClass::Keyboard
+        } else if self.is_pointer() {
+            InputClass::Pointer
+        } else {
+            InputClass::Other
+        }
     }
 
     /// Rebuild the `EV_BITS` type bitmap from the per-type bitmaps.

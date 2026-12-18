@@ -43,12 +43,21 @@ pub fn fd_char_mmap(
 ) -> KernelResult<Option<Arc<dyn DeviceMapping>>> {
     let object = fd_object(slot, fd)?;
     let entry = object.lock();
-    let device = match &*entry {
-        FdObject::CharDevice(object) => Arc::clone(&object.device),
+    enum Target {
+        Device(Arc<dyn kernel_fs::char::CharDevice>),
+        DmaBuf(Arc<dyn super::dma_buf::DmaBufObject>),
+    }
+    let target = match &*entry {
+        FdObject::CharDevice(object) => Target::Device(Arc::clone(&object.device)),
+        FdObject::DmaBuf(dma_buf) => Target::DmaBuf(Arc::clone(dma_buf)),
         _ => return Ok(None),
     };
     drop(entry);
-    match device.mmap(offset, length)? {
+    let mapping = match target {
+        Target::Device(device) => device.mmap(offset, length)?,
+        Target::DmaBuf(dma_buf) => dma_buf.mmap(offset, length)?,
+    };
+    match mapping {
         Some(mapping) => Ok(Some(mapping)),
         None => Err(KernelError::Abi(Errno::ENODEV)),
     }

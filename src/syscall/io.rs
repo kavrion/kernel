@@ -29,6 +29,10 @@ const TCFLSH: u64 = 0x540b;
 const TIOCGSID: u64 = 0x5429;
 /// `TIOCVHANGUP`: virtual hangup used by systemd `TTYVHangup=`.
 const TIOCVHANGUP: u64 = 0x5437;
+/// `TIOCGPTPEER`: open the slave of the calling master and return its fd.
+const TIOCGPTPEER: u64 = 0x5441;
+/// `O_NOCTTY` bit accepted and ignored by `TIOCGPTPEER` (not stored).
+const O_NOCTTY: u32 = 0o400;
 /// `SIOCOUTQ` (`TIOCOUTQ`): bytes queued for transmission on a socket.
 const SIOCOUTQ: u64 = 0x5411;
 
@@ -99,14 +103,20 @@ fn termios_to_2(source: Termios) -> Termios2 {
     }
 }
 
+/// Resource slot owning the shared descriptor table of the running thread.
+fn pty_slot() -> usize {
+    crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0)
+}
+
 /// Wake PTY readers, writers and pollers after a readiness transition.
 ///
 /// Readiness changes while the descriptor object locks are held, so wake-ups
 /// run only from the syscall layer once the transfer completed.
 fn wake_pty_fd(fd: u64) {
-    if let Some(slot) = crate::process::current_index()
-        && let Some((pair, _)) = crate::fd::fd_pty(slot, fd)
-    {
+    let slot = pty_slot();
+    if let Some((pair, _)) = crate::fd::fd_pty(slot, fd) {
         crate::process::wake_pty_waiters(&pair);
     }
 }
@@ -152,11 +162,7 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
     }
     match crate::vfs::read(fd, buffer) {
         Ok(read) => {
-            if let Some(slot) = crate::process::current_index()
-                && let Some((pair, _)) = crate::fd::fd_pty(slot, fd)
-            {
-                crate::process::wake_pty_waiters(&pair);
-            }
+            wake_pty_fd(fd);
             read as i64
         }
         // A pipe with no buffered data and a live writer blocks (or is
@@ -250,16 +256,12 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
                     Err(error) => error.as_errno().as_i64(),
                 };
             }
-            let Some(slot) = crate::process::current_index() else {
-                return Errno::EAGAIN.as_i64();
-            };
+            let slot = pty_slot();
             // TCP/UDP sockets block, and AF_UNIX/netlink sockets honour the
             // stored O_NONBLOCK/SOCK_NONBLOCK bit. The user buffer is stored in
             // Pending::NetRead and retried with CR3 active; completion
             // overwrites rax.
-            if let Ok(socket) =
-                crate::fd::fd_socket(crate::process::current_resource_slot().unwrap_or(slot), fd)
-            {
+            if let Ok(socket) = crate::fd::fd_socket(slot, fd) {
                 if socket.nonblock() {
                     return Errno::EAGAIN.as_i64();
                 }
@@ -333,11 +335,7 @@ pub(super) fn sys_write(fd: u64, ptr: u64, len: u64) -> i64 {
     };
     match crate::vfs::write(fd, bytes) {
         Ok(written) => {
-            if let Some(slot) = crate::process::current_index()
-                && let Some((pair, _)) = crate::fd::fd_pty(slot, fd)
-            {
-                crate::process::wake_pty_waiters(&pair);
-            }
+            wake_pty_fd(fd);
             written as i64
         }
         // A full pipe with live readers blocks (or is EAGAIN with
@@ -357,9 +355,7 @@ pub(super) fn sys_write(fd: u64, ptr: u64, len: u64) -> i64 {
                     Err(error) => error.as_errno().as_i64(),
                 };
             }
-            let Some(slot) = crate::process::current_index() else {
-                return Errno::EAGAIN.as_i64();
-            };
+            let slot = pty_slot();
             let Some((pair, side)) = crate::fd::fd_pty(slot, fd) else {
                 return Errno::EAGAIN.as_i64();
             };
@@ -820,15 +816,20 @@ fn posix_lock(fd: u64, cmd: u64, arg: u64) -> Result<(), Errno> {
 /// `ioctl(fd, request, arg)` for PTYs, the console and `/dev/tty`.
 ///
 /// PTY descriptors keep their own terminal state and implement the pty master
-/// requests (`TIOCGPTN`, `TIOCSPTLCK`) plus `TIOCSCTTY`. Console descriptors
-/// and opened devtmpfs `console`/`tty` nodes keep sharing the serial terminal
-/// state. A non-tty file returns `ENOTTY`; a closed descriptor returns `EBADF`.
+/// requests (`TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTPEER`) plus `TIOCSCTTY`. Console
+/// descriptors and opened devtmpfs `console`/`tty` nodes keep sharing the
+/// serial terminal state. A non-tty file returns `ENOTTY`; a closed descriptor
+/// returns `EBADF`.
 pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
-    let slot = crate::process::current_index().unwrap_or(0);
+    let slot = pty_slot();
     if let Some((pair, side)) = crate::fd::fd_pty(slot, fd) {
-        let result = pty_ioctl(&pair, side, request, arg);
+        let result = if request == TIOCGPTPEER {
+            pty_open_peer(slot, &pair, side, arg)
+        } else {
+            pty_ioctl(&pair, side, request, arg)
+        };
         if result >= 0 {
-            // Termios, flush and winsize changes can alter queue readiness.
+            // Termios, flush, winsize and peer-open changes can alter readiness.
             crate::process::wake_pty_waiters(&pair);
         }
         return result;
@@ -964,6 +965,36 @@ fn session_leader_or_privileged(arg: u64) -> bool {
     arg == 1
         && crate::process::current_credentials()
             .is_ok_and(|creds| creds.has_cap_effective(CAP_SYS_ADMIN))
+}
+
+/// Handle `TIOCGPTPEER` on a PTY master: open the matching slave and install
+/// its descriptor in the caller's table without walking `/dev/pts/N`.
+fn pty_open_peer(
+    slot: usize,
+    pair: &alloc::sync::Arc<crate::pty::PtyPair>,
+    side: PtySide,
+    arg: u64,
+) -> i64 {
+    if side != PtySide::Master {
+        return Errno::ENOTTY.as_i64();
+    }
+    let Ok(flags) = u32::try_from(arg) else {
+        return Errno::EINVAL.as_i64();
+    };
+    let allowed = 0o3 | O_NOCTTY | OpenFlags::NONBLOCK.bits() | OpenFlags::CLOEXEC.bits();
+    if flags & !allowed != 0 || flags & 0o3 == 0o3 {
+        return Errno::EINVAL.as_i64();
+    }
+    let Ok(number) = u32::try_from(pair.number()) else {
+        return Errno::EOVERFLOW.as_i64();
+    };
+    match crate::fd::fd_install_pty_slave(slot, number, OpenFlags(flags)) {
+        Ok(fd) => match i64::try_from(fd) {
+            Ok(fd) => fd,
+            Err(_) => Errno::EOVERFLOW.as_i64(),
+        },
+        Err(error) => error.as_errno().as_i64(),
+    }
 }
 
 /// PTY-specific `ioctl` requests.
@@ -1365,8 +1396,12 @@ fn uart_try_read() -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use alloc::sync::Arc;
+
+    use kernel_abi::types::Mode;
     use kernel_abi::types::seek;
+
+    use super::*;
 
     fn setup_console() {
         crate::vfs::init().unwrap();
@@ -1454,5 +1489,57 @@ mod tests {
         assert_eq!(crate::console::console_sid(), 4);
         crate::console::clear_console_controlling_terminal();
         assert_eq!(crate::console::console_sid(), 0);
+    }
+
+    #[test]
+    fn tiocgptpeer_opens_matching_unlocked_slave() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup_console();
+        crate::pty::reset_for_test();
+
+        let master = crate::fd::fd_open(0, "/dev/ptmx", OpenFlags::RDWR, Mode::new(0)).unwrap();
+        let (pair, side) = crate::fd::fd_pty(0, master).unwrap();
+        assert_eq!(side, PtySide::Master);
+
+        // Locked pairs refuse the peer, matching `/dev/pts/N` open.
+        assert_eq!(
+            pty_open_peer(0, &pair, side, u64::from(O_NOCTTY | OpenFlags::RDWR.bits())),
+            Errno::EACCES.as_i64()
+        );
+
+        pair.set_locked(false);
+        let slave = pty_open_peer(0, &pair, side, u64::from(O_NOCTTY | OpenFlags::RDWR.bits()));
+        assert!(slave >= 0, "TIOCGPTPEER failed: {slave}");
+        let (peer_pair, peer_side) = crate::fd::fd_pty(0, slave as u64).unwrap();
+        assert!(Arc::ptr_eq(&pair, &peer_pair));
+        assert_eq!(peer_side, PtySide::Slave);
+
+        // O_CLOEXEC is recorded on the returned descriptor.
+        let cloexec = pty_open_peer(
+            0,
+            &pair,
+            side,
+            u64::from(O_NOCTTY | OpenFlags::RDWR.bits() | OpenFlags::CLOEXEC.bits()),
+        );
+        assert!(cloexec >= 0);
+        assert!(crate::fd::fd_get_cloexec(0, cloexec as u64).unwrap());
+
+        // Invalid flags and the wrong endpoint fail without allocating.
+        assert_eq!(pty_open_peer(0, &pair, side, 0o3), Errno::EINVAL.as_i64());
+        assert_eq!(
+            pty_open_peer(0, &pair, side, 0x8000),
+            Errno::EINVAL.as_i64()
+        );
+        assert_eq!(
+            pty_open_peer(0, &pair, PtySide::Slave, 0),
+            Errno::ENOTTY.as_i64()
+        );
+
+        crate::fd::fd_close(0, master).unwrap();
+        crate::fd::fd_close(0, slave as u64).unwrap();
+        crate::fd::fd_close(0, cloexec as u64).unwrap();
+        crate::fd::fd_close_all(0);
+        crate::vfs::fd_init(0).unwrap();
+        crate::pty::reset_for_test();
     }
 }

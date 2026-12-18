@@ -142,23 +142,30 @@ validación atómica), estado por descriptor (`file.rs` + `file/{handles,modeset
 propiedades/blobs (`props.rs`), eventos vblank (`events.rs`) y dispatcher
 (`ioctl.rs` + `ioctl/{gem,kms,props,atomic,user,wire}.rs`).
 
-Ioctls soportados: VERSION, GET_CAP (`DRM_CAP_DUMB_BUFFER=1`, `DRM_CAP_PRIME=0`),
-GET_UNIQUE, SET_UNIQUE/DROP_UNIQUE (solo limpiar con `unique_len = 0`; otro
-valor `EOPNOTSUPP`), GET_MAGIC, AUTH_MAGIC, SET_MASTER, DROP_MASTER,
-SET_CLIENT_CAP/GET_CLIENT_CAP (extensión Kavrion), SET_CLIENT_NAME,
-GEM_CLOSE/GEM_FLINK/GEM_OPEN, PRIME_HANDLE_TO_FD/PRIME_FD_TO_HANDLE
-(`EOPNOTSUPP`), GETRESOURCES, GETCRTC/SETCRTC, GETENCODER, GETCONNECTOR,
-GETFB/ADDFB/ADDFB2/GETFB2/RMFB, CREATE_DUMB/MAP_DUMB/DESTROY_DUMB, PAGE_FLIP
-(con `PAGE_FLIP_EVENT`), DIRTYFB, GETPLANERESOURCES/GETPLANE/SETPLANE,
-GETPROPERTY/GETPROPBLOB/CREATEPROPBLOB/DESTROYPROPBLOB/OBJ_GETPROPERTIES/
-OBJ_SETPROPERTY/SETPROPERTY y MODE_ATOMIC (`TEST_ONLY`/`NONBLOCK`/
-`ALLOW_MODESET`/`PAGE_FLIP_EVENT`; `ASYNC` y flags desconocidos `EINVAL`). El
-resto devuelve `ENOTTY`. Un CRTC, un connector y un plano primario (id 2, ids
-históricos de CRTC/connector/encoder = 1); formatos `XRGB8888` y `ARGB8888`.
-`read`/`poll` del fd DRM entregan `drm_event_vblank` de 32 bytes desde una cola
-acotada de 32. Límites: sin cursor, plano overlay, flip asíncrono, modifiers,
-PRIME dma-buf, syncobj ni leases; el plano primario cubre la pantalla completa
-y el flip es síncrono con evento al completar.
+Ioctls soportados: VERSION, GET_CAP (`DRM_CAP_DUMB_BUFFER=1`,
+`DRM_CAP_PRIME=IMPORT|EXPORT`, `DRM_CAP_TIMESTAMP_MONOTONIC=1`,
+`DRM_CAP_CRTC_IN_VBLANK_EVENT=1`), GET_UNIQUE, SET_UNIQUE/DROP_UNIQUE (solo
+limpiar con `unique_len = 0`; otro valor `EOPNOTSUPP`), GET_MAGIC, AUTH_MAGIC,
+SET_MASTER, DROP_MASTER, SET_CLIENT_CAP/GET_CLIENT_CAP (extensión Kavrion),
+SET_CLIENT_NAME, GEM_CLOSE/GEM_FLINK/GEM_OPEN,
+PRIME_HANDLE_TO_FD/PRIME_FD_TO_HANDLE (dma-buf real en la tabla de fds del
+proceso, con `mmap`, refcounts y compartición entre fds y entre card0 y
+renderD128), GETRESOURCES, GETCRTC/SETCRTC, GETENCODER, GETCONNECTOR,
+GETFB/ADDFB/ADDFB2/GETFB2/RMFB/CLOSEFB, CREATE_DUMB/MAP_DUMB/DESTROY_DUMB,
+PAGE_FLIP (con `PAGE_FLIP_EVENT`), CRTC_GET_SEQUENCE, DIRTYFB,
+GETPLANERESOURCES/GETPLANE/SETPLANE, GETPROPERTY/GETPROPBLOB/CREATEPROPBLOB/
+DESTROYPROPBLOB/OBJ_GETPROPERTIES/OBJ_SETPROPERTY/SETPROPERTY, MODE_ATOMIC
+(`TEST_ONLY`/`NONBLOCK`/`ALLOW_MODESET`/`PAGE_FLIP_EVENT`; `ASYNC` y flags
+desconocidos `EINVAL`), LIST_LESSEES (lista vacía) y CREATE/GET/REVOKE_LEASE
+(`EOPNOTSUPP`; Aquamarine cae a reabrir el nodo primario). El resto devuelve
+`ENOTTY`. Un CRTC, un connector y un plano primario (id 2, ids históricos de
+CRTC/connector/encoder = 1); formatos `XRGB8888` y `ARGB8888`.
+`OBJ_GETPROPERTIES` con `DRM_MODE_OBJECT_ANY` resuelve el id entre CRTC,
+connector, encoder y plano y fusiona sus propiedades si los ids legacy
+coinciden. `read`/`poll` del fd DRM entregan `drm_event_vblank` de 32 bytes
+desde una cola acotada de 32. Límites: sin cursor, plano overlay, flip
+asíncrono, modifiers, syncobj, leases operativas ni más plano que el primario
+a pantalla completa.
 
 `mmap` de un descriptor DRM usa `MAP_SHARED` y sólo acepta `PROT_READ`/
 `PROT_WRITE` (nunca `PROT_EXEC`): `MAP_DUMB` devuelve `handle << PAGE_SHIFT` y
