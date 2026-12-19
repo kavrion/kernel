@@ -120,6 +120,20 @@ impl NetSocket {
         }
     }
 
+    /// UDP/ICMP datagram with its source, honoring `MSG_DONTWAIT`.
+    pub fn recv_from_nonblock(
+        &self,
+        buf: &mut [u8],
+    ) -> KernelResult<Option<(Ipv4Addr, u16, usize)>> {
+        match self {
+            Self::Udp(socket) => socket.recv_from_nonblock(buf),
+            Self::Icmp(socket) => socket.recv_from(buf),
+            Self::Tcp(_) | Self::Unix(_) | Self::Netlink(_) => {
+                Err(KernelError::Abi(Errno::EOPNOTSUPP))
+            }
+        }
+    }
+
     /// UNIX message with its optional source address.
     pub fn recv_unix_from(
         &self,
@@ -356,6 +370,15 @@ impl NetSocket {
             Self::Unix(socket) => socket.passcred(),
             Self::Netlink(socket) => socket.passcred(),
             Self::Udp(_) | Self::Icmp(_) | Self::Tcp(_) => false,
+        }
+    }
+
+    /// Take the asynchronous socket error (`SO_ERROR`) as a positive errno.
+    pub fn take_error(&self) -> i32 {
+        match self {
+            Self::Tcp(socket) => socket.take_error().map_or(0, |errno| errno.as_i32()),
+            Self::Udp(socket) => socket.take_error().map_or(0, |errno| errno.as_i32()),
+            Self::Unix(_) | Self::Icmp(_) | Self::Netlink(_) => 0,
         }
     }
 

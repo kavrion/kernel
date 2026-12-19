@@ -1,18 +1,90 @@
 //! Path resolution, mount, open and readlink syscalls.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use kernel_abi::Errno;
+use kernel_abi::caps::CAP_SYS_CHROOT;
 use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::at;
 use kernel_core::{KernelError, KernelResult};
+use kernel_fs::mount::{MountFlags, covering_mount};
 use kernel_fs::path::{MAX_PATH_LEN, resolve_at};
-use kernel_fs::vfs::{S_IFDIR, S_IFMT};
+use kernel_fs::vfs::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT};
 
 use super::super::user::{user_cstr, user_slice_mut};
 
 const MAX_MOUNT_DATA: usize = 4096;
+/// Kernel-tracked `nosymfollow` bit in `MountFlags::bits()`.
+const MOUNT_FLAG_NOSYMFOLLOW: u32 = 1 << 31;
+
+/// Mount flags covering `path` in the calling namespace.
+pub(crate) fn mount_flags_for_path(path: &str) -> MountFlags {
+    let mounts = crate::vfs::mount_table();
+    covering_mount(&mounts, path)
+        .map(|mount| mount.flags())
+        .unwrap_or_default()
+}
+
+fn pop_path_component(current: &mut String, root: &str) {
+    if current == root || current == "/" {
+        return;
+    }
+    if let Some(position) = current.rfind('/') {
+        if position == 0 {
+            current.truncate(1);
+        } else {
+            current.truncate(position);
+        }
+    }
+    if !is_inside_root(root, current) {
+        *current = String::from(root);
+    }
+}
+
+/// Check raw path components for symlinks on `nosymfollow` mounts.
+pub(crate) fn violates_nosymfollow(raw: &str, base: &str, root: &str) -> bool {
+    let mounts = crate::vfs::mount_table();
+    if !mounts
+        .iter()
+        .any(|mount| mount.flags().bits() & MOUNT_FLAG_NOSYMFOLLOW != 0)
+    {
+        return false;
+    }
+    let mut current = if raw.starts_with('/') {
+        String::from(root)
+    } else {
+        String::from(base)
+    };
+    if current.is_empty() {
+        current = String::from("/");
+    }
+    for component in raw.split('/') {
+        match component {
+            "" | "." => continue,
+            ".." => {
+                pop_path_component(&mut current, root);
+                continue;
+            }
+            _ => {}
+        }
+        if current == "/" {
+            current = format!("/{component}");
+        } else {
+            current.push('/');
+            current.push_str(component);
+        }
+        if let Ok(meta) = crate::vfs::lstat_path(&current)
+            && meta.mode & S_IFMT == S_IFLNK
+            && covering_mount(&mounts, &current)
+                .is_some_and(|mount| mount.flags().bits() & MOUNT_FLAG_NOSYMFOLLOW != 0)
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// Decode a Linux `dirfd` argument.
 ///
@@ -33,6 +105,9 @@ pub(crate) fn decode_dirfd(value: u64) -> i64 {
 fn resolve_path_with(path: &str, follow_final: bool) -> KernelResult<String> {
     let cwd = crate::process::current_cwd();
     let root = crate::process::current_fs_root();
+    if violates_nosymfollow(path, cwd.as_str(), root.as_str()) {
+        return Err(KernelError::Abi(Errno::ELOOP));
+    }
     if root.as_str() == "/" {
         return resolve_at(cwd.as_str(), path);
     }
@@ -98,6 +173,9 @@ fn resolve_dirfd_with(dirfd: i64, path: &str, follow_final: bool) -> Result<Stri
     let root = crate::process::current_fs_root();
     let cwd = crate::process::current_cwd();
     if path.starts_with('/') {
+        if violates_nosymfollow(path, root.as_str(), root.as_str()) {
+            return Err(Errno::ELOOP);
+        }
         if root.as_str() == "/" {
             return kernel_fs::path::normalize(path).map_err(KernelError::as_errno);
         }
@@ -115,6 +193,9 @@ fn resolve_dirfd_with(dirfd: i64, path: &str, follow_final: bool) -> Result<Stri
     let base = crate::fd::fd_dir_path(slot, fd)
         .map_err(KernelError::as_errno)?
         .ok_or(Errno::EINVAL)?;
+    if violates_nosymfollow(path, &base, root.as_str()) {
+        return Err(Errno::ELOOP);
+    }
     if root.as_str() == "/" || !is_inside_root(root.as_str(), &base) {
         return kernel_fs::path::resolve_at(&base, path).map_err(KernelError::as_errno);
     }
@@ -178,6 +259,9 @@ pub(crate) fn sys_chroot(ptr: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
+    if !crate::process::current_credentials_or_root().has_cap_effective(CAP_SYS_CHROOT) {
+        return Errno::EPERM.as_i64();
+    }
     let root = crate::process::current_fs_root();
     let cwd = crate::process::current_cwd();
     let absolute = match crate::vfs::resolve_root_path(root.as_str(), cwd.as_str(), &path, true) {
@@ -516,6 +600,26 @@ pub(crate) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
+    // O_NOFOLLOW on a real symlink is ELOOP, except O_PATH (which opens the
+    // link itself) and O_CREAT|O_EXCL (which reports EEXIST).
+    if flags.contains(OpenFlags::NOFOLLOW)
+        && !flags.contains(OpenFlags::PATH)
+        && let Ok(meta) = crate::vfs::lstat_path(&absolute)
+        && meta.mode & S_IFMT == S_IFLNK
+    {
+        if flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL) {
+            return Errno::EEXIST.as_i64();
+        }
+        return Errno::ELOOP.as_i64();
+    }
+    if mount_flags_for_path(&absolute).contains(MountFlags::NODEV)
+        && let Ok(meta) = crate::vfs::stat_path(&absolute)
+    {
+        let kind = meta.mode & S_IFMT;
+        if kind == S_IFCHR || kind == S_IFBLK {
+            return Errno::EACCES.as_i64();
+        }
+    }
     match crate::vfs::open(&absolute, flags, mode) {
         Ok(fd) => i64::try_from(fd).unwrap_or(Errno::EOVERFLOW.as_i64()),
         Err(error) => error.as_errno().as_i64(),

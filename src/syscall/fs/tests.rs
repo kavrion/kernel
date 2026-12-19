@@ -186,3 +186,166 @@ fn creat_is_wired_and_creation_syscalls_reach_their_validators() {
     );
     cleanup();
 }
+
+#[test]
+fn fsync_fdatasync_syncfs_and_sync_reach_the_flush_path() {
+    let _vfs = TEST_LOCK.lock();
+    let _table = test_support::TABLE_TEST_LOCK.lock();
+    setup();
+    let path = "/tmp/umask-sync";
+    let fd = crate::vfs::open(
+        path,
+        OpenFlags::CREAT | OpenFlags::RDWR | OpenFlags::TRUNC,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    assert_eq!(crate::syscall::dispatch(nr::FSYNC, fd, 0, 0, 0, 0, 0), 0);
+    assert_eq!(
+        crate::syscall::dispatch(nr::FDATASYNC, fd, 0, 0, 0, 0, 0),
+        0
+    );
+    assert_eq!(crate::syscall::dispatch(nr::SYNC_FS, fd, 0, 0, 0, 0, 0), 0);
+    assert_eq!(crate::syscall::dispatch(nr::SYNC, 0, 0, 0, 0, 0, 0), 0);
+    crate::vfs::close(fd).unwrap();
+    assert_eq!(
+        crate::syscall::dispatch(nr::FSYNC, fd, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        crate::syscall::dispatch(nr::SYNC_FS, fd, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    let _ = crate::vfs::unlink(path);
+    cleanup();
+}
+
+struct MemoryBlockDevice {
+    data: std::sync::Mutex<Vec<u8>>,
+}
+
+impl kernel_fs::block::BlockDevice for MemoryBlockDevice {
+    fn block_size(&self) -> u32 {
+        512
+    }
+
+    fn read_blocks(&self, first: u64, buf: &mut [u8]) -> kernel_core::KernelResult<()> {
+        let guard = self.data.lock().map_err(|_| kernel_core::KernelError::Io)?;
+        let start = usize::try_from(first)
+            .ok()
+            .and_then(|block| block.checked_mul(512))
+            .ok_or(kernel_core::KernelError::InvalidArgument)?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or(kernel_core::KernelError::InvalidArgument)?;
+        let source = guard.get(start..end).ok_or(kernel_core::KernelError::Io)?;
+        buf.copy_from_slice(source);
+        Ok(())
+    }
+
+    fn is_writable(&self) -> bool {
+        true
+    }
+
+    fn write_blocks(&self, first: u64, buf: &[u8]) -> kernel_core::KernelResult<()> {
+        let mut guard = self.data.lock().map_err(|_| kernel_core::KernelError::Io)?;
+        let start = usize::try_from(first)
+            .ok()
+            .and_then(|block| block.checked_mul(512))
+            .ok_or(kernel_core::KernelError::InvalidArgument)?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or(kernel_core::KernelError::InvalidArgument)?;
+        let target = guard
+            .get_mut(start..end)
+            .ok_or(kernel_core::KernelError::Io)?;
+        target.copy_from_slice(buf);
+        Ok(())
+    }
+
+    fn flush(&self) -> kernel_core::KernelResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn mount_syscall_mounts_vfat_and_persists_files() {
+    let _vfs = TEST_LOCK.lock();
+    let _table = test_support::TABLE_TEST_LOCK.lock();
+    setup();
+    let Ok(output) = std::process::Command::new("mkfs.vfat")
+        .arg("--help")
+        .output()
+    else {
+        cleanup();
+        return;
+    };
+    let _ = output;
+    let dir = std::env::temp_dir().join(format!("kfs-kernel-vfat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let image = dir.join("esp.img");
+    let status = std::process::Command::new("mkfs.vfat")
+        .args(["-F", "12", "-C"])
+        .arg(&image)
+        .arg("1440")
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let bytes = std::fs::read(&image).unwrap();
+    let device = std::sync::Arc::new(MemoryBlockDevice {
+        data: std::sync::Mutex::new(bytes.clone()),
+    });
+    kernel_fs::devfs::reset_block_devices();
+    kernel_fs::devfs::register_block_device("vdtest", device.clone(), bytes.len() as u64, false)
+        .unwrap();
+    let _ = crate::vfs::umount("/tmp/vfat-mount");
+    crate::vfs::mkdir("/tmp/vfat-mount", Mode::new(0o755)).unwrap();
+    crate::vfs::mount("/tmp/vfat-mount", "/dev/vdtest", "vfat", 0).unwrap();
+    let fd = crate::vfs::open(
+        "/tmp/vfat-mount/kernel.txt",
+        OpenFlags::CREAT | OpenFlags::RDWR | OpenFlags::TRUNC,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    assert_eq!(crate::vfs::write(fd, b"vfat from kernel\n").unwrap(), 17);
+    assert_eq!(crate::syscall::dispatch(nr::FSYNC, fd, 0, 0, 0, 0, 0), 0);
+    crate::vfs::close(fd).unwrap();
+    // Fresh lookup sees the persisted directory entry and contents.
+    let meta = crate::vfs::stat_path("/tmp/vfat-mount/kernel.txt").unwrap();
+    assert_eq!(meta.size, 17);
+    let fd = crate::vfs::open(
+        "/tmp/vfat-mount/kernel.txt",
+        OpenFlags::RDONLY,
+        Mode::new(0),
+    )
+    .unwrap();
+    let mut buffer = [0u8; 32];
+    let read = crate::vfs::read(fd, &mut buffer).unwrap();
+    assert_eq!(&buffer[..read], b"vfat from kernel\n");
+    crate::vfs::close(fd).unwrap();
+    crate::vfs::umount("/tmp/vfat-mount").unwrap();
+    let _ = crate::vfs::rmdir("/tmp/vfat-mount");
+    kernel_fs::devfs::reset_block_devices();
+
+    let final_bytes = device.data.lock().unwrap().clone();
+    std::fs::write(&image, &final_bytes).unwrap();
+    if std::process::Command::new("fsck.vfat")
+        .arg("--help")
+        .output()
+        .is_ok()
+    {
+        let check = std::process::Command::new("fsck.vfat")
+            .args(["-n"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "fsck.vfat failed: {}{}",
+            String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    cleanup();
+}

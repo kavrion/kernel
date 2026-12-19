@@ -169,3 +169,43 @@ carácter están en
 [05 — VFS y descriptores](../05-vfs-y-descriptores.md#nodos-de-carácter-dinámicos-y-devdricard0);
 la tabla de módulos del crate, en
 [03 — arquitectura](../../03-arquitectura.md#módulos).
+
+## Escritorio, VT y GOP (2026-12-19)
+
+- **Backend GOP/simple-framebuffer:** si no hay virtio-gpu, `select_backend()`
+  usa `SimpleFramebufferBackend` cuando `gfx::fbcon` registró el framebuffer
+  UEFI (`scanout_geometry`). Los dumb buffers viven en memoria normal y cada
+  `SETCRTC`/`PAGE_FLIP`/commit atómico (y `DIRTYFB` por clips) copia el
+  rectángulo visible al framebuffer de firmware mediante `fbcon::blit_rect`;
+  DPMS off lo borra a negro. El backend conserva toda la semántica del backend
+  de memoria (GEM/PRIME, propiedades, blobs, cursor).
+- **Plano cursor y LUT:** se exponen dos planos (`PRIMARY_PLANE_ID=2`,
+  `CURSOR_PLANE_ID=3`); el cursor acepta `ARGB8888`/`XRGB8888` con
+  `CRTC_X/Y` como hotspot y `CRTC_W/H` como tamaño. `GAMMA_LUT_SIZE`/
+  `DEGAMMA_LUT_SIZE` valen 256 y los blobs `GAMMA_LUT`/`DEGAMMA_LUT` de
+  1536 B se validan y guardan (no se aplican aún al scanout software). También
+  se implementan los ioctls legacy `MODE_GETGAMMA`/`MODE_SETGAMMA` con una rampa
+  de 256 entradas RGB por CRTC (`DrmModeCrtcLut`, 32 B).
+- **IN_FORMATS/EDID/DPMS:** el plano publica `IN_FORMATS` con el modificador
+  LINEAR para XRGB8888/ARGB8888; el conector publica `EDID` (blob 1.3 de
+  128 B sintetizado para el modo actual) y `DPMS`. El backend virtio-gpu
+  desactiva el scanout con DPMS off y lo reprograma al volver a On.
+- **Syncobj:** se implementan create/destroy/signal/reset/query/wait/
+  timeline_wait/timeline_signal/transfer con puntos monótonos síncronos; la
+  exportación/importación como sync_file y `EVENTFD` devuelven
+  `EOPNOTSUPP`. `DRM_CAP_SYNCOBJ`/`_TIMELINE` se anuncian a 1.
+- **DIRTYFB parcial:** los clips se decodifican en los ioctls y el backend
+  virtio-gpu hace `TRANSFER_TO_HOST_2D`+`RESOURCE_FLUSH` por rectángulo; el
+  backend GOP copia solo los clips.
+- **VT y master:** `console::set_console_vt_active` notifica a un hook
+  registrado por DRM que revoca el master (`revoke_master`) y vacía la cola de
+  teclado pendiente. El compositor antiguo pierde los ioctls privilegiados y
+  puede volver a adquirir master con `SET_MASTER` al retomar su VT; un nuevo
+  abridor de `card0` también puede ser master mientras no haya otro.
+- **Sysfs/DRM:** el hook de `sysfs` publica el conector como
+  `card0-<Tipo>-<id>` con `status`, `modes`, `edid` binario, `enabled`,
+  `dpms`, `uevent` (`HOTPLUG=1`) y enlace de clase; `/sys/class/tty/tty0/active`
+  refleja el VT activo real.
+- **Límites:** el cursor no se compone en scanout software; no hay hotplug
+  dinámico de conectores ni modo múltiple; sync_file/eventfd de syncobj y
+  `DMA_BUF_IOCTL_SYNC` (manejado en `syscall/io.rs`) quedan como deuda.

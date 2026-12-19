@@ -25,6 +25,8 @@ pub struct Metadata {
     pub ino: u64,
     pub mode: u32,
     pub size: u64,
+    /// Allocated size in 512-byte blocks; 0 means derive from `size`.
+    pub blocks: u64,
     pub uid: u32,
     pub gid: u32,
     pub nlink: u32,
@@ -41,6 +43,7 @@ impl Default for Metadata {
             ino: 0,
             mode: 0,
             size: 0,
+            blocks: 0,
             uid: 0,
             gid: 0,
             nlink: 1,

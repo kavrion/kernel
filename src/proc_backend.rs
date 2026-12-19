@@ -71,6 +71,15 @@ const CGROUP_SLOTS: usize = 128;
 /// Process-to-cgroup path table backing `/proc/<pid>/cgroup`.
 static PROCESS_CGROUPS: SpinLock<Vec<(u64, String)>> = SpinLock::new(Vec::new());
 
+/// Thread-group membership recorded when `clone_thread` creates a sibling:
+/// `(tid, tgid)` pairs. Pruned against the live process snapshot on use.
+static THREAD_GROUPS: SpinLock<Vec<(u64, u64)>> = SpinLock::new(Vec::new());
+
+/// Command names written through `/proc/<pid>/comm` or
+/// `/proc/<pid>/task/<tid>/comm`, keyed by task id.
+const THREAD_COMM_MAX: usize = 15;
+static THREAD_COMMS: SpinLock<Vec<(u64, [u8; THREAD_COMM_MAX], usize)>> = SpinLock::new(Vec::new());
+
 /// Bounded copy of the command line handed over by the boot loader.
 struct BootCmdline {
     bytes: [u8; BOOT_CMDLINE_MAX],
@@ -140,6 +149,7 @@ pub fn install() {
     INSTALL.call_once(|| {
         update_command(1, Some(b"init\0"), Some(b"/init"));
         set_backend(&BACKEND);
+        kernel_fs::cgroup2::set_cpu_stat_hook(cgroup_cpu_stat_hook);
         #[cfg(not(test))]
         {
             let device = crate::console::klog::kmsg_device();
@@ -151,209 +161,6 @@ pub fn install() {
             );
         }
     });
-}
-
-/// Record a successful `execve` argument vector for the running process.
-///
-/// Arguments are joined with NUL bytes and truncated to [`CMDLINE_MAX`];
-/// `/proc/<pid>/cmdline` reads the stored bytes verbatim.
-pub fn set_current_cmdline(argv: &[String]) {
-    let mut bytes = [0u8; CMDLINE_MAX];
-    let len = encode_cmdline(argv, &mut bytes);
-    update_command(crate::process::current_pid(), Some(&bytes[..len]), None);
-}
-
-/// Record a successful `execve` path for `/proc/<pid>/exe`.
-pub fn set_current_exe(path: &str) {
-    update_command(crate::process::current_pid(), None, Some(path.as_bytes()));
-}
-
-/// Record that `pid` belongs to the cgroup at hierarchy-relative `path`.
-///
-/// Called from the cgroup2 driver when a PID is written to `cgroup.procs` or
-/// `cgroup.threads`. Dead entries are pruned before inserting so the table
-/// stays bounded by the process-table size; the path is normalized to begin
-/// with `/`.
-pub fn set_process_cgroup(pid: u64, path: &str) {
-    let normalized = if path.starts_with('/') {
-        String::from(path)
-    } else {
-        let mut text = String::from("/");
-        text.push_str(path);
-        text
-    };
-    let mut table = PROCESS_CGROUPS.lock();
-    table.retain(|(tracked, _)| {
-        *tracked == pid
-            || process::process_info(*tracked)
-                .is_some_and(|info| !matches!(info.state, TaskState::Zombie | TaskState::Dead))
-    });
-    if let Some(entry) = table.iter_mut().find(|(tracked, _)| *tracked == pid) {
-        entry.1 = normalized;
-        return;
-    }
-    if table.len() >= CGROUP_SLOTS {
-        table.remove(0);
-    }
-    table.push((pid, normalized));
-}
-
-/// Drop every tracked cgroup assignment (used when the hierarchy unmounts).
-pub fn clear_process_cgroups() {
-    PROCESS_CGROUPS.lock().clear();
-}
-
-/// Hierarchy-relative cgroup path of `pid`, or `/` when unknown.
-///
-/// Membership follows `fork`/`clone` in Linux, so a PID without an explicit
-/// `cgroup.procs` write inherits its parent's recorded path. That keeps
-/// `/proc/<pid>/cgroup` correct for children such as login shells spawned by
-/// a session leader.
-fn process_cgroup_path(pid: u64) -> String {
-    const MAX_DEPTH: usize = 64;
-    let mut current = pid;
-    for _ in 0..MAX_DEPTH {
-        if let Some(path) = PROCESS_CGROUPS
-            .lock()
-            .iter()
-            .find(|(tracked, _)| *tracked == current)
-            .map(|(_, path)| path.clone())
-        {
-            return path;
-        }
-        let Some(info) = process::process_info(current) else {
-            break;
-        };
-        if info.ppid == 0 || info.ppid == current {
-            break;
-        }
-        current = info.ppid;
-    }
-    String::from("/")
-}
-
-/// Clear command entries whose PID is no longer live.
-///
-/// An all-empty snapshot means the process table is not initialized yet (early
-/// boot or host tests); entries seeded in that window are kept.
-fn prune_dead(commands: &mut [Command; COMMAND_SLOTS], snapshot: &[Option<ProcessInfo>]) {
-    if snapshot.iter().all(Option::is_none) {
-        return;
-    }
-    for command in commands.iter_mut() {
-        if command.pid == 0 {
-            continue;
-        }
-        let alive = snapshot.iter().flatten().any(|info| {
-            info.pid == command.pid && !matches!(info.state, TaskState::Zombie | TaskState::Dead)
-        });
-        if !alive {
-            *command = Command::EMPTY;
-        }
-    }
-}
-
-/// Slot that should hold `pid`: its existing entry, a free entry, or the
-/// oldest entry when the table is full.
-fn command_index(commands: &mut [Command; COMMAND_SLOTS], pid: u64) -> usize {
-    commands
-        .iter()
-        .position(|command| command.pid == pid)
-        .or_else(|| commands.iter().position(|command| command.pid == 0))
-        .unwrap_or_else(|| {
-            commands
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, command)| command.stamp)
-                .map_or(0, |(index, _)| index)
-        })
-}
-
-fn update_command(pid: u64, argv: Option<&[u8]>, exe: Option<&[u8]>) {
-    let snapshot = process::process_snapshot();
-    let stamp = NEXT_STAMP.fetch_add(1, Ordering::Relaxed);
-    let mut commands = COMMANDS.lock();
-    prune_dead(&mut commands, &snapshot);
-    let index = command_index(&mut commands, pid);
-    let command = &mut commands[index];
-    if command.pid != pid {
-        *command = Command::EMPTY;
-        command.pid = pid;
-    }
-    command.stamp = stamp;
-    if let Some(argv) = argv {
-        command.argv = [0; CMDLINE_MAX];
-        command.argv_len = copy_into(&mut command.argv, argv);
-    }
-    if let Some(exe) = exe {
-        command.exe = [0; EXE_MAX];
-        command.exe_len = copy_into(&mut command.exe, exe);
-    }
-}
-
-/// Copy the parent command entry (argv and executable path) to a new child.
-///
-/// `fork` and `CLONE_THREAD` children inherit the parent's `/proc/<pid>/exe`
-/// before any `execve`; without this a freshly forked child reports `ENOENT`
-/// on `/proc/self/exe`. Dead entries are pruned first so live parents are not
-/// evicted by stale PIDs.
-pub fn inherit_command(parent_pid: u64, child_pid: u64) {
-    if parent_pid == 0 || child_pid == 0 || parent_pid == child_pid {
-        return;
-    }
-    let snapshot = process::process_snapshot();
-    let stamp = NEXT_STAMP.fetch_add(1, Ordering::Relaxed);
-    let mut commands = COMMANDS.lock();
-    prune_dead(&mut commands, &snapshot);
-    let Some(parent) = commands
-        .iter()
-        .find(|command| command.pid == parent_pid)
-        .copied()
-    else {
-        return;
-    };
-    let index = command_index(&mut commands, child_pid);
-    let mut child = Command::EMPTY;
-    child.pid = child_pid;
-    child.stamp = stamp;
-    child.argv_len = parent.argv_len;
-    child.exe_len = parent.exe_len;
-    child.argv = parent.argv;
-    child.exe = parent.exe;
-    commands[index] = child;
-}
-
-fn command_for(pid: u64) -> Option<Command> {
-    COMMANDS
-        .lock()
-        .iter()
-        .find(|command| command.pid == pid)
-        .copied()
-}
-
-fn encode_cmdline(argv: &[String], out: &mut [u8]) -> usize {
-    let mut len = 0;
-    for arg in argv {
-        let bytes = arg.as_bytes();
-        let room = out.len().saturating_sub(len).saturating_sub(1);
-        let count = bytes.len().min(room);
-        out[len..len + count].copy_from_slice(&bytes[..count]);
-        len += count;
-        if len < out.len() {
-            out[len] = 0;
-            len += 1;
-        }
-        if len == out.len() || count < bytes.len() {
-            break;
-        }
-    }
-    len
-}
-
-fn copy_into(destination: &mut [u8], source: &[u8]) -> usize {
-    let len = destination.len().min(source.len());
-    destination[..len].copy_from_slice(&source[..len]);
-    len
 }
 
 /// Pidfd marker: `ino == PIDFD_INO_BASE | pid` (mirrors `fd/pidfd.rs`).
@@ -514,7 +321,7 @@ impl ProcBackend for KernelProcBackend {
     }
 
     fn self_pid(&self) -> u64 {
-        crate::process::current_pid()
+        crate::process::current_tgid()
     }
 
     fn readlink(&self, pid: u64, name: &str) -> Option<Vec<u8>> {
@@ -600,6 +407,208 @@ impl ProcBackend for KernelProcBackend {
 
     fn set_ping_group_range(&self, low: u32, high: u32) -> Option<kernel_core::KernelResult<()>> {
         Some(crate::net::set_ping_group_range(low, high))
+    }
+
+    fn check_process_access(&self, pid: u64, writable: bool) -> kernel_core::KernelResult<()> {
+        if !process::process_table_ready() {
+            return Ok(());
+        }
+        let current_pid = process::current_pid();
+        let current_tgid = process::current_tgid();
+        if pid == current_pid || pid == current_tgid {
+            return Ok(());
+        }
+        let target = match process::credentials_of(pid) {
+            Ok(credentials) => credentials,
+            Err(_) => {
+                return Err(kernel_core::KernelError::Abi(kernel_abi::Errno::EACCES));
+            }
+        };
+        let caller = match process::current_credentials() {
+            Ok(credentials) => credentials,
+            Err(_) => {
+                return Err(kernel_core::KernelError::Abi(kernel_abi::Errno::EACCES));
+            }
+        };
+        if caller.euid == 0
+            || caller.caps.effective & (1u64 << kernel_abi::caps::CAP_SYS_PTRACE) != 0
+        {
+            return Ok(());
+        }
+        let same_uid =
+            caller.euid == target.uid || caller.euid == target.euid || caller.euid == target.suid;
+        if !same_uid {
+            return Err(kernel_core::KernelError::Abi(kernel_abi::Errno::EACCES));
+        }
+        if writable && caller.euid != target.euid && caller.euid != target.uid {
+            return Err(kernel_core::KernelError::Abi(kernel_abi::Errno::EACCES));
+        }
+        Ok(())
+    }
+
+    fn proc_stat(&self) -> Vec<u8> {
+        proc_stat_text()
+    }
+
+    fn cpuinfo(&self) -> Vec<u8> {
+        cpuinfo_text()
+    }
+
+    fn proc_net(&self, name: &str) -> Option<Vec<u8>> {
+        proc_net_text(name)
+    }
+
+    fn environ(&self, _pid: u64) -> Vec<u8> {
+        // execve does not record envp yet; expose an empty NUL-terminated
+        // environment block instead of ENOENT for tools that enumerate it.
+        Vec::new()
+    }
+
+    fn auxv(&self, _pid: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(48);
+        for (key, value) in [(6u64, 4096u64), (17, 100), (0, 0)] {
+            out.extend_from_slice(&key.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out
+    }
+
+    fn smaps(&self, pid: u64) -> Vec<u8> {
+        let Some(info) = info_for(pid) else {
+            return Vec::new();
+        };
+        let (maps, _) = maps_for(info.slot);
+        let mut out = Vec::new();
+        for line in maps.split(|byte| *byte == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            out.extend_from_slice(line);
+            out.push(b'\n');
+            let Some(dash) = line.iter().position(|byte| *byte == b'-') else {
+                continue;
+            };
+            let start = core::str::from_utf8(&line[..dash])
+                .ok()
+                .and_then(|text| u64::from_str_radix(text, 16).ok())
+                .unwrap_or(0);
+            let end_field = line[dash + 1..]
+                .split(|byte| *byte == b' ')
+                .next()
+                .unwrap_or_default();
+            let end = core::str::from_utf8(end_field)
+                .ok()
+                .and_then(|text| u64::from_str_radix(text, 16).ok())
+                .unwrap_or(0);
+            let size_kb = end.saturating_sub(start) / 1024;
+            out.extend_from_slice(format!("Size:           {size_kb:8} kB\n").as_bytes());
+            out.extend_from_slice(b"Rss:                   0 kB\nPss:                   0 kB\nShared_Clean:          0 kB\nShared_Dirty:          0 kB\nPrivate_Clean:         0 kB\nPrivate_Dirty:         0 kB\nAnonymous:             0 kB\n");
+        }
+        out
+    }
+
+    fn io(&self, _pid: u64) -> Vec<u8> {
+        b"rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n".to_vec()
+    }
+
+    fn sched(&self, pid: u64) -> Vec<u8> {
+        let Some(process) = self.process(pid) else {
+            return Vec::new();
+        };
+        let threads = self.thread_count(pid);
+        let name = display_process_name(pid, &process);
+        format!(
+            "{name} ({}, #threads: {threads})\nse.exec_start : 0.000000\nse.sum_exec_runtime : {}.{:06}\nnr_switches : 0\n",
+            process.pid,
+            process.utime_ticks + process.stime_ticks,
+            0,
+        )
+        .into_bytes()
+    }
+
+    fn thread_ids(&self, pid: u64) -> Vec<u64> {
+        let snapshot = process::process_snapshot();
+        let live = |candidate: u64| {
+            snapshot.iter().flatten().any(|info| {
+                info.pid == candidate && !matches!(info.state, TaskState::Zombie | TaskState::Dead)
+            })
+        };
+        if snapshot.iter().all(Option::is_none) {
+            return alloc::vec![pid];
+        }
+        let actual_tgid = THREAD_GROUPS
+            .lock()
+            .iter()
+            .find(|(tid, _)| *tid == pid)
+            .map_or(pid, |(_, tgid)| *tgid);
+        let mut ids = Vec::new();
+        if live(actual_tgid) || actual_tgid == pid {
+            ids.push(actual_tgid);
+        }
+        {
+            let mut groups = THREAD_GROUPS.lock();
+            groups.retain(|(tid, _)| live(*tid));
+            for (tid, tgid) in groups.iter() {
+                if *tgid == actual_tgid && !ids.contains(tid) {
+                    ids.push(*tid);
+                }
+            }
+        }
+        if ids.is_empty() {
+            ids.push(pid);
+        }
+        ids
+    }
+
+    fn comm(&self, pid: u64) -> Option<Vec<u8>> {
+        THREAD_COMMS
+            .lock()
+            .iter()
+            .find(|(tid, _, _)| *tid == pid)
+            .map(|(_, name, len)| name[..*len].to_vec())
+    }
+
+    fn set_comm(&self, pid: u64, name: &[u8]) -> Option<kernel_core::KernelResult<()>> {
+        if name.contains(&0) {
+            return Some(Err(kernel_core::KernelError::InvalidArgument));
+        }
+        let len = name.len().min(THREAD_COMM_MAX);
+        let mut stored = [0u8; THREAD_COMM_MAX];
+        stored[..len].copy_from_slice(&name[..len]);
+        let mut table = THREAD_COMMS.lock();
+        if let Some(entry) = table.iter_mut().find(|(tid, _, _)| *tid == pid) {
+            entry.1 = stored;
+            entry.2 = len;
+        } else {
+            if table.len() >= 256 {
+                table.remove(0);
+            }
+            table.push((pid, stored, len));
+        }
+        Some(Ok(()))
+    }
+
+    fn read_memory(
+        &self,
+        pid: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Option<kernel_core::KernelResult<usize>> {
+        if pid != process::current_tgid() && pid != process::current_pid() {
+            return Some(Err(kernel_core::KernelError::Abi(
+                kernel_abi::Errno::EACCES,
+            )));
+        }
+        if buf.is_empty() {
+            return Some(Ok(0));
+        }
+        let Some(source) = crate::syscall::user::user_slice(offset, buf.len()) else {
+            return Some(Err(kernel_core::KernelError::Abi(
+                kernel_abi::Errno::EFAULT,
+            )));
+        };
+        buf.copy_from_slice(source);
+        Some(Ok(buf.len()))
     }
 }
 
@@ -703,246 +712,21 @@ fn build_process(info: &ProcessInfo) -> ProcProcess {
     }
 }
 
-fn maps_for(slot: usize) -> (Vec<u8>, u64) {
-    let mut vm_size = 0u64;
-    let maps = process::with_table(slot, |table| {
-        let mut text = String::new();
-        for vma in table.as_slice().iter().flatten() {
-            vm_size = vm_size.saturating_add(vma.end.saturating_sub(vma.start));
-            let path = match vma.kind {
-                process::VmaKind::Anon => "[anon]",
-                process::VmaKind::File => "[file]",
-                process::VmaKind::Device => "[dev]",
-            };
-            let inode = vma.file.map_or(0, |(_, ino)| ino);
-            let _ = writeln!(
-                text,
-                "{:08x}-{:08x} {} {:08x} 00:00 {} {}",
-                vma.start,
-                vma.end,
-                permissions(vma.prot),
-                vma.file_offset,
-                inode,
-                path,
-            );
-        }
-        text.into_bytes()
-    })
-    .unwrap_or_default();
-    (maps, vm_size)
-}
+mod commands;
+mod support;
+mod text;
+use commands::*;
+pub use commands::{
+    clear_process_cgroups, inherit_command, set_current_cmdline, set_current_exe,
+    set_process_cgroup,
+};
+use support::*;
+pub use support::{current_comm, set_current_comm, set_task_comm};
+use text::*;
 
-fn permissions(prot: u8) -> String {
-    let mut text = String::with_capacity(4);
-    text.push(if prot & 1 != 0 { 'r' } else { '-' });
-    text.push(if prot & 2 != 0 { 'w' } else { '-' });
-    text.push(if prot & 4 != 0 { 'x' } else { '-' });
-    text.push('p');
-    text
-}
-
-fn state_letter(state: TaskState) -> u8 {
-    match state {
-        TaskState::Running | TaskState::Runnable => b'R',
-        TaskState::Blocked | TaskState::Sleeping => b'S',
-        TaskState::Stopped => b'T',
-        TaskState::Zombie => b'Z',
-        TaskState::Dead => b'X',
-    }
-}
-
-fn meminfo_text() -> Vec<u8> {
-    let (free, allocated, freed) = crate::init::with_frames(|frames| {
-        (
-            frames.free_frames(),
-            frames.allocated_frames(),
-            frames.freed_frames(),
-        )
-    });
-    let cache = crate::page_cache::stats();
-    let page_kb = PAGE_SIZE as u64 / 1024;
-    // The allocator does not expose the boot-time free count, so MemTotal is
-    // the tracked free plus net allocations since init.
-    let managed = free.saturating_add(allocated.saturating_sub(freed));
-    let total_kb = (managed as u64).saturating_mul(page_kb);
-    let free_kb = (free as u64).saturating_mul(page_kb);
-    let cached_kb = u64::try_from(cache.bytes).unwrap_or(0) / 1024;
-    let available_kb = free_kb.saturating_add(cached_kb);
-    let pages = u64::try_from(cache.pages).unwrap_or(u64::MAX);
-    let pinned_pages = u64::try_from(cache.pinned_pages).unwrap_or(u64::MAX);
-    let refs = u64::try_from(cache.refs).unwrap_or(u64::MAX);
-    format!(
-        "MemTotal:        {total_kb} kB\n\
-MemFree:         {free_kb} kB\n\
-MemAvailable:    {available_kb} kB\n\
-Buffers:             0 kB\n\
-Cached:          {cached_kb} kB\n\
-PageTables:          0 kB\n\
-PageCachePages:  {pages}\n\
-PageCachePinned: {pinned_pages}\n\
-PageCacheRefs:   {refs}\n"
-    )
-    .into_bytes()
-}
-
-fn format_mounts(mounts: &[MountPoint]) -> Vec<u8> {
-    let mut text = String::new();
-    for mount in mounts {
-        let filesystem = mount.fs_name();
-        let _ = writeln!(
-            text,
-            "{} {} {} {} 0 0",
-            filesystem,
-            mount.target(),
-            filesystem,
-            mount_flags(mount.flags()),
-        );
-    }
-    text.into_bytes()
-}
-
-/// Build `/proc/self/mountinfo` from the live mount table.
-///
-/// The first field is [`MountPoint::id`], the same identity published by
-/// `statx(STATX_MNT_ID)`/`statx(STATX_MNT_ID_UNIQUE)` and `fdinfo`. Parent IDs
-/// point at the longest visible covering mount (or the mount itself for the
-/// visible root) so the tree matches the filtered order returned by
-/// `mount_table`/`mount_table_try`. The optional-fields section is empty and
-/// the separator is the usual `-`; this is enough for libmount/systemd to parse
-/// the list.
-fn format_mountinfo(mounts: &[MountPoint], root: &str) -> Vec<u8> {
-    let mut text = String::new();
-    for (index, mount) in mounts.iter().enumerate() {
-        let Some(target) = mount_target_in_root(mount.target(), root) else {
-            continue;
-        };
-        let id = mount.id();
-        let parent = parent_mount_id(mounts, root, mount);
-        let filesystem = mount.fs_name();
-        let options = mount_flags(mount.flags());
-        let _ = writeln!(
-            text,
-            "{id} {parent} 0:{index} / {target} {options} - {filesystem} {filesystem} {options}",
-        );
-    }
-    text.into_bytes()
-}
-
-/// ID of the longest visible mount that strictly covers `mount`.
-///
-/// The visible root mount reports itself as parent, matching Linux
-/// `/proc/self/mountinfo`. Candidates hidden by `root` are ignored so parent
-/// IDs stay inside the emitted list.
-fn parent_mount_id(mounts: &[MountPoint], root: &str, mount: &MountPoint) -> u64 {
-    mounts
-        .iter()
-        .filter(|candidate| mount_target_in_root(candidate.target(), root).is_some())
-        .filter(|candidate| {
-            candidate.target() != mount.target() && candidate.covers(mount.target())
-        })
-        .max_by_key(|candidate| candidate.target().len())
-        .map_or(mount.id(), MountPoint::id)
-}
-
-/// Translate a global mount target into the caller's logical root.
-///
-/// Mounts outside the current root are hidden, the root mount itself is `/`
-/// and nested targets lose the root prefix. systemd/libmount compare these
-/// paths with `/proc`, `/sys` and `/dev` after `chroot`.
-fn mount_target_in_root<'a>(target: &'a str, root: &str) -> Option<&'a str> {
-    if root == "/" {
-        return Some(target);
-    }
-    if target == root {
-        return Some("/");
-    }
-    target
-        .strip_prefix(root)
-        .filter(|rest| rest.starts_with('/'))
-}
-
-/// Build `/proc/filesystems` from the built-in drivers plus the live mounts.
-fn filesystems_text() -> Vec<u8> {
-    let mut names: Vec<&'static str> = Vec::new();
-    for (name, _) in BUILTIN_FILESYSTEMS {
-        if !names.contains(name) {
-            names.push(name);
-        }
-    }
-    for mount in crate::vfs::mount_table() {
-        let name = mount.fs_name();
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names.sort_unstable();
-    let mut text = String::new();
-    for name in names {
-        let nodev = BUILTIN_FILESYSTEMS
-            .iter()
-            .find(|(builtin, _)| *builtin == name)
-            .map_or(name != "ext4", |(_, nodev)| *nodev);
-        if nodev {
-            text.push_str("nodev\t");
-        }
-        text.push_str(name);
-        text.push('\n');
-    }
-    text.into_bytes()
-}
-
-/// Build `/proc/devices` from the devfs character and block registries.
-fn devices_text() -> Vec<u8> {
-    let mut text = String::from("Character devices:\n");
-    for (name, major, _minor) in kernel_fs::devfs::char_device_numbers() {
-        let _ = writeln!(text, "{major:3} {name}");
-    }
-    text.push_str("\nBlock devices:\n");
-    for name in kernel_fs::devfs::block_device_names() {
-        if let Some((major, _minor)) = kernel_fs::devfs::block_device_numbers(&name) {
-            let _ = writeln!(text, "{major:3} {name}");
-        }
-    }
-    text.into_bytes()
-}
-
-/// Build `/proc/partitions` from the devfs block registry.
-fn partitions_text() -> Vec<u8> {
-    let mut text = String::from("major minor  #blocks  name\n");
-    for name in kernel_fs::devfs::block_device_names() {
-        let Some((major, minor)) = kernel_fs::devfs::block_device_numbers(&name) else {
-            continue;
-        };
-        let bytes = kernel_fs::devfs::block_device_size(&name).unwrap_or(0);
-        let _ = writeln!(text, "{major:5} {minor:5} {:9} {name}", bytes / 1024);
-    }
-    text.into_bytes()
-}
-
-fn mount_flags(flags: MountFlags) -> String {
-    let mut text = String::from(if flags.contains(MountFlags::RDONLY) {
-        "ro"
-    } else {
-        "rw"
-    });
-    for (flag, name) in [
-        (MountFlags::NOSUID, "nosuid"),
-        (MountFlags::NODEV, "nodev"),
-        (MountFlags::NOEXEC, "noexec"),
-        (MountFlags::RELATIME, "relatime"),
-        (MountFlags::NOATIME, "noatime"),
-        (MountFlags::NODIRATIME, "nodiratime"),
-        (MountFlags::SYNCHRONOUS, "sync"),
-        (MountFlags::MANDLOCK, "mand"),
-    ] {
-        if flags.contains(flag) {
-            text.push(',');
-            text.push_str(name);
-        }
-    }
-    text
-}
-
+#[cfg(test)]
+#[path = "proc_backend/desktop_tests.rs"]
+mod desktop_tests;
 #[cfg(test)]
 #[path = "proc_backend/tests.rs"]
 mod tests;

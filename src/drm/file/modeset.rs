@@ -1,13 +1,16 @@
 //! Per-file KMS modeset, page flip, vblank and atomic operations.
 
+use alloc::vec::Vec;
+
 use kernel_gfx::drm::{
-    DRM_EVENT_FLIP_COMPLETE, DRM_EVENT_VBLANK, DRM_MODE_PAGE_FLIP_EVENT, DRM_VBLANK_EVENT,
-    DrmError, DrmEventVblank, DrmModeSetPlane, DrmWaitVblankReply, DrmWaitVblankRequest,
-    MOCK_CRTC_ID, PageFlip, SetCrtcRequest,
+    DRM_CRTC_SEQUENCE_NEXT_ON_MISS, DRM_CRTC_SEQUENCE_RELATIVE, DRM_EVENT_FLIP_COMPLETE,
+    DRM_EVENT_VBLANK, DRM_MODE_PAGE_FLIP_EVENT, DRM_VBLANK_EVENT, DrmCrtcQueueSequence, DrmError,
+    DrmEventVblank, DrmModeSetPlane, DrmWaitVblankReply, DrmWaitVblankRequest, MOCK_CRTC_ID,
+    PageFlip, SetCrtcRequest,
 };
 
 use super::super::backend::AtomicProp;
-use super::super::events::{monotonic_timestamp_u32, vblank_event};
+use super::super::events::{crtc_sequence_event, monotonic_timestamp_u32, vblank_event};
 use super::DrmFile;
 
 impl DrmFile {
@@ -143,5 +146,38 @@ impl DrmFile {
         let nanos = kernel_core::arch::monotonic_nanos();
         let nanos = i64::try_from(nanos).unwrap_or(i64::MAX);
         Ok((u32::from(crtc.is_enabled()), sequence, nanos))
+    }
+
+    /// Legacy `MODE_GETGAMMA` CRTC ramp.
+    pub(crate) fn gamma_ramp(&self, crtc_id: u32) -> Result<Vec<u16>, DrmError> {
+        let _ = self.backend.get_crtc(crtc_id)?;
+        Ok(self.backend.gamma_ramp())
+    }
+
+    /// Legacy `MODE_SETGAMMA` CRTC ramp.
+    pub(crate) fn set_gamma_ramp(&self, crtc_id: u32, ramp: Vec<u16>) -> Result<(), DrmError> {
+        let _ = self.backend.get_crtc(crtc_id)?;
+        self.backend.set_gamma_ramp(ramp)
+    }
+
+    /// `CRTC_QUEUE_SEQUENCE`: synchronous software flips complete immediately,
+    /// so the sequence event is queued as soon as the target is reached.
+    pub(crate) fn queue_sequence(&self, request: &DrmCrtcQueueSequence) -> Result<(), DrmError> {
+        let allowed = DRM_CRTC_SEQUENCE_RELATIVE | DRM_CRTC_SEQUENCE_NEXT_ON_MISS;
+        if request.flags & !allowed != 0 {
+            return Err(DrmError::InvalidArgument);
+        }
+        let _crtc = self.backend.get_crtc(request.crtc_id)?;
+        let current = u64::from(self.backend.vblank_sequence());
+        let target = if request.flags & DRM_CRTC_SEQUENCE_RELATIVE != 0 {
+            current.saturating_add(request.sequence)
+        } else {
+            request.sequence
+        };
+        let sequence = target.max(current);
+        let nanos = kernel_core::arch::monotonic_nanos();
+        let time_ns = i64::try_from(nanos).unwrap_or(i64::MAX);
+        self.push_event(crtc_sequence_event(request.user_data, time_ns, sequence));
+        Ok(())
     }
 }

@@ -8,7 +8,9 @@
 extern crate alloc;
 
 mod acpi;
+pub mod ahci;
 pub mod console;
+pub mod crypto;
 pub mod drm;
 mod dynamic;
 pub mod e1000e;

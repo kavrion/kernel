@@ -215,11 +215,9 @@ const _: () = assert!(size_of::<FlockRecord>() == 32);
 
 /// `fcntl(fd, cmd, arg)` with OFD record-lock commands.
 ///
-/// `systemd-sysusers` takes `/etc/.pwd.lock` with `F_OFD_SETLKW`; the kernel
-/// has no cross-process record-lock table yet, so the OFD variants validate
-/// the descriptor and `struct flock` and report no conflict (`F_UNLCK` for
-/// `F_OFD_GETLK`), like the existing POSIX `F_GETLK`/`F_SETLK`/`F_SETLKW`
-/// handling in `syscall::io::sys_fcntl`. All other commands are delegated.
+/// Open-file-description locks are owned by the shared descriptor object
+/// (`dup`/`fork` share them) and stored as `l_pid = -1` in the conflict table.
+/// `F_OFD_SETLKW` blocks until completion acquires the range.
 pub(crate) fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
     if !matches!(cmd, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW) {
         return super::super::io::sys_fcntl(fd, cmd, arg);
@@ -241,20 +239,80 @@ pub(crate) fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
     if whence != seek::SET && whence != seek::CUR && whence != seek::END {
         return Errno::EINVAL.as_i64();
     }
+    let slot = active_slot();
+    let (key, owner) = match crate::vfs::fd_flock_target(slot, fd) {
+        Ok(target) => target,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    let target_offset = if whence == seek::CUR {
+        match crate::vfs::fd_lseek(slot, fd, 0, seek::CUR) {
+            Ok(offset) => offset,
+            Err(error) => return error.as_errno().as_i64(),
+        }
+    } else {
+        0
+    };
+    let target_size = if whence == seek::END {
+        match crate::vfs::fd_inode(slot, fd) {
+            Ok(inode) => inode.size(),
+            Err(error) => return error.as_errno().as_i64(),
+        }
+    } else {
+        0
+    };
+    let (start, end) = match crate::fd::flock_range(
+        whence,
+        request.l_start,
+        request.l_len,
+        target_offset,
+        target_size,
+    ) {
+        Ok(range) => range,
+        Err(errno) => return errno.as_i64(),
+    };
     if getlk {
-        let free = FlockRecord {
-            l_type: F_UNLCK,
-            l_whence: 0,
-            l_start: 0,
-            l_len: 0,
-            l_pid: 0,
+        let reply = match crate::fd::record_query(key, owner, request.l_type == F_WRLCK, start, end)
+        {
+            Some(conflict) => FlockRecord {
+                l_type: if conflict.exclusive { F_WRLCK } else { F_RDLCK },
+                l_whence: i16::try_from(seek::SET).unwrap_or(0),
+                l_start: i64::try_from(conflict.start).unwrap_or(i64::MAX),
+                l_len: if conflict.end == u64::MAX || conflict.end <= conflict.start {
+                    0
+                } else {
+                    i64::try_from(conflict.end - conflict.start).unwrap_or(0)
+                },
+                l_pid: -1,
+            },
+            None => FlockRecord {
+                l_type: F_UNLCK,
+                l_whence: i16::try_from(seek::SET).unwrap_or(0),
+                l_start: 0,
+                l_len: 0,
+                l_pid: 0,
+            },
         };
-        if write_user(arg, free) == 0 {
+        if write_user(arg, reply) == 0 {
             return 0;
         }
         return Errno::EFAULT.as_i64();
     }
-    0
+    if request.l_type == F_UNLCK {
+        crate::fd::record_unlock(key, owner, start, end);
+        return 0;
+    }
+    let exclusive = request.l_type == F_WRLCK;
+    match crate::fd::record_try_lock(key, owner, -1, exclusive, start, end) {
+        Ok(()) => 0,
+        Err(kernel_core::KernelError::WouldBlock) if cmd == F_OFD_SETLK => Errno::EAGAIN.as_i64(),
+        Err(kernel_core::KernelError::WouldBlock) => {
+            match crate::process::block_on_record_lock(key, owner, -1, exclusive, start, end) {
+                Ok(()) => 0,
+                Err(error) => error.as_errno().as_i64(),
+            }
+        }
+        Err(error) => error.as_errno().as_i64(),
+    }
 }
 
 /// `pwrite64(fd, buf, count, offset)`: positional write to a regular file.
@@ -400,12 +458,28 @@ pub(crate) fn sys_pwritev(fd: u64, iov_ptr: u64, iovcnt: u64, offset: u64) -> i6
 
 /// `fsync(fd)` / `fdatasync(fd)`.
 ///
-/// The kernel writes through to the underlying filesystem synchronously, so a
-/// successful file flush is a no-op after validating the descriptor.
+/// Flushes the filesystem behind the descriptor through
+/// [`kernel_fs::vfs::Inode::sync`], which reaches the block device barrier for
+/// ext4 and the host `fsync` for a 9P export.
 pub(crate) fn sys_fsync(fd: u64) -> i64 {
-    let slot = crate::process::current_index().unwrap_or(0);
+    let slot = active_slot();
     match crate::vfs::fd_inode(slot, fd) {
-        Ok(_) => 0,
+        Ok(inode) => match inode.sync() {
+            Ok(()) => 0,
+            Err(error) => error.as_errno().as_i64(),
+        },
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `syncfs(fd)`: flush the filesystem that owns the open descriptor.
+pub(crate) fn sys_syncfs(fd: u64) -> i64 {
+    let slot = active_slot();
+    match crate::vfs::fd_inode(slot, fd) {
+        Ok(inode) => match inode.sync() {
+            Ok(()) => 0,
+            Err(error) => error.as_errno().as_i64(),
+        },
         Err(error) => error.as_errno().as_i64(),
     }
 }

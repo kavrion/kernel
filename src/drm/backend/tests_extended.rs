@@ -19,8 +19,11 @@ fn caps_report_only_supported_features() {
         Ok(DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT)
     );
     assert_eq!(device.get_cap(DRM_CAP_ASYNC_PAGE_FLIP), Ok(0));
-    assert_eq!(device.get_cap(DRM_CAP_SYNCOBJ), Ok(0));
-    assert_eq!(device.get_cap(DRM_CAP_ADDFB2_MODIFIERS), Ok(0));
+    assert_eq!(device.get_cap(DRM_CAP_SYNCOBJ), Ok(1));
+    assert_eq!(device.get_cap(DRM_CAP_SYNCOBJ_TIMELINE), Ok(1));
+    assert_eq!(device.get_cap(DRM_CAP_ADDFB2_MODIFIERS), Ok(1));
+    assert_eq!(device.get_cap(DRM_CAP_CURSOR_WIDTH), Ok(64));
+    assert_eq!(device.get_cap(DRM_CAP_CURSOR_HEIGHT), Ok(64));
 }
 
 #[test]
@@ -44,18 +47,28 @@ fn connector_properties_and_plane_metadata_are_coherent() {
     let props = device
         .object_properties(MOCK_CONNECTOR_ID, DRM_MODE_OBJECT_CONNECTOR)
         .unwrap();
-    assert_eq!(props.len(), 2);
+    assert_eq!(props.len(), 3);
     assert_eq!(props[0], (crate::drm::props::PROP_DPMS, 0));
     assert_eq!(props[1], (crate::drm::props::PROP_CRTC_ID, 0));
+    assert_eq!(props[2].0, crate::drm::props::PROP_EDID);
+    assert!(props[2].1 != 0);
+    let edid = device.get_blob(props[2].1 as u32).unwrap();
+    assert_eq!(edid.len(), 128);
+    assert_eq!(
+        &edid[..8],
+        &[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]
+    );
 
     let crtc_props = device
         .object_properties(MOCK_CRTC_ID, DRM_MODE_OBJECT_CRTC)
         .unwrap();
-    assert_eq!(crtc_props.len(), 4);
+    assert_eq!(crtc_props.len(), 6);
     assert_eq!(crtc_props[0], (crate::drm::props::PROP_ACTIVE, 0));
     assert_eq!(crtc_props[1], (crate::drm::props::PROP_MODE_ID, 0));
     assert_eq!(crtc_props[2], (crate::drm::props::PROP_GAMMA_LUT_SIZE, 0));
     assert_eq!(crtc_props[3], (crate::drm::props::PROP_DEGAMMA_LUT_SIZE, 0));
+    assert_eq!(crtc_props[4], (crate::drm::props::PROP_GAMMA_LUT, 0));
+    assert_eq!(crtc_props[5], (crate::drm::props::PROP_DEGAMMA_LUT, 0));
 
     let plane = device
         .plane_info(crate::drm::props::PRIMARY_PLANE_ID)
@@ -63,6 +76,10 @@ fn connector_properties_and_plane_metadata_are_coherent() {
     assert_eq!(plane.crtc_id, 0);
     assert_eq!(plane.fb_id, 0);
     assert_eq!(plane.possible_crtcs, 1);
+    let cursor = device
+        .plane_info(crate::drm::props::CURSOR_PLANE_ID)
+        .unwrap();
+    assert_eq!(cursor.id, crate::drm::props::CURSOR_PLANE_ID);
     assert_eq!(device.plane_info(99), Err(DrmError::NotFound));
 }
 
@@ -355,4 +372,56 @@ fn atomic_rejects_scaled_or_partial_plane_geometry() {
     );
     assert!(!device.get_crtc(MOCK_CRTC_ID).unwrap().is_enabled());
     assert_eq!(device.destroy_blob(mode_blob), Ok(()));
+}
+
+#[test]
+fn simple_framebuffer_backend_keeps_memory_semantics_and_dpms_state() {
+    let device: Arc<dyn DrmBackendOps> = Arc::new(SimpleFramebufferBackend::new(128, 96));
+    assert_eq!(device.kind(), BackendKind::SimpleFramebuffer);
+    assert_eq!(device.kind().name(), "simpledrm");
+    let mut modes = [DrmModeModeInfo::default(); 2];
+    let mut encoders = [0u32; 2];
+    let connector = device
+        .get_connector(MOCK_CONNECTOR_ID, &mut encoders, &mut modes)
+        .unwrap();
+    assert_eq!(modes[0].geometry(), (128, 96, 60));
+    assert_eq!(connector.mode_count, 1);
+    assert_eq!(device.connector_dpms(), DRM_MODE_DPMS_ON);
+
+    let dumb = device.create_dumb(DumbBuffer::new(128, 96, 32)).unwrap();
+    let fb = device
+        .add_fb2(DrmModeFbCmd2 {
+            width: 128,
+            height: 96,
+            pixel_format: DRM_FORMAT_XRGB8888,
+            handles: [dumb.handle, 0, 0, 0],
+            pitches: [dumb.pitch, 0, 0, 0],
+            ..Default::default()
+        })
+        .unwrap();
+    let mode = KmsMode::new(128, 96, 60);
+    let connectors = [MOCK_CONNECTOR_ID];
+    assert_eq!(
+        device.set_crtc(&SetCrtcRequest::new(
+            MOCK_CRTC_ID,
+            fb,
+            Some(mode),
+            &connectors
+        )),
+        Ok(())
+    );
+    assert!(device.get_crtc(MOCK_CRTC_ID).unwrap().is_enabled());
+    assert_eq!(
+        device.set_object_property(
+            MOCK_CONNECTOR_ID,
+            DRM_MODE_OBJECT_CONNECTOR,
+            crate::drm::props::PROP_DPMS,
+            u64::from(DRM_MODE_DPMS_OFF),
+        ),
+        Ok(())
+    );
+    assert_eq!(device.connector_dpms(), DRM_MODE_DPMS_OFF);
+    assert_eq!(device.page_flip(PageFlip::new(MOCK_CRTC_ID, fb, 0)), Ok(()));
+    let edid = device.connector_edid().unwrap();
+    assert_eq!(edid.len(), 128);
 }

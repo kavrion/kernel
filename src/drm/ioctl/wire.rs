@@ -546,3 +546,77 @@ wire_fields!(DrmModeGetLease {
     objects_ptr: u64,
 });
 wire_fields!(DrmModeRevokeLease { lessee_id: u32 });
+wire_fields!(DrmSetVersion {
+    drm_di_major: i32,
+    drm_di_minor: i32,
+    drm_dd_major: i32,
+    drm_dd_minor: i32,
+});
+wire_fields!(DrmSyncobjCreate {
+    handle: u32,
+    flags: u32,
+});
+wire_fields!(DrmSyncobjDestroy {
+    handle: u32,
+    pad: u32,
+});
+wire_fields!(DrmSyncobjHandle {
+    handle: u32,
+    flags: u32,
+    fd: i32,
+    pad: u32,
+    point: u64,
+});
+wire_fields!(DrmSyncobjTransfer {
+    src_handle: u32,
+    dst_handle: u32,
+    src_point: u64,
+    dst_point: u64,
+    flags: u32,
+    pad: u32,
+});
+wire_fields!(DrmSyncobjWait {
+    handles: u64,
+    timeout_nsec: i64,
+    count_handles: u32,
+    flags: u32,
+    first_signaled: u32,
+    pad: u32,
+    deadline_nsec: u64,
+});
+wire_fields!(DrmSyncobjTimelineWait {
+    handles: u64,
+    points: u64,
+    timeout_nsec: i64,
+    count_handles: u32,
+    flags: u32,
+    first_signaled: u32,
+    pad: u32,
+    deadline_nsec: u64,
+});
+wire_fields!(DrmSyncobjEventfd {
+    handle: u32,
+    flags: u32,
+    point: u64,
+    fd: i32,
+    pad: u32,
+});
+wire_fields!(DrmSyncobjArray {
+    handles: u64,
+    count_handles: u32,
+    pad: u32,
+});
+wire_fields!(DrmSyncobjTimelineArray {
+    handles: u64,
+    points: u64,
+    count_handles: u32,
+    flags: u32,
+});
+
+wire_fields!(DrmModeCrtcLut {
+    crtc_id: u32,
+    gamma_size: u32,
+    red: u64,
+    green: u64,
+    blue: u64,
+});

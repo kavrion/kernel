@@ -21,6 +21,11 @@ pub(super) fn fd_dup_min(slot: usize, old: u64, min: u64, cloexec: bool) -> Kern
     if min >= FD_MAX {
         return Err(KernelError::InvalidArgument);
     }
+    let nofile = crate::process::rlimit_cur_for_slot(slot, 7);
+    let cap = usize::try_from(nofile.min(FD_MAX as u64)).unwrap_or(0);
+    if min >= cap {
+        return Err(KernelError::InvalidArgument);
+    }
     let old_index = fd_index(old)?;
     let mut tables = FD_TABLES.lock();
     let table = table_mut(&mut tables, slot)?;
@@ -31,6 +36,7 @@ pub(super) fn fd_dup_min(slot: usize, old: u64, min: u64, cloexec: bool) -> Kern
     let Some(index) = table
         .slots
         .iter()
+        .take(cap)
         .enumerate()
         .skip(min)
         .find_map(|(index, entry)| entry.is_none().then_some(index))

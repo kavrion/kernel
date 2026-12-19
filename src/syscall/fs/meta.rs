@@ -11,6 +11,7 @@ use kernel_abi::types::{Mode, at};
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::mount::{MountFlags, MountPoint};
 use kernel_fs::path::MAX_PATH_LEN;
+use kernel_fs::vfs::InodeRef;
 
 use crate::vfs::Metadata;
 
@@ -22,6 +23,8 @@ use super::path::{
 
 /// Linux `CGROUP2_SUPER_MAGIC`, reported for a mounted `cgroup2` hierarchy.
 const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+/// Linux `MSDOS_SUPER_MAGIC`, reported for mounted `vfat`/FAT filesystems.
+const MSDOS_SUPER_MAGIC: i64 = 0x0000_4d44;
 
 /// `stat(path, buf)` and `lstat(path, buf)`: the final component is not
 /// followed by the walk, so a symlink reports its own mode and size.
@@ -347,10 +350,17 @@ fn decode_dev(dev: u64) -> (u32, u32) {
 /// numbers. Owner, link count and timestamp fields come from the inode;
 /// drivers that do not track them use the trait defaults. `st_blocks` uses
 /// 512-byte units.
+fn reported_blocks(meta: &Metadata) -> u64 {
+    if meta.blocks != 0 || meta.size == 0 {
+        meta.blocks
+    } else {
+        meta.size.saturating_add(511) / 512
+    }
+}
+
 pub fn stat_to_abi(meta: Metadata) -> Stat {
     let size = meta.size.min(i64::MAX as u64) as i64;
-    let blocks = meta.size.saturating_add(511) / 512;
-    let blocks = blocks.min(i64::MAX as u64) as i64;
+    let blocks = reported_blocks(&meta).min(i64::MAX as u64) as i64;
     Stat {
         st_dev: encode_st_dev(meta.dev),
         st_ino: meta.ino,
@@ -400,7 +410,7 @@ pub fn statx_to_abi(meta: Metadata) -> Statx {
         __spare0: [0; 1],
         stx_ino: meta.ino,
         stx_size: meta.size,
-        stx_blocks: meta.size.saturating_add(511) / 512,
+        stx_blocks: reported_blocks(&meta),
         stx_attributes_mask: 0,
         stx_atime: statx_timestamp(meta.atime),
         stx_btime: zero,
@@ -451,6 +461,7 @@ pub(crate) fn statfs_for_name(name: &str, readonly: bool) -> Statfs {
             49_152,
         ),
         "9p" => (magic::V9FS_MAGIC, 262_144, 196_608, 65_536, 49_152),
+        "vfat" | "msdos" | "fat" => (MSDOS_SUPER_MAGIC, 0, 0, 0, 0),
         "pipe" => (magic::PIPEFS_MAGIC, 0, 0, 0, 0),
         "sockfs" => (magic::SOCKFS_MAGIC, 0, 0, 0, 0),
         "anon_inodefs" => (magic::ANON_INODE_FS_MAGIC, 0, 0, 0, 0),
@@ -489,6 +500,29 @@ fn statfs_for_mount(mount: &MountPoint) -> Statfs {
     statfs_for_name(mount.fs_name(), mount.flags().contains(MountFlags::RDONLY))
 }
 
+/// Overlay live filesystem counters onto the identifier record of `base`.
+fn apply_live_statfs(mut base: Statfs, live: kernel_fs::vfs::StatFs) -> Statfs {
+    base.f_bsize = i64::from(live.block_size.max(1));
+    base.f_frsize = i64::from(live.block_size.max(1));
+    base.f_blocks = live.blocks;
+    base.f_bfree = live.blocks_free;
+    base.f_bavail = live.blocks_available;
+    base.f_files = live.files;
+    base.f_ffree = live.files_free;
+    base.f_namelen = i64::from(live.name_len);
+    base
+}
+
+/// Build a `statfs` answer from the inode covering `path`, falling back to
+/// the mount-level identifiers when the driver does not report counters.
+fn statfs_with_live(mount: &MountPoint, inode: Option<&InodeRef>) -> Statfs {
+    let base = statfs_for_mount(mount);
+    match inode.and_then(|inode| inode.statfs().ok()) {
+        Some(live) => apply_live_statfs(base, live),
+        None => base,
+    }
+}
+
 /// `statfs(path, buf)`: report filesystem identifiers and capacity.
 ///
 /// Relative paths resolve against the cwd. A missing path keeps `ENOENT` and
@@ -508,7 +542,8 @@ pub(crate) fn sys_statfs(ptr: u64, buf: u64) -> i64 {
     let Some(mount) = mount_for_path(&absolute) else {
         return Errno::ENOENT.as_i64();
     };
-    write_user(buf, statfs_for_mount(&mount))
+    let inode = crate::vfs::inode_at(&absolute).ok();
+    write_user(buf, statfs_with_live(&mount, inode.as_ref()))
 }
 
 /// `fstatfs(fd, buf)`: report the filesystem behind an open descriptor.
@@ -526,13 +561,16 @@ pub(crate) fn sys_fstatfs(fd: u64, buf: u64) -> i64 {
         Err(error) => return error.as_errno().as_i64(),
     };
     let statfs = match class {
-        crate::fd::FdFsClass::File(path) => match path.and_then(|path| mount_for_path(&path)) {
-            Some(mount) => statfs_for_mount(&mount),
-            None => match mount_for_path("/") {
-                Some(mount) => statfs_for_mount(&mount),
-                None => statfs_for_name("tmpfs", false),
-            },
-        },
+        crate::fd::FdFsClass::File(path) => {
+            let inode = crate::vfs::fd_inode(slot, fd).ok();
+            match path.and_then(|path| mount_for_path(&path)) {
+                Some(mount) => statfs_with_live(&mount, inode.as_ref()),
+                None => match mount_for_path("/") {
+                    Some(mount) => statfs_with_live(&mount, inode.as_ref()),
+                    None => statfs_for_name("tmpfs", false),
+                },
+            }
+        }
         crate::fd::FdFsClass::Console | crate::fd::FdFsClass::CharDevice => {
             statfs_for_name("devtmpfs", false)
         }

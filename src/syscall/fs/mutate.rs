@@ -18,6 +18,17 @@ fn read_path(ptr: u64) -> Result<String, Errno> {
     user_cstr(ptr, MAX_PATH_LEN)
 }
 
+/// Wall-clock time from the boot epoch plus calibrated monotonic uptime.
+fn current_timespec() -> Timespec {
+    let monotonic = kernel_core::arch::monotonic_nanos();
+    let seconds = kernel_core::time::realtime_seconds(
+        kernel_core::time::realtime_epoch(),
+        monotonic / 1_000_000_000,
+    );
+    let nanos = (monotonic % 1_000_000_000) as i64;
+    Timespec::new(seconds, nanos)
+}
+
 /// `symlinkat(target, newdirfd, linkpath)`.
 pub(crate) fn sys_symlinkat(target_ptr: u64, newdirfd: u64, link_ptr: u64) -> i64 {
     let target = match read_path(target_ptr) {
@@ -362,7 +373,8 @@ pub(crate) fn sys_utimensat(dirfd: u64, ptr: u64, times_ptr: u64, flags: u64) ->
     const UTIME_NOW: i64 = (1 << 30) - 1;
     const UTIME_OMIT: i64 = (1 << 30) - 2;
     let (atime, mtime) = if times_ptr == 0 {
-        (Some(Timespec::ZERO), Some(Timespec::ZERO))
+        let now = current_timespec();
+        (Some(now), Some(now))
     } else {
         let atime = match super::super::user::read_user::<Timespec>(times_ptr) {
             Ok(time) => time,
@@ -372,9 +384,10 @@ pub(crate) fn sys_utimensat(dirfd: u64, ptr: u64, times_ptr: u64, flags: u64) ->
             Ok(time) => time,
             Err(errno) => return errno.as_i64(),
         };
+        let now = current_timespec();
         let convert = |time: Timespec| match time.tv_nsec {
             UTIME_OMIT => None,
-            UTIME_NOW => Some(Timespec::ZERO),
+            UTIME_NOW => Some(now),
             _ => Some(time),
         };
         (convert(atime), convert(mtime))
@@ -525,13 +538,15 @@ pub(crate) fn sys_rmdir(ptr: u64) -> i64 {
     }
 }
 
-/// `sync()`: flush all filesystems.
+/// `sync()`: flush every mounted filesystem to stable storage.
 ///
-/// Every writable filesystem in this kernel writes through synchronously and
-/// ext4 barriers reach the block device as soon as a mutation completes, so a
-/// global sync has no dirty state left to flush and returns success. The
-/// syscall exists so userland tools (`sync`, fixtures) observe the Linux ABI.
+/// Each mount root's [`kernel_fs::vfs::Inode::sync`] flushes its block cache
+/// and issues the device barrier (ext4) or host flush (9P). Errors are
+/// best-effort because Linux `sync(2)` has no error return.
 pub(crate) fn sys_sync() -> i64 {
+    for mount in crate::vfs::mount_table() {
+        let _ = mount.root().sync();
+    }
     0
 }
 
@@ -546,6 +561,9 @@ pub(crate) fn sys_ftruncate(fd: u64, length: u64) -> i64 {
     let slot = crate::process::current_resource_slot()
         .or_else(crate::process::current_index)
         .unwrap_or(0);
+    if length > crate::process::rlimit_cur_for_slot(slot, crate::process::RLIMIT_FSIZE as usize) {
+        return Errno::EFBIG.as_i64();
+    }
     match crate::fd::fd_truncate(slot, fd, length) {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
@@ -556,6 +574,12 @@ pub(crate) fn sys_ftruncate(fd: u64, length: u64) -> i64 {
 pub(crate) fn sys_truncate(ptr: u64, length: u64) -> i64 {
     if length > i64::MAX as u64 {
         return Errno::EINVAL.as_i64();
+    }
+    let slot = crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0);
+    if length > crate::process::rlimit_cur_for_slot(slot, crate::process::RLIMIT_FSIZE as usize) {
+        return Errno::EFBIG.as_i64();
     }
     let path = match user_cstr(ptr, MAX_PATH_LEN) {
         Ok(path) => path,

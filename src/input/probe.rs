@@ -27,7 +27,7 @@ use kernel_drivers::virtio_pci_modern::{
     ModernVirtioPci, VirtioPciCapability, VirtioPciCaps, common,
 };
 
-use super::evdev::{ABS_CNT, EV_SND, InputAbsInfo, PROP_BITS_BYTES};
+use super::evdev::{ABS_CNT, EV_FF, EV_SND, InputAbsInfo, PROP_BITS_BYTES};
 use super::queue::{ModernInputQueue, ModernNotifier, RingLayout, choose_queue_size};
 use super::{InputDevice, InputInfo, MAX_NAME_BYTES};
 use crate::mmio_mapper::ActivePageTablesMapper;
@@ -234,6 +234,7 @@ fn read_info(transport: &mut ModernVirtioPci<MmioRegion>) -> KernelResult<InputI
     info.sw_bits_len = read_bits_into(&mut reader, ev::SW, &mut info.sw_bits);
     info.led_bits_len = read_bits_into(&mut reader, ev::LED, &mut info.led_bits);
     info.snd_bits_len = read_bits_into(&mut reader, EV_SND, &mut info.snd_bits);
+    info.ff_bits_len = read_bits_into(&mut reader, EV_FF, &mut info.ff_bits);
     if let Ok(ids) = read_devids(&mut reader) {
         info.ids = ids;
     }

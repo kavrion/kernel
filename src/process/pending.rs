@@ -193,6 +193,15 @@ pub enum Pending {
         owner: u64,
         exclusive: bool,
     },
+    /// `fcntl` `F_SETLKW`/`F_OFD_SETLKW` blocked on a conflicting record lock.
+    RecordLock {
+        key: CacheId,
+        owner: u64,
+        pid: i32,
+        exclusive: bool,
+        start: u64,
+        end: u64,
+    },
 }
 
 impl PartialEq for Pending {
@@ -576,7 +585,8 @@ impl PendingClass {
             | Pending::TimerfdRead { .. }
             | Pending::PtyRead { .. }
             | Pending::PtyWrite { .. }
-            | Pending::Flock { .. } => Self::NONE,
+            | Pending::Flock { .. }
+            | Pending::RecordLock { .. } => Self::NONE,
         }
     }
 }
@@ -925,12 +935,34 @@ pub(crate) fn block_on_flock(key: CacheId, owner: u64, exclusive: bool) -> Kerne
     })
 }
 
-/// Wake every blocked `flock` waiter; completion retries the lock.
+/// Block the current process on a conflicting record lock.
+pub(crate) fn block_on_record_lock(
+    key: CacheId,
+    owner: u64,
+    pid: i32,
+    exclusive: bool,
+    start: u64,
+    end: u64,
+) -> KernelResult<()> {
+    block_on_io(Pending::RecordLock {
+        key,
+        owner,
+        pid,
+        exclusive,
+        start,
+        end,
+    })
+}
+
+/// Wake every blocked `flock`/record-lock waiter; completion retries the lock.
 pub(crate) fn wake_flock_waiters() {
     let mut table = PROCESSES.lock();
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {
-        if !matches!(entry, Some(Pending::Flock { .. })) {
+        if !matches!(
+            entry,
+            Some(Pending::Flock { .. } | Pending::RecordLock { .. })
+        ) {
             continue;
         }
         if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())

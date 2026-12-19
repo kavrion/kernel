@@ -157,9 +157,31 @@ pub(super) fn sys_mincore(address: u64, length: u64, vec: u64) -> i64 {
     let Some(buffer) = super::user::user_slice_mut(vec, pages) else {
         return Errno::EFAULT.as_i64();
     };
+    let mapping_slot = crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0);
+    let ranges: Vec<(u64, u64)> = crate::process::with_table(mapping_slot, |vmas| {
+        vmas.as_slice()
+            .iter()
+            .flatten()
+            .map(|vma| (vma.start, vma.end))
+            .collect()
+    })
+    .unwrap_or_default();
     let mut page = address;
     for slot in buffer.iter_mut() {
-        *slot = u8::from(user_page_present(&IdentityPageMemory, root, page));
+        let present = user_page_present(&IdentityPageMemory, root, page);
+        let mapped = present
+            || ranges
+                .iter()
+                .any(|(start, range_end)| *start <= page && page < *range_end);
+        if !mapped {
+            // Linux reports ENOMEM when the range contains an unmapped page;
+            // gnulib/grep binary-searches mappings with mincore and relies on
+            // this to stop at gaps.
+            return Errno::ENOMEM.as_i64();
+        }
+        *slot = u8::from(present);
         page = page.saturating_add(PAGE_SIZE as u64);
     }
     0
@@ -279,5 +301,44 @@ mod tests {
             crate::syscall::dispatch(nr::MSYNC, USER_HIGH_BASE, PAGE, MS_SYNC, 0, 0, 0),
             Errno::EAGAIN.as_i64()
         );
+    }
+
+    #[test]
+    fn large_synthetic_pie_elf_beyond_64_mib_plans_in_the_high_window() {
+        use kernel_libs::elf::{
+            EHDR_SIZE, ELF_MAGIC, ELFCLASS64, ELFDATA2LSB, ET_DYN, EV_CURRENT, PF_R, PF_X,
+            PHDR_SIZE, PT_LOAD,
+        };
+
+        let segment_bytes: u64 = 96 * 1024 * 1024;
+        let mut image = alloc::vec![0u8; PAGE as usize];
+        image[..4].copy_from_slice(&ELF_MAGIC);
+        image[4] = ELFCLASS64;
+        image[5] = ELFDATA2LSB;
+        image[6] = EV_CURRENT as u8;
+        image[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        image[18..20].copy_from_slice(&62u16.to_le_bytes());
+        image[20..24].copy_from_slice(&EV_CURRENT.to_le_bytes());
+        image[24..32].copy_from_slice(&(PAGE).to_le_bytes());
+        image[32..40].copy_from_slice(&(EHDR_SIZE as u64).to_le_bytes());
+        image[52..54].copy_from_slice(&(EHDR_SIZE as u16).to_le_bytes());
+        image[54..56].copy_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
+        image[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let ph = EHDR_SIZE;
+        image[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        image[ph + 4..ph + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+        image[ph + 8..ph + 16].copy_from_slice(&0u64.to_le_bytes());
+        image[ph + 16..ph + 24].copy_from_slice(&0u64.to_le_bytes());
+        image[ph + 24..ph + 32].copy_from_slice(&0u64.to_le_bytes());
+        image[ph + 32..ph + 40].copy_from_slice(&(PAGE).to_le_bytes());
+        image[ph + 40..ph + 48].copy_from_slice(&segment_bytes.to_le_bytes());
+        image[ph + 48..ph + 56].copy_from_slice(&(PAGE).to_le_bytes());
+
+        let header = kernel_libs::elf::Elf64Header::parse(&image).expect("ELF header");
+        let plan = crate::dynamic::plan_main(&header, &image).expect("high PIE plan");
+        assert!(plan.high);
+        assert_eq!(plan.bias, crate::user::USER_HIGH_MAIN_BASE);
+        assert!(plan.entry >= crate::user::USER_HIGH_MAIN_BASE);
+        assert!(plan.bias + segment_bytes <= crate::user::USER_HIGH_MAIN_LIMIT);
     }
 }

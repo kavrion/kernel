@@ -1,11 +1,12 @@
 //! Stored per-socket options for the `setsockopt(2)`/`getsockopt(2)` ABI.
 //!
-//! The stack has no per-socket timers and no adjustable queue limits yet, so
-//! most values recorded here are hints: `SO_RCVBUF`/`SO_SNDBUF` follow the
-//! Linux doubling and clamping rules on storage/query but do not resize a queue
-//! and `SO_RCVTIMEO`/`SO_SNDTIMEO` do not shorten a blocking call. The boolean
-//! flags and `IP_TOS` follow the usual Linux storage semantics; `SO_RCVBUF` and
-//! `SO_SNDBUF` store the doubled value Linux reports from `getsockopt`.
+//! Values are recorded with Linux storage semantics and applied by the socket
+//! wrappers where the stack can honour them: `SO_SNDBUF`/`SO_RCVBUF` resize the
+//! TCP send/receive buffering, `SO_KEEPALIVE` and `TCP_KEEP*` arm keepalive
+//! probes, `IP_TOS` selects the IPv4 TOS byte, `SO_BINDTODEVICE` restricts the
+//! socket to an interface, and `SO_RCVTIMEO`/`SO_SNDTIMEO` bound blocking and
+//! retry loops. `SO_PRIORITY` is stored and reported; the single-interface
+//! stack has no qdisc to apply it to.
 //!
 //! Unknown level/option pairs return `ENOPROTOOPT`, matching Linux. Options
 //! that only exist for one protocol (`TCP_NODELAY` on a UDP socket) are also
@@ -31,6 +32,10 @@ pub const SO_SNDBUF: u64 = 7;
 pub const SO_RCVBUF: u64 = 8;
 /// `SO_KEEPALIVE`.
 pub const SO_KEEPALIVE: u64 = 9;
+/// `SO_PRIORITY`.
+pub const SO_PRIORITY: u64 = 12;
+/// `SO_BINDTODEVICE`.
+pub const SO_BINDTODEVICE: u64 = 25;
 /// `SO_PASSCRED`: request `SCM_CREDENTIALS` on `recvmsg` (honoured by netlink
 /// and AF_UNIX).
 pub const SO_PASSCRED: u64 = 16;
@@ -97,10 +102,24 @@ pub const SO_DOMAIN: u64 = 39;
 pub const IPPROTO_IP: u64 = 0;
 /// `IP_TOS`.
 pub const IP_TOS: u64 = 1;
+/// `IP_RETOPTS` (stored; option data is not delivered yet).
+pub const IP_RETOPTS: u64 = 7;
+/// `IP_PKTINFO` (stored; ancillary data is not delivered yet).
+pub const IP_PKTINFO: u64 = 8;
+/// `IP_RECVTTL` (stored; TTL ancillary data is not delivered yet).
+pub const IP_RECVTTL: u64 = 12;
 /// `IPPROTO_TCP` option level.
-const IPPROTO_TCP: u64 = 6;
+pub const IPPROTO_TCP: u64 = 6;
 /// `TCP_NODELAY`.
 pub const TCP_NODELAY: u64 = 1;
+/// `TCP_KEEPIDLE` (seconds).
+pub const TCP_KEEPIDLE: u64 = 4;
+/// `TCP_KEEPINTVL` (seconds).
+pub const TCP_KEEPINTVL: u64 = 5;
+/// `TCP_KEEPCNT`.
+pub const TCP_KEEPCNT: u64 = 6;
+/// Largest device name stored by `SO_BINDTODEVICE` (`IFNAMSIZ`).
+pub const IFNAMSIZ: usize = 16;
 
 /// Linux default send/receive buffer size (`net.core.{w,r}mem_default`).
 pub const DEFAULT_SOCKET_BUF: i32 = 212_992;
@@ -133,6 +152,8 @@ pub enum SockOptValue {
     Timeval(Timeval),
     /// `struct ucred` payload returned by `SO_PEERCRED`.
     Ucred(Ucred),
+    /// Interface name stored by `SO_BINDTODEVICE` (bytes without NUL).
+    Device([u8; IFNAMSIZ], u8),
 }
 
 impl SockOptValue {
@@ -143,6 +164,7 @@ impl SockOptValue {
             Self::Timestamping { .. } => SOCKOPT_TIMESTAMPING_LEN,
             Self::Timeval(_) => SOCKOPT_TIMEVAL_LEN,
             Self::Ucred(_) => core::mem::size_of::<Ucred>() as u32,
+            Self::Device(_, len) => (len as u32) + 1,
         }
     }
 }
@@ -180,6 +202,15 @@ pub struct SockOptions {
     timestamping_flags: u32,
     timestamping_bind_phc: i32,
     tos: i32,
+    priority: i32,
+    keepidle: i32,
+    keepintvl: i32,
+    keepcnt: i32,
+    bind_device: [u8; IFNAMSIZ],
+    bind_device_len: u8,
+    recvttl: bool,
+    retopts: bool,
+    pktinfo: bool,
 }
 
 impl SockOptions {
@@ -208,6 +239,15 @@ impl SockOptions {
             timestamping_flags: 0,
             timestamping_bind_phc: 0,
             tos: 0,
+            priority: 0,
+            keepidle: 7200,
+            keepintvl: 75,
+            keepcnt: 9,
+            bind_device: [0; IFNAMSIZ],
+            bind_device_len: 0,
+            recvttl: false,
+            retopts: false,
+            pktinfo: false,
         }
     }
 
@@ -223,11 +263,13 @@ impl SockOptions {
                 SO_REUSEADDR | SO_KEEPALIVE | SO_RCVBUF | SO_SNDBUF | SO_RCVBUFFORCE
                 | SO_SNDBUFFORCE | SO_PASSCRED | SO_PASSPIDFD | SO_PASSRIGHTS | SO_TIMESTAMP_OLD
                 | SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_OLD | SO_TIMESTAMPNS_NEW | SO_TIMESTAMPING_OLD
-                | SO_TIMESTAMPING_NEW,
+                | SO_TIMESTAMPING_NEW | SO_PRIORITY,
             ) => Ok(SOCKOPT_INT_LEN),
             (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => Ok(SOCKOPT_TIMEVAL_LEN),
-            (IPPROTO_TCP, TCP_NODELAY) if is_tcp => Ok(SOCKOPT_INT_LEN),
-            (IPPROTO_IP, IP_TOS) => Ok(SOCKOPT_INT_LEN),
+            (IPPROTO_TCP, TCP_NODELAY | TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT) if is_tcp => {
+                Ok(SOCKOPT_INT_LEN)
+            }
+            (IPPROTO_IP, IP_TOS | IP_RECVTTL | IP_RETOPTS | IP_PKTINFO) => Ok(SOCKOPT_INT_LEN),
             _ => Err(Errno::ENOPROTOOPT),
         }
     }
@@ -279,8 +321,38 @@ impl SockOptions {
             }
             (SOL_SOCKET, SO_RCVTIMEO) => self.recv_timeout = timeout(value)?,
             (SOL_SOCKET, SO_SNDTIMEO) => self.send_timeout = timeout(value)?,
+            (SOL_SOCKET, SO_PRIORITY) => {
+                let value = integer(value)?;
+                if value < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                self.priority = value;
+            }
+            (SOL_SOCKET, SO_BINDTODEVICE) => {
+                let SockOptValue::Device(bytes, len) = value else {
+                    return Err(Errno::EINVAL);
+                };
+                let len = usize::from(len).min(IFNAMSIZ) as u8;
+                self.bind_device.fill(0);
+                self.bind_device[..usize::from(len)].copy_from_slice(&bytes[..usize::from(len)]);
+                self.bind_device_len = len;
+            }
             (IPPROTO_TCP, TCP_NODELAY) if is_tcp => self.tcp_nodelay = flag(value)?,
+            (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT) if is_tcp => {
+                let value = integer(value)?;
+                if value <= 0 {
+                    return Err(Errno::EINVAL);
+                }
+                match optname {
+                    TCP_KEEPIDLE => self.keepidle = value,
+                    TCP_KEEPINTVL => self.keepintvl = value,
+                    _ => self.keepcnt = value,
+                }
+            }
             (IPPROTO_IP, IP_TOS) => self.tos = integer(value)?,
+            (IPPROTO_IP, IP_RECVTTL) => self.recvttl = flag(value)?,
+            (IPPROTO_IP, IP_RETOPTS) => self.retopts = flag(value)?,
+            (IPPROTO_IP, IP_PKTINFO) => self.pktinfo = flag(value)?,
             _ => return Err(Errno::ENOPROTOOPT),
         }
         Ok(())
@@ -327,10 +399,20 @@ impl SockOptions {
             (SOL_SOCKET, SO_SNDBUF) => Ok(SockOptValue::Int(self.send_buf)),
             (SOL_SOCKET, SO_RCVTIMEO) => Ok(SockOptValue::Timeval(self.recv_timeout)),
             (SOL_SOCKET, SO_SNDTIMEO) => Ok(SockOptValue::Timeval(self.send_timeout)),
+            (SOL_SOCKET, SO_PRIORITY) => Ok(SockOptValue::Int(self.priority)),
+            (SOL_SOCKET, SO_BINDTODEVICE) => {
+                Ok(SockOptValue::Device(self.bind_device, self.bind_device_len))
+            }
             (IPPROTO_TCP, TCP_NODELAY) if is_tcp => {
                 Ok(SockOptValue::Int(i32::from(self.tcp_nodelay)))
             }
+            (IPPROTO_TCP, TCP_KEEPIDLE) if is_tcp => Ok(SockOptValue::Int(self.keepidle)),
+            (IPPROTO_TCP, TCP_KEEPINTVL) if is_tcp => Ok(SockOptValue::Int(self.keepintvl)),
+            (IPPROTO_TCP, TCP_KEEPCNT) if is_tcp => Ok(SockOptValue::Int(self.keepcnt)),
             (IPPROTO_IP, IP_TOS) => Ok(SockOptValue::Int(self.tos)),
+            (IPPROTO_IP, IP_RECVTTL) => Ok(SockOptValue::Int(i32::from(self.recvttl))),
+            (IPPROTO_IP, IP_RETOPTS) => Ok(SockOptValue::Int(i32::from(self.retopts))),
+            (IPPROTO_IP, IP_PKTINFO) => Ok(SockOptValue::Int(i32::from(self.pktinfo))),
             _ => Err(Errno::ENOPROTOOPT),
         }
     }
@@ -338,6 +420,75 @@ impl SockOptions {
     /// Whether `SO_PASSCRED` is enabled on this socket.
     pub fn passcred(&self) -> bool {
         self.passcred
+    }
+
+    /// Whether TCP keepalive probes are enabled.
+    pub fn keepalive(&self) -> bool {
+        self.keepalive_value()
+    }
+
+    fn keepalive_value(&self) -> bool {
+        self.keepalive
+    }
+
+    /// Keepalive idle time in milliseconds.
+    pub fn keepalive_idle_ms(&self) -> u64 {
+        u64::try_from(self.keepidle)
+            .unwrap_or(0)
+            .saturating_mul(1_000)
+    }
+
+    /// Keepalive probe interval in milliseconds.
+    pub fn keepalive_interval_ms(&self) -> u64 {
+        u64::try_from(self.keepintvl)
+            .unwrap_or(0)
+            .saturating_mul(1_000)
+    }
+
+    /// Keepalive probe count.
+    pub fn keepalive_count(&self) -> u32 {
+        u32::try_from(self.keepcnt).unwrap_or(1).max(1)
+    }
+
+    /// Stored send buffer size in bytes.
+    pub fn send_buf(&self) -> usize {
+        usize::try_from(self.send_buf).unwrap_or(DEFAULT_SOCKET_BUF as usize)
+    }
+
+    /// Stored receive buffer size in bytes.
+    pub fn recv_buf(&self) -> usize {
+        usize::try_from(self.recv_buf).unwrap_or(DEFAULT_SOCKET_BUF as usize)
+    }
+
+    /// Stored IPv4 TOS byte.
+    pub fn tos(&self) -> u8 {
+        (self.tos & 0xff) as u8
+    }
+
+    /// Stored `SO_PRIORITY` value.
+    pub fn priority(&self) -> i32 {
+        self.priority
+    }
+
+    /// Receive timeout in milliseconds (0 = infinite).
+    pub fn recv_timeout_ms(&self) -> u64 {
+        timeval_ms(self.recv_timeout)
+    }
+
+    /// Send timeout in milliseconds (0 = infinite).
+    pub fn send_timeout_ms(&self) -> u64 {
+        timeval_ms(self.send_timeout)
+    }
+
+    /// Whether TCP_NODELAY is set.
+    pub fn tcp_nodelay(&self) -> bool {
+        self.tcp_nodelay
+    }
+
+    /// Interface name from `SO_BINDTODEVICE`, empty when unbound.
+    pub fn bind_device(&self) -> &str {
+        let len = usize::from(self.bind_device_len).min(IFNAMSIZ);
+        core::str::from_utf8(&self.bind_device[..len]).unwrap_or("")
     }
 
     /// Snapshot of the receive timestamp options for `recvmsg(2)`.
@@ -384,9 +535,10 @@ impl Default for SockOptions {
 fn integer(value: SockOptValue) -> Result<i32, Errno> {
     match value {
         SockOptValue::Int(value) => Ok(value),
-        SockOptValue::Timestamping { .. } | SockOptValue::Timeval(_) | SockOptValue::Ucred(_) => {
-            Err(Errno::EINVAL)
-        }
+        SockOptValue::Timestamping { .. }
+        | SockOptValue::Timeval(_)
+        | SockOptValue::Ucred(_)
+        | SockOptValue::Device(_, _) => Err(Errno::EINVAL),
     }
 }
 
@@ -419,336 +571,11 @@ fn timeout(value: SockOptValue) -> Result<Timeval, Errno> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn defaults_match_the_stored_linux_values() {
-        let options = SockOptions::new();
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_RCVBUF, false),
-            Ok(SockOptValue::Int(DEFAULT_SOCKET_BUF))
-        );
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_SNDBUF, true),
-            Ok(SockOptValue::Int(DEFAULT_SOCKET_BUF))
-        );
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_KEEPALIVE, false),
-            Ok(SockOptValue::Int(0))
-        );
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_RCVTIMEO, false),
-            Ok(SockOptValue::Timeval(Timeval {
-                tv_sec: 0,
-                tv_usec: 0
-            }))
-        );
-        assert_eq!(
-            options.get(IPPROTO_TCP, TCP_NODELAY, true),
-            Ok(SockOptValue::Int(0))
-        );
-        assert_eq!(
-            options.get(IPPROTO_TCP, TCP_NODELAY, false),
-            Err(Errno::ENOPROTOOPT)
-        );
-        assert_eq!(
-            options.get(IPPROTO_IP, IP_TOS, false),
-            Ok(SockOptValue::Int(0))
-        );
-    }
-
-    #[test]
-    fn set_and_get_roundtrip() {
-        let mut options = SockOptions::new();
-        let values = [
-            (SOL_SOCKET, SO_REUSEADDR, SockOptValue::Int(1)),
-            (SOL_SOCKET, SO_KEEPALIVE, SockOptValue::Int(1)),
-            (SOL_SOCKET, SO_RCVBUF, SockOptValue::Int(65_536)),
-            (SOL_SOCKET, SO_SNDBUF, SockOptValue::Int(32_768)),
-            (IPPROTO_IP, IP_TOS, SockOptValue::Int(0x10)),
-            (IPPROTO_TCP, TCP_NODELAY, SockOptValue::Int(1)),
-        ];
-        for (level, optname, value) in values {
-            assert_eq!(options.set(level, optname, value, true), Ok(()));
-            let expected = match (optname, value) {
-                (SO_RCVBUF, SockOptValue::Int(value)) | (SO_SNDBUF, SockOptValue::Int(value)) => {
-                    SockOptValue::Int(value * 2)
-                }
-                _ => value,
-            };
-            assert_eq!(options.get(level, optname, true), Ok(expected));
-        }
-
-        let timeout = Timeval {
-            tv_sec: 2,
-            tv_usec: 500_000,
-        };
-        assert_eq!(
-            options.set(
-                SOL_SOCKET,
-                SO_RCVTIMEO,
-                SockOptValue::Timeval(timeout),
-                false
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_RCVTIMEO, false),
-            Ok(SockOptValue::Timeval(timeout))
-        );
-    }
-
-    #[test]
-    fn unknown_options_and_invalid_values_are_rejected() {
-        let mut options = SockOptions::new();
-        assert_eq!(
-            options.set(6, 99, SockOptValue::Int(1), true),
-            Err(Errno::ENOPROTOOPT)
-        );
-        assert_eq!(
-            options.set(1, SO_TYPE, SockOptValue::Int(1), true),
-            Err(Errno::ENOPROTOOPT)
-        );
-        assert_eq!(
-            options.set(
-                IPPROTO_IP,
-                IP_TOS,
-                SockOptValue::Timeval(Timeval::default()),
-                false
-            ),
-            Err(Errno::EINVAL)
-        );
-        assert_eq!(
-            options.set(SOL_SOCKET, SO_RCVBUF, SockOptValue::Int(-1), false),
-            Err(Errno::EINVAL)
-        );
-        assert_eq!(
-            options.set(
-                SOL_SOCKET,
-                SO_RCVTIMEO,
-                SockOptValue::Timeval(Timeval {
-                    tv_sec: 0,
-                    tv_usec: USEC_PER_SEC
-                }),
-                false
-            ),
-            Err(Errno::EINVAL)
-        );
-        assert_eq!(
-            SockOptions::set_len(IPPROTO_TCP, TCP_NODELAY, false),
-            Err(Errno::ENOPROTOOPT)
-        );
-        assert_eq!(
-            SockOptions::set_len(SOL_SOCKET, SO_RCVTIMEO, false),
-            Ok(SOCKOPT_TIMEVAL_LEN)
-        );
-    }
-    #[test]
-    fn receive_timestamp_options_roundtrip_old_and_new() {
-        let mut options = SockOptions::new();
-        assert_eq!(options.timestamp_state(), TimestampState::default());
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_TIMESTAMP, false),
-            Ok(SockOptValue::Int(0))
-        );
-
-        options
-            .set(SOL_SOCKET, SO_TIMESTAMP_OLD, SockOptValue::Int(1), false)
-            .unwrap();
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_TIMESTAMP_OLD, false),
-            Ok(SockOptValue::Int(1))
-        );
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_TIMESTAMP_NEW, false),
-            Ok(SockOptValue::Int(0))
-        );
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_TIMESTAMPNS_OLD, false),
-            Ok(SockOptValue::Int(0))
-        );
-        assert_eq!(
-            options.timestamp_state(),
-            TimestampState {
-                enabled: true,
-                nanosecond: false,
-                new_abi: false,
-                timestamping_flags: 0,
-            }
-        );
-
-        options
-            .set(SOL_SOCKET, SO_TIMESTAMPNS_NEW, SockOptValue::Int(1), false)
-            .unwrap();
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_TIMESTAMPNS_NEW, false),
-            Ok(SockOptValue::Int(1))
-        );
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_TIMESTAMPNS_OLD, false),
-            Ok(SockOptValue::Int(0))
-        );
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_TIMESTAMP_NEW, false),
-            Ok(SockOptValue::Int(1))
-        );
-        assert_eq!(
-            options.timestamp_state(),
-            TimestampState {
-                enabled: true,
-                nanosecond: true,
-                new_abi: true,
-                timestamping_flags: 0,
-            }
-        );
-
-        // Disabling clears the receive flags but preserves the ABI selector,
-        // matching Linux `__sock_set_timestamps`.
-        options
-            .set(SOL_SOCKET, SO_TIMESTAMP_OLD, SockOptValue::Int(0), false)
-            .unwrap();
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_TIMESTAMP_NEW, false),
-            Ok(SockOptValue::Int(0))
-        );
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_TIMESTAMPNS_NEW, false),
-            Ok(SockOptValue::Int(0))
-        );
-        assert!(!options.timestamp_state().enabled);
-
-        options
-            .set(SOL_SOCKET, SO_TIMESTAMP_NEW, SockOptValue::Int(1), false)
-            .unwrap();
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_TIMESTAMP_NEW, false),
-            Ok(SockOptValue::Int(1))
-        );
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_TIMESTAMP_OLD, false),
-            Ok(SockOptValue::Int(0))
-        );
-        assert!(options.timestamp_state().new_abi);
-    }
-
-    #[test]
-    fn timestamping_option_validates_flags_and_roundtrips_struct() {
-        let mut options = SockOptions::new();
-        let flags = (SOF_TIMESTAMPING_RX_SOFTWARE | SOF_TIMESTAMPING_SOFTWARE) as i32;
-        options
-            .set(
-                SOL_SOCKET,
-                SO_TIMESTAMPING_OLD,
-                SockOptValue::Timestamping { flags, bind_phc: 0 },
-                false,
-            )
-            .unwrap();
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_TIMESTAMPING_OLD, false),
-            Ok(SockOptValue::Timestamping { flags, bind_phc: 0 })
-        );
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_TIMESTAMPING_NEW, false),
-            Ok(SockOptValue::Timestamping {
-                flags: 0,
-                bind_phc: 0,
-            }),
-            "NEW getter returns flags only when selected through a NEW option"
-        );
-
-        options
-            .set(
-                SOL_SOCKET,
-                SO_TIMESTAMPING_NEW,
-                SockOptValue::Timestamping { flags, bind_phc: 3 },
-                false,
-            )
-            .unwrap();
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_TIMESTAMPING_NEW, false),
-            Ok(SockOptValue::Timestamping { flags, bind_phc: 3 })
-        );
-        assert_eq!(options.timestamp_state().timestamping_flags, flags as u32);
-
-        for bad in [
-            1 << 19,
-            -1,
-            (SOF_TIMESTAMPING_OPT_ID_TCP) as i32,
-            (SOF_TIMESTAMPING_OPT_STATS) as i32,
-        ] {
-            assert_eq!(
-                options.set(
-                    SOL_SOCKET,
-                    SO_TIMESTAMPING_OLD,
-                    SockOptValue::Timestamping {
-                        flags: bad,
-                        bind_phc: 0,
-                    },
-                    false,
-                ),
-                Err(Errno::EINVAL),
-                "flags {bad:#x}"
-            );
-        }
-
-        let ok_combo = (SOF_TIMESTAMPING_OPT_ID | SOF_TIMESTAMPING_OPT_ID_TCP) as i32;
-        assert!(
-            options
-                .set(
-                    SOL_SOCKET,
-                    SO_TIMESTAMPING_OLD,
-                    SockOptValue::Timestamping {
-                        flags: ok_combo,
-                        bind_phc: 0,
-                    },
-                    false,
-                )
-                .is_ok()
-        );
-        let ok_stats = (SOF_TIMESTAMPING_OPT_STATS | SOF_TIMESTAMPING_OPT_TSONLY) as i32;
-        assert!(
-            options
-                .set(
-                    SOL_SOCKET,
-                    SO_TIMESTAMPING_OLD,
-                    SockOptValue::Timestamping {
-                        flags: ok_stats,
-                        bind_phc: 0,
-                    },
-                    false,
-                )
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn passrights_and_timestamp_set_lengths() {
-        let mut options = SockOptions::new();
-        options
-            .set(SOL_SOCKET, SO_PASSRIGHTS, SockOptValue::Int(1), false)
-            .unwrap();
-        assert_eq!(
-            options.get(SOL_SOCKET, SO_PASSRIGHTS, false),
-            Ok(SockOptValue::Int(1))
-        );
-        for option in [
-            SO_TIMESTAMP,
-            SO_TIMESTAMP_OLD,
-            SO_TIMESTAMP_NEW,
-            SO_TIMESTAMPNS,
-            SO_TIMESTAMPNS_OLD,
-            SO_TIMESTAMPNS_NEW,
-            SO_TIMESTAMPING_OLD,
-            SO_TIMESTAMPING_NEW,
-            SO_PASSRIGHTS,
-        ] {
-            assert_eq!(
-                SockOptions::set_len(SOL_SOCKET, option, false),
-                Ok(SOCKOPT_INT_LEN),
-                "option {option}"
-            );
-        }
-    }
+fn timeval_ms(value: Timeval) -> u64 {
+    let seconds = u64::try_from(value.tv_sec).unwrap_or(0);
+    let micros = u64::try_from(value.tv_usec).unwrap_or(0);
+    seconds.saturating_mul(1_000).saturating_add(micros / 1_000)
 }
+
+#[cfg(test)]
+mod tests;

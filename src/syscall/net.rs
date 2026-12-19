@@ -62,7 +62,7 @@
 //! implementados.
 
 use kernel_abi::Errno;
-use kernel_abi::caps::{CAP_NET_ADMIN, CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
+use kernel_abi::caps::{CAP_NET_ADMIN, CAP_NET_RAW, CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
 use kernel_abi::structs::{Timespec, Timeval, Ucred};
 use kernel_core::KernelError;
 use kernel_net::netlink::{self, NetlinkProtocol, NetlinkSocketType};
@@ -72,10 +72,11 @@ use kernel_net::{IcmpKind, Ipv4Addr};
 use crate::net::cmsg;
 use crate::net::rights::{deliver_rights, intake_rights};
 use crate::net::{
-    NetSocket, NetlinkSocket, SO_ACCEPTCONN, SO_ATTACH_FILTER, SO_DETACH_FILTER, SO_DOMAIN,
-    SO_ERROR, SO_PEERCRED, SO_PEERGROUPS, SO_PROTOCOL, SO_RCVBUFFORCE, SO_SNDBUFFORCE,
-    SO_TIMESTAMPING_NEW, SO_TIMESTAMPING_OLD, SO_TYPE, SOCKOPT_INT_LEN, SOCKOPT_TIMEVAL_LEN,
-    SOL_SOCKET, SockOptValue, SockOptions, TCP_MAX_BACKLOG, TimestampState,
+    IFNAMSIZ, NetSocket, NetlinkSocket, SO_ACCEPTCONN, SO_ATTACH_FILTER, SO_BINDTODEVICE,
+    SO_DETACH_FILTER, SO_DOMAIN, SO_ERROR, SO_PEERCRED, SO_PEERGROUPS, SO_PRIORITY, SO_PROTOCOL,
+    SO_RCVBUFFORCE, SO_SNDBUFFORCE, SO_TIMESTAMPING_NEW, SO_TIMESTAMPING_OLD, SO_TYPE,
+    SOCKOPT_INT_LEN, SOCKOPT_TIMEVAL_LEN, SOL_SOCKET, SockOptValue, SockOptions, TCP_MAX_BACKLOG,
+    TimestampState,
 };
 
 use super::user::{read_user, user_slice, user_slice_mut, write_user};
@@ -506,6 +507,14 @@ fn netlink_send_allowed(pid: u32, groups: u32) -> bool {
 fn socket_admin_allowed() -> bool {
     match crate::process::current_credentials() {
         Ok(creds) => creds.has_cap_effective(CAP_NET_ADMIN),
+        Err(_) => true,
+    }
+}
+
+/// Whether the caller holds `CAP_NET_RAW` (required by `SO_BINDTODEVICE`).
+fn socket_raw_allowed() -> bool {
+    match crate::process::current_credentials() {
+        Ok(creds) => creds.has_cap_effective(CAP_NET_RAW),
         Err(_) => true,
     }
 }
@@ -1233,10 +1242,11 @@ pub(super) fn sys_recvfrom(
         // TCP has no datagram source: `addr`/`addrlen_ptr` may be null and
         // are ignored, as Linux does for recvfrom on a connected stream.
         // MSG_PEEK reads headers without consuming (wget probes headers).
-        let result = if peek {
-            tcp.peek(buffer)
-        } else {
-            socket.read(buffer)
+        let result = match (peek, nonblock) {
+            (true, true) => tcp.peek_nonblock(buffer),
+            (true, false) => tcp.peek(buffer),
+            (false, true) => tcp.read_nonblock(buffer),
+            (false, false) => socket.read(buffer),
         };
         return match result {
             Ok(read) => match i64::try_from(read) {
@@ -1272,7 +1282,12 @@ pub(super) fn sys_recvfrom(
     if let Err(errno) = prepare_sockaddr_out(addr, addrlen_ptr, true) {
         return errno.as_i64();
     }
-    match socket.recv_from(buffer) {
+    let received = if nonblock {
+        socket.recv_from_nonblock(buffer)
+    } else {
+        socket.recv_from(buffer)
+    };
+    match received {
         Ok(Some((src, src_port, read))) => {
             if let Err(errno) = store_sockaddr(addr, addrlen_ptr, src, src_port) {
                 return errno.as_i64();
@@ -1312,7 +1327,7 @@ fn socket_option_value(
 ) -> Result<SockOptValue, Errno> {
     if level == SOL_SOCKET {
         match optname {
-            SO_ERROR => return Ok(SockOptValue::Int(0)),
+            SO_ERROR => return Ok(SockOptValue::Int(socket.take_error())),
             SO_TYPE => {
                 return Ok(SockOptValue::Int(match socket {
                     NetSocket::Udp(_) => SOCK_DGRAM as i32,
@@ -1411,6 +1426,47 @@ pub(super) fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
             Err(error) => error.as_errno().as_i64(),
         };
     }
+    if level == SOL_SOCKET && optname == SO_BINDTODEVICE {
+        if optlen == 0 || optlen > IFNAMSIZ as u64 {
+            return Errno::EINVAL.as_i64();
+        }
+        if optval == 0 {
+            return Errno::EFAULT.as_i64();
+        }
+        let optlen = match usize::try_from(optlen) {
+            Ok(len) => len,
+            Err(_) => return Errno::EINVAL.as_i64(),
+        };
+        let bytes = match user_slice(optval, optlen) {
+            Some(bytes) => bytes,
+            None => return Errno::EFAULT.as_i64(),
+        };
+        let mut len = bytes.len();
+        while len > 0 && bytes[len - 1] == 0 {
+            len -= 1;
+        }
+        if len >= IFNAMSIZ {
+            return Errno::ENODEV.as_i64();
+        }
+        if len > 0 {
+            if !socket_raw_allowed() {
+                return Errno::EPERM.as_i64();
+            }
+            let name = match core::str::from_utf8(&bytes[..len]) {
+                Ok(name) => name,
+                Err(_) => return Errno::ENODEV.as_i64(),
+            };
+            if !crate::net::interface_exists(name) {
+                return Errno::ENODEV.as_i64();
+            }
+        }
+        let mut device = [0u8; IFNAMSIZ];
+        device[..len].copy_from_slice(&bytes[..len]);
+        return match socket.set_option(level, optname, SockOptValue::Device(device, len as u8)) {
+            Ok(()) => 0,
+            Err(errno) => errno.as_i64(),
+        };
+    }
     if level == SOL_SOCKET && optname == SO_ATTACH_FILTER {
         return match validate_attach_filter(optval, optlen) {
             Ok(()) => 0,
@@ -1463,6 +1519,17 @@ pub(super) fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
         && !socket_admin_allowed()
     {
         return Errno::EPERM.as_i64();
+    }
+    if level == SOL_SOCKET
+        && optname == SO_PRIORITY
+        && let SockOptValue::Int(priority) = value
+    {
+        if priority < 0 {
+            return Errno::EINVAL.as_i64();
+        }
+        if priority > 6 && !socket_admin_allowed() {
+            return Errno::EPERM.as_i64();
+        }
     }
     match socket.set_option(level, optname, value) {
         Ok(()) => 0,
@@ -1596,6 +1663,15 @@ pub(super) fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
         SockOptValue::Timestamping { flags, bind_phc } => write_user(optval, [flags, bind_phc]),
         SockOptValue::Timeval(timeout) => write_user(optval, timeout),
         SockOptValue::Ucred(creds) => write_user(optval, creds),
+        SockOptValue::Device(bytes, len) => {
+            let len = usize::from(len);
+            let Some(destination) = user_slice_mut(optval, len + 1) else {
+                return Errno::EFAULT.as_i64();
+            };
+            destination[..len].copy_from_slice(&bytes[..len]);
+            destination[len] = 0;
+            0
+        }
     };
     if written != 0 {
         return Errno::EFAULT.as_i64();
@@ -2463,7 +2539,12 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
                 return Errno::EINVAL.as_i64();
             }
             let mut buffer = alloc::vec![0u8; total];
-            let (source_ip, source_port, read) = match udp.recv_from(&mut buffer) {
+            let received = if nonblock {
+                udp.recv_from_nonblock(&mut buffer)
+            } else {
+                udp.recv_from(&mut buffer)
+            };
+            let (source_ip, source_port, read) = match received {
                 Ok(Some(value)) => value,
                 Ok(None) => return Errno::EAGAIN.as_i64(),
                 Err(KernelError::WouldBlock) => return Errno::EAGAIN.as_i64(),
@@ -2566,14 +2647,44 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
         }
         NetSocket::Tcp(tcp) => {
             let mut buffer = alloc::vec![0u8; total];
-            let result = if peek {
-                tcp.peek(&mut buffer)
-            } else {
-                tcp.read(&mut buffer)
+            let result = match (peek, nonblock) {
+                (true, true) => tcp.peek_nonblock(&mut buffer),
+                (true, false) => tcp.peek(&mut buffer),
+                (false, true) => tcp.read_nonblock(&mut buffer),
+                (false, false) => tcp.read(&mut buffer),
             };
             let read = match result {
                 Ok(read) => read,
-                Err(KernelError::WouldBlock) => return Errno::EAGAIN.as_i64(),
+                Err(KernelError::WouldBlock) => {
+                    if nonblock || tcp.nonblock() || peek {
+                        return Errno::EAGAIN.as_i64();
+                    }
+                    if count != 1 {
+                        return Errno::EAGAIN.as_i64();
+                    }
+                    let Some((base, len)) = first_iovec else {
+                        return Errno::EAGAIN.as_i64();
+                    };
+                    let block_len = len.min(RECVMSG_MAX_BYTES) as u64;
+                    if control_ptr != 0 && write_user(msg + MSGHDR_CONTROLLEN, 0u64) != 0 {
+                        return Errno::EFAULT.as_i64();
+                    }
+                    if write_user(msg + MSGHDR_FLAGS, 0u32) != 0 {
+                        return Errno::EFAULT.as_i64();
+                    }
+                    if name_ptr != 0 && write_user(msg + MSGHDR_NAMELEN, 0u32) != 0 {
+                        return Errno::EFAULT.as_i64();
+                    }
+                    return match crate::process::block_on_net_read(
+                        alloc::sync::Arc::clone(&socket),
+                        base,
+                        block_len,
+                        None,
+                    ) {
+                        Ok(()) => 0,
+                        Err(error) => error.as_errno().as_i64(),
+                    };
+                }
                 Err(error) => return error.as_errno().as_i64(),
             };
             let copied = match scatter_iovecs(header.iov_ptr, count, &buffer[..read]) {

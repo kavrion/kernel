@@ -21,6 +21,7 @@
 //! sectors (4 KiB); with the bulk buffer a request carries up to 2048 sectors
 //! (1 MiB).
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -29,24 +30,33 @@ use core::sync::atomic::{Ordering, fence};
 
 use kernel_core::console::Console;
 use kernel_core::dma::DmaBuffer;
-use kernel_core::mem::PAGE_SIZE;
+use kernel_core::mem::{PAGE_SIZE, PhysAddr};
+use kernel_core::mmio::MmioRegion;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_drivers::driver::X86PortIo;
-use kernel_drivers::pci::{LegacyPciConfig, MAX_DEVICE, PciAddress, PciConfig};
+use kernel_drivers::pci::{Bar, LegacyPciConfig, MAX_DEVICE, PciAddress, PciConfig};
+use kernel_drivers::virtio::feature as virtio_feature;
 use kernel_drivers::virtio::{
-    VIRTQ_AVAIL_ALIGN, VIRTQ_DESC_ALIGN, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtqDesc, blk,
-    status,
+    VIRTQ_AVAIL_ALIGN, VIRTQ_DESC_ALIGN, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtioQueue,
+    VirtqDesc, blk, status,
 };
 use kernel_drivers::virtio_pci::LegacyVirtioPci;
+use kernel_drivers::virtio_pci_modern::{
+    ModernVirtioPci, SplitQueue, VirtioPciCapability, VirtioPciCaps, common,
+};
 use kernel_fs::block::{BlockDevice, PartitionDevice, SECTOR_SIZE as BLOCK_SECTOR_SIZE};
 use kernel_fs::devfs;
 use kernel_fs::partition::read_partitions_with_capacity;
+
+use crate::mmio_mapper::ActivePageTablesMapper;
 
 /// PCI command register offset.
 const PCI_COMMAND: u16 = 0x04;
 /// PCI command register: I/O space enable.
 const PCI_COMMAND_IO: u16 = 1 << 0;
+/// PCI command register: memory space enable.
+const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 /// PCI command register: bus-master enable.
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
 /// BAR0 configuration offset.
@@ -102,9 +112,53 @@ const DESC_STATUS_FLAGS: u16 = VIRTQ_DESC_F_WRITE;
 
 static VIRTIO_BLK: SpinLock<Option<VirtioBlk>> = SpinLock::new(None);
 
-/// A bound legacy virtio-blk device.
+/// Virtio-blk transport bound to the device.
+enum BlkTransport {
+    Legacy(LegacyVirtioPci<X86PortIo>),
+    Modern {
+        transport: Box<ModernVirtioPci<MmioRegion>>,
+        split: Box<SplitQueue>,
+    },
+}
+
+impl BlkTransport {
+    fn notify(&mut self) -> KernelResult<()> {
+        match self {
+            Self::Legacy(transport) => {
+                transport.notify(QUEUE_INDEX);
+                Ok(())
+            }
+            Self::Modern { transport, split } => transport.notify(split),
+        }
+    }
+
+    fn read_isr(&mut self) -> KernelResult<()> {
+        match self {
+            Self::Legacy(transport) => {
+                let _ = transport.read_isr();
+                Ok(())
+            }
+            Self::Modern { transport, .. } => {
+                let _ = transport.read_isr()?;
+                Ok(())
+            }
+        }
+    }
+
+    fn fail(&mut self) {
+        let value = status::ACKNOWLEDGE | status::DRIVER | status::FAILED;
+        match self {
+            Self::Legacy(transport) => transport.set_status(value),
+            Self::Modern { transport, .. } => {
+                let _ = transport.set_status(value);
+            }
+        }
+    }
+}
+
+/// A bound virtio-blk device (legacy I/O or modern MMIO transport).
 struct VirtioBlk {
-    transport: LegacyVirtioPci<X86PortIo>,
+    transport: BlkTransport,
     dma: DmaBuffer,
     /// Optional contiguous payload buffer used for requests above 4 KiB.
     bulk: Option<DmaBuffer>,
@@ -114,6 +168,13 @@ struct VirtioBlk {
     device: u8,
     avail_idx: u16,
     last_used: u16,
+    /// Whether the device negotiated `VIRTIO_BLK_F_FLUSH`.
+    flush_supported: bool,
+}
+
+/// Feature bits requested by the driver: modern transport plus flush.
+fn modern_driver_features() -> u64 {
+    virtio_feature::VERSION_1 | u64::from(blk::F_FLUSH)
 }
 
 /// Byte offsets of the rings and request buffers inside the DMA window.
@@ -360,8 +421,7 @@ impl VirtioBlk {
                 .write_u16(self.layout.available + AVAIL_IDX, self.avail_idx),
         )?;
         fence(Ordering::SeqCst);
-        self.transport.notify(QUEUE_INDEX);
-        Ok(())
+        self.transport.notify()
     }
 
     /// Poll the used ring until the device completes the request.
@@ -378,15 +438,14 @@ impl VirtioBlk {
             spins += 1;
             if spins >= MAX_POLL_ITERATIONS {
                 log("kernel: virtio-blk timeout\n");
-                self.transport
-                    .set_status(status::ACKNOWLEDGE | status::DRIVER | status::FAILED);
+                self.transport.fail();
                 return Err(KernelError::Timeout);
             }
             core::hint::spin_loop();
         }
 
-        // The legacy ISR is read-to-clear; no IRQ is routed, but clearing it
-        // keeps the PCI interrupt line deasserted.
+        // The ISR is read-to-clear; no IRQ is routed, but clearing it keeps
+        // the PCI interrupt line deasserted.
         let _ = self.transport.read_isr();
         let status_byte = checked(self.dma.read_u8(self.layout.status))?;
         completion_result(status_byte)
@@ -425,14 +484,66 @@ impl VirtioBlk {
         }
         Ok(())
     }
+
+    /// Publish a `VIRTIO_BLK_T_FLUSH` request with only the header and status
+    /// descriptors in the chain.
+    fn submit_flush(&mut self) -> KernelResult<()> {
+        let base = self.dma.phys().get();
+        let header = self.layout.header;
+        let status_offset = self.layout.status;
+        self.write_descriptor(
+            0,
+            VirtqDesc::new(
+                base + header as u64,
+                REQUEST_HEADER_BYTES,
+                DESC_HEADER_FLAGS,
+                2,
+            ),
+        )?;
+        self.write_descriptor(
+            2,
+            VirtqDesc::new(base + status_offset as u64, 1, DESC_STATUS_FLAGS, 0),
+        )?;
+        checked(self.dma.write_u32(header, blk::REQ_FLUSH))?;
+        checked(self.dma.write_u32(header + 4, 0))?;
+        checked(self.dma.write_u32(header + 8, 0))?;
+        checked(self.dma.write_u32(header + 12, 0))?;
+        checked(self.dma.write_u8(status_offset, blk::STATUS_OK))?;
+        let slot = avail_slot(self.avail_idx, self.layout.size);
+        let ring = self.layout.available + AVAIL_RING + slot * 2;
+        checked(self.dma.write_u16(ring, 0))?;
+        self.avail_idx = next_avail(self.avail_idx);
+        checked(
+            self.dma
+                .write_u16(self.layout.available + AVAIL_IDX, self.avail_idx),
+        )?;
+        fence(Ordering::SeqCst);
+        self.transport.notify()?;
+        self.wait()
+    }
+
+    /// Flush the device write cache when `VIRTIO_BLK_F_FLUSH` was negotiated.
+    fn flush(&mut self) -> KernelResult<()> {
+        if !self.flush_supported {
+            return Ok(());
+        }
+        self.submit_flush()
+    }
 }
 
 mod block;
 
 pub use block::VirtioBlockDevice;
 
-/// Locate the legacy virtio-blk function on bus 0.
-fn find_legacy_device(config: &LegacyPciConfig) -> KernelResult<PciAddress> {
+/// Transport kind of a discovered virtio-blk function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlkDeviceKind {
+    Legacy,
+    Modern,
+}
+
+/// Locate the first virtio-blk function on bus 0.
+fn find_device(config: &LegacyPciConfig) -> KernelResult<(PciAddress, BlkDeviceKind)> {
     for device in 0..=MAX_DEVICE {
         let first = PciAddress::new(PCI_BUS, device, 0)?;
         let vendor = config.vendor_id(first)?;
@@ -450,11 +561,8 @@ fn find_legacy_device(config: &LegacyPciConfig) -> KernelResult<PciAddress> {
                 continue;
             }
             match config.device_id(address)? {
-                blk::PCI_DEVICE_ID_LEGACY => return Ok(address),
-                blk::PCI_DEVICE_ID_MODERN => {
-                    log("kernel: virtio-blk modern not supported\n");
-                    return Err(KernelError::NotSupported);
-                }
+                blk::PCI_DEVICE_ID_LEGACY => return Ok((address, BlkDeviceKind::Legacy)),
+                blk::PCI_DEVICE_ID_MODERN => return Ok((address, BlkDeviceKind::Modern)),
                 _ => {}
             }
         }
@@ -462,35 +570,10 @@ fn find_legacy_device(config: &LegacyPciConfig) -> KernelResult<PciAddress> {
     Err(KernelError::NotFound)
 }
 
-/// Probe, initialize and self-test a legacy virtio-blk device.
-fn probe() -> KernelResult<VirtioBlk> {
-    let mut config = LegacyPciConfig;
-    let address = find_legacy_device(&config)?;
-
-    let bar = config.read32(address, PCI_BAR0)?;
-    if bar & 1 == 0 {
-        log("kernel: virtio-blk io bar required\n");
-        return Err(KernelError::NotSupported);
-    }
-    let base = bar & !3;
-    if base == 0 || base > 0x1_0000 - LEGACY_WINDOW_BYTES {
-        log("kernel: virtio-blk invalid bar\n");
-        return Err(KernelError::NotSupported);
-    }
-
-    let command = config.read16(address, PCI_COMMAND)?;
-    config.write16(
-        address,
-        PCI_COMMAND,
-        command | PCI_COMMAND_IO | PCI_COMMAND_BUS_MASTER,
-    )?;
-
-    // Allocate before touching the device so a failure leaves it reset. The
-    // bulk payload buffer is optional: without it requests stay at 4 KiB.
-    let allocated: Option<(DmaBuffer, Option<DmaBuffer>)> = crate::init::with_frames(|frames| {
+/// Allocate the ring DMA window and the optional bulk payload buffer.
+fn allocate_dma() -> KernelResult<(DmaBuffer, Option<DmaBuffer>)> {
+    crate::init::with_frames(|frames| {
         let dma = DmaBuffer::alloc(frames, DMA_FRAMES)?;
-        // Prefer the largest bulk payload; fall back to smaller contiguous
-        // runs when memory is fragmented so the driver still beats 4 KiB.
         let mut bulk = None;
         for frames_count in [BULK_DMA_FRAMES, 128, 64, 32, 16, 8] {
             if let Some(buffer) = DmaBuffer::alloc(frames, frames_count) {
@@ -499,40 +582,201 @@ fn probe() -> KernelResult<VirtioBlk> {
             }
         }
         Some((dma, bulk))
-    });
-    let (dma, bulk) = allocated.ok_or(KernelError::NoMemory)?;
+    })
+    .ok_or(KernelError::NoMemory)
+}
 
-    let mut transport = LegacyVirtioPci::new(base as u16, X86PortIo);
-    transport.set_status(0);
-    transport.set_status(status::ACKNOWLEDGE | status::DRIVER);
-
-    // Legacy devices expose a single 32-bit feature page; negotiate none.
-    let _device_features = transport.device_features();
-    transport.set_driver_features(0);
-
-    let max_size = transport.queue_max_size(QUEUE_INDEX);
-    let size = match choose_queue_size(max_size) {
-        Some(size) => size,
-        None => {
-            transport.set_status(0);
-            return Err(KernelError::NotSupported);
-        }
+fn validate_memory_bar(bar: Bar) -> KernelResult<()> {
+    let Bar::Memory { base, size, .. } = bar else {
+        return Err(KernelError::Corrupted);
     };
-    let layout = match RingLayout::for_size(size) {
-        Some(layout) if layout.end <= dma.len() => layout,
-        _ => {
-            transport.set_status(0);
-            return Err(KernelError::NoMemory);
-        }
-    };
-
-    transport.set_queue_pfn(QUEUE_INDEX, (dma.phys().get() >> 12) as u32);
-    let capacity = transport.read_capacity_sectors();
-    if capacity == 0 {
-        transport.set_status(0);
-        return Err(KernelError::NotSupported);
+    let start = base.get();
+    if size < 16 || !size.is_power_of_two() || start == 0 || start & (size - 1) != 0 {
+        return Err(KernelError::Corrupted);
     }
-    transport.set_status(status::ACKNOWLEDGE | status::DRIVER | status::DRIVER_OK);
+    let end = start.checked_add(size).ok_or(KernelError::Corrupted)?;
+    if end > (1 << 52) {
+        return Err(KernelError::Corrupted);
+    }
+    Ok(())
+}
+
+fn validate_modern_caps(caps: &VirtioPciCaps) -> KernelResult<()> {
+    let bars = caps.bars();
+    if u64::from(caps.common().length()) < u64::from(common::SIZE) {
+        return Err(KernelError::Corrupted);
+    }
+    let check = |capability: &VirtioPciCapability| -> KernelResult<()> {
+        let bar = bars
+            .get(usize::from(capability.bar()))
+            .copied()
+            .ok_or(KernelError::Corrupted)?;
+        validate_memory_bar(bar)?;
+        let phys = capability.phys_addr(&bars)?;
+        let end = phys
+            .get()
+            .checked_add(u64::from(capability.length()))
+            .ok_or(KernelError::Corrupted)?;
+        if end > (1 << 52) {
+            return Err(KernelError::Corrupted);
+        }
+        Ok(())
+    };
+    check(&caps.common())?;
+    check(&caps.notify())?;
+    if let Some(isr) = caps.isr() {
+        check(&isr)?;
+    }
+    if let Some(device) = caps.device() {
+        check(&device)?;
+    }
+    Ok(())
+}
+
+fn map_capability(
+    mapper: &mut ActivePageTablesMapper,
+    bars: &[Bar; 6],
+    capability: &VirtioPciCapability,
+) -> KernelResult<MmioRegion> {
+    let phys = capability.phys_addr(bars)?;
+    MmioRegion::map(mapper, phys, u64::from(capability.length()))
+}
+
+/// Probe, initialize and self-test a legacy or modern virtio-blk device.
+fn probe() -> KernelResult<VirtioBlk> {
+    let mut config = LegacyPciConfig;
+    let (address, kind) = find_device(&config)?;
+
+    let (dma, bulk) = allocate_dma()?;
+    let (transport, layout, capacity, flush_supported) = match kind {
+        BlkDeviceKind::Legacy => {
+            let bar = config.read32(address, PCI_BAR0)?;
+            if bar & 1 == 0 {
+                log("kernel: virtio-blk io bar required\n");
+                return Err(KernelError::NotSupported);
+            }
+            let base = bar & !3;
+            if base == 0 || base > 0x1_0000 - LEGACY_WINDOW_BYTES {
+                log("kernel: virtio-blk invalid bar\n");
+                return Err(KernelError::NotSupported);
+            }
+            let command = config.read16(address, PCI_COMMAND)?;
+            config.write16(
+                address,
+                PCI_COMMAND,
+                command | PCI_COMMAND_IO | PCI_COMMAND_BUS_MASTER,
+            )?;
+            let mut legacy = LegacyVirtioPci::new(base as u16, X86PortIo);
+            legacy.set_status(0);
+            legacy.set_status(status::ACKNOWLEDGE | status::DRIVER);
+            let device_features = legacy.device_features();
+            let flush_supported = device_features & blk::F_FLUSH != 0;
+            legacy.set_driver_features(if flush_supported { blk::F_FLUSH } else { 0 });
+            let max_size = legacy.queue_max_size(QUEUE_INDEX);
+            let size = match choose_queue_size(max_size) {
+                Some(size) => size,
+                None => {
+                    legacy.set_status(0);
+                    return Err(KernelError::NotSupported);
+                }
+            };
+            let layout = match RingLayout::for_size(size) {
+                Some(layout) if layout.end <= dma.len() => layout,
+                _ => {
+                    legacy.set_status(0);
+                    return Err(KernelError::NoMemory);
+                }
+            };
+            legacy.set_queue_pfn(QUEUE_INDEX, (dma.phys().get() >> 12) as u32);
+            let capacity = legacy.read_capacity_sectors();
+            if capacity == 0 {
+                legacy.set_status(0);
+                return Err(KernelError::NotSupported);
+            }
+            legacy.set_status(status::ACKNOWLEDGE | status::DRIVER | status::DRIVER_OK);
+            (
+                BlkTransport::Legacy(legacy),
+                layout,
+                capacity,
+                flush_supported,
+            )
+        }
+        BlkDeviceKind::Modern => {
+            let caps = VirtioPciCaps::discover(&mut config, address)?;
+            validate_modern_caps(&caps)?;
+            let command = config.read16(address, PCI_COMMAND)?;
+            config.write16(
+                address,
+                PCI_COMMAND,
+                command | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER,
+            )?;
+            let mut mapper = ActivePageTablesMapper::new()?;
+            let bars = caps.bars();
+            let common_region = map_capability(&mut mapper, &bars, &caps.common())?;
+            let notify_region = map_capability(&mut mapper, &bars, &caps.notify())?;
+            let isr_region = caps
+                .isr()
+                .map(|cap| map_capability(&mut mapper, &bars, &cap))
+                .transpose()?;
+            let device_region = caps
+                .device()
+                .map(|cap| map_capability(&mut mapper, &bars, &cap))
+                .transpose()?;
+            let mut modern = ModernVirtioPci::from_capabilities(
+                common_region,
+                notify_region,
+                isr_region,
+                device_region,
+                caps.notify().notify_off_multiplier().unwrap_or(0),
+            )?;
+            modern.reset()?;
+            modern.set_status(status::ACKNOWLEDGE | status::DRIVER)?;
+            let negotiated = modern.negotiate_features(modern_driver_features(), true)?;
+            let flush_supported = negotiated & u64::from(blk::F_FLUSH) != 0;
+            let max_size = modern.queue_max_size(QUEUE_INDEX)?;
+            let size = match choose_queue_size(max_size) {
+                Some(size) => size,
+                None => {
+                    let _ = modern.reset();
+                    return Err(KernelError::NotSupported);
+                }
+            };
+            let layout = match RingLayout::for_size(size) {
+                Some(layout) if layout.end <= dma.len() => layout,
+                _ => {
+                    let _ = modern.reset();
+                    return Err(KernelError::NoMemory);
+                }
+            };
+            let base = dma.phys().get();
+            let queue = VirtioQueue::new(
+                QUEUE_INDEX,
+                size,
+                PhysAddr::new(base + layout.descriptors as u64),
+                PhysAddr::new(base + layout.available as u64),
+                PhysAddr::new(base + layout.used as u64),
+            )
+            .map_err(|_| KernelError::Corrupted)?;
+            let split = modern.setup_queue(&queue)?;
+            modern.set_status(
+                status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK,
+            )?;
+            let capacity = modern.read_device_config_u64(usize::from(blk::CAPACITY_LOW))?;
+            if capacity == 0 {
+                let _ = modern.reset();
+                return Err(KernelError::NotSupported);
+            }
+            (
+                BlkTransport::Modern {
+                    transport: Box::new(modern),
+                    split: Box::new(split),
+                },
+                layout,
+                capacity,
+                flush_supported,
+            )
+        }
+    };
 
     Ok(VirtioBlk {
         transport,
@@ -544,6 +788,7 @@ fn probe() -> KernelResult<VirtioBlk> {
         device: address.device(),
         avail_idx: 0,
         last_used: 0,
+        flush_supported,
     })
 }
 
@@ -606,6 +851,15 @@ pub fn write_sectors(sector: u64, data: &[u8]) -> KernelResult<()> {
     }
 }
 
+/// Flush the device write cache to stable storage.
+pub fn flush() -> KernelResult<()> {
+    let mut slot = VIRTIO_BLK.lock();
+    match slot.as_mut() {
+        Some(device) => device.flush(),
+        None => Err(KernelError::NotFound),
+    }
+}
+
 /// Device capacity in 512-byte sectors.
 pub fn capacity_sectors() -> KernelResult<u64> {
     let slot = VIRTIO_BLK.lock();
@@ -629,7 +883,7 @@ pub fn register_block_devices(capacity: u64) -> KernelResult<Vec<String>> {
         .checked_mul(BLOCK_SECTOR_SIZE)
         .ok_or(KernelError::InvalidArgument)?;
     let whole: Arc<dyn BlockDevice> = Arc::new(VirtioBlockDevice);
-    devfs::register_block_device("vda", Arc::clone(&whole), whole_size, true)?;
+    devfs::register_block_device("vda", Arc::clone(&whole), whole_size, false)?;
 
     let mut names = Vec::new();
     names.push(String::from("vda"));
@@ -651,7 +905,7 @@ pub fn register_block_devices(capacity: u64) -> KernelResult<Vec<String>> {
         };
         let name = format!("vda{}", partition.index);
         let block_device: Arc<dyn BlockDevice> = Arc::new(device);
-        if devfs::register_block_device(&name, block_device, size, true).is_ok() {
+        if devfs::register_block_device(&name, block_device, size, false).is_ok() {
             names.push(name);
         }
     }

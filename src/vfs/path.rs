@@ -122,6 +122,7 @@ pub(crate) fn metadata_for(inode: &dyn Inode) -> Metadata {
         ino: inode.ino().get(),
         mode: inode.mode().get(),
         size: inode.size(),
+        blocks: inode.blocks(),
         uid: inode.uid(),
         gid: inode.gid(),
         nlink: inode.nlink(),

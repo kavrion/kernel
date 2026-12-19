@@ -52,6 +52,7 @@ impl Inode for OverlayBackingInode {
         ino() -> Ino;
         mode() -> Mode;
         size() -> u64;
+        blocks() -> u64;
         filesystem_id() -> Option<u64>;
         relative_path() -> Option<&str>;
         uid() -> u32;
@@ -78,6 +79,8 @@ impl Inode for OverlayBackingInode {
         read(offset: u64, buffer: &mut [u8]) -> KernelResult<usize>;
         write(offset: u64, data: &[u8]) -> KernelResult<usize>;
         truncate(size: u64) -> KernelResult<()>;
+        sync() -> KernelResult<()>;
+        statfs() -> KernelResult<kernel_fs::vfs::StatFs>;
     }
 
     fn list_xattrs(&self) -> KernelResult<Vec<String>> {

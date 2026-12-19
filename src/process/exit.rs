@@ -37,23 +37,62 @@ fn reparent_children(table: &mut ProcessTable, from_tgid: u64) {
     if !init_alive {
         return;
     }
+    // Walk the parent chain to the nearest living subreaper, falling back to
+    // PID 1. Self-reparenting loops are bounded by the chain depth check.
+    let mut new_parent = 1u64;
+    let mut ancestor = table
+        .slots
+        .iter()
+        .flatten()
+        .find(|process| process.pid == from_tgid)
+        .map_or(1, |process| process.ppid);
+    for _ in 0..64 {
+        if ancestor == 0 || ancestor == 1 {
+            break;
+        }
+        let Some(process) = table
+            .slots
+            .iter()
+            .flatten()
+            .find(|process| process.pid == ancestor)
+        else {
+            break;
+        };
+        if process.state != TaskState::Zombie && crate::syscall::is_subreaper_pid(ancestor) {
+            new_parent = ancestor;
+            break;
+        }
+        let next = process.ppid;
+        if next == ancestor {
+            break;
+        }
+        ancestor = next;
+    }
     for index in 0..MAX_PROCESSES {
-        let (is_zombie, child_pid, child_pgid) = {
+        let (is_zombie, child_pid, child_pgid, pdeathsig) = {
             let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) else {
                 continue;
             };
             if process.ppid != from_tgid {
                 continue;
             }
-            process.ppid = 1;
+            let pdeathsig = crate::syscall::pdeathsig_for_pid(process.pid);
+            process.ppid = new_parent;
             (
                 process.state == TaskState::Zombie,
                 process.pid,
                 process.pgid,
+                pdeathsig,
             )
         };
+        if pdeathsig != 0
+            && !is_zombie
+            && let Ok(target) = i64::try_from(child_pid)
+        {
+            let _ = super::signal::send_signal_in(table, target, pdeathsig);
+        }
         if is_zombie {
-            note_child_exit(table, 1, child_pid, child_pgid);
+            note_child_exit(table, new_parent, child_pid, child_pgid);
         }
     }
 }
@@ -381,6 +420,7 @@ pub fn exit_group(status: i32) -> i32 {
         defer_active_reaped(root);
     }
     crate::vfs::fd_close_all(leader_index);
+    crate::fd::record_release_process(tgid);
     if report {
         write_exit_status(status);
     }
@@ -600,6 +640,6 @@ pub(super) fn drain_deferred_active_reap() {
         core::mem::swap(&mut *queue, &mut pending);
     }
     for root in pending.into_iter().flatten() {
-        crate::init::destroy_address_space(root);
+        super::mm::destroy_address_space_cow(root);
     }
 }

@@ -64,8 +64,8 @@ estado verificado, en [docs/README.md](README.md).
   `recv`/`read` bloquean con `Pending::NetRead` salvo no bloqueo y `accept` con
   `Pending::NetAccept` (`SOCK_NONBLOCK` de `accept4` en el descriptor nuevo).
   TCP tiene ventana de recepción dinámica (hueco de la cola RX, máximo 64 KiB,
-  sin window scaling; ACK de actualización al drenar), pero no retransmisión,
-  RTO, temporizadores, window scaling ni reensamblado fuera de orden, y `send`
+  con retransmisión/RTO, OOO, ventana del peer y `window scale` del peer y
+  congestión mínima; quedan SACK selectivo, SYN cookies y PMTU, y `send`
   acepta como mucho un MSS. La pila descarta fragmentos IPv4 y no implementa checksum UDP de salida;
   `SCM_PIDFD`, filtros BPF reales y timestamps de hardware siguen pendientes.
 - El cierre masivo de descriptores (`fd_close_all`/`fd_close_cloexec` en

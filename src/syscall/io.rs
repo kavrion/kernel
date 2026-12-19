@@ -3,7 +3,7 @@
 use core::mem::{offset_of, size_of};
 
 use kernel_abi::Errno;
-use kernel_abi::caps::CAP_SYS_ADMIN;
+use kernel_abi::caps::{CAP_SYS_ADMIN, CAP_SYS_TTY_CONFIG};
 use kernel_abi::flags::OpenFlags;
 use kernel_abi::structs::{Termios, WinSize};
 use kernel_abi::types::seek;
@@ -22,6 +22,19 @@ use super::{
     TCSETSF, TCSETSF2, TCSETSW, TCSETSW2, TIOCGPGRP, TIOCGPTN, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY,
     TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ,
 };
+
+/// Linux `MAX_RW_COUNT`: larger `read`/`write` counts are clamped instead of
+/// overflowing the signed return value or rejecting the call.
+const MAX_RW_COUNT: u64 = 0x7fff_f000;
+
+/// Clamp a userspace byte count to [`MAX_RW_COUNT`].
+fn clamp_rw_count(count: u64) -> u64 {
+    if count > MAX_RW_COUNT {
+        MAX_RW_COUNT
+    } else {
+        count
+    }
+}
 
 /// `TCFLSH`: discard terminal input and/or output queues.
 const TCFLSH: u64 = 0x540b;
@@ -54,6 +67,21 @@ const KDGKBMODE: u64 = 0x4b44;
 const KDSKBMODE: u64 = 0x4b45;
 const KDGETMODE: u64 = 0x4b3b;
 const KDSETMODE: u64 = 0x4b3a;
+/// `DMA_BUF_IOCTL_SYNC`: validate and acknowledge dma-buf CPU access.
+const DMA_BUF_IOCTL_SYNC: u64 = 0x4008_6200;
+/// `enum dma_buf_sync` flags (Linux `uapi/linux/dma-buf.h`).
+const DMA_BUF_SYNC_READ: u64 = 1;
+const DMA_BUF_SYNC_WRITE: u64 = 2;
+const DMA_BUF_SYNC_END: u64 = 4;
+/// `DMA_BUF_SYNC_RW`: exactly one or both directions.
+const DMA_BUF_SYNC_RW: u64 = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE;
+const DMA_BUF_SYNC_VALID_FLAGS: u64 = DMA_BUF_SYNC_RW | DMA_BUF_SYNC_END;
+
+/// Whether the caller may configure a virtual terminal.
+fn tty_config_privileged() -> bool {
+    crate::process::current_credentials_or_root().has_cap_effective(CAP_SYS_TTY_CONFIG)
+}
+
 /// `FICLONE`: clone the whole source file into the destination descriptor.
 const FICLONE: u64 = 0x4004_9409;
 /// `FICLONERANGE`: clone a byte range between regular files.
@@ -175,6 +203,7 @@ fn wake_pty_fd(fd: u64) {
 /// Console, files and redirections all take the same path; the descriptor
 /// object decides whether the fd is readable, writable or a file.
 pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
+    let len = clamp_rw_count(len);
     let Ok(len) = usize::try_from(len) else {
         return Errno::EINVAL.as_i64();
     };
@@ -353,6 +382,7 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
 /// descriptor (closed `EBADF`, stream `ESPIPE`) but never touches the user
 /// buffer, matching the kernel's zero-length read paths.
 pub(super) fn sys_pread64(fd: u64, ptr: u64, count: u64, offset: u64) -> i64 {
+    let count = clamp_rw_count(count);
     let Ok(count) = usize::try_from(count) else {
         return Errno::EINVAL.as_i64();
     };
@@ -376,6 +406,7 @@ pub(super) fn sys_pread64(fd: u64, ptr: u64, count: u64, offset: u64) -> i64 {
 
 /// `write(fd, buf, len)` through the per-process descriptor table.
 pub(super) fn sys_write(fd: u64, ptr: u64, len: u64) -> i64 {
+    let len = clamp_rw_count(len);
     let Ok(len) = usize::try_from(len) else {
         return Errno::EINVAL.as_i64();
     };
@@ -841,31 +872,86 @@ fn validate_flock(request: &Flock, getlk: bool) -> Result<(), Errno> {
 
 /// Apply the `F_GETLK`/`F_SETLK`/`F_SETLKW` fcntl commands.
 ///
-/// The kernel has no cross-process POSIX record locks yet. The commands still
-/// validate the descriptor, copy and validate `struct flock`, and report no
-/// conflicting lock (`l_type = F_UNLCK`) so libc utmp/wtmp writers and
-/// `lckpwdf` proceed instead of failing with `EINVAL`. Real conflict tracking
-/// stays documented as pending work.
+/// POSIX record locks are owned by the calling process (`tgid`) and conflict
+/// byte ranges against both POSIX and open-file-description locks. `F_SETLKW`
+/// blocks through [`crate::process::block_on_record_lock`] until completion
+/// acquires the range.
 fn posix_lock(fd: u64, cmd: u64, arg: u64) -> Result<(), Errno> {
     if !crate::vfs::is_open(fd) {
         return Err(Errno::EBADF);
     }
     let request = read_user::<Flock>(arg)?;
     validate_flock(&request, cmd == F_GETLK)?;
+    let slot = crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0);
+    let (key, _ofd_owner) =
+        crate::vfs::fd_flock_target(slot, fd).map_err(|error| error.as_errno())?;
+    let tgid = crate::process::current_tgid();
+    let owner = crate::fd::posix_record_owner(tgid);
+    let pid = i32::try_from(tgid).unwrap_or(i32::MAX);
+    let whence = i32::from(request.l_whence);
+    let target_offset = if whence == seek::CUR {
+        crate::vfs::fd_lseek(slot, fd, 0, seek::CUR).map_err(|error| error.as_errno())?
+    } else {
+        0
+    };
+    let target_size = if whence == seek::END {
+        crate::vfs::fd_inode(slot, fd)
+            .map_err(|error| error.as_errno())?
+            .size()
+    } else {
+        0
+    };
+    let (start, end) = crate::fd::flock_range(
+        whence,
+        request.l_start,
+        request.l_len,
+        target_offset,
+        target_size,
+    )?;
+
     if cmd == F_GETLK {
-        let free = Flock {
-            l_type: F_UNLCK,
-            l_whence: i16::try_from(seek::SET).map_err(|_| Errno::EINVAL)?,
-            l_start: 0,
-            l_len: 0,
-            l_pid: 0,
+        let reply = match crate::fd::record_query(key, owner, request.l_type == F_WRLCK, start, end)
+        {
+            Some(conflict) => Flock {
+                l_type: if conflict.exclusive { F_WRLCK } else { F_RDLCK },
+                l_whence: i16::try_from(seek::SET).map_err(|_| Errno::EINVAL)?,
+                l_start: i64::try_from(conflict.start).unwrap_or(i64::MAX),
+                l_len: if conflict.end == u64::MAX || conflict.end <= conflict.start {
+                    0
+                } else {
+                    i64::try_from(conflict.end - conflict.start).unwrap_or(0)
+                },
+                l_pid: conflict.pid,
+            },
+            None => Flock {
+                l_type: F_UNLCK,
+                l_whence: i16::try_from(seek::SET).map_err(|_| Errno::EINVAL)?,
+                l_start: 0,
+                l_len: 0,
+                l_pid: 0,
+            },
         };
-        if write_user(arg, free) == 0 {
+        if write_user(arg, reply) == 0 {
             return Ok(());
         }
         return Err(Errno::EFAULT);
     }
-    Ok(())
+    if request.l_type == F_UNLCK {
+        crate::fd::record_unlock(key, owner, start, end);
+        return Ok(());
+    }
+    let exclusive = request.l_type == F_WRLCK;
+    match crate::fd::record_try_lock(key, owner, pid, exclusive, start, end) {
+        Ok(()) => Ok(()),
+        Err(kernel_core::KernelError::WouldBlock) if cmd == F_SETLK => Err(Errno::EAGAIN),
+        Err(kernel_core::KernelError::WouldBlock) => {
+            crate::process::block_on_record_lock(key, owner, pid, exclusive, start, end)
+                .map_err(|error| error.as_errno())
+        }
+        Err(error) => Err(error.as_errno()),
+    }
 }
 
 /// `ioctl(fd, request, arg)` for PTYs, the console and `/dev/tty`.
@@ -895,6 +981,21 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         };
     }
     let slot = pty_slot();
+    if request == DMA_BUF_IOCTL_SYNC {
+        return match crate::fd::fd_is_dma_buf(slot, fd) {
+            Some(true) => match read_user::<u64>(arg) {
+                Ok(flags)
+                    if flags & !DMA_BUF_SYNC_VALID_FLAGS == 0 && flags & DMA_BUF_SYNC_RW != 0 =>
+                {
+                    0
+                }
+                Ok(_) => Errno::EINVAL.as_i64(),
+                Err(errno) => errno.as_i64(),
+            },
+            Some(false) => Errno::ENOTTY.as_i64(),
+            None => Errno::EBADF.as_i64(),
+        };
+    }
     if request == FIONREAD {
         if !crate::fd::fd_is_open(slot, fd) {
             return Errno::EBADF.as_i64();
@@ -1067,11 +1168,17 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         // and VT_SETMODE before libseat TakeControl can succeed.
         KDGKBMODE => write_user(arg, crate::console::console_kbmode() as i32),
         KDSKBMODE => {
+            if !tty_config_privileged() {
+                return Errno::EPERM.as_i64();
+            }
             crate::console::set_console_kbmode(arg as u32);
             0
         }
         KDGETMODE => write_user(arg, i32::from(crate::console::console_vt_graphics())),
         KDSETMODE => {
+            if !tty_config_privileged() {
+                return Errno::EPERM.as_i64();
+            }
             if arg > 3 {
                 return Errno::EINVAL.as_i64();
             }
@@ -1080,6 +1187,9 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         }
         VT_GETMODE => write_user(arg, crate::console::console_vt_mode()),
         VT_SETMODE => {
+            if !tty_config_privileged() {
+                return Errno::EPERM.as_i64();
+            }
             let mode = match read_user::<[u8; 8]>(arg) {
                 Ok(mode) => mode,
                 Err(errno) => return errno.as_i64(),
@@ -1100,10 +1210,19 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         ),
         VT_OPENQRY => write_user(arg, 1i32),
         VT_ACTIVATE => {
+            if !tty_config_privileged() {
+                return Errno::EPERM.as_i64();
+            }
             crate::console::set_console_vt_active(arg as u16);
             0
         }
-        VT_WAITACTIVE | VT_RELDISP | VT_DISALLOCATE | VT_LOCKSWITCH | VT_UNLOCKSWITCH => 0,
+        VT_WAITACTIVE => 0,
+        VT_RELDISP | VT_DISALLOCATE | VT_LOCKSWITCH | VT_UNLOCKSWITCH => {
+            if !tty_config_privileged() {
+                return Errno::EPERM.as_i64();
+            }
+            0
+        }
         _ => Errno::ENOTTY.as_i64(),
     }
 }
@@ -1365,7 +1484,7 @@ pub(crate) fn console_try_read(buffer: &mut [u8]) -> ConsoleReadOutcome {
             if read != 0 {
                 return ConsoleReadOutcome::Read(read);
             }
-            while let Some(byte) = uart_try_read() {
+            while let Some(byte) = console_try_byte() {
                 let byte = if termios.c_iflag & ICRNL != 0 && byte == b'\r' {
                     b'\n'
                 } else {
@@ -1437,7 +1556,7 @@ pub(crate) fn console_try_read(buffer: &mut [u8]) -> ConsoleReadOutcome {
         }
         let mut read = 0;
         while read < buffer.len() {
-            let Some(byte) = uart_try_read() else {
+            let Some(byte) = console_try_byte() else {
                 break;
             };
             if let Some(signal) = crate::console::isig_signal(&termios, byte) {
@@ -1496,7 +1615,13 @@ fn console_echo(bytes: &[u8]) {
     crate::console::EARLY_CONSOLE.write(bytes);
 }
 
-/// Whether the COM1 receive register holds at least one byte.
+/// Read one pending byte from the UART or the local keyboard queue.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn console_try_byte() -> Option<u8> {
+    uart_try_read().or_else(crate::console::pop_keyboard_input)
+}
+
+/// Whether the COM1 receive register or keyboard queue has pending input.
 pub(crate) fn console_has_input() -> bool {
     #[cfg(all(target_arch = "x86_64", not(test)))]
     {
@@ -1510,7 +1635,7 @@ pub(crate) fn console_has_input() -> bool {
                 options(nomem, nostack, preserves_flags)
             );
         }
-        status & 1 != 0
+        status & 1 != 0 || crate::console::keyboard_has_input()
     }
     #[cfg(not(all(target_arch = "x86_64", not(test))))]
     {

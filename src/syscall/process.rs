@@ -1,40 +1,26 @@
 //! Process lifecycle and identity syscalls.
 
 use kernel_abi::Errno;
+use kernel_abi::caps::{CAP_SYS_NICE, CAP_SYS_RESOURCE};
 use kernel_abi::structs::Rlimit;
 use kernel_abi::syscall::waitid as waitid_abi;
 use kernel_core::KernelError;
 use kernel_core::sync::SpinLock;
 use kernel_fs::path::MAX_PATH_LEN;
 
+use crate::process::Credentials;
+
 use super::decode_pid;
 use super::fs::resolve_user_path;
 use super::user::{read_user, user_cstr, user_slice_mut, user_string_array, write_user};
 use super::{CLONE_THREAD, CLONE_VM, MAX_EXEC_ARGS, MAX_EXEC_ENVP};
 
-/// Linux `RLIMIT_*` resource numbers (x86_64).
-const RLIMIT_CPU: u64 = 0;
-const RLIMIT_FSIZE: u64 = 1;
-const RLIMIT_DATA: u64 = 2;
+#[cfg(test)]
 pub(super) const RLIMIT_STACK: u64 = 3;
-const RLIMIT_CORE: u64 = 4;
-const RLIMIT_RSS: u64 = 5;
-const RLIMIT_NPROC: u64 = 6;
+#[cfg(test)]
 pub(super) const RLIMIT_NOFILE: u64 = 7;
-const RLIMIT_MEMLOCK: u64 = 8;
-const RLIMIT_AS: u64 = 9;
-const RLIMIT_LOCKS: u64 = 10;
-const RLIMIT_SIGPENDING: u64 = 11;
-const RLIMIT_MSGQUEUE: u64 = 12;
-const RLIMIT_NICE: u64 = 13;
-const RLIMIT_RTPRIO: u64 = 14;
-const RLIMIT_RTTIME: u64 = 15;
-
-/// Linux `RLIM_INFINITY` (`unsigned long` all ones).
-const RLIM_INFINITY: u64 = u64::MAX;
-/// Stack limit advertised to userspace: 8 MiB.
-const STACK_LIMIT: u64 = 8 * 1024 * 1024;
-/// Descriptor limit advertised to userspace; matches the per-process table.
+/// File descriptor soft/hard limit matching the descriptor table size.
+#[cfg(test)]
 const NOFILE_LIMIT: u64 = crate::fd::FD_MAX as u64;
 /// Affinity mask reported by `sched_getaffinity`: one CPU, bit 0.
 pub(super) const CPU_AFFINITY_MASK: u64 = 1;
@@ -246,12 +232,32 @@ pub(super) fn sys_getpriority(which: u64, who: u64) -> i64 {
     20 - i64::from(nice)
 }
 
+/// Whether the caller may change the nice value of `target`.
+fn priority_permission(
+    caller: &Credentials,
+    target: &Credentials,
+    current: i8,
+    nice: i32,
+) -> Result<(), Errno> {
+    let same_user = caller.euid == target.uid || caller.euid == target.euid;
+    if !same_user && !caller.has_cap_effective(CAP_SYS_NICE) {
+        return Err(Errno::EPERM);
+    }
+    if nice < i32::from(current) && !caller.has_cap_effective(CAP_SYS_NICE) {
+        return Err(Errno::EACCES);
+    }
+    Ok(())
+}
+
 /// `setpriority(which, who, prio)`: store a nice value in `-20..=19`.
 ///
 /// The selector and priority are validated (`EINVAL` for an unknown selector
-/// or a nice value outside `-20..=19`, `ESRCH` when no task matches). The
-/// kernel stores the nice value per PID and does not apply capability checks
-/// yet; the scheduler weight stays at nice 0 until per-task weights use it.
+/// or a nice value outside `-20..=19`, `ESRCH` when no task matches). Linux
+/// permission rules are enforced per target: the caller's effective UID must
+/// match the target's real or effective UID unless it has `CAP_SYS_NICE`, and
+/// lowering the nice value (raising priority) also requires `CAP_SYS_NICE`.
+/// The stored value is a bounded per-PID side table; scheduler weights still
+/// use nice 0 until the scheduler consumes it.
 pub(super) fn sys_setpriority(which: u64, who: u64, prio: u64) -> i64 {
     if which > PRIO_USER {
         return Errno::EINVAL.as_i64();
@@ -265,6 +271,20 @@ pub(super) fn sys_setpriority(which: u64, who: u64, prio: u64) -> i64 {
         Ok(count) => count,
         Err(errno) => return errno.as_i64(),
     };
+    let caller = crate::process::current_credentials_or_root();
+    for &pid in &targets[..count] {
+        let current = nice_for_pid(pid);
+        let target = crate::process::credentials_of(pid).unwrap_or_else(|_| {
+            if pid == crate::process::current_pid() {
+                caller
+            } else {
+                Credentials::nobody()
+            }
+        });
+        if let Err(errno) = priority_permission(&caller, &target, current, nice) {
+            return errno.as_i64();
+        }
+    }
     for &pid in &targets[..count] {
         set_nice_for_pid(pid, nice as i8);
     }
@@ -448,10 +468,20 @@ pub(super) fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
         Ok(envp) => envp,
         Err(errno) => return errno.as_i64(),
     };
+    let mut total = argv.len().saturating_add(envp.len()).saturating_add(5);
+    total = total.saturating_mul(8);
+    for text in argv.iter().chain(envp.iter()) {
+        total = total.saturating_add(text.len()).saturating_add(1);
+    }
+    if total > super::MAX_EXEC_TOTAL {
+        return Errno::E2BIG.as_i64();
+    }
     match crate::exec::execve_with_meta(&absolute, &argv, &envp) {
         Ok(image) => {
             crate::process::wake_vfork_waiters(crate::process::current_pid());
             after_exec_credentials(&image);
+            let privileged = image.file_caps.is_some() || image.setuid || image.setgid;
+            super::misc::reset_dumpable_after_exec(privileged);
             0
         }
         Err(error) => error.as_errno().as_i64(),
@@ -569,67 +599,167 @@ pub(super) fn sys_pidfd_send_signal(pidfd: u64, signal: u64, info: u64, flags: u
 
 /// Default limit reported for a Linux resource number.
 ///
-/// Limits are global in this phase: there is no per-process limit storage, so
-/// the same table answers every process. `RLIMIT_STACK` and `RLIMIT_NOFILE`
-/// match the address-space and descriptor-table sizes; address space, data and
-/// process count are unlimited; core dumps are disabled. The remaining
-/// resources, including file size, report zero. Unknown numbers are `EINVAL`.
+/// Per-process overrides live in [`LIMITS`]; this table provides the initial
+/// values. `RLIMIT_STACK` and `RLIMIT_NOFILE` match the address-space and
+/// descriptor-table sizes; address space, data and process count are
+/// unlimited; core dumps are disabled. Unknown numbers are `EINVAL`.
 pub(super) fn rlimit_for(resource: u64) -> Result<Rlimit, Errno> {
-    let limit = match resource {
-        RLIMIT_CPU | RLIMIT_FSIZE | RLIMIT_RSS | RLIMIT_MEMLOCK | RLIMIT_LOCKS
-        | RLIMIT_SIGPENDING | RLIMIT_MSGQUEUE | RLIMIT_NICE | RLIMIT_RTPRIO | RLIMIT_RTTIME
-        | RLIMIT_CORE => Rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        },
-        RLIMIT_DATA | RLIMIT_AS | RLIMIT_NPROC => Rlimit {
-            rlim_cur: RLIM_INFINITY,
-            rlim_max: RLIM_INFINITY,
-        },
-        RLIMIT_STACK => Rlimit {
-            rlim_cur: STACK_LIMIT,
-            rlim_max: STACK_LIMIT,
-        },
-        RLIMIT_NOFILE => Rlimit {
-            rlim_cur: NOFILE_LIMIT,
-            rlim_max: NOFILE_LIMIT,
-        },
-        _ => return Err(Errno::EINVAL),
-    };
-    Ok(limit)
+    let index = usize::try_from(resource).map_err(|_| Errno::EINVAL)?;
+    if index >= RLIMIT_COUNT {
+        return Err(Errno::EINVAL);
+    }
+    // Keep the syscall-layer defaults identical to the process-table copy so
+    // enforcement lookups never poison a limit with a different fallback.
+    Ok(crate::process::DEFAULT_RLIMITS[index])
 }
 
-/// `getrlimit(resource, rlim)`: copy the default limit to userspace.
+/// Number of Linux resource identifiers modelled (0..=15).
+const RLIMIT_COUNT: usize = 16;
+/// Default limits for every modelled resource.
+const EMPTY_LIMITS: [Rlimit; RLIMIT_COUNT] = [Rlimit {
+    rlim_cur: 0,
+    rlim_max: 0,
+}; RLIMIT_COUNT];
+
+#[derive(Clone, Copy)]
+struct LimitEntry {
+    pid: u64,
+    limits: [Rlimit; RLIMIT_COUNT],
+}
+
+const EMPTY_LIMIT_ENTRY: LimitEntry = LimitEntry {
+    pid: 0,
+    limits: EMPTY_LIMITS,
+};
+
+/// Bounded per-PID limit overrides; absent entries use [`rlimit_for`].
+static LIMITS: SpinLock<[LimitEntry; crate::process::MAX_PROCESSES]> =
+    SpinLock::new([EMPTY_LIMIT_ENTRY; crate::process::MAX_PROCESSES]);
+
+fn default_limits() -> [Rlimit; RLIMIT_COUNT] {
+    let mut limits = EMPTY_LIMITS;
+    for (index, slot) in limits.iter_mut().enumerate() {
+        if let Ok(limit) = rlimit_for(index as u64) {
+            *slot = limit;
+        }
+    }
+    limits
+}
+
+/// Return the stored limit for `pid`, or the default when no override exists.
+pub(crate) fn limit_of_pid(pid: u64, resource: u64) -> Result<Rlimit, Errno> {
+    let index = usize::try_from(resource).map_err(|_| Errno::EINVAL)?;
+    if index >= RLIMIT_COUNT {
+        return Err(Errno::EINVAL);
+    }
+    let default = rlimit_for(resource)?;
+    let entries = LIMITS.lock();
+    Ok(entries
+        .iter()
+        .find(|entry| entry.pid == pid)
+        .map_or(default, |entry| entry.limits[index]))
+}
+
+fn store_limit_of_pid(pid: u64, resource: u64, limit: Rlimit) -> Result<(), Errno> {
+    let index = usize::try_from(resource).map_err(|_| Errno::EINVAL)?;
+    if index >= RLIMIT_COUNT {
+        return Err(Errno::EINVAL);
+    }
+    let mut entries = LIMITS.lock();
+    if let Some(entry) = entries.iter_mut().find(|entry| entry.pid == pid) {
+        entry.limits[index] = limit;
+        return Ok(());
+    }
+    if let Some(entry) = entries.iter_mut().find(|entry| entry.pid == 0) {
+        *entry = LimitEntry {
+            pid,
+            limits: default_limits(),
+        };
+        entry.limits[index] = limit;
+        return Ok(());
+    }
+    let snapshot = crate::process::process_snapshot();
+    if let Some(entry) = entries.iter_mut().find(|entry| {
+        entry.pid != 0
+            && !snapshot
+                .iter()
+                .flatten()
+                .any(|process| process.pid == entry.pid)
+    }) {
+        *entry = LimitEntry {
+            pid,
+            limits: default_limits(),
+        };
+        entry.limits[index] = limit;
+        return Ok(());
+    }
+    let fallback = usize::try_from(pid % crate::process::MAX_PROCESSES as u64).unwrap_or(0);
+    entries[fallback] = LimitEntry {
+        pid,
+        limits: default_limits(),
+    };
+    entries[fallback].limits[index] = limit;
+    Ok(())
+}
+
+/// `getrlimit(resource, rlim)`: copy the caller's limit to userspace.
 pub(super) fn sys_getrlimit(resource: u64, ptr: u64) -> i64 {
-    let limit = match rlimit_for(resource) {
-        Ok(limit) => limit,
-        Err(errno) => return errno.as_i64(),
+    let pid = crate::process::current_pid();
+    let limit = if crate::process::process_table_ready() {
+        match crate::process::current_rlimit(resource) {
+            Ok(limit) => limit,
+            Err(error) => return error.as_errno().as_i64(),
+        }
+    } else {
+        match limit_of_pid(pid, resource) {
+            Ok(limit) => limit,
+            Err(errno) => return errno.as_i64(),
+        }
     };
     write_user(ptr, limit)
 }
 
 /// `prlimit64(pid, resource, new_limit, old_limit)`.
 ///
-/// `pid` may be 0 or the current process; every other value is `ESRCH` because
-/// threads and remote limit queries are out of scope. A non-null `new_limit`
-/// is validated (`rlim_cur <= rlim_max`) and accepted as a successful no-op:
-/// this phase has no per-process limit storage. The previous limit, which is
-/// also the value that would be returned after an applied request, is copied
-/// to a non-null `old_limit`. A null `new_limit` is a pure query.
+/// `pid == 0` selects the caller. Another PID must exist; changing another
+/// process's limits requires matching UID or `CAP_SYS_RESOURCE`. A non-null
+/// `new_limit` is validated (`rlim_cur <= rlim_max`) and stored in the
+/// per-PID table; raising the hard limit requires `CAP_SYS_RESOURCE`. The
+/// previous value is copied to a non-null `old_limit`.
 pub(super) fn sys_prlimit64(pid: u64, resource: u64, new_ptr: u64, old_ptr: u64) -> i64 {
-    let pid = decode_pid(pid);
-    if pid != 0 {
-        let current = match i64::try_from(crate::process::current_pid()) {
-            Ok(current) => current,
-            Err(_) => return Errno::ESRCH.as_i64(),
-        };
-        if pid != current {
+    let requested = decode_pid(pid);
+    let current_pid = crate::process::current_pid();
+    let target_pid = if requested == 0 {
+        current_pid
+    } else {
+        let Ok(requested) = u64::try_from(requested) else {
             return Errno::ESRCH.as_i64();
+        };
+        if requested != current_pid {
+            if crate::process::process_info(requested).is_none() {
+                return Errno::ESRCH.as_i64();
+            }
+            let caller = crate::process::current_credentials_or_root();
+            let target =
+                crate::process::credentials_of(requested).unwrap_or_else(|_| Credentials::nobody());
+            let same_user = caller.euid == target.uid || caller.euid == target.euid;
+            if !same_user && !caller.has_cap_effective(CAP_SYS_RESOURCE) {
+                return Errno::EPERM.as_i64();
+            }
         }
-    }
-    let old = match rlimit_for(resource) {
-        Ok(limit) => limit,
-        Err(errno) => return errno.as_i64(),
+        requested
+    };
+    let live_current = target_pid == current_pid && crate::process::process_table_ready();
+    let old = if live_current {
+        match crate::process::current_rlimit(resource) {
+            Ok(limit) => limit,
+            Err(error) => return error.as_errno().as_i64(),
+        }
+    } else {
+        match limit_of_pid(target_pid, resource) {
+            Ok(limit) => limit,
+            Err(errno) => return errno.as_i64(),
+        }
     };
     if new_ptr != 0 {
         let new = match read_user::<Rlimit>(new_ptr) {
@@ -638,6 +768,16 @@ pub(super) fn sys_prlimit64(pid: u64, resource: u64, new_ptr: u64, old_ptr: u64)
         };
         if new.rlim_cur > new.rlim_max {
             return Errno::EINVAL.as_i64();
+        }
+        let caller = crate::process::current_credentials_or_root();
+        if new.rlim_max > old.rlim_max && !caller.has_cap_effective(CAP_SYS_RESOURCE) {
+            return Errno::EPERM.as_i64();
+        }
+        if live_current && let Err(error) = crate::process::set_current_rlimit(resource, new) {
+            return error.as_errno().as_i64();
+        }
+        if let Err(errno) = store_limit_of_pid(target_pid, resource, new) {
+            return errno.as_i64();
         }
     }
     if old_ptr != 0 {
@@ -680,6 +820,9 @@ pub(super) fn sys_sched_getaffinity(pid: u64, len: u64, ptr: u64) -> i64 {
 mod priority_tests {
     use super::*;
     use crate::syscall::dispatch;
+    use kernel_abi::syscall::nr;
+
+    const SYS_SETPRIORITY: u64 = 141;
 
     static PRIORITY_TEST_LOCK: SpinLock<()> = SpinLock::new(());
 
@@ -775,6 +918,161 @@ mod priority_tests {
         );
         crate::process::test_support::clear();
         reset_priorities();
+    }
+
+    #[test]
+    fn setpriority_enforces_uid_and_cap_sys_nice() {
+        use crate::process::{CapabilitySets, Credentials};
+        use kernel_abi::caps::CAP_SYS_NICE;
+
+        let _guard = PRIORITY_TEST_LOCK.lock();
+        let _table_guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+        reset_priorities();
+        crate::process::test_support::clear();
+        crate::process::test_support::install(0, 100, kernel_core::task::TaskState::Running);
+        crate::process::test_support::install_child(
+            1,
+            200,
+            100,
+            kernel_core::task::TaskState::Runnable,
+        );
+        crate::process::test_support::set_current(0);
+
+        let mut sender = Credentials::root();
+        sender.uid = 1000;
+        sender.euid = 1000;
+        sender.suid = 1000;
+        sender.caps = CapabilitySets::empty();
+        let mut target = Credentials::root();
+        target.uid = 2000;
+        target.euid = 2000;
+        target.suid = 2000;
+        target.caps = CapabilitySets::empty();
+        crate::process::test_support::set_credentials(0, sender);
+        crate::process::test_support::set_credentials(1, target);
+        assert_eq!(
+            dispatch(SYS_SETPRIORITY, PRIO_PROCESS, 200, 0, 0, 0, 0),
+            Errno::EPERM.as_i64()
+        );
+
+        target.uid = 1000;
+        target.euid = 1000;
+        target.suid = 1000;
+        crate::process::test_support::set_credentials(1, target);
+        assert_eq!(dispatch(SYS_SETPRIORITY, PRIO_PROCESS, 200, 5, 0, 0, 0), 0);
+        assert_eq!(
+            dispatch(SYS_SETPRIORITY, PRIO_PROCESS, 200, -5i64 as u64, 0, 0, 0),
+            Errno::EACCES.as_i64()
+        );
+        sender.caps.effective = 1 << CAP_SYS_NICE;
+        sender.caps.permitted = 1 << CAP_SYS_NICE;
+        crate::process::test_support::set_credentials(0, sender);
+        assert_eq!(
+            dispatch(SYS_SETPRIORITY, PRIO_PROCESS, 200, -5i64 as u64, 0, 0, 0),
+            0
+        );
+        crate::process::test_support::clear();
+        reset_priorities();
+    }
+
+    #[test]
+    fn prlimit64_updates_per_pid_limits_and_checks_resource_capability() {
+        use crate::process::{CapabilitySets, Credentials};
+        use kernel_abi::caps::CAP_SYS_RESOURCE;
+
+        let _guard = PRIORITY_TEST_LOCK.lock();
+        let _table_guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+        crate::process::test_support::clear();
+        crate::process::test_support::install(0, 1, kernel_core::task::TaskState::Running);
+        crate::process::test_support::install_child(
+            1,
+            4001,
+            1,
+            kernel_core::task::TaskState::Runnable,
+        );
+        crate::process::test_support::set_current(0);
+        let mut caller = Credentials::root();
+        caller.uid = 1000;
+        caller.euid = 1000;
+        caller.suid = 1000;
+        caller.caps = CapabilitySets::empty();
+        let mut other = caller;
+        other.uid = 2000;
+        other.euid = 2000;
+        other.suid = 2000;
+        crate::process::test_support::set_credentials(0, caller);
+        crate::process::test_support::set_credentials(1, other);
+
+        assert_eq!(
+            dispatch(nr::PRLIMIT64, 4001, RLIMIT_STACK, 0, 0, 0, 0),
+            Errno::EPERM.as_i64()
+        );
+        assert_eq!(dispatch(nr::PRLIMIT64, 0, RLIMIT_NOFILE, 0, 0, 0, 0), 0);
+
+        use core::ffi::c_void;
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut c_void;
+        }
+        // SAFETY: test-only fixed anonymous mapping in the low user window.
+        let page = unsafe {
+            mmap(
+                0x0056_0000 as *mut c_void,
+                0x1000,
+                1 | 2,
+                0x02 | 0x20 | 0x10_0000,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(page as isize, -1);
+        let page = page as u64;
+        let lower = Rlimit {
+            rlim_cur: 64,
+            rlim_max: 64,
+        };
+        // SAFETY: page is a mapped writable page.
+        unsafe { (page as *mut Rlimit).write_unaligned(lower) };
+        assert_eq!(
+            dispatch(nr::PRLIMIT64, 0, RLIMIT_NOFILE, page, page + 0x40, 0, 0),
+            0
+        );
+        // SAFETY: old limit was written into the mapped page.
+        let old = unsafe { ((page + 0x40) as *const Rlimit).read_unaligned() };
+        assert_eq!(old.rlim_max, NOFILE_LIMIT);
+        assert_eq!(limit_of_pid(1, RLIMIT_NOFILE), Ok(lower));
+
+        let raise = Rlimit {
+            rlim_cur: 1024,
+            rlim_max: 1024,
+        };
+        // SAFETY: page is a mapped writable page.
+        unsafe { (page as *mut Rlimit).write_unaligned(raise) };
+        assert_eq!(
+            dispatch(nr::PRLIMIT64, 0, RLIMIT_NOFILE, page, 0, 0, 0),
+            Errno::EPERM.as_i64()
+        );
+        caller.caps.effective = 1 << CAP_SYS_RESOURCE;
+        caller.caps.permitted = 1 << CAP_SYS_RESOURCE;
+        crate::process::test_support::set_credentials(0, caller);
+        assert_eq!(dispatch(nr::PRLIMIT64, 0, RLIMIT_NOFILE, page, 0, 0, 0), 0);
+        assert_eq!(limit_of_pid(1, RLIMIT_NOFILE), Ok(raise));
+
+        let _ = store_limit_of_pid(
+            1,
+            RLIMIT_NOFILE,
+            Rlimit {
+                rlim_cur: NOFILE_LIMIT,
+                rlim_max: NOFILE_LIMIT,
+            },
+        );
+        crate::process::test_support::clear();
     }
 
     #[test]

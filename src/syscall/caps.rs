@@ -25,8 +25,8 @@
 
 use kernel_abi::Errno;
 use kernel_abi::caps::{
-    CAP_LAST_CAP, CAP_SETPCAP, CapUserData, CapUserHeader, LINUX_CAPABILITY_VERSION_2,
-    LINUX_CAPABILITY_VERSION_3, capability_data_entries,
+    CAP_LAST_CAP, CAP_SETPCAP, CAP_SYS_PTRACE, CapUserData, CapUserHeader,
+    LINUX_CAPABILITY_VERSION_2, LINUX_CAPABILITY_VERSION_3, capability_data_entries,
 };
 use kernel_core::KernelResult;
 
@@ -130,13 +130,39 @@ fn read_capset_data(
 }
 
 /// Copy the capability sets selected by `header` into the version 3 layout.
+///
+/// Reading another process's capability sets is mediated by UID/credential
+/// matching or `CAP_SYS_PTRACE`/`CAP_SETPCAP`; an existing but unauthorized
+/// target reports `EPERM` and a missing PID keeps `ESRCH`.
 fn capget_data(header: CapUserHeader) -> Result<[CapUserData; CAP_DATA_ENTRIES], Errno> {
     let _ = validate_version(header.version)?;
     let creds = match target_of(header.pid)? {
-        Target::Current => kernel_result(current_credentials()),
-        Target::Other(pid) => kernel_result(credentials_of(pid)),
-    }?;
+        Target::Current => kernel_result(current_credentials())?,
+        Target::Other(pid) => {
+            let target = kernel_result(credentials_of(pid))?;
+            let caller = crate::process::current_credentials_or_root();
+            if !may_read_remote_credentials(&caller, &target) {
+                return Err(Errno::EPERM);
+            }
+            target
+        }
+    };
     Ok(encode(&creds))
+}
+
+/// Whether `caller` may read `target`'s capability sets.
+///
+/// Mirrors the ptrace-style credential match (real/effective/saved UIDs) and
+/// lets `CAP_SYS_PTRACE` or `CAP_SETPCAP` inspect other processes.
+pub(crate) fn may_read_remote_credentials(caller: &Credentials, target: &Credentials) -> bool {
+    if caller.has_cap_effective(CAP_SYS_PTRACE) || caller.has_cap_effective(CAP_SETPCAP) {
+        return true;
+    }
+    let caller_ids = [caller.uid, caller.euid];
+    let target_ids = [target.uid, target.euid, target.suid];
+    caller_ids
+        .iter()
+        .any(|caller_id| target_ids.iter().any(|target_id| caller_id == target_id))
 }
 
 /// Validate the `capset` header and reject cross-process targets.
@@ -238,11 +264,13 @@ fn decode(data: [CapUserData; CAP_DATA_ENTRIES]) -> (u64, u64, u64) {
 /// Validate `capset` data against the old credentials.
 ///
 /// The checks follow Linux's `cap_capset`: effective must be a subset of the
-/// new permitted set (it may raise bits already in permitted), permitted and
-/// inheritable can only shrink or stay inside the old sets, and inheritable
-/// stays inside the old inheritable/bounding union (without `CAP_SETPCAP` it
-/// also stays inside old inheritable/permitted). The bounding cap is kept from
-/// the previous model so the permitted set never escapes it.
+/// new permitted set (it may raise bits already in permitted), permitted may
+/// only shrink relative to the old permitted set, and inheritable stays inside
+/// old inheritable/permitted without `CAP_SETPCAP` and inside the old
+/// inheritable/bounding union always. The bounding set is intentionally not
+/// consulted for `permitted`: it only limits capabilities gained across
+/// `execve`, and systemd drops bounding bits before updating the runtime sets
+/// of a service.
 fn apply_capset(
     data: [CapUserData; CAP_DATA_ENTRIES],
     old: Credentials,
@@ -255,7 +283,7 @@ fn apply_capset(
     if effective & !permitted != 0 {
         return Err(Errno::EPERM);
     }
-    if permitted & !old.caps.bounding != 0 || permitted & !old.caps.permitted != 0 {
+    if permitted & !old.caps.permitted != 0 {
         return Err(Errno::EPERM);
     }
     if !unrestricted(&old) && inheritable & !(old.caps.inheritable | old.caps.permitted) != 0 {
@@ -367,12 +395,106 @@ mod tests {
     }
 
     #[test]
-    fn capset_rejects_permitted_outside_bounding() {
+    fn capset_allows_old_permitted_bits_after_bounding_drop() {
         let data = raw_data(1u64 << CAP_CHOWN, 1u64 << CAP_CHOWN, 0);
-        assert_eq!(
-            apply_capset(data, limited_bounding(CAP_CHOWN)),
-            Err(Errno::EPERM)
-        );
+        let new = apply_capset(data, limited_bounding(CAP_CHOWN)).expect("permitted stays valid");
+        assert_eq!(new.caps.permitted, 1u64 << CAP_CHOWN);
+        // New permitted bits outside old permitted remain rejected.
+        let mut old = Credentials::root();
+        old.caps.permitted = 1u64 << CAP_CHOWN;
+        let other = raw_data(0, 1u64 << CAP_SETPCAP, 0);
+        assert_eq!(apply_capset(other, old), Err(Errno::EPERM));
+    }
+
+    #[test]
+    fn systemd_user_service_capability_flow_reaches_exec() {
+        use crate::process::ExecImage;
+        use kernel_abi::caps::{CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
+
+        let mut creds = Credentials::root();
+        creds.keepcaps = true;
+        let keep = (1u64 << CAP_SETUID)
+            | (1u64 << CAP_SETGID)
+            | (1u64 << CAP_SYS_ADMIN)
+            | (1u64 << CAP_SETPCAP);
+        creds.caps.bounding &= keep;
+
+        // capability_bounding_set_drop(): inheritable-only capset with the
+        // full current permitted/effective sets must succeed after the bounding
+        // bits were dropped.
+        let full = CapabilitySets::ALL_KNOWN;
+        creds = apply_capset(raw_data(full, full, 0), creds).expect("bounding drop capset");
+
+        // setresuid() preserves permitted because KEEP_CAPS is set but clears
+        // effective.
+        creds
+            .apply_setresuid(Some(1000), Some(1000), Some(1000))
+            .expect("setresuid");
+        assert_eq!(creds.caps.permitted, CapabilitySets::ALL_KNOWN);
+        assert_eq!(creds.caps.effective, 0);
+
+        // drop_capability(CAP_SETUID)
+        let permitted = CapabilitySets::ALL_KNOWN & !(1u64 << CAP_SETUID);
+        creds = apply_capset(raw_data(0, permitted, 0), creds).expect("drop CAP_SETUID");
+
+        // keep_capability(CAP_SYS_ADMIN)
+        let sys_admin = 1u64 << CAP_SYS_ADMIN;
+        creds = apply_capset(raw_data(sys_admin, permitted, sys_admin), creds)
+            .expect("keep CAP_SYS_ADMIN");
+        assert!(creds.caps.has_effective(CAP_SYS_ADMIN));
+
+        // keep_capability(CAP_SETPCAP)
+        let setpcap = 1u64 << CAP_SETPCAP;
+        creds = apply_capset(
+            raw_data(sys_admin | setpcap, permitted, sys_admin | setpcap),
+            creds,
+        )
+        .expect("keep CAP_SETPCAP");
+
+        // Final pre-exec drop of the temporary bootstrap capabilities.
+        creds = apply_capset(raw_data(0, permitted & !(sys_admin | setpcap), 0), creds)
+            .expect("drop bootstrap caps");
+        creds.keepcaps = false;
+
+        let image = ExecImage {
+            file_caps: None,
+            setuid: false,
+            setgid: false,
+            uid: 1000,
+            gid: 1000,
+            nosuid: false,
+        };
+        crate::process::apply_exec_credentials(&mut creds, &image, true);
+        assert_eq!(creds.euid, 1000);
+        assert_eq!(creds.caps.effective, 0);
+        assert_eq!(creds.caps.permitted, 0);
+    }
+
+    #[test]
+    fn remote_capget_matches_uid_or_privileged_caps() {
+        let mut caller = Credentials::root();
+        caller.uid = 1000;
+        caller.euid = 1000;
+        caller.caps = CapabilitySets::empty();
+        let mut same = caller;
+        same.uid = 1000;
+        same.euid = 1000;
+        assert!(may_read_remote_credentials(&caller, &same));
+
+        let mut other = Credentials::root();
+        other.uid = 2000;
+        other.euid = 2000;
+        other.suid = 2000;
+        other.caps = CapabilitySets::empty();
+        assert!(!may_read_remote_credentials(&caller, &other));
+
+        other.suid = 1000;
+        assert!(may_read_remote_credentials(&caller, &other));
+        other.suid = 2000;
+        caller.caps.effective = 1u64 << CAP_SYS_PTRACE;
+        assert!(may_read_remote_credentials(&caller, &other));
+        caller.caps.effective = 1u64 << CAP_SETPCAP;
+        assert!(may_read_remote_credentials(&caller, &other));
     }
 
     #[test]
@@ -719,5 +841,71 @@ mod tests {
 
         let parsed_v2 = read_capset_data(in_ptr, 2).expect("v2 capset data");
         assert_eq!(parsed_v2[1].effective, 0xffff_ffff);
+    }
+
+    #[test]
+    fn capget_remote_is_mediated_and_capset_rejects_other_pid() {
+        use crate::process::Credentials;
+        use crate::process::test_support::{self, TABLE_TEST_LOCK};
+        use core::ffi::c_void;
+        use kernel_core::task::TaskState;
+
+        let _table = TABLE_TEST_LOCK.lock();
+        test_support::clear();
+        test_support::install(0, 100, TaskState::Running);
+        test_support::install_child(1, 200, 100, TaskState::Runnable);
+        test_support::set_current(0);
+        let mut caller = Credentials::root();
+        caller.uid = 1000;
+        caller.euid = 1000;
+        caller.suid = 1000;
+        caller.caps = CapabilitySets::empty();
+        test_support::set_credentials(0, caller);
+        test_support::set_credentials(1, Credentials::root());
+
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut c_void;
+        }
+        // SAFETY: test-only fixed anonymous mapping in the low user window.
+        let page = unsafe {
+            mmap(
+                0x0057_0000 as *mut c_void,
+                0x1000,
+                1 | 2,
+                0x02 | 0x20 | 0x10_0000,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(page as isize, -1);
+        let page = page as u64;
+        let header = CapUserHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 200,
+        };
+        // SAFETY: header address lies inside the mapped test page.
+        unsafe { (page as *mut CapUserHeader).write_unaligned(header) };
+        assert_eq!(
+            dispatch(nr::CAPGET, page, page + 64, 0, 0, 0, 0),
+            Errno::EPERM.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::CAPSET, page, page + 64, 0, 0, 0, 0),
+            Errno::EPERM.as_i64()
+        );
+
+        // A caller with CAP_SYS_PTRACE can inspect the root target's caps.
+        caller.caps.effective = 1u64 << CAP_SYS_PTRACE;
+        caller.caps.permitted = 1u64 << CAP_SYS_PTRACE;
+        test_support::set_credentials(0, caller);
+        assert_eq!(dispatch(nr::CAPGET, page, page + 64, 0, 0, 0, 0), 0);
+        test_support::clear();
     }
 }

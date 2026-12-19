@@ -10,6 +10,7 @@ use support::*;
 
 mod atomic;
 mod client;
+mod desktop;
 mod events;
 mod gem;
 mod kms;

@@ -11,7 +11,7 @@
 use alloc::vec::Vec;
 
 use kernel_gfx::drm::{
-    ConnectorInfo, CrtcState, DriverVersion, DrmError, DrmModeFbCmd, DrmModeFbCmd2,
+    ConnectorInfo, CrtcState, DriverVersion, DrmClipRect, DrmError, DrmModeFbCmd, DrmModeFbCmd2,
     DrmModeModeInfo, DrmModeSetPlane, DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer,
     EncoderInfo, PageFlip, ResourceInfo, SetCrtcRequest,
 };
@@ -26,6 +26,8 @@ pub(crate) enum BackendKind {
     Memory,
     /// 2D virtio-gpu over the modern PCI transport.
     VirtioGpu,
+    /// Firmware GOP/simple-framebuffer scanout for real UEFI hardware.
+    SimpleFramebuffer,
 }
 
 impl BackendKind {
@@ -33,6 +35,7 @@ impl BackendKind {
         match self {
             Self::Memory => "memory",
             Self::VirtioGpu => "virtio-gpu",
+            Self::SimpleFramebuffer => "simpledrm",
         }
     }
 }
@@ -49,6 +52,16 @@ pub(crate) trait DrmBackendOps: Send + Sync {
     fn acquire_master(&self, owner: u64) -> Result<(), DrmError>;
     fn release_master(&self, owner: u64) -> Result<(), DrmError>;
     fn is_master(&self, owner: u64) -> bool;
+    /// Drop the current master without owner validation (VT switch).
+    fn revoke_master(&self);
+    /// Connector DPMS state (`DRM_MODE_DPMS_*`).
+    fn connector_dpms(&self) -> u32;
+    /// Synthesized EDID blob of the connector.
+    fn connector_edid(&self) -> Result<Vec<u8>, DrmError>;
+    /// Legacy CRTC gamma ramp (256 RGB u16 triples).
+    fn gamma_ramp(&self) -> Vec<u16>;
+    /// Program the legacy CRTC gamma ramp.
+    fn set_gamma_ramp(&self, ramp: Vec<u16>) -> Result<(), DrmError>;
 
     fn get_magic(&self) -> u32;
     fn auth_magic(&self, owner: u64, magic: u32) -> Result<(), DrmError>;
@@ -123,8 +136,9 @@ pub(crate) trait DrmBackendOps: Send + Sync {
         prop_id: u32,
         value: u64,
     ) -> Result<(), DrmError>;
-    /// Validate/accept a dirty-framebuffer notification.
-    fn dirty_fb(&self, fb_id: u32, flags: u32, num_clips: u32) -> Result<(), DrmError>;
+    /// Validate/accept a dirty-framebuffer notification with optional clip
+    /// rectangles (`DIRTYFB` partial damage).
+    fn dirty_fb(&self, fb_id: u32, flags: u32, clips: &[DrmClipRect]) -> Result<(), DrmError>;
     /// Legacy `MODE_SETPLANE`.
     fn set_plane(&self, request: &DrmModeSetPlane) -> Result<(), DrmError>;
     /// Validate and optionally apply an atomic property list.
@@ -133,4 +147,23 @@ pub(crate) trait DrmBackendOps: Send + Sync {
         props: &[AtomicProp],
         test_only: bool,
     ) -> Result<AtomicResult, DrmError>;
+
+    /// Create a binary/timeline syncobj; returns its handle.
+    fn syncobj_create(&self, signaled: bool) -> Result<u32, DrmError>;
+    /// Destroy a syncobj handle.
+    fn syncobj_destroy(&self, handle: u32) -> Result<(), DrmError>;
+    /// Raise a syncobj point (binary signal uses point 1).
+    fn syncobj_signal(&self, handle: u32, point: Option<u64>) -> Result<(), DrmError>;
+    /// Reset a syncobj to the unsignaled point 0.
+    fn syncobj_reset(&self, handle: u32) -> Result<(), DrmError>;
+    /// Current timeline point of a syncobj.
+    fn syncobj_point(&self, handle: u32) -> Result<u64, DrmError>;
+    /// Transfer a signaled point between two syncobjs.
+    fn syncobj_transfer(
+        &self,
+        src_handle: u32,
+        src_point: u64,
+        dst_handle: u32,
+        dst_point: u64,
+    ) -> Result<(), DrmError>;
 }

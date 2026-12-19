@@ -78,10 +78,11 @@ pub use pending::{Pending, clear_pending, has_pending, pending, set_pending, tak
 pub(crate) use pending::{
     PipeWaiter, block_on_console_read, block_on_epoll, block_on_eventfd_read, block_on_flock,
     block_on_inotify_read, block_on_net_accept, block_on_net_read, block_on_pipe_read,
-    block_on_pipe_write, block_on_poll, block_on_pty_read, block_on_pty_write, block_on_select,
-    block_on_signalfd_read, block_on_timerfd_read, block_on_vfork, completion_active,
-    wake_eventfd_waiters, wake_flock_waiters, wake_inotify_waiters, wake_net_waiters,
-    wake_pipe_waiters, wake_poll_waiters, wake_pty_waiters, wake_vfork_waiters,
+    block_on_pipe_write, block_on_poll, block_on_pty_read, block_on_pty_write,
+    block_on_record_lock, block_on_select, block_on_signalfd_read, block_on_timerfd_read,
+    block_on_vfork, completion_active, wake_eventfd_waiters, wake_flock_waiters,
+    wake_inotify_waiters, wake_net_waiters, wake_pipe_waiters, wake_poll_waiters, wake_pty_waiters,
+    wake_vfork_waiters,
 };
 pub use robust::{ROBUST_LIST_HEAD_SIZE, RobustList, current_robust_list, set_current_robust_list};
 pub use sched::{on_page_fault, on_syscall_exit, on_timer, preemptions, yield_current};
@@ -102,13 +103,17 @@ pub use signal::{
     try_pending_signal_for_slot,
 };
 pub use signal::{current_altstack, set_current_altstack};
+pub(crate) use table::rlimit_cur_for_slot;
 pub use table::{
-    ALTSTACK_SS_DISABLE, AltStack, Cwd, ProcessInfo, account_system_nanos, cpu_time_ns,
-    current_brk, current_cwd, current_fs_base, current_fs_root, current_index, current_mmap_base,
-    current_pid, current_ppid, current_resource_slot, current_root, current_tgid, current_umask,
+    ALTSTACK_SS_DISABLE, AltStack, Cwd, DEFAULT_RLIMITS, ProcessInfo, RLIM_INFINITY, RLIMIT_AS,
+    RLIMIT_CORE, RLIMIT_COUNT, RLIMIT_CPU, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_LOCKS, RLIMIT_MEMLOCK,
+    RLIMIT_MSGQUEUE, RLIMIT_NICE, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_RSS, RLIMIT_RTPRIO,
+    RLIMIT_RTTIME, RLIMIT_SIGPENDING, RLIMIT_STACK, account_system_nanos, cpu_time_ns, current_brk,
+    current_cwd, current_fs_base, current_fs_root, current_index, current_mmap_base, current_pid,
+    current_ppid, current_resource_slot, current_rlimit, current_root, current_tgid, current_umask,
     cwd_of, fs_root_of, init, process_info, process_snapshot, process_table_ready, set_current_brk,
     set_current_clear_child_tid, set_current_cwd, set_current_fs_base, set_current_fs_root,
-    set_current_mmap_base, set_current_root, set_current_umask,
+    set_current_mmap_base, set_current_rlimit, set_current_root, set_current_umask,
 };
 pub(crate) use tty::{
     clear_current_tty, current_is_session_leader, current_tty, pgrp_in_session, set_current_tty,
@@ -123,18 +128,12 @@ pub(crate) use waitid::{WaitIdEvent, WaitIdOutcome, waitid_siginfo, waitid_test}
 /// Maximum number of tasks (processes and `CLONE_THREAD` threads), including
 /// PID 1.
 ///
-/// Every thread is a scheduling slot, so 32 slots exhausted quickly once
-/// systemd, journald, udevd, NetworkManager, logind and a Wayland session with
-/// its helper services and threads were running. 256 slots leave headroom for
-/// the full desktop session while keeping the per-slot static tables small:
-/// kernel stacks are heap-allocated lazily and descriptor tables are allocated
-/// on first use. PID 1 occupies slot 0. The static early child stack pool in
-/// `kernel-core` stays fixed at 31 stacks; its documented process limit must
-/// match this constant.
-pub const MAX_PROCESSES: usize = 256;
-
-const _: () =
-    assert!(MAX_PROCESSES == kernel_core::arch::x86_64::syscall::CHILD_STACK_PROCESS_LIMIT);
+/// Every thread is a scheduling slot, so the old 256-slot table was exhausted
+/// by desktop sessions, browsers and build jobs. 2048 slots are backed by the
+/// same lazily allocated structures as before (process slots, kernel stacks,
+/// VMAs and descriptor tables on the heap) and freed slots are reused by the
+/// next `fork`/`clone`. PID 1 occupies slot 0.
+pub const MAX_PROCESSES: usize = 2048;
 
 /// Slot index of the current process without requiring a successfully
 /// initialized process table.
@@ -201,8 +200,9 @@ pub const KERNEL_STACK_SIZE: usize = 128 * 1024;
 const _: () = assert!(KERNEL_STACK_SIZE >= 128 * 1024);
 const _: () = assert!(KERNEL_STACK_SIZE.is_multiple_of(16));
 
-/// Capacity of the inline per-process working directory.
-pub const CWD_MAX: usize = 256;
+/// Maximum length of a per-process working directory or logical root
+/// (`PATH_MAX` on Linux x86_64).
+pub const CWD_MAX: usize = 4096;
 /// Default file-creation mask, matching a conventional root umask.
 pub const DEFAULT_UMASK: u32 = 0o022;
 
@@ -230,7 +230,7 @@ pub(crate) mod test_support {
     use super::signal::{
         DeliveryOutcome, deliver_pending, reset_action_leaders, set_action_leader,
     };
-    use super::table::{AltStack, Cwd, PROCESSES, Process, ProcessTable};
+    use super::table::{AltStack, Cwd, DEFAULT_RLIMITS, PROCESSES, Process, ProcessTable};
 
     /// Serializes tests that temporarily mutate the global process table.
     pub(crate) static TABLE_TEST_LOCK: SpinLock<()> = SpinLock::new(());
@@ -269,6 +269,7 @@ pub(crate) mod test_support {
             altstack: AltStack::disabled(),
             umask: DEFAULT_UMASK,
             cred: Credentials::root(),
+            limits: DEFAULT_RLIMITS,
             robust_list: RobustList::EMPTY,
             exit_status: 0,
         }

@@ -51,6 +51,7 @@ struct OwnedHandles {
     /// Framebuffers closed with `MODE_CLOSEFB` while still used by scanout.
     closing_fbs: BTreeSet<u32>,
     blobs: BTreeSet<u32>,
+    syncobjs: BTreeSet<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -191,6 +192,65 @@ impl DrmFile {
 
     pub(crate) fn auth_magic(&self, magic: u32) -> Result<(), DrmError> {
         self.backend.auth_magic(self.id, magic)
+    }
+
+    /// Create a syncobj owned by this file.
+    pub(crate) fn syncobj_create(&self, signaled: bool) -> Result<u32, DrmError> {
+        let handle = self.backend.syncobj_create(signaled)?;
+        self.owned.lock().syncobjs.insert(handle);
+        Ok(handle)
+    }
+
+    /// Destroy a syncobj owned by this file.
+    pub(crate) fn syncobj_destroy(&self, handle: u32) -> Result<(), DrmError> {
+        let mut owned = self.owned.lock();
+        if !owned.syncobjs.contains(&handle) {
+            return Err(DrmError::NotFound);
+        }
+        self.backend.syncobj_destroy(handle)?;
+        owned.syncobjs.remove(&handle);
+        Ok(())
+    }
+
+    /// Raise a signal on a syncobj owned by this file.
+    pub(crate) fn syncobj_signal(&self, handle: u32, point: Option<u64>) -> Result<(), DrmError> {
+        if !self.owned.lock().syncobjs.contains(&handle) {
+            return Err(DrmError::NotFound);
+        }
+        self.backend.syncobj_signal(handle, point)
+    }
+
+    /// Reset a syncobj owned by this file.
+    pub(crate) fn syncobj_reset(&self, handle: u32) -> Result<(), DrmError> {
+        if !self.owned.lock().syncobjs.contains(&handle) {
+            return Err(DrmError::NotFound);
+        }
+        self.backend.syncobj_reset(handle)
+    }
+
+    /// Point of a syncobj owned by this file.
+    pub(crate) fn syncobj_point(&self, handle: u32) -> Result<u64, DrmError> {
+        if !self.owned.lock().syncobjs.contains(&handle) {
+            return Err(DrmError::NotFound);
+        }
+        self.backend.syncobj_point(handle)
+    }
+
+    /// Transfer a signaled point between two syncobjs owned by this file.
+    pub(crate) fn syncobj_transfer(
+        &self,
+        src_handle: u32,
+        src_point: u64,
+        dst_handle: u32,
+        dst_point: u64,
+    ) -> Result<(), DrmError> {
+        let owned = self.owned.lock();
+        if !owned.syncobjs.contains(&src_handle) || !owned.syncobjs.contains(&dst_handle) {
+            return Err(DrmError::NotFound);
+        }
+        drop(owned);
+        self.backend
+            .syncobj_transfer(src_handle, src_point, dst_handle, dst_point)
     }
 
     pub(crate) fn get_resources(
@@ -335,15 +395,19 @@ impl CharDevice for DrmFile {
 
 impl Drop for DrmFile {
     fn drop(&mut self) {
-        let (dumbs, fbs, closing, blobs) = {
+        let (dumbs, fbs, closing, blobs, syncobjs) = {
             let mut owned = self.owned.lock();
             (
                 core::mem::take(&mut owned.dumbs),
                 core::mem::take(&mut owned.fbs),
                 core::mem::take(&mut owned.closing_fbs),
                 core::mem::take(&mut owned.blobs),
+                core::mem::take(&mut owned.syncobjs),
             )
         };
+        for handle in syncobjs {
+            let _ = self.backend.syncobj_destroy(handle);
+        }
         for fb in fbs.into_iter().chain(closing) {
             if self.backend.remove_fb(fb).is_err() {
                 // A closing file may still own the active scanout; disable

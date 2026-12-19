@@ -508,6 +508,69 @@ fn setsockopt_and_getsockopt_roundtrip() {
     setup_sockets();
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64", not(miri)))]
+#[test]
+fn new_socket_options_roundtrip_and_bind_device_validation() {
+    use crate::net::{
+        IFNAMSIZ, SO_BINDTODEVICE, SO_PRIORITY, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL,
+    };
+
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_sockets();
+    let value = scratch::user_page();
+    let len = value + 64;
+    let tcp = new_socket(SOCK_STREAM);
+
+    // SO_PRIORITY stores and reports 0..=6.
+    scratch::write_i32(value, 6);
+    assert_eq!(setsockopt(tcp, SOL_SOCKET, SO_PRIORITY, value, 4), 0);
+    scratch::write_u32(len, 4);
+    assert_eq!(getsockopt(tcp, SOL_SOCKET, SO_PRIORITY, value, len), 0);
+    assert_eq!(scratch::read_i32(value), 6);
+    assert_eq!(scratch::read_u32(len), 4);
+
+    // SO_BINDTODEVICE names an existing interface and round-trips with NUL.
+    scratch::write_bytes(value, b"lo\0");
+    assert_eq!(setsockopt(tcp, SOL_SOCKET, SO_BINDTODEVICE, value, 3), 0);
+    scratch::write_u32(len, IFNAMSIZ as u32);
+    assert_eq!(getsockopt(tcp, SOL_SOCKET, SO_BINDTODEVICE, value, len), 0);
+    assert_eq!(scratch::read_u32(len), 3);
+    let mut name = [0u8; 4];
+    scratch::read_bytes(value, &mut name);
+    assert_eq!(&name[..3], b"lo\0");
+    assert_eq!(
+        setsockopt(tcp, SOL_SOCKET, SO_BINDTODEVICE, value, 0),
+        Errno::EINVAL.as_i64()
+    );
+    scratch::write_bytes(value, b"missing0\0");
+    assert_eq!(
+        setsockopt(tcp, SOL_SOCKET, SO_BINDTODEVICE, value, 9),
+        Errno::ENODEV.as_i64()
+    );
+    scratch::write_bytes(value, &[0u8]);
+    assert_eq!(setsockopt(tcp, SOL_SOCKET, SO_BINDTODEVICE, value, 1), 0);
+    scratch::write_u32(len, IFNAMSIZ as u32);
+    assert_eq!(getsockopt(tcp, SOL_SOCKET, SO_BINDTODEVICE, value, len), 0);
+    assert_eq!(scratch::read_u32(len), 1);
+
+    // TCP_KEEPIDLE/KEEPINTVL/KEEPCNT round-trip and reject non-positive values.
+    for (option, expected) in [(TCP_KEEPIDLE, 30), (TCP_KEEPINTVL, 5), (TCP_KEEPCNT, 3)] {
+        scratch::write_i32(value, expected);
+        assert_eq!(setsockopt(tcp, IPPROTO_TCP, option, value, 4), 0);
+        scratch::write_u32(len, 4);
+        assert_eq!(getsockopt(tcp, IPPROTO_TCP, option, value, len), 0);
+        assert_eq!(scratch::read_i32(value), expected);
+    }
+    scratch::write_i32(value, 0);
+    assert_eq!(
+        setsockopt(tcp, IPPROTO_TCP, TCP_KEEPIDLE, value, 4),
+        Errno::EINVAL.as_i64()
+    );
+
+    dispatch(nr::CLOSE, tcp, 0, 0, 0, 0, 0);
+    setup_sockets();
+}
+
 /// Host integration tests for the `AF_NETLINK` syscall surface.
 ///
 /// These exercise the real dispatcher with a mapped scratch page: socket

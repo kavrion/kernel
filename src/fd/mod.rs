@@ -78,7 +78,10 @@ pub(crate) use epoll::{epoll_collect, note_activity};
 pub use eventfd::{
     EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, Eventfd, fd_eventfd, fd_eventfd_object,
 };
-pub(crate) use flock::try_lock as flock_try_lock;
+pub(crate) use flock::{
+    flock_range, posix_record_owner, record_query, record_release_process, record_try_lock,
+    record_unlock, try_lock as flock_try_lock,
+};
 pub use inotify::{
     INOTIFY_EVENT_HEADER, INOTIFY_QUEUE_CAPACITY, Inotify, fd_inotify_add_watch, fd_inotify_init,
     fd_inotify_object, fd_inotify_rm_watch, fd_inotify_state,
@@ -112,7 +115,7 @@ pub use signalfd::{
     SFD_CLOEXEC, SFD_NONBLOCK, SIGNALFD_SIGINFO_SIZE, Signalfd, fd_signalfd, fd_signalfd_object,
     fd_signalfd_update,
 };
-pub use socket::{fd_socket_install, fd_tcp_accepted};
+pub use socket::{fd_socket_install, fd_tcp_accepted, fd_tcp_accepted_with_limit};
 #[cfg(test)]
 pub(crate) use table::FD_TABLE_STATIC_BYTES;
 pub(crate) use table::same_open_file;

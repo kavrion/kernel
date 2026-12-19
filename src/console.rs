@@ -123,6 +123,81 @@ impl ConsoleState {
 
 static CONSOLE_STATE: SpinLock<ConsoleState> = SpinLock::new(ConsoleState::new());
 
+/// Maximum queued bytes from local (evdev) keyboard input.
+pub const KEYBOARD_INPUT_CAPACITY: usize = 256;
+
+struct KeyboardInput {
+    bytes: [u8; KEYBOARD_INPUT_CAPACITY],
+    head: usize,
+    len: usize,
+}
+
+impl KeyboardInput {
+    const fn new() -> Self {
+        Self {
+            bytes: [0u8; KEYBOARD_INPUT_CAPACITY],
+            head: 0,
+            len: 0,
+        }
+    }
+}
+
+static KEYBOARD_INPUT: SpinLock<KeyboardInput> = SpinLock::new(KeyboardInput::new());
+
+/// Callback invoked after the active virtual terminal changes.
+pub type VtSwitchHook = fn(u16);
+
+static VT_SWITCH_HOOK: SpinLock<Option<VtSwitchHook>> = SpinLock::new(None);
+
+/// Install a hook called with the new active VT number on every switch.
+pub fn set_vt_switch_hook(hook: VtSwitchHook) {
+    *VT_SWITCH_HOOK.lock() = Some(hook);
+}
+
+/// Remove the VT switch hook (used by host tests).
+pub fn clear_vt_switch_hook() {
+    *VT_SWITCH_HOOK.lock() = None;
+}
+
+/// Queue one translated keyboard byte for the foreground console/VT reader.
+///
+/// Returns `false` when the ring is full; the byte is dropped like a slow
+/// serial FIFO overrun and the caller may synthesize `SYN_DROPPED`.
+pub fn push_keyboard_input(byte: u8) -> bool {
+    let mut queue = KEYBOARD_INPUT.lock();
+    if queue.len >= KEYBOARD_INPUT_CAPACITY {
+        return false;
+    }
+    let tail = (queue.head + queue.len) % KEYBOARD_INPUT_CAPACITY;
+    queue.bytes[tail] = byte;
+    queue.len += 1;
+    true
+}
+
+/// Pop the oldest queued local keyboard byte.
+pub fn pop_keyboard_input() -> Option<u8> {
+    let mut queue = KEYBOARD_INPUT.lock();
+    if queue.len == 0 {
+        return None;
+    }
+    let byte = queue.bytes[queue.head];
+    queue.head = (queue.head + 1) % KEYBOARD_INPUT_CAPACITY;
+    queue.len -= 1;
+    Some(byte)
+}
+
+/// Whether local keyboard input has at least one pending byte.
+pub fn keyboard_has_input() -> bool {
+    KEYBOARD_INPUT.lock().len != 0
+}
+
+/// Discard every queued keyboard byte (for example on a VT switch).
+pub fn clear_keyboard_input() {
+    let mut queue = KEYBOARD_INPUT.lock();
+    queue.head = 0;
+    queue.len = 0;
+}
+
 /// Current terminal attributes of the console.
 pub fn console_termios() -> Termios {
     CONSOLE_STATE.lock().termios
@@ -181,7 +256,20 @@ pub fn console_vt_active() -> u16 {
 }
 
 pub fn set_console_vt_active(active: u16) {
-    CONSOLE_STATE.lock().vt_active = active;
+    let previous = {
+        let mut state = CONSOLE_STATE.lock();
+        let previous = state.vt_active;
+        state.vt_active = active;
+        previous
+    };
+    if previous != active {
+        // Bytes typed for the old VT must not leak into the new session.
+        clear_keyboard_input();
+        let hook = *VT_SWITCH_HOOK.lock();
+        if let Some(hook) = hook {
+            hook(active);
+        }
+    }
 }
 
 pub fn console_vt_graphics() -> bool {
@@ -212,6 +300,8 @@ pub fn set_console_vt_mode(mode: [u8; 8]) {
 #[cfg(test)]
 pub(crate) fn reset_console_state() {
     *CONSOLE_STATE.lock() = ConsoleState::new();
+    clear_keyboard_input();
+    clear_vt_switch_hook();
 }
 
 /// Serial console (COM1) on x86_64 bare metal; no-op on the host.
@@ -357,6 +447,38 @@ mod tests {
         termios.c_lflag &= !ISIG;
         assert_eq!(isig_signal(&termios, VINTR), None);
         assert_eq!((VINTR, VQUIT, VSUSP), (0x03, 0x1c, 0x1a));
+    }
+
+    #[test]
+    fn keyboard_queue_and_vt_switch_hook_are_coherent() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        reset_console_state();
+        fn record(active: u16) {
+            VT_LAST_ACTIVE.store(active, core::sync::atomic::Ordering::Relaxed);
+        }
+        static VT_LAST_ACTIVE: core::sync::atomic::AtomicU16 =
+            core::sync::atomic::AtomicU16::new(0);
+        set_vt_switch_hook(record);
+        assert!(push_keyboard_input(b'a'));
+        assert!(keyboard_has_input());
+        assert_eq!(pop_keyboard_input(), Some(b'a'));
+        assert!(!keyboard_has_input());
+        set_console_vt_active(2);
+        assert_eq!(
+            VT_LAST_ACTIVE.load(core::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        assert_eq!(console_vt_active(), 2);
+        // Switching clears pending bytes for the old VT.
+        assert!(push_keyboard_input(b'x'));
+        set_console_vt_active(1);
+        assert!(!keyboard_has_input());
+        reset_console_state();
+        assert_eq!(console_vt_active(), 1);
+        assert_eq!(
+            VT_LAST_ACTIVE.load(core::sync::atomic::Ordering::Relaxed),
+            1
+        );
     }
 
     #[test]

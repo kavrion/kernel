@@ -10,15 +10,14 @@ use alloc::vec::Vec;
 use kernel_abi::Errno;
 use kernel_core::arch::x86_64::syscall::USER_BASE;
 use kernel_core::mem::Frame;
-use kernel_core::paging::IdentityPageMemory;
-use kernel_core::user_space::{self, USER_HIGH_BASE, USER_HIGH_LIMIT};
+use kernel_core::user_space::{USER_HIGH_BASE, USER_HIGH_LIMIT};
 use kernel_core::{KernelError, KernelResult};
 
 use crate::user::USER_STACK_BOTTOM;
 
 use super::super::table::INIT_OK;
 use super::super::vma::{Vma, VmaKind};
-use super::{MEM_LOCK, PAGE, flush_user_tlb, mapping_target, with_table};
+use super::{MEM_LOCK, PAGE, flush_user_tlb, mapping_target, unmap_user_range_cow, with_table};
 
 fn vma_at(vmas: &super::super::vma::VmaTable, addr: u64) -> Option<Vma> {
     let slice = vmas.as_slice();
@@ -84,16 +83,7 @@ fn drop_private_range(root: Frame, index: usize, start: u64, end: u64) -> Kernel
         if !droppable {
             continue;
         }
-        crate::init::with_frames(|frames| {
-            let mut frames = &mut *frames;
-            user_space::unmap_user_range(
-                &mut IdentityPageMemory,
-                &mut frames,
-                root,
-                segment_start,
-                segment_end,
-            )
-        })?;
+        unmap_user_range_cow(root, segment_start, segment_end)?;
         flush_user_tlb(segment_start, segment_end);
     }
     Ok(())

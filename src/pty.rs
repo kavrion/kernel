@@ -46,7 +46,7 @@ use crate::console::{
 /// Capacity of each PTY queue and of the canonical edit buffer.
 pub const PTY_CAPACITY: usize = 4096;
 /// Maximum number of live PTY pairs.
-pub const PTY_MAX: usize = 16;
+pub const PTY_MAX: usize = 256;
 
 /// `OPOST` output newline mapping to CRLF.
 const ONLCR: u32 = 0x4;

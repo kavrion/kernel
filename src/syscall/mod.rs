@@ -23,6 +23,7 @@ mod io;
 mod ioprio;
 mod misc;
 mod misc_extra;
+pub(crate) use misc::{is_subreaper_pid, pdeathsig_for_pid};
 mod mm;
 mod mount_api;
 mod namespace;
@@ -82,7 +83,7 @@ use fs::{
     sys_ftruncate, sys_getcwd, sys_getdents, sys_getdents64, sys_linkat, sys_lstat, sys_mkdir,
     sys_mkdirat, sys_mknod, sys_mknodat, sys_mount, sys_newfstatat, sys_openat, sys_pivot_root,
     sys_preadv, sys_pwrite64, sys_pwritev, sys_readlink, sys_readlinkat, sys_rename, sys_renameat,
-    sys_renameat2, sys_rmdir, sys_stat, sys_statfs, sys_statx, sys_symlinkat, sys_sync,
+    sys_renameat2, sys_rmdir, sys_stat, sys_statfs, sys_statx, sys_symlinkat, sys_sync, sys_syncfs,
     sys_truncate, sys_umount2, sys_unlink, sys_unlinkat, sys_utimensat,
 };
 use fs_extra::{sys_copy_file_range, sys_fadvise64, sys_openat2, sys_setxattrat};
@@ -150,20 +151,27 @@ use xattr::{
 
 /// Maximum number of `argv` entries accepted by `execve`.
 ///
-/// systemd and udevd pass long argument lists; 128 entries per vector covers
-/// them while the initial stack builder still enforces the real byte budget
-/// and reports `E2BIG` when the frame does not fit.
-const MAX_EXEC_ARGS: usize = 128;
+/// Linux does not cap the entry count at a few hundred: the byte budget is
+/// the real limit. 4096 entries leave room for shell globs, build tools and
+/// JetBrains/Electron launchers while the stack builder still enforces the
+/// byte budget and reports `E2BIG` when the frame does not fit.
+const MAX_EXEC_ARGS: usize = 4096;
 /// Maximum number of `envp` entries accepted by `execve`.
-///
-/// Environments are larger than argument vectors (systemd exports many
-/// variables to udev workers), so `envp` has its own, larger entry limit.
-const MAX_EXEC_ENVP: usize = 256;
+const MAX_EXEC_ENVP: usize = 4096;
 /// Maximum length of one `argv`/`envp` string (excluding the NUL).
-const MAX_EXEC_STRING: usize = 4096;
+///
+/// Linux `MAX_ARG_STRLEN` is 32 pages = 128 KiB; long `-D` flags and script
+/// arguments from compilers and launchers rely on it.
+const MAX_EXEC_STRING: usize = 128 * 1024;
+/// Total byte budget for `argv`/`envp` strings and pointers (Linux `ARG_MAX`,
+/// 2 MiB). The initial stack builder enforces its own frame limit; this
+/// constant documents the ABI budget used by callers and tests.
+const MAX_EXEC_TOTAL: usize = 2 * 1024 * 1024;
 
-const _: () = assert!(MAX_EXEC_ARGS > 32);
+const _: () = assert!(MAX_EXEC_ARGS >= 4096);
 const _: () = assert!(MAX_EXEC_ENVP >= MAX_EXEC_ARGS);
+const _: () = assert!(MAX_EXEC_STRING == 128 * 1024);
+const _: () = assert!(MAX_EXEC_TOTAL == 2 * 1024 * 1024);
 /// Syscall numbers covered by the one-shot `ENOSYS` log (8 * 64 = 512).
 const ENOSYS_SLOTS: usize = 8;
 
@@ -185,6 +193,18 @@ const PR_GET_NO_NEW_PRIVS: u64 = 39;
 const SYS_GETPRIORITY: u64 = 140;
 const SYS_SETPRIORITY: u64 = 141;
 const SYS_VHANGUP: u64 = 153;
+
+/// Read a per-process resource limit maintained by the syscall layer.
+///
+/// The `prlimit64` implementation lives in `syscall::process`; process and
+/// descriptor enforcement hooks use this accessor so a limit lowered by
+/// `prlimit64` takes effect on `mmap`, `brk`, `fork` and `fd` allocation.
+pub(crate) fn limit_of_pid_for_enforcement(
+    pid: u64,
+    resource: u64,
+) -> Option<kernel_abi::structs::Rlimit> {
+    process::limit_of_pid(pid, resource).ok()
+}
 
 /// Maximum number of entries accepted by `readv`/`writev` (Linux `UIO_MAXIOV`).
 const MAX_IOV_COUNT: u64 = 1024;
@@ -267,11 +287,6 @@ const MAP_ANONYMOUS: u64 = 0x20;
 
 /// One bit per syscall number already reported as unimplemented.
 static ENOSYS_SEEN: [AtomicU64; ENOSYS_SLOTS] = [const { AtomicU64::new(0) }; ENOSYS_SLOTS];
-
-/// xorshift64* state, seeded lazily from TSC, PID and the output pointer.
-static RANDOM_STATE: AtomicU64 = AtomicU64::new(0);
-const RANDOM_FALLBACK_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
-const XORSHIFT_MULTIPLIER: u64 = 0x2545_f491_4f6c_dd1d;
 
 /// Dispatch a syscall by number and account its kernel execution time.
 ///
@@ -454,6 +469,7 @@ fn dispatch_inner(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: 
         nr::FTRUNCATE => sys_ftruncate(a1, a2),
         nr::FALLOCATE => sys_fallocate(a1, a2, a3, a4),
         nr::SYNC => sys_sync(),
+        nr::SYNC_FS => sys_syncfs(a1),
         nr::UTIMENSAT => sys_utimensat(a1, a2, a3, a4),
         nr::SETXATTR => sys_setxattr(a1, a2, a3, a4, a5),
         nr::SETXATTRAT => sys_setxattrat(a1, a2, a3, a4, a5, a6),

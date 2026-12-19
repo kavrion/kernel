@@ -36,6 +36,7 @@ use kernel_abi::types::{Mode, Off, seek};
 use kernel_core::arch::x86_64::syscall::{current_frame, reset_frame_for_exec};
 use kernel_core::paging::{IdentityPageMemory, PageTableBuilder};
 use kernel_core::{KernelError, KernelResult};
+use kernel_fs::mount::{MountFlags, covering_mount};
 use kernel_fs::vfs::{File, FileType};
 use kernel_libs::cpio::CpioArchive;
 use kernel_libs::elf::{EHDR_SIZE, ET_DYN, Elf64Header, ElfError, PHDR_SIZE, ProgramHeader};
@@ -47,7 +48,11 @@ use crate::user::{self, LoadedUser};
 /// Maximum number of initramfs symlinks followed by one `execve`.
 const MAX_EXEC_SYMLINKS: usize = 8;
 /// Upper bound for a VFS executable read into the kernel heap.
-const MAX_EXECUTABLE_BYTES: u64 = 64 * 1024 * 1024;
+///
+/// Matches the 256 MiB high main-image window; larger files only need their
+/// loadable ELF prefix up to this bound (debug sections after the segments
+/// are never read).
+const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Execute `path` with `argv` and `envp`, replacing the current image.
 ///
@@ -64,12 +69,23 @@ pub fn execve(path: &str, argv: &[String], envp: &[String]) -> KernelResult<()> 
     execve_with_meta(path, argv, envp).map(|_| ())
 }
 
+/// Mount flags covering `path` in the calling mount namespace.
+fn mount_flags_for_path(path: &str) -> MountFlags {
+    let mounts = crate::vfs::mount_table();
+    covering_mount(&mounts, path)
+        .map(|mount| mount.flags())
+        .unwrap_or_default()
+}
+
 /// Like [`execve`] but returns the executable's credential metadata for the
 /// post-exec capabilities/setuid update.
 pub fn execve_with_meta(path: &str, argv: &[String], envp: &[String]) -> KernelResult<ExecImage> {
     let frame = current_frame().ok_or(KernelError::InvalidArgument)?;
     let old_root = crate::process::current_root().ok_or(KernelError::InvalidArgument)?;
     let fs_root = crate::process::current_fs_root();
+    if mount_flags_for_path(path).contains(MountFlags::NOEXEC) {
+        return Err(KernelError::PermissionDenied);
+    }
 
     // Inside a chroot the VFS rootfs is authoritative. At the boot root the
     // initramfs archive is authoritative: its `/usr`, `/lib` and `/lib64`
@@ -121,7 +137,8 @@ pub fn execve_with_meta(path: &str, argv: &[String], envp: &[String]) -> KernelR
             let auxv = auxv_for(plan, interpreter.as_ref().map(|(_, plan)| plan));
             // Validate the size before allocating the stack buffer.
             dynamic::stack_size(argv, envp, path).ok_or(KernelError::Abi(Errno::E2BIG))?;
-            let random = dynamic::random_bytes();
+            let _legacy_random = dynamic::random_bytes as fn() -> [u8; 16];
+            let random = crate::crypto::random::at_random();
             Some(
                 dynamic::build_stack(argv, envp, path, &auxv, &random)
                     .map_err(|error| map_elf_error(error, Errno::E2BIG))?,
@@ -397,6 +414,9 @@ fn load_interpreter_in_root(
     path: &str,
 ) -> KernelResult<(Vec<u8>, InterpPlan)> {
     let global = crate::vfs::resolve_root_path(root, cwd, path, true)?;
+    if mount_flags_for_path(&global).contains(MountFlags::NOEXEC) {
+        return Err(KernelError::PermissionDenied);
+    }
     let image = read_interpreter(&global)?;
     let header = Elf64Header::parse(&image).map_err(|_| enoexec())?;
     let plan = dynamic::plan_interp(&header, &image).ok_or_else(enoexec)?;

@@ -36,31 +36,33 @@
 //! devuelve `EAGAIN`; el descriptor es legible en `poll` mientras queden
 //! datagramas.
 //!
-//! Current limits: `recv`/`recvfrom` sleep until a datagram or segment
-//! arrives (or a signal cancels them with `EINTR`), except with `MSG_DONTWAIT`,
-//! which returns `EAGAIN`; `send`/`write` never sleep in this phase (TCP
-//! accepts at most one MSS and UDP retries ARP a bounded number of times), so
-//! `MSG_DONTWAIT`/`MSG_NOSIGNAL` are accepted and ignored on send. `MSG_PEEK`
-//! is only honored by the netlink `MSG_PEEK|MSG_TRUNC` size probe; other
-//! receives remain destructive. `recvmsg`/`sendmsg` exist for every socket
-//! family and attach `SCM_CREDENTIALS`, `SCM_RIGHTS` (`AF_UNIX`) and receive
-//! timestamp cmsgs (`SO_TIMESTAMP*`, `SO_TIMESTAMPNS*`, `SO_TIMESTAMPING*`
-//! OLD/NEW) when enabled. Cross-slot `SCM_RIGHTS` delivery installs the same
-//! shared `FdObject` reference in the receiver table through
-//! `fd::fd_dup_from`, so sockets, pipes and files keep the shared open-file
-//! description semantics (socket options, accept/listen, cursor and flags).
-//! TCP implements
-//! passive `listen`/`accept` (with `accept4`/`SOCK_CLOEXEC` and
-//! `SOCK_NONBLOCK` stored on the accepted descriptor), but still has no
-//! retransmission, timers or dynamic window, and the stack only understands
-//! one interface, configured from the boot DHCP lease or the static fallback
-//! above. DHCP renewal after boot is not implemented. TCP `connect` exhausts a
-//! bounded number of drains and returns `EAGAIN` so the socket can retry.
-//! [`SockOptions`] stores the `setsockopt`/`getsockopt` values including the
-//! timestamp flags, `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_PEERCRED`,
-//! `SO_RCVBUF`/`SO_SNDBUF` (doubled and clamped like Linux, with the
-//! `*BUFFORCE` variants gated by `CAP_NET_ADMIN`) and timeout hints;
-//! `SO_ATTACH_FILTER` is accepted structurally as a no-op.
+//! Current limits: `recv`/`recvfrom`/`recvmsg` sleep through
+//! `Pending::NetRead` until data/EOF (or a signal cancels with `EINTR`);
+//! `MSG_DONTWAIT`/`SOCK_NONBLOCK` return `EAGAIN`, `MSG_PEEK` is honored on
+//! TCP and non-zero `SO_RCVTIMEO` bounds a local poll loop. `send`/`write`
+//! accept TCP bytes into the stack send queue (128 KiB default or `SO_SNDBUF`)
+//! and report partial writes/backpressure; `SO_SNDTIMEO` bounds connect and
+//! full-buffer waits. `recvmsg`/`sendmsg` exist for every socket family and
+//! attach `SCM_CREDENTIALS`, `SCM_RIGHTS` (`AF_UNIX`) and receive timestamp
+//! cmsgs (`SO_TIMESTAMP*`, `SO_TIMESTAMPNS*`, `SO_TIMESTAMPING*` OLD/NEW) when
+//! enabled. Cross-slot `SCM_RIGHTS` delivery installs the same shared
+//! `FdObject` reference in the receiver table through `fd::fd_dup_from`, so
+//! sockets, pipes and files keep the shared open-file description semantics.
+//! TCP implements reliable active/passive connections (retransmission/RTO,
+//! out-of-order reassembly, dynamic receive window, peer window, keepalive,
+//! `TIME_WAIT`, `SO_ERROR`/ICMP error delivery) and `listen`/`accept` with
+//! `accept4` flags. The stack understands one interface configured from the
+//! boot DHCP lease, the static fallback or netlink mutations; DHCP
+//! renewal/rebinding updates IP/mask/gateway/DNS in memory (the
+//! `resolv.conf` file is still written at boot by `init`). [`SockOptions`]
+//! stores and applies `SO_KEEPALIVE`/`TCP_KEEP*`, `SO_RCVBUF`/`SO_SNDBUF`
+//! (doubled and clamped like Linux), `*BUFFORCE` with `CAP_NET_ADMIN`,
+//! `SO_BINDTODEVICE` (validated against `lo`/the active NIC with `CAP_NET_RAW`),
+//! `SO_PRIORITY`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `IP_TOS`, `IP_RECVTTL`/
+//! `IP_RETOPTS`/`IP_PKTINFO`, timestamps, `SO_PASSRIGHTS`, `SO_PASSPIDFD`,
+//! `SO_PEERCRED` and `TCP_NODELAY`; `SO_ATTACH_FILTER` is accepted
+//! structurally as a no-op. `SO_RCVTIMEO` on a sleeping receive uses a bounded
+//! polling loop in this phase (no scheduler deadline in `Pending::NetRead`).
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -106,6 +108,7 @@ use crate::virtio_net::VirtioNet;
 
 mod boot_dhcp;
 pub(crate) mod cmsg;
+mod dhcp_runtime;
 mod icmp_socket;
 mod net_socket;
 mod netlink_socket;
@@ -114,6 +117,7 @@ pub mod rights;
 mod route;
 mod sockopt;
 mod tcp_socket;
+mod udp_socket;
 mod uevent;
 mod unix_socket;
 pub use icmp_socket::IcmpSocket;
@@ -125,16 +129,18 @@ pub(crate) use icmp_socket::{
 pub use net_socket::{AcceptedSocket, NetSocket};
 pub use netlink_socket::NetlinkSocket;
 pub use sockopt::{
-    DEFAULT_SOCKET_BUF, IP_TOS, IPPROTO_IP, SO_ACCEPTCONN, SO_ATTACH_FILTER, SO_DETACH_FILTER,
-    SO_DOMAIN, SO_ERROR, SO_KEEPALIVE, SO_PASSCRED, SO_PASSPIDFD, SO_PASSRIGHTS, SO_PEERCRED,
-    SO_PEERGROUPS, SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDBUF,
+    DEFAULT_SOCKET_BUF, IFNAMSIZ, IP_PKTINFO, IP_RECVTTL, IP_RETOPTS, IP_TOS, IPPROTO_IP,
+    IPPROTO_TCP, SO_ACCEPTCONN, SO_ATTACH_FILTER, SO_BINDTODEVICE, SO_DETACH_FILTER, SO_DOMAIN,
+    SO_ERROR, SO_KEEPALIVE, SO_PASSCRED, SO_PASSPIDFD, SO_PASSRIGHTS, SO_PEERCRED, SO_PEERGROUPS,
+    SO_PRIORITY, SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDBUF,
     SO_SNDBUFFORCE, SO_SNDTIMEO, SO_TIMESTAMP, SO_TIMESTAMP_NEW, SO_TIMESTAMP_OLD, SO_TIMESTAMPING,
     SO_TIMESTAMPING_NEW, SO_TIMESTAMPING_OLD, SO_TIMESTAMPNS, SO_TIMESTAMPNS_NEW,
     SO_TIMESTAMPNS_OLD, SO_TYPE, SOCKOPT_INT_LEN, SOCKOPT_TIMESTAMPING_LEN, SOCKOPT_TIMEVAL_LEN,
     SOF_TIMESTAMPING_RX_SOFTWARE, SOF_TIMESTAMPING_SOFTWARE, SOL_SOCKET, SockOptValue, SockOptions,
-    TCP_NODELAY, TimestampState,
+    TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_NODELAY, TimestampState,
 };
 pub use tcp_socket::TcpSocket;
+pub use udp_socket::UdpSocket;
 pub use unix_socket::UnixSocket;
 
 /// Dirección IPv4 asignada a la interfaz de red activa.
@@ -284,12 +290,20 @@ pub fn init() -> KernelResult<()> {
     let device = Arc::new(device);
     let mac = device.mac();
     let mut probe_stack = NetStack::new(Arc::clone(&device), UNCONFIGURED);
-    let lease = boot_dhcp::probe(&mut probe_stack, mac);
+    let probe = boot_dhcp::probe(&mut probe_stack, mac);
     drop(probe_stack);
+    let lease = probe.as_ref().map(|(_, lease)| *lease);
     let boot = boot_dhcp::BootNetwork::decide(lease, NET_CONFIG);
     crate::console::EARLY_CONSOLE.write_str(&boot.log_line());
     *BOOT.lock() = Some(boot);
-    *slot = Some(NetStack::new(device, boot.config));
+    let mut stack = NetStack::new(device, boot.config);
+    if let Some((client, lease)) = probe
+        && stack.udp_bind(kernel_net::dhcp::DHCP_CLIENT_PORT).is_ok()
+    {
+        let now_ms = kernel_core::arch::monotonic_nanos() / 1_000_000;
+        dhcp_runtime::install(client, lease, boot.config, mac, now_ms);
+    }
+    *slot = Some(stack);
     drop(slot);
     route::broadcast_inventory();
     preload_arp(boot.config);
@@ -355,8 +369,36 @@ pub fn is_up() -> bool {
 }
 
 /// Active interface configuration; the static one before [`init`].
-fn active_config() -> NetConfig {
+pub(crate) fn active_config() -> NetConfig {
     BOOT.lock().as_ref().map_or(NET_CONFIG, |boot| boot.config)
+}
+
+/// Apply a configuration change to both the stack and the boot snapshot.
+///
+/// Used by DHCP renewal and netlink address/route mutations; a changed
+/// subnet or gateway invalidates the stack ARP cache.
+pub(crate) fn set_active_config(config: NetConfig) {
+    if let Some(stack) = STACK.lock().as_mut() {
+        stack.set_config(config);
+    }
+    let mut boot = BOOT.lock();
+    match boot.as_mut() {
+        Some(entry) => entry.config = config,
+        None => {
+            *boot = Some(boot_dhcp::BootNetwork {
+                config,
+                source: boot_dhcp::BootSource::StaticFallback,
+            });
+        }
+    }
+}
+
+/// Whether `name` is a live interface name (`lo` or the active NIC).
+pub(crate) fn interface_exists(name: &str) -> bool {
+    if name == "lo" {
+        return true;
+    }
+    interface_name().as_deref() == Some(name)
 }
 
 /// Active local IP, after applying the DHCP lease when there was one.
@@ -383,18 +425,78 @@ pub fn resolv_conf() -> Option<String> {
 ///
 /// No bloquea: [`crate::virtio_net::VirtioNet::recv`] solo consulta el anillo
 /// `used` y [`crate::e1000e::E1000eNet::recv`] recicla TX y consulta el anillo
-/// RX. Devuelve `true` si al menos una trama fue procesada; en ese caso,
+/// RX. También ejecuta los temporizadores TCP y el cliente DHCP de
+/// renovación/rebinding. Devuelve `true` si hubo actividad; en ese caso,
 /// después de soltar el lock de la pila, despierta a los waiters de red.
 /// Sin pila es un no-op que devuelve `false`.
 pub fn poll() -> bool {
+    let now_ms = kernel_core::arch::monotonic_nanos() / 1_000_000;
+    let mut config_update = None;
     let active = {
         let mut slot = STACK.lock();
-        slot.as_mut().is_some_and(|stack| stack.poll())
+        slot.as_mut().is_some_and(|stack| {
+            let mut activity = stack.poll();
+            activity |= dhcp_runtime::service(stack, now_ms, &mut config_update);
+            activity
+        })
     };
+    if let Some(config) = config_update {
+        if let Some(boot) = BOOT.lock().as_mut() {
+            boot.config = config;
+        }
+        route::broadcast_inventory();
+    }
     if active {
         crate::process::wake_net_waiters();
     }
     active
+}
+
+/// Read-only snapshot of the active network state for future `/proc/net`.
+#[derive(Clone, Debug)]
+pub struct NetworkSnapshot {
+    pub config: NetConfig,
+    pub interface: Option<String>,
+    pub mac: Option<MacAddr>,
+    pub mtu: usize,
+    pub up: bool,
+    pub stats: kernel_net::stack::NetStats,
+    pub arp: alloc::vec::Vec<kernel_net::arp::ArpEntry>,
+    pub udp_ports: alloc::vec::Vec<u16>,
+    pub tcp: alloc::vec::Vec<kernel_net::stack::TcpConnectionInfo>,
+}
+
+/// Collect the current network state without mutating the stack.
+pub fn snapshot() -> NetworkSnapshot {
+    let mut snapshot = NetworkSnapshot {
+        config: NET_CONFIG,
+        interface: None,
+        mac: None,
+        mtu: 0,
+        up: false,
+        stats: kernel_net::stack::NetStats::default(),
+        arp: alloc::vec::Vec::new(),
+        udp_ports: alloc::vec::Vec::new(),
+        tcp: alloc::vec::Vec::new(),
+    };
+    {
+        let slot = STACK.lock();
+        if let Some(stack) = slot.as_ref() {
+            let device = stack.device();
+            snapshot.config = active_config();
+            snapshot.interface = Some(String::from(device.name()));
+            snapshot.mac = Some(device.mac());
+            snapshot.mtu = device.mtu();
+            snapshot.up = stack.link_up();
+            snapshot.stats = stack.stats();
+            snapshot.arp = stack.arp_cache().entries().to_vec();
+            snapshot.udp_ports = stack.udp_ports();
+            snapshot.tcp = stack.tcp_connections();
+        } else {
+            snapshot.config = active_config();
+        }
+    }
+    snapshot
 }
 
 /// Ejecuta `f` con la pila global bloqueada.
@@ -402,6 +504,72 @@ fn with_stack<R>(f: impl FnOnce(&mut NetStack<Nic>) -> KernelResult<R>) -> Kerne
     let mut slot = STACK.lock();
     let stack = slot.as_mut().ok_or(KernelError::Abi(Errno::ENETDOWN))?;
     f(stack)
+}
+
+/// Toma y limpia el error asíncrono de la conexión TCP (`SO_ERROR`/I/O).
+fn tcp_take_error(port: u16) -> Option<Errno> {
+    STACK
+        .lock()
+        .as_mut()
+        .and_then(|stack| stack.tcp_take_error(port))
+}
+
+/// Consulta el error asíncrono de la conexión TCP sin consumirlo.
+fn tcp_error(port: u16) -> Option<Errno> {
+    STACK
+        .lock()
+        .as_ref()
+        .and_then(|stack| stack.tcp_error(port))
+}
+
+/// Configura keepalive en la conexión TCP.
+fn tcp_set_keepalive(port: u16, idle_ms: u64, interval_ms: u64, count: u32) {
+    if let Some(stack) = STACK.lock().as_mut() {
+        stack.tcp_set_keepalive(port, idle_ms, interval_ms, count);
+    }
+}
+
+/// Desactiva keepalive en la conexión TCP.
+fn tcp_clear_keepalive(port: u16) {
+    if let Some(stack) = STACK.lock().as_mut() {
+        stack.tcp_clear_keepalive(port);
+    }
+}
+
+/// Aplica el límite de buffer de envío TCP.
+fn tcp_set_send_buffer(port: u16, bytes: usize) {
+    if let Some(stack) = STACK.lock().as_mut() {
+        stack.tcp_set_send_buffer(port, bytes);
+    }
+}
+
+/// Aplica el límite de buffer de recepción TCP.
+fn tcp_set_recv_buffer(port: u16, bytes: usize) {
+    if let Some(stack) = STACK.lock().as_mut() {
+        stack.tcp_set_recv_buffer(port, bytes);
+    }
+}
+
+/// Aplica el TOS IPv4 a los segmentos TCP de `port`.
+fn tcp_set_tos(port: u16, tos: u8) {
+    if let Some(stack) = STACK.lock().as_mut() {
+        stack.tcp_set_tos(port, tos);
+    }
+}
+
+/// Aplica el TOS IPv4 a los datagramas UDP de `port`.
+fn udp_set_tos(port: u16, tos: u8) {
+    if let Some(stack) = STACK.lock().as_mut() {
+        stack.udp_set_tos(port, tos);
+    }
+}
+
+/// Toma y limpia el error asíncrono del socket UDP (`SO_ERROR`/recv).
+fn udp_take_error(port: u16) -> Option<Errno> {
+    STACK
+        .lock()
+        .as_mut()
+        .and_then(|stack| stack.udp_take_error(port))
 }
 
 /// Reserva un puerto UDP efímero.
@@ -560,310 +728,25 @@ fn icmp_readable(handle: u32) -> bool {
         .is_some_and(|stack| stack.icmp_readable(handle))
 }
 
-/// Estado mutable de un [`UdpSocket`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct UdpState {
-    port: Option<u16>,
-    peer: Option<(Ipv4Addr, u16)>,
-    nonblock: bool,
+/// Interface binding rule shared by UDP/TCP sockets.
+fn bind_device_allows(options: &SockOptions, dst: Ipv4Addr) -> bool {
+    let name = options.bind_device();
+    if name.is_empty() {
+        return true;
+    }
+    if name == "lo" {
+        return dst.is_loopback() || dst == local_ip();
+    }
+    interface_name().as_deref() == Some(name) && !dst.is_loopback()
 }
 
-/// Socket UDP del ABI Linux sobre la pila global.
-///
-/// El número de puerto y el peer viven en un [`SpinLock`] propio; las
-/// operaciones de red se delegan en la pila global después de soltar o de
-/// mantener ese lock según el orden `socket -> STACK` (nunca al revés). Es
-/// seguro compartirlo entre descriptores duplicados y procesos por `fork`.
-pub struct UdpSocket {
-    state: SpinLock<UdpState>,
-    options: SpinLock<SockOptions>,
-}
-
-impl UdpSocket {
-    /// Crea un socket sin puerto ni peer.
-    pub const fn new() -> Self {
-        Self {
-            state: SpinLock::new(UdpState {
-                port: None,
-                peer: None,
-                nonblock: false,
-            }),
-            options: SpinLock::new(SockOptions::new()),
-        }
+/// Convert a `SO_RCVTIMEO` millisecond value into an absolute deadline.
+fn recv_deadline(timeout_ms: u64) -> Option<u64> {
+    if timeout_ms == 0 {
+        return None;
     }
-
-    /// Bind the socket to `ip:port`.
-    ///
-    /// Only `0.0.0.0` or the active interface IP (DHCP lease or static
-    /// fallback) is accepted; port 0 reserves an ephemeral port. An already
-    /// bound socket returns `EINVAL`.
-    pub fn bind(&self, ip: Ipv4Addr, port: u16) -> KernelResult<()> {
-        if !ip.is_unspecified() && ip != local_ip() {
-            return Err(KernelError::Abi(Errno::EADDRNOTAVAIL));
-        }
-        let mut state = self.state.lock();
-        if state.port.is_some() {
-            return Err(KernelError::InvalidArgument);
-        }
-        let port = if port == 0 {
-            udp_alloc()?
-        } else {
-            udp_bind(port)?;
-            port
-        };
-        state.port = Some(port);
-        Ok(())
-    }
-
-    /// Stored `O_NONBLOCK`/`SOCK_NONBLOCK` state shared by descriptor aliases.
-    pub fn nonblock(&self) -> bool {
-        self.state.lock().nonblock
-    }
-
-    /// Update the `O_NONBLOCK` status flag of this open socket description.
-    pub fn set_nonblock(&self, nonblock: bool) {
-        self.state.lock().nonblock = nonblock;
-    }
-
-    /// Fija el destino por defecto y enlaza un puerto efímero si hace falta.
-    pub fn connect(&self, dst: (Ipv4Addr, u16)) -> KernelResult<()> {
-        self.ensure_bound()?;
-        self.state.lock().peer = Some(dst);
-        Ok(())
-    }
-
-    /// Envía un datagrama a `dst`, enlazando un puerto efímero si hace falta.
-    ///
-    /// Un ARP sin resolver se tolera drenando la pila un número acotado de
-    /// veces; si no se resuelve, devuelve `EAGAIN`.
-    pub fn send_to(&self, dst: (Ipv4Addr, u16), data: &[u8]) -> KernelResult<()> {
-        let local = self.ensure_bound()?;
-        send_with_arp_retry(local, dst.0, dst.1, data)
-    }
-
-    /// Envía al peer fijado por [`connect`](Self::connect).
-    ///
-    /// Sin peer devuelve `EADDRNOTAVAIL`; sin pila, `ENETDOWN`.
-    pub fn send(&self, data: &[u8]) -> KernelResult<()> {
-        if !is_up() {
-            return Err(KernelError::Abi(Errno::ENETDOWN));
-        }
-        let peer = self
-            .state
-            .lock()
-            .peer
-            .ok_or(KernelError::Abi(Errno::EADDRNOTAVAIL))?;
-        self.send_to(peer, data)
-    }
-
-    /// Recibe un datagrama, filtrando por el peer si está conectado.
-    ///
-    /// Sin datos devuelve `Ok(None)`; la capa de descriptores lo convierte en
-    /// un [`crate::process::Pending::NetRead`] bloqueante. Cuando la llamada
-    /// viene del completion (con `PROCESSES` tomado) no drena la NIC: la trama
-    /// que despertó al proceso ya está en la cola. Sin pila devuelve
-    /// `ENETDOWN`.
-    pub fn recv(&self, buf: &mut [u8]) -> KernelResult<Option<(Ipv4Addr, u16, usize)>> {
-        if !is_up() {
-            return Err(KernelError::Abi(Errno::ENETDOWN));
-        }
-        let Some(port) = self.state.lock().port else {
-            return Ok(None);
-        };
-        let peer = self.state.lock().peer;
-        if !crate::process::completion_active() {
-            poll();
-        }
-        loop {
-            let Some((src, src_port, len)) = udp_recv(port, buf)? else {
-                return Ok(None);
-            };
-            if peer.is_none_or(|(ip, port)| ip == src && port == src_port) {
-                return Ok(Some((src, src_port, len)));
-            }
-            // Datagrama de otro origen: se descarta y se sigue con la cola.
-        }
-    }
-
-    /// Recibe un datagrama sin filtrar por peer y devuelve su origen.
-    ///
-    /// Como [`recv`](Self::recv), no drena la NIC cuando corre desde el
-    /// completion de un [`crate::process::Pending::NetRead`].
-    pub fn recv_from(&self, buf: &mut [u8]) -> KernelResult<Option<(Ipv4Addr, u16, usize)>> {
-        if !is_up() {
-            return Err(KernelError::Abi(Errno::ENETDOWN));
-        }
-        let Some(port) = self.state.lock().port else {
-            return Ok(None);
-        };
-        if !crate::process::completion_active() {
-            poll();
-        }
-        udp_recv(port, buf)
-    }
-
-    /// Dirección local enlazada, o `None` si el socket no tiene puerto.
-    pub fn local_addr(&self) -> Option<(Ipv4Addr, u16)> {
-        self.state.lock().port.map(|port| (local_ip(), port))
-    }
-
-    /// Peer fijado por [`connect`](Self::connect).
-    pub fn peer_addr(&self) -> Option<(Ipv4Addr, u16)> {
-        self.state.lock().peer
-    }
-
-    /// Readiness de lectura (`POLLIN`).
-    ///
-    /// Drena la pila antes de consultar la cola para que un `poll` del usuario
-    /// vea los datagramas ya recibidos por el dispositivo. Durante el
-    /// completion de `poll`/`epoll` (con `PROCESSES` tomado) solo consulta la
-    /// cola, porque drenar desde ahí podría intentar despertar waiters.
-    pub fn readable(&self) -> bool {
-        if !is_up() {
-            return false;
-        }
-        let Some(port) = self.state.lock().port else {
-            return false;
-        };
-        if !crate::process::completion_active() {
-            poll();
-        }
-        udp_readable(port)
-    }
-
-    /// Readiness de escritura (`POLLOUT`).
-    ///
-    /// Un socket UDP siempre puede escribir mientras la pila exista; el
-    /// enlace efímero se hace en el primer envío.
-    pub fn writable(&self) -> bool {
-        is_up()
-    }
-
-    /// Store one `setsockopt` value on this UDP socket.
-    ///
-    /// The value is only recorded; queue sizes and timeouts are hints in this
-    /// phase. Unsupported level/option pairs keep the `ENOPROTOOPT` of
-    /// [`SockOptions::set`], and `TCP_NODELAY` is rejected because the socket
-    /// is not a stream.
-    pub fn set_option(&self, level: u64, optname: u64, value: SockOptValue) -> Result<(), Errno> {
-        self.options.lock().set(level, optname, value, false)
-    }
-
-    /// Answer one stored `getsockopt` value on this UDP socket.
-    pub fn get_option(&self, level: u64, optname: u64) -> Result<SockOptValue, Errno> {
-        self.options.lock().get(level, optname, false)
-    }
-
-    /// Receive timestamp configuration for `recvmsg(2)`.
-    pub fn timestamp_state(&self) -> TimestampState {
-        self.options.lock().timestamp_state()
-    }
-
-    /// Enlaza un puerto efímero si el socket todavía no tiene uno.
-    fn ensure_bound(&self) -> KernelResult<u16> {
-        let mut state = self.state.lock();
-        if let Some(port) = state.port {
-            return Ok(port);
-        }
-        let port = udp_alloc()?;
-        state.port = Some(port);
-        Ok(port)
-    }
-}
-
-impl Default for UdpSocket {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for UdpSocket {
-    fn drop(&mut self) {
-        let port = self.state.lock().port.take();
-        if let Some(port) = port {
-            udp_unbind(port);
-        }
-    }
+    Some(kernel_core::arch::monotonic_nanos().saturating_add(timeout_ms.saturating_mul(1_000_000)))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn poll_without_a_stack_reports_no_activity() {
-        assert!(!poll());
-    }
-
-    #[test]
-    fn next_hop_uses_the_gateway_only_off_link() {
-        assert_eq!(next_hop(NET_IP), NET_IP);
-        assert_eq!(
-            next_hop(Ipv4Addr::new(10, 0, 2, 2)),
-            Ipv4Addr::new(10, 0, 2, 2)
-        );
-        assert_eq!(
-            next_hop(Ipv4Addr::new(10, 0, 2, 255)),
-            Ipv4Addr::new(10, 0, 2, 255)
-        );
-        assert_eq!(next_hop(Ipv4Addr::new(10, 0, 3, 1)), NET_GATEWAY);
-        assert_eq!(next_hop(Ipv4Addr::BROADCAST), Ipv4Addr::BROADCAST);
-    }
-
-    #[test]
-    fn socket_without_stack_addresses_and_readiness() {
-        let socket = UdpSocket::new();
-        assert_eq!(socket.local_addr(), None);
-        assert_eq!(socket.peer_addr(), None);
-        assert!(!socket.readable());
-        assert!(!socket.writable());
-        assert_eq!(
-            socket.send(b"x").unwrap_err(),
-            KernelError::Abi(Errno::ENETDOWN)
-        );
-        assert_eq!(
-            socket.recv(&mut [0u8; 1]).unwrap_err(),
-            KernelError::Abi(Errno::ENETDOWN)
-        );
-        assert_eq!(
-            socket.bind(Ipv4Addr::new(192, 0, 2, 1), 0).unwrap_err(),
-            KernelError::Abi(Errno::EADDRNOTAVAIL)
-        );
-        assert_eq!(
-            socket.bind(Ipv4Addr::ANY, 0).unwrap_err(),
-            KernelError::Abi(Errno::ENETDOWN)
-        );
-    }
-
-    #[test]
-    fn tcp_socket_without_stack_reports_enetdown_and_no_peer() {
-        let socket = TcpSocket::new();
-        assert_eq!(socket.local_addr(), None);
-        assert_eq!(socket.peer_addr(), None);
-        assert!(!socket.readable());
-        assert!(!socket.writable());
-        assert_eq!(
-            socket
-                .connect((Ipv4Addr::new(10, 0, 2, 2), 45_679))
-                .unwrap_err(),
-            KernelError::Abi(Errno::ENETDOWN)
-        );
-        assert_eq!(
-            socket.send(b"ping").unwrap_err(),
-            KernelError::Abi(Errno::ENETDOWN)
-        );
-        assert_eq!(
-            socket.read(&mut [0u8; 1]).unwrap_err(),
-            KernelError::Abi(Errno::ENETDOWN)
-        );
-        assert_eq!(socket.shutdown(0), Ok(()));
-        assert_eq!(
-            socket.bind(Ipv4Addr::new(192, 0, 2, 1), 0).unwrap_err(),
-            KernelError::Abi(Errno::EADDRNOTAVAIL)
-        );
-        assert_eq!(
-            socket.bind(Ipv4Addr::ANY, 0).unwrap_err(),
-            KernelError::Abi(Errno::ENETDOWN)
-        );
-    }
-}
+mod tests;

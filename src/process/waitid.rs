@@ -10,7 +10,6 @@ use kernel_core::{KernelError, KernelResult};
 
 use crate::signals::{SIGCHLD, SIGCONT};
 
-use super::MAX_PROCESSES;
 use super::pending::{Pending, PendingOutcome, clear_pending, set_pending};
 use super::table::{PROCESSES, Process, ProcessTable};
 use super::wait::{
@@ -139,7 +138,7 @@ fn put_i32(bytes: &mut [u8], offset: usize, value: i32) {
 
 /// Reap (or only report) a matching zombie, returning `(event, has_child)`.
 fn waitid_exited(
-    slots: &mut [Option<Process>; MAX_PROCESSES],
+    slots: &mut [Option<Process>],
     parent: u64,
     parent_pgid: u64,
     pid: i64,
@@ -200,7 +199,7 @@ fn waitid_exited(
 
 /// Report a pending stop or continue event without reaping.
 fn waitid_child_event(
-    slots: &mut [Option<Process>; MAX_PROCESSES],
+    slots: &mut [Option<Process>],
     parent: u64,
     parent_pgid: u64,
     pid: i64,

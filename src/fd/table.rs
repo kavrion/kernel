@@ -7,6 +7,7 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -32,16 +33,14 @@ use super::timerfd::Timerfd;
 
 /// Maximum number of descriptors per process.
 ///
-/// The previous limit of 64 descriptors was too small for systemd services
-/// that keep unit files, journal sockets, timers and pidfds open at the same
-/// time, which surfaced as `Too many open files` during boot. 512 leaves room
-/// for those workloads. The descriptor tables themselves are heap-backed and
-/// allocated lazily per process slot (`FD_MAX * size_of::<Option<FdSlot>>()` =
-/// 8 KiB each), so the static footprint is only the array of nullable boxes
-/// for `MAX_PROCESSES` slots; an unused slot costs no table allocation.
-pub const FD_MAX: usize = 512;
+/// 512 descriptors was too small for browsers, containers and services with
+/// large socket/eventfd sets. 4096 leaves room for those workloads while the
+/// per-process table stays heap-backed and allocated lazily
+/// (`FD_MAX * size_of::<Option<FdSlot>>()` = 64 KiB each); the per-process
+/// `RLIMIT_NOFILE` can lower the effective limit below this hard maximum.
+pub const FD_MAX: usize = 4096;
 
-const _: () = assert!(FD_MAX > 64);
+const _: () = assert!(FD_MAX > 512);
 
 /// `F_SEAL_*` bits accepted by `F_ADD_SEALS`/`F_GET_SEALS`.
 pub const F_SEAL_SEAL: u32 = 0x1;
@@ -320,12 +319,12 @@ pub struct FdSlot {
 /// `Option<FdSlot>` has the same size as `FdSlot` (the `Arc` pointer provides
 /// the null niche), so each table is `FD_MAX * 16` bytes on the heap.
 const FD_TABLE_BYTES: usize = FD_MAX * core::mem::size_of::<Option<FdSlot>>();
-const _: () = assert!(FD_TABLE_BYTES == 8 * 1024);
+const _: () = assert!(FD_TABLE_BYTES == 64 * 1024);
 
 /// Static footprint of the slot-to-table index in BSS.
 pub(crate) const FD_TABLE_STATIC_BYTES: usize =
     MAX_PROCESSES * core::mem::size_of::<Option<Box<FdTable>>>();
-const _: () = assert!(FD_TABLE_STATIC_BYTES <= 4 * 1024);
+const _: () = assert!(FD_TABLE_STATIC_BYTES <= 64 * 1024);
 
 impl FdSlot {
     pub(super) fn console(read: bool, write: bool) -> Self {
@@ -342,14 +341,16 @@ impl FdSlot {
 }
 
 pub(super) struct FdTable {
-    pub(super) slots: [Option<FdSlot>; FD_MAX],
+    pub(super) slots: Vec<Option<FdSlot>>,
 }
 
 impl FdTable {
-    pub(super) const fn new() -> Self {
-        Self {
-            slots: [const { None }; FD_MAX],
+    pub(super) fn new() -> Self {
+        let mut slots: Vec<Option<FdSlot>> = Vec::new();
+        if slots.try_reserve_exact(FD_MAX).is_ok() {
+            slots.resize_with(FD_MAX, || None);
         }
+        Self { slots }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -435,9 +436,25 @@ pub(super) fn fd_slot_token(slot: usize, fd: u64) -> Option<u32> {
 
 /// Install `object` in the lowest free descriptor of `slot`.
 pub(super) fn fd_insert(slot: usize, object: FdObject, cloexec: bool) -> KernelResult<u64> {
+    // Read the per-process soft limit before taking the descriptor-table lock
+    // so the lock order remains PROCESSES -> FD_TABLES.
+    let nofile = crate::process::rlimit_cur_for_slot(slot, 7);
+    fd_insert_with_nofile(slot, object, cloexec, nofile)
+}
+
+/// Install `object` with an explicit per-process `RLIMIT_NOFILE` soft limit.
+///
+/// Used by pending-operation completion while `PROCESSES` is already held.
+pub(super) fn fd_insert_with_nofile(
+    slot: usize,
+    object: FdObject,
+    cloexec: bool,
+    nofile: u64,
+) -> KernelResult<u64> {
+    let cap = usize::try_from(nofile.min(FD_MAX as u64)).unwrap_or(0);
     let mut tables = FD_TABLES.lock();
     let table = table_mut(&mut tables, slot)?;
-    let Some(index) = table.slots.iter().position(Option::is_none) else {
+    let Some(index) = table.slots.iter().take(cap).position(Option::is_none) else {
         drop(tables);
         return Err(KernelError::Abi(Errno::EMFILE));
     };
@@ -494,6 +511,36 @@ mod tests {
             KernelError::Abi(Errno::EBADF)
         );
 
+        ops::fd_close_all(SLOT);
+        ops::fd_init(SLOT).unwrap();
+    }
+
+    #[test]
+    fn memfd_supports_256_mib_sparse_regions_and_seals() {
+        let _vfs = crate::vfs::TEST_LOCK.lock();
+        crate::vfs::init().unwrap();
+        ops::fd_init(SLOT).unwrap();
+        let fd = crate::fd::fd_memfd_alloc(SLOT, true, true).unwrap();
+        let size = 256u64 * 1024 * 1024;
+        crate::fd::fd_truncate(SLOT, fd, size).unwrap();
+        let stat = crate::fd::fd_stat(SLOT, fd).unwrap();
+        assert_eq!(stat.size, size);
+        let mut tail = [0xffu8; 16];
+        assert_eq!(
+            crate::fd::fd_pread(SLOT, fd, &mut tail, size - 16).unwrap(),
+            16
+        );
+        assert!(tail.iter().all(|byte| *byte == 0));
+        crate::fd::fd_add_seals(SLOT, fd, F_SEAL_GROW | F_SEAL_WRITE).unwrap();
+        assert_eq!(
+            crate::fd::fd_get_seals(SLOT, fd).unwrap(),
+            F_SEAL_GROW | F_SEAL_WRITE
+        );
+        assert_eq!(
+            crate::fd::fd_truncate(SLOT, fd, size + 1).unwrap_err(),
+            KernelError::Abi(Errno::EPERM)
+        );
+        crate::fd::fd_close(SLOT, fd).unwrap();
         ops::fd_close_all(SLOT);
         ops::fd_init(SLOT).unwrap();
     }

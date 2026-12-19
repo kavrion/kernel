@@ -412,6 +412,33 @@ fn pipe_write_result(result: KernelResult<usize>) -> KernelResult<usize> {
 /// process, as Linux does. The signal is queued after the pipe lock is released
 /// and delivered by the syscall-exit hook.
 pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
+    // Enforce RLIMIT_FSIZE for regular files before taking the object lock.
+    // lseek fails with ESPIPE on pipes/char devices and EBADF for O_PATH, so
+    // only seekable regular-file descriptors receive a position.
+    let fsize = crate::process::rlimit_cur_for_slot(slot, crate::process::RLIMIT_FSIZE as usize);
+    let position = if fsize == u64::MAX {
+        None
+    } else {
+        crate::vfs::fd_lseek(slot, fd, 0, kernel_abi::types::seek::CUR).ok()
+    };
+    let mut allowed = data.len();
+    if fsize != u64::MAX
+        && let Some(position) = position
+    {
+        let remaining = fsize.saturating_sub(position);
+        if (data.len() as u64) > remaining {
+            allowed = usize::try_from(remaining).unwrap_or(0);
+        }
+    }
+    if allowed == 0 && !data.is_empty() {
+        let pid = crate::process::current_pid();
+        if let Ok(pid) = i64::try_from(pid) {
+            let _ = crate::process::send_signal(pid, 25);
+        }
+        return Err(KernelError::Abi(Errno::EFBIG));
+    }
+    let full_len = data.len();
+    let data = &data[..allowed];
     let object = fd_object(slot, fd)?;
     let mut entry = object.lock();
     // Regular-file writes emit `IN_MODIFY` after the data was accepted. The
@@ -428,6 +455,12 @@ pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
         let inode = Arc::clone(file.inode());
         let result = file.write(data);
         drop(entry);
+        if allowed < full_len {
+            let pid = crate::process::current_pid();
+            if let Ok(pid) = i64::try_from(pid) {
+                let _ = crate::process::send_signal(pid, 25);
+            }
+        }
         if let Ok(written) = &result
             && *written > 0
             && let Some(path) = path

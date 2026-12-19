@@ -37,8 +37,8 @@ use kernel_libs::elf::{Elf64Header, ElfError, SegmentSink};
 /// Address one past the top of the user stack window.
 pub const USER_STACK_TOP: u64 = USER_LIMIT;
 /// Number of 4 KiB pages mapped for the initial user stack.
-pub const USER_STACK_PAGES: u64 = 4;
-/// Size in bytes of the initial user stack (16 KiB).
+pub const USER_STACK_PAGES: u64 = 16;
+/// Size in bytes of the initial user stack (64 KiB).
 pub const USER_STACK_SIZE: u64 = USER_STACK_PAGES * PAGE_SIZE as u64;
 /// Lowest address of the initial user stack.
 pub const USER_STACK_BOTTOM: u64 = USER_LIMIT - USER_STACK_SIZE;
@@ -116,7 +116,7 @@ pub fn load<M: PageTableMemory, F: FrameSource>(
 /// Load a static ELF64 image and its initial SysV stack.
 ///
 /// Segments are mapped with W^X permissions and the four-page stack is mapped
-/// RW|USER at `USER_LIMIT - 16 KiB..USER_LIMIT`. The stack layout is:
+/// RW|USER at `USER_LIMIT - 64 KiB..USER_LIMIT`. The stack layout is:
 ///
 /// ```text
 /// rsp + 0                  argc (u64)
@@ -226,7 +226,7 @@ pub fn load_elf<M: PageTableMemory, F: FrameSource>(
 /// Size of the initial stack frame for `argv` and `envp`.
 ///
 /// Returns `None` when the size overflows `usize`. Callers use this to report
-/// `E2BIG` before cloning an address space; it does not check the 16 KiB
+/// `E2BIG` before cloning an address space; it does not check the 64 KiB
 /// limit, so compare the result with [`USER_STACK_SIZE`].
 pub(crate) fn initial_stack_size(argv: &[String], envp: &[String]) -> Option<u64> {
     u64::try_from(stack_layout(argv, envp)?.total).ok()

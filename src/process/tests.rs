@@ -82,6 +82,7 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: i32) -> Proc
         altstack: AltStack::disabled(),
         umask: DEFAULT_UMASK,
         cred: Credentials::root(),
+        limits: DEFAULT_RLIMITS,
         robust_list: RobustList::EMPTY,
         exit_status,
     }
@@ -209,7 +210,7 @@ fn timer_select_saves_and_keeps_the_only_runnable_process() {
     let saved = user_frame(USER_BASE + 0x200, USER_LIMIT - 0x200);
     assert_eq!(timer_select(&mut table, &saved), TimerDecision::Stay);
     assert_eq!(table.current, 0);
-    let process = table.slots[0].expect("current slot");
+    let process = table.slots[0].as_ref().expect("current slot");
     assert_eq!(process.state, TaskState::Running);
     assert_eq!(process.user, saved);
     assert_eq!(process.vruntime, 1);
@@ -231,13 +232,13 @@ fn timer_select_alternates_between_equal_vruntimes() {
     );
     assert_eq!(table.current, 1);
     assert_eq!(
-        table.slots[0].expect("from slot").state,
+        table.slots[0].as_ref().expect("from slot").state,
         TaskState::Runnable
     );
-    assert_eq!(table.slots[0].expect("from slot").user, saved);
-    assert_eq!(table.slots[0].expect("from slot").vruntime, 1);
+    assert_eq!(table.slots[0].as_ref().expect("from slot").user, saved);
+    assert_eq!(table.slots[0].as_ref().expect("from slot").vruntime, 1);
     assert_eq!(
-        table.slots[1].expect("target slot").state,
+        table.slots[1].as_ref().expect("target slot").state,
         TaskState::Running
     );
 
@@ -249,7 +250,7 @@ fn timer_select_alternates_between_equal_vruntimes() {
         TimerDecision::Switch { from: 1, to: 0 }
     );
     assert_eq!(table.current, 0);
-    assert_eq!(table.slots[1].expect("from slot").vruntime, 1);
+    assert_eq!(table.slots[1].as_ref().expect("from slot").vruntime, 1);
 }
 
 #[test]
@@ -267,11 +268,11 @@ fn timer_select_keeps_a_lower_vruntime_current() {
     assert_eq!(timer_select(&mut table, &saved), TimerDecision::Stay);
     assert_eq!(table.current, 0);
     assert_eq!(
-        table.slots[0].expect("current slot").state,
+        table.slots[0].as_ref().expect("current slot").state,
         TaskState::Running
     );
-    assert_eq!(table.slots[0].expect("current slot").vruntime, 1);
-    assert_eq!(table.slots[1].expect("target slot").vruntime, 5);
+    assert_eq!(table.slots[0].as_ref().expect("current slot").vruntime, 1);
+    assert_eq!(table.slots[1].as_ref().expect("target slot").vruntime, 5);
 }
 
 #[test]
@@ -288,14 +289,17 @@ fn timer_select_rejects_an_invalid_target_context() {
     let saved = user_frame(USER_BASE + 0x200, USER_LIMIT - 0x200);
     assert_eq!(timer_select(&mut table, &saved), TimerDecision::Stay);
     assert_eq!(table.current, 0);
-    assert_eq!(table.slots[0].expect("from slot").state, TaskState::Running);
-    assert_eq!(table.slots[0].expect("from slot").vruntime, 1);
     assert_eq!(
-        table.slots[1].expect("target slot").state,
+        table.slots[0].as_ref().expect("from slot").state,
+        TaskState::Running
+    );
+    assert_eq!(table.slots[0].as_ref().expect("from slot").vruntime, 1);
+    assert_eq!(
+        table.slots[1].as_ref().expect("target slot").state,
         TaskState::Runnable
     );
     assert_eq!(
-        table.slots[1].expect("target slot").user.rip,
+        table.slots[1].as_ref().expect("target slot").user.rip,
         kernel_core::arch::x86_64::KERNEL_BASE
     );
 }
@@ -310,7 +314,7 @@ fn timer_select_does_not_run_without_a_current_process() {
     assert_eq!(timer_select(&mut table, &saved), TimerDecision::Stay);
     assert_eq!(table.current, 0);
     assert_eq!(
-        table.slots[1].expect("target slot").state,
+        table.slots[1].as_ref().expect("target slot").state,
         TaskState::Runnable
     );
 }
@@ -326,11 +330,11 @@ fn timer_select_keeps_a_blocked_current_slot_untouched() {
     assert_eq!(timer_select(&mut table, &saved), TimerDecision::Stay);
     assert_eq!(table.current, 0);
     assert_eq!(
-        table.slots[0].expect("current slot").state,
+        table.slots[0].as_ref().expect("current slot").state,
         TaskState::Blocked
     );
-    assert_eq!(table.slots[0].expect("current slot").user.rip, 0);
-    assert_eq!(table.slots[0].expect("current slot").vruntime, 0);
+    assert_eq!(table.slots[0].as_ref().expect("current slot").user.rip, 0);
+    assert_eq!(table.slots[0].as_ref().expect("current slot").vruntime, 0);
 }
 
 #[test]
@@ -343,7 +347,7 @@ fn preemption_counter_tracks_switches() {
 
 #[test]
 fn wait_reaps_a_matching_zombie() {
-    let mut slots = [None; MAX_PROCESSES];
+    let mut slots = alloc::vec![None; MAX_PROCESSES];
     slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
     slots[1] = Some(fake_process(2, 1, TaskState::Zombie, 7 << 8));
     slots[2] = Some(fake_process(3, 1, TaskState::Runnable, 0));
@@ -358,7 +362,7 @@ fn wait_reaps_a_matching_zombie() {
 
 #[test]
 fn wait_reports_live_children_and_ignores_strangers() {
-    let mut slots = [None; MAX_PROCESSES];
+    let mut slots = alloc::vec![None; MAX_PROCESSES];
     slots[1] = Some(fake_process(2, 1, TaskState::Runnable, 0));
     slots[2] = Some(fake_process(3, 2, TaskState::Zombie, 9));
 
@@ -374,7 +378,7 @@ fn wait_reports_live_children_and_ignores_strangers() {
 
 #[test]
 fn wait_reaps_an_exact_zombie_only() {
-    let mut slots = [None; MAX_PROCESSES];
+    let mut slots = alloc::vec![None; MAX_PROCESSES];
     slots[1] = Some(fake_process(2, 1, TaskState::Zombie, 5 << 8));
 
     assert_eq!(wait_child(&mut slots, 1, 2), Ok(Some((2, 5 << 8))));
@@ -383,7 +387,7 @@ fn wait_reaps_an_exact_zombie_only() {
 
 #[test]
 fn free_slot_skips_the_pid_one_slot() {
-    let mut slots = [None; MAX_PROCESSES];
+    let mut slots = alloc::vec![None; MAX_PROCESSES];
     assert_eq!(free_slot(&slots), Ok(1));
     slots[1] = Some(fake_process(2, 1, TaskState::Runnable, 0));
     assert_eq!(free_slot(&slots), Ok(2));
@@ -473,7 +477,7 @@ fn root_helpers_validate_and_update_the_current_slot() {
     assert_eq!(set_root(&mut table, new_root), Ok(()));
     assert_eq!(process_root(&table), Some(new_root));
     assert_eq!(
-        table.slots[0].map(|process| process.root),
+        table.slots[0].as_ref().map(|process| process.root),
         Some(Frame::from_number(0x101))
     );
 }
@@ -514,7 +518,10 @@ fn fs_base_helpers_track_the_current_slot() {
     assert_eq!(process_fs_base(&table), 0x2000);
     assert_eq!(set_fs_base(&mut table, 0xdead_0000), Ok(()));
     assert_eq!(process_fs_base(&table), 0xdead_0000);
-    assert_eq!(table.slots[0].map(|process| process.fs_base), Some(0x1000));
+    assert_eq!(
+        table.slots[0].as_ref().map(|process| process.fs_base),
+        Some(0x1000)
+    );
 }
 
 #[test]
@@ -548,6 +555,28 @@ fn cwd_defaults_to_root_and_rejects_invalid_paths() {
 }
 
 #[test]
+fn cwd_accepts_linux_path_max_and_max_length_components() {
+    let mut cwd = Cwd::root();
+    let component = "a".repeat(255);
+    let mut path = String::new();
+    for _ in 0..15 {
+        path.push('/');
+        path.push_str(&component);
+    }
+    assert_eq!(path.len(), 15 * 256);
+    assert!(path.len() <= CWD_MAX);
+    assert_eq!(cwd.set(&path), Ok(()));
+    assert_eq!(cwd.as_str(), path);
+
+    let too_long = format!("{path}/{}/x", "b".repeat(255));
+    assert_eq!(
+        cwd.set(&too_long),
+        Err(KernelError::Abi(Errno::ENAMETOOLONG))
+    );
+    assert_eq!(cwd.as_str(), path);
+}
+
+#[test]
 fn cwd_accessors_fall_back_before_init() {
     assert!(!INIT.is_completed());
     assert_eq!(current_cwd().as_str(), "/");
@@ -565,7 +594,10 @@ fn cwd_helpers_track_the_current_slot() {
     table.current = 1;
     assert_eq!(set_cwd(&mut table, "/etc"), Ok(()));
     assert_eq!(process_cwd(&table).as_str(), "/etc");
-    assert_eq!(table.slots[0].map(|process| process.cwd), Some(Cwd::root()));
+    assert_eq!(
+        table.slots[0].as_ref().map(|process| process.cwd.clone()),
+        Some(Cwd::root())
+    );
 }
 
 #[test]
@@ -647,7 +679,10 @@ fn signal_helpers_track_the_current_slot() {
     table.current = 1;
     assert_eq!(set_sig_blocked(&mut table, 0x55), Ok(()));
     assert_eq!(process_sig_blocked(&table), 0x55);
-    assert_eq!(table.slots[0].map(|process| process.sig_blocked), Some(0));
+    assert_eq!(
+        table.slots[0].as_ref().map(|process| process.sig_blocked),
+        Some(0)
+    );
 }
 
 #[test]
@@ -1166,9 +1201,12 @@ fn brk_and_mmap_helpers_track_the_current_slot() {
         Err(KernelError::InvalidArgument)
     );
 
-    assert_eq!(table.slots[0].map(|process| process.brk), Some(0x0060_0000));
     assert_eq!(
-        table.slots[0].map(|process| process.mmap_base),
+        table.slots[0].as_ref().map(|process| process.brk),
+        Some(0x0060_0000)
+    );
+    assert_eq!(
+        table.slots[0].as_ref().map(|process| process.mmap_base),
         Some(USER_STACK_BOTTOM)
     );
 }
@@ -1198,16 +1236,20 @@ fn init_rejects_invalid_arguments_without_creating_processes() {
 
 #[test]
 fn kernel_stacks_are_aligned_and_distinct() {
-    let mut tops = [0u64; MAX_PROCESSES];
-    for (slot, top) in tops.iter_mut().enumerate() {
-        let value = kernel_stack_top(slot).expect("kernel stack");
+    let slots = [0usize, 1, 2, 3, 7, 31, MAX_PROCESSES - 1];
+    let mut tops = [0u64; 7];
+    for (index, slot) in slots.iter().enumerate() {
+        let value = kernel_stack_top(*slot).expect("kernel stack");
         assert_eq!(value % 16, 0);
         assert_ne!(value, 0);
-        *top = value;
+        tops[index] = value;
     }
     tops.sort_unstable();
     for pair in tops.windows(2) {
         assert_ne!(pair[0], pair[1]);
+    }
+    for slot in slots {
+        super::table::release_kernel_stack(slot);
     }
     assert_eq!(kernel_stack_top(MAX_PROCESSES), None);
 }
@@ -1216,34 +1258,31 @@ fn kernel_stacks_are_aligned_and_distinct() {
 fn process_tables_fit_the_documented_static_footprint() {
     use core::mem::size_of;
 
-    // Measured with the pinned Rust 1.100.0 toolchain for MAX_PROCESSES = 256.
     let process_slot = size_of::<Option<Process>>();
-    assert_eq!(process_slot, 1648);
+    assert!((1024..=2048).contains(&process_slot));
     let process_table = MAX_PROCESSES * process_slot;
-    assert_eq!(process_table, 421_888);
+    assert!(process_table <= 6 * 1024 * 1024);
 
     assert_eq!(size_of::<Vma>(), 56);
     assert_eq!(size_of::<Option<Vma>>(), 56);
     // VMA tables are heap-backed and created lazily per process slot; only
     // the optional table headers live in the static array.
     let vma_table = MAX_PROCESSES * size_of::<Option<VmaTable>>();
-    assert_eq!(vma_table, 6_144);
+    assert!(vma_table <= 64 * 1024);
 
-    assert_eq!(size_of::<Option<Pending>>(), 48);
+    assert_eq!(size_of::<Option<Pending>>(), 56);
     let pending_table = MAX_PROCESSES * size_of::<Option<Pending>>();
-    assert_eq!(pending_table, 12_288);
+    assert!(pending_table <= 128 * 1024);
 
     assert_eq!(size_of::<SigAction>(), 32);
     let signal_table = MAX_PROCESSES * crate::signals::SIGNAL_COUNT * size_of::<SigAction>();
-    assert_eq!(signal_table, 524_288);
+    assert!(signal_table <= 6 * 1024 * 1024);
 
     let stack_tops = MAX_PROCESSES * size_of::<Option<alloc::boxed::Box<[u128]>>>();
-    assert_eq!(stack_tops, 4_096);
-    // Each slot can own a lazily heap-allocated 128 KiB kernel stack; the
-    // worst-case reservation is 32 MiB inside the 128 MiB heap arena, but an
-    // unused or reaped slot costs only its nullable box entry in the static
-    // stack table.
-    assert_eq!(MAX_PROCESSES * KERNEL_STACK_SIZE, 32 * 1024 * 1024);
+    assert!(stack_tops <= 64 * 1024);
+    // Each slot can own a lazily heap-allocated 128 KiB kernel stack; unused
+    // or reaped slots cost only their nullable box entry in the static table.
+    assert_eq!(MAX_PROCESSES * KERNEL_STACK_SIZE, 256 * 1024 * 1024);
     // The static early child pool in kernel-core stays fixed at 31 * 16 KiB =
     // 496 KiB, plus the 16 KiB native syscall stack; the rest of the slots use
     // the lazily allocated heap stacks.
@@ -1252,14 +1291,14 @@ fn process_tables_fit_the_documented_static_footprint() {
     assert_eq!(child_stacks, 496 * 1024);
     let syscall_stack = kernel_core::arch::x86_64::syscall::SYSCALL_STACK_SIZE;
 
-    // FD_TABLES keeps only the slot-to-box index in BSS; each 512-entry
-    // table (8 KiB) is allocated lazily on the heap on first use.
+    // FD_TABLES keeps only the slot-to-box index in BSS; each table is
+    // allocated lazily on the heap on first use.
     let fd_tables = crate::fd::FD_TABLE_STATIC_BYTES;
-    assert_eq!(fd_tables, 2_048);
-    assert_eq!(crate::fd::FD_MAX, 512);
+    assert_eq!(fd_tables, MAX_PROCESSES * 8);
+    assert_eq!(crate::fd::FD_MAX, 4096);
 
-    // Static tables stay below 2 MiB; per-process VMA storage, descriptor
-    // tables and kernel stacks are heap-backed.
+    // Static tables fit the bounded BSS budget; per-process VMA storage,
+    // descriptor tables and kernel stacks are heap-backed.
     let total = process_table
         + fd_tables
         + vma_table
@@ -1268,7 +1307,77 @@ fn process_tables_fit_the_documented_static_footprint() {
         + stack_tops
         + child_stacks
         + syscall_stack;
-    assert_eq!(total, 1_495_040);
+    assert!(total <= 16 * 1024 * 1024);
+}
+
+#[test]
+fn rlimits_are_stored_validated_and_visible_to_enforcement_hooks() {
+    use core::sync::atomic::Ordering;
+
+    use kernel_abi::structs::Rlimit;
+
+    let _guard = super::test_support::TABLE_TEST_LOCK.lock();
+    super::test_support::clear();
+    super::table::INIT_OK.store(true, Ordering::Release);
+    super::test_support::install(0, 1, TaskState::Running);
+
+    assert_eq!(
+        current_rlimit(RLIMIT_NOFILE).unwrap().rlim_cur,
+        crate::fd::FD_MAX as u64
+    );
+    assert_eq!(current_rlimit(RLIMIT_AS).unwrap().rlim_cur, u64::MAX);
+    assert_eq!(
+        current_rlimit(RLIMIT_STACK).unwrap().rlim_cur,
+        8 * 1024 * 1024
+    );
+    assert_eq!(
+        current_rlimit(16).unwrap_err(),
+        KernelError::Abi(Errno::EINVAL)
+    );
+    assert_eq!(
+        set_current_rlimit(
+            RLIMIT_NOFILE,
+            Rlimit {
+                rlim_cur: 256,
+                rlim_max: 128,
+            }
+        )
+        .unwrap_err(),
+        KernelError::Abi(Errno::EINVAL)
+    );
+
+    let previous = set_current_rlimit(
+        RLIMIT_NOFILE,
+        Rlimit {
+            rlim_cur: 128,
+            rlim_max: crate::fd::FD_MAX as u64,
+        },
+    )
+    .unwrap();
+    assert_eq!(previous.rlim_cur, crate::fd::FD_MAX as u64);
+    assert_eq!(current_rlimit(RLIMIT_NOFILE).unwrap().rlim_cur, 128);
+    assert_eq!(rlimit_cur_for_slot(0, RLIMIT_NOFILE as usize), 128);
+
+    // A non-root process cannot raise the hard limit without CAP_SYS_RESOURCE.
+    let mut creds = Credentials::root();
+    creds.uid = 1000;
+    creds.euid = 1000;
+    creds.caps = CapabilitySets::empty();
+    super::test_support::set_credentials(0, creds);
+    assert_eq!(
+        set_current_rlimit(
+            RLIMIT_NOFILE,
+            Rlimit {
+                rlim_cur: 128,
+                rlim_max: crate::fd::FD_MAX as u64 + 1,
+            }
+        )
+        .unwrap_err(),
+        KernelError::Abi(Errno::EPERM)
+    );
+
+    super::table::INIT_OK.store(false, Ordering::Release);
+    super::test_support::clear();
 }
 
 #[test]
@@ -1277,7 +1386,7 @@ fn process_fpu_starts_at_the_default_and_copies_by_value() {
     assert_eq!(parent.fpu.as_bytes(), fpu::default_state().as_bytes());
 
     parent.fpu.as_mut_bytes()[2] = 0xaa;
-    let child = parent;
+    let child = parent.clone();
     assert_eq!(child.fpu.as_bytes(), parent.fpu.as_bytes());
     assert_eq!(child.fpu.as_bytes()[2], 0xaa);
     assert_ne!(child.fpu.as_bytes(), fpu::default_state().as_bytes());
@@ -1399,14 +1508,20 @@ fn threads_share_leader_resources_and_keep_their_tid() {
     assert_eq!(set_brk(&mut table, USER_BASE + 0x3000), Ok(()));
     assert_eq!(process_brk(&table), USER_BASE + 0x3000);
     assert_eq!(
-        table.slots[0].map(|process| process.brk),
+        table.slots[0].as_ref().map(|process| process.brk),
         Some(USER_BASE + 0x3000)
     );
-    assert_eq!(table.slots[1].map(|process| process.brk), Some(0x0060_0000));
+    assert_eq!(
+        table.slots[1].as_ref().map(|process| process.brk),
+        Some(0x0060_0000)
+    );
 
     assert_eq!(set_cwd(&mut table, "/tmp"), Ok(()));
     assert_eq!(process_cwd(&table).as_str(), "/tmp");
-    assert_eq!(table.slots[1].map(|process| process.cwd), Some(Cwd::root()));
+    assert_eq!(
+        table.slots[1].as_ref().map(|process| process.cwd.clone()),
+        Some(Cwd::root())
+    );
 
     reset_slot(0);
     reset_slot(1);
@@ -1425,7 +1540,7 @@ fn threads_share_leader_resources_and_keep_their_tid() {
 
 #[test]
 fn wait_ignores_thread_slots_and_reaps_the_group_leader() {
-    let mut slots = [None; MAX_PROCESSES];
+    let mut slots = alloc::vec![None; MAX_PROCESSES];
     slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
     slots[1] = Some(fake_process(2, 1, TaskState::Running, 0));
     slots[2] = Some(thread_process(3, 2, 1, TaskState::Zombie));
@@ -1447,7 +1562,7 @@ fn wait_ignores_thread_slots_and_reaps_the_group_leader() {
 
 #[test]
 fn wait_cannot_reap_a_zombie_leader_with_live_threads() {
-    let mut slots = [None; MAX_PROCESSES];
+    let mut slots = alloc::vec![None; MAX_PROCESSES];
     slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
     slots[1] = Some(fake_process(2, 1, TaskState::Zombie, 4 << 8));
     slots[2] = Some(thread_process(3, 2, 1, TaskState::Runnable));

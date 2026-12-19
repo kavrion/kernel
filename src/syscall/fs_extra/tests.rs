@@ -85,14 +85,26 @@ fn setup() {
     test_support::set_credentials(0, Credentials::root());
     test_support::set_current(0);
     vfs::fd_init(0).unwrap();
-    for path in ["/extra-open", "/extra-src", "/extra-dst", "/extra-xattr"] {
+    for path in [
+        "/extra-open",
+        "/extra-src",
+        "/extra-dst",
+        "/extra-xattr",
+        "/extra-link",
+    ] {
         let _ = vfs::unlink(path);
     }
     let _ = vfs::rmdir("/extra-dir");
 }
 
 fn cleanup() {
-    for path in ["/extra-open", "/extra-src", "/extra-dst", "/extra-xattr"] {
+    for path in [
+        "/extra-open",
+        "/extra-src",
+        "/extra-dst",
+        "/extra-xattr",
+        "/extra-link",
+    ] {
         let _ = vfs::unlink(path);
     }
     let _ = vfs::rmdir("/extra-dir");
@@ -101,6 +113,94 @@ fn cleanup() {
     crate::process::seccomp_reset_all();
     vfs::fd_close_all(0);
     let _ = vfs::fd_init(0);
+}
+
+#[test]
+fn privileged_syscalls_deny_unprivileged_callers() {
+    let _lock = TEST_LOCK.lock();
+    let _table = TABLE_TEST_LOCK.lock();
+    setup();
+    let page = scratch_page();
+    write_bytes(page, 0x400, b"/extra-open\0");
+
+    let mut unprivileged = Credentials::nobody();
+    unprivileged.uid = 1000;
+    unprivileged.euid = 1000;
+    unprivileged.suid = 1000;
+    test_support::set_credentials(0, unprivileged);
+
+    // chroot requires CAP_SYS_CHROOT.
+    assert_eq!(
+        dispatch(nr::CHROOT, page + 0x400, 0, 0, 0, 0, 0),
+        Errno::EPERM.as_i64()
+    );
+    // reboot requires CAP_SYS_BOOT (valid magic, HALT command must not run).
+    assert_eq!(
+        dispatch(nr::REBOOT, 0xfee1_dead, 0x2812_1969, 0xcdef_0123, 0, 0, 0),
+        Errno::EPERM.as_i64()
+    );
+
+    cleanup();
+}
+
+#[test]
+fn openat2_resolve_flags_and_o_nofollow_enforce_containment() {
+    let _lock = TEST_LOCK.lock();
+    let _table = TABLE_TEST_LOCK.lock();
+    setup();
+    let page = scratch_page();
+    write_bytes(page, 0x400, b"/extra-open\0");
+    write_bytes(page, 0x500, b"/extra-link\0");
+    write_bytes(page, 0x600, b"..\0");
+
+    write_open_how(page, 0o100 | 0o2, 0o600, 0);
+    let fd = dispatch(nr::OPENAT2, AT_FDCWD, page + 0x400, page, 24, 0, 0);
+    assert!(fd >= 0);
+    vfs::close(fd as u64).unwrap();
+    vfs::symlink("/extra-open", "/extra-link").unwrap();
+
+    // O_NOFOLLOW on a real symlink returns ELOOP, except O_PATH.
+    let nofollow = OpenFlags::RDONLY.bits() as u64 | OpenFlags::NOFOLLOW.bits() as u64;
+    assert_eq!(
+        dispatch(nr::OPENAT, AT_FDCWD, page + 0x500, nofollow, 0, 0, 0),
+        Errno::ELOOP.as_i64()
+    );
+    let path_nofollow = OpenFlags::PATH.bits() as u64 | OpenFlags::NOFOLLOW.bits() as u64;
+    let fd = dispatch(nr::OPENAT, AT_FDCWD, page + 0x500, path_nofollow, 0, 0, 0);
+    assert!(fd >= 0);
+    vfs::close(fd as u64).unwrap();
+
+    // RESOLVE_NO_SYMLINKS rejects the final symlink with ELOOP.
+    write_open_how(page, 0o2, 0, 0x04);
+    assert_eq!(
+        dispatch(nr::OPENAT2, AT_FDCWD, page + 0x500, page, 24, 0, 0),
+        Errno::ELOOP.as_i64()
+    );
+
+    // RESOLVE_BENEATH rejects absolute paths and `..` escapes with EXDEV.
+    write_open_how(page, 0o2, 0, 0x08);
+    assert_eq!(
+        dispatch(nr::OPENAT2, AT_FDCWD, page + 0x400, page, 24, 0, 0),
+        Errno::EXDEV.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::OPENAT2, AT_FDCWD, page + 0x600, page, 24, 0, 0),
+        Errno::EXDEV.as_i64()
+    );
+
+    // RESOLVE_IN_ROOT anchors an absolute path at the root descriptor.
+    write_open_how(page, 0o2, 0, 0x10);
+    let fd = dispatch(nr::OPENAT2, AT_FDCWD, page + 0x400, page, 24, 0, 0);
+    assert!(fd >= 0);
+    vfs::close(fd as u64).unwrap();
+
+    // RESOLVE_NO_XDEV succeeds inside the same mount.
+    write_open_how(page, 0o2, 0, 0x01);
+    let fd = dispatch(nr::OPENAT2, AT_FDCWD, page + 0x400, page, 24, 0, 0);
+    assert!(fd >= 0);
+    vfs::close(fd as u64).unwrap();
+
+    cleanup();
 }
 
 #[test]

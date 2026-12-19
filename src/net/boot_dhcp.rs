@@ -118,10 +118,14 @@ pub(crate) fn prefix_from_mask(mask: Ipv4Addr) -> Option<u8> {
 
 /// Bounded DHCP probe over the temporary boot stack.
 ///
-/// Returns the lease from the ACK, or `None` when the probe cannot emit the
-/// message, receives a NAK or exhausts the window. The caller decides the
-/// fallback.
-pub(crate) fn probe<D: NetDevice>(stack: &mut NetStack<D>, mac: MacAddr) -> Option<DhcpLease> {
+/// Returns the bound client and lease from the ACK, or `None` when the probe
+/// cannot emit the message, receives a NAK or exhausts the window. The caller
+/// decides the fallback and installs the client into the runtime renewal
+/// tracker.
+pub(crate) fn probe<D: NetDevice>(
+    stack: &mut NetStack<D>,
+    mac: MacAddr,
+) -> Option<(DhcpClient, DhcpLease)> {
     if stack.udp_bind(DHCP_CLIENT_PORT).is_err() {
         return None;
     }
@@ -153,7 +157,10 @@ pub(crate) fn probe<D: NetDevice>(stack: &mut NetStack<D>, mac: MacAddr) -> Opti
                     }
                     Err(_) => return None,
                 },
-                Ok(DhcpEvent::Ack) => return client.lease(),
+                Ok(DhcpEvent::Ack) => {
+                    let lease = client.lease()?;
+                    return Some((client, lease));
+                }
                 Ok(DhcpEvent::Nak) => {
                     // A NAK restarts the transaction with a fresh xid.
                     payload = client.start(transaction_id(mac, ticks())).ok()?;
@@ -185,7 +192,7 @@ pub(crate) fn probe<D: NetDevice>(stack: &mut NetStack<D>, mac: MacAddr) -> Opti
 }
 
 /// Transaction xid derived from the MAC and the clock, without extra state.
-fn transaction_id(mac: MacAddr, now: u64) -> u32 {
+pub(crate) fn transaction_id(mac: MacAddr, now: u64) -> u32 {
     let mut mac_part = 0u32;
     for byte in mac.octets() {
         mac_part = mac_part.rotate_left(5) ^ u32::from(byte);

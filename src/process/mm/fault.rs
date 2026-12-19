@@ -9,12 +9,14 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT};
 use kernel_core::mem::Frame;
 use kernel_core::paging::IdentityPageMemory;
 use kernel_core::user_space::{self, USER_HIGH_BASE, USER_HIGH_LIMIT};
 
 use super::super::MAX_PROCESSES;
 use super::super::vma::{Vma, VmaKind};
+use super::cow;
 use super::{MEM_LOCK, PAGE, mapping_target, page_flags, with_table};
 
 const PF_PRESENT: u64 = 1 << 0;
@@ -231,15 +233,35 @@ fn materialize_file_window(
     Some(last_mapped.unwrap_or(start))
 }
 
-/// Resolve a ring-3 page fault against the VMA table.
+/// Resolve a ring-3 page fault against the VMA table or a COW leaf.
 ///
-/// Only non-present faults in a private high mapping are resolved; protection
-/// faults and shared/device mappings fall through to `SIGSEGV`.
+/// Non-present faults in a private high mapping are materialized from the VMA
+/// backing. Present write faults on a COW-shared leaf break the sharing by
+/// copying the frame (or by restoring write permission when this process is
+/// the last owner). Protection faults and shared/device mappings fall through
+/// to `SIGSEGV`.
 pub(crate) fn handle_page_fault(address: u64, error_code: u64) -> bool {
+    let page = address & !(PAGE - 1);
+    let write = error_code & PF_WRITE != 0;
     if error_code & PF_PRESENT != 0 {
+        if !write {
+            return false;
+        }
+        let low = (USER_BASE..USER_LIMIT).contains(&page);
+        let high = (USER_HIGH_BASE..USER_HIGH_LIMIT).contains(&page);
+        if !low && !high {
+            return false;
+        }
+        let _mem = MEM_LOCK.lock();
+        let Ok((root, _index)) = mapping_target() else {
+            return false;
+        };
+        if cow::break_cow_page_locked(root, page) {
+            flush_fault_tlb(page, page + PAGE);
+            return true;
+        }
         return false;
     }
-    let page = address & !(PAGE - 1);
     if !(USER_HIGH_BASE..USER_HIGH_LIMIT).contains(&page) {
         return false;
     }
@@ -250,7 +272,6 @@ pub(crate) fn handle_page_fault(address: u64, error_code: u64) -> bool {
     let Some(vma) = vma_for_page(index, page) else {
         return false;
     };
-    let write = error_code & PF_WRITE != 0;
     if !access_allowed(&vma, write, error_code & PF_FETCH != 0) {
         return false;
     }
@@ -276,6 +297,9 @@ fn range_pages_present(root: Frame, ptr: u64, len: u64) -> bool {
 
 fn fault_page_locked(root: Frame, index: usize, page: u64, write: bool) -> bool {
     if user_space::user_page_present(&IdentityPageMemory, root, page) {
+        if write && !cow::page_writable(root, page) {
+            let _ = cow::break_cow_page_locked(root, page);
+        }
         return true;
     }
     let Some(vma) = vma_for_page(index, page) else {
@@ -294,7 +318,9 @@ fn fault_in_locked(root: Frame, ptr: u64, len: usize, write: bool) -> bool {
     let Some(end) = ptr.checked_add(len) else {
         return false;
     };
-    if ptr < USER_HIGH_BASE || end > USER_HIGH_LIMIT {
+    let low = ptr >= USER_BASE && end <= USER_LIMIT;
+    let high = ptr >= USER_HIGH_BASE && end <= USER_HIGH_LIMIT;
+    if !low && !high {
         return true;
     }
     let Some(index) = super::super::vma::root_slot(root) else {
@@ -305,9 +331,14 @@ fn fault_in_locked(root: Frame, ptr: u64, len: usize, write: bool) -> bool {
     let mut mapped = false;
     while page < end {
         if !user_space::user_page_present(&IdentityPageMemory, root, page) {
-            if !fault_page_locked(root, index, page, write) {
+            // Low-window pages are mapped eagerly at exec; only high VMAs
+            // materialize lazily.
+            if !high || !fault_page_locked(root, index, page, write) {
                 return false;
             }
+            mapped = true;
+        } else if write && !cow::page_writable(root, page) && cow::break_cow_page_locked(root, page)
+        {
             mapped = true;
         }
         let Some(next) = page.checked_add(PAGE) else {

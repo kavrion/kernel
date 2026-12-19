@@ -16,6 +16,7 @@ mod atomic;
 mod gem;
 mod kms;
 mod props;
+mod syncobj;
 mod user;
 mod wire;
 
@@ -60,6 +61,15 @@ fn render_allowed(request: u32) -> bool {
             | DRM_IOCTL_MODE_ADDFB2
             | DRM_IOCTL_MODE_GETFB2
             | DRM_IOCTL_MODE_CLOSEFB
+            | DRM_IOCTL_SYNCOBJ_CREATE
+            | DRM_IOCTL_SYNCOBJ_DESTROY
+            | DRM_IOCTL_SYNCOBJ_WAIT
+            | DRM_IOCTL_SYNCOBJ_RESET
+            | DRM_IOCTL_SYNCOBJ_SIGNAL
+            | DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT
+            | DRM_IOCTL_SYNCOBJ_QUERY
+            | DRM_IOCTL_SYNCOBJ_TRANSFER
+            | DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL
     )
 }
 
@@ -86,6 +96,7 @@ pub(in crate::drm::ioctl) fn dispatch_with<U: UserCopy>(
         DRM_IOCTL_GET_CAP => gem::get_cap(file, arg, user),
         DRM_IOCTL_GET_UNIQUE => gem::get_unique(file, arg, user),
         DRM_IOCTL_SET_UNIQUE => gem::set_unique(arg, user),
+        DRM_IOCTL_SET_VERSION => gem::set_version(arg, user),
         DRM_IOCTL_GET_MAGIC => write_arg(
             user,
             arg,
@@ -116,11 +127,29 @@ pub(in crate::drm::ioctl) fn dispatch_with<U: UserCopy>(
         DRM_IOCTL_PRIME_FD_TO_HANDLE => gem::prime_fd_to_handle(file, arg, user),
         DRM_IOCTL_WAIT_VBLANK => kms::wait_vblank(file, arg, user),
         DRM_IOCTL_CRTC_GET_SEQUENCE => kms::crtc_get_sequence(file, arg, user),
+        DRM_IOCTL_CRTC_QUEUE_SEQUENCE => kms::crtc_queue_sequence(file, arg, user),
+        DRM_IOCTL_SYNCOBJ_CREATE => syncobj::create(file, arg, user),
+        DRM_IOCTL_SYNCOBJ_DESTROY => syncobj::destroy(file, arg, user),
+        DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD => syncobj::handle_to_fd(file, arg, user),
+        DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE => syncobj::fd_to_handle(file, arg, user),
+        DRM_IOCTL_SYNCOBJ_WAIT => syncobj::wait(file, arg, user),
+        DRM_IOCTL_SYNCOBJ_RESET => syncobj::reset(file, arg, user),
+        DRM_IOCTL_SYNCOBJ_SIGNAL => syncobj::signal(file, arg, user),
+        DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT => syncobj::timeline_wait(file, arg, user),
+        DRM_IOCTL_SYNCOBJ_QUERY => syncobj::query(file, arg, user),
+        DRM_IOCTL_SYNCOBJ_TRANSFER => syncobj::transfer(file, arg, user),
+        DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL => syncobj::timeline_signal(file, arg, user),
+        DRM_IOCTL_SYNCOBJ_EVENTFD => syncobj::eventfd(file, arg, user),
         DRM_IOCTL_MODE_GETRESOURCES => kms::get_resources(file, arg, user),
         DRM_IOCTL_MODE_GETCRTC => kms::get_crtc(file, arg, user),
         DRM_IOCTL_MODE_SETCRTC => {
             require_master(file)?;
             kms::set_crtc(file, arg, user)
+        }
+        DRM_IOCTL_MODE_GETGAMMA => kms::get_gamma(file, arg, user),
+        DRM_IOCTL_MODE_SETGAMMA => {
+            require_master(file)?;
+            kms::set_gamma(file, arg, user)
         }
         DRM_IOCTL_MODE_GETENCODER => kms::get_encoder(file, arg, user),
         DRM_IOCTL_MODE_GETCONNECTOR => kms::get_connector(file, arg, user),

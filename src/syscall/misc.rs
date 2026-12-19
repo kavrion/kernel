@@ -1,12 +1,12 @@
 //! Miscellaneous syscalls: `uname`, `prctl`, `getrandom` and friends.
 
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::Ordering;
 
 use kernel_abi::Errno;
-use kernel_abi::caps::{CAP_LAST_CAP, CAP_SETPCAP};
+use kernel_abi::caps::{CAP_LAST_CAP, CAP_SETPCAP, CAP_SYS_BOOT};
 use kernel_abi::structs::UtsName;
 use kernel_core::mem::PAGE_SIZE;
+use kernel_core::sync::SpinLock;
 
 use crate::fd::{EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, fd_eventfd};
 use crate::process::{
@@ -20,8 +20,104 @@ use super::user::{user_cstr, user_slice_mut, write_user, write_user_u64};
 use super::{
     ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS, PR_GET_DUMPABLE, PR_GET_NO_NEW_PRIVS,
     PR_SET_CHILD_SUBREAPER, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG,
-    RANDOM_FALLBACK_SEED, RANDOM_STATE, XORSHIFT_MULTIPLIER,
 };
+
+/// `PR_GET_PDEATHSIG`: write the parent-death signal to an `int *`.
+const PR_GET_PDEATHSIG: u64 = 2;
+/// `PR_GET_CHILD_SUBREAPER`: write the subreaper flag to an `int *`.
+const PR_GET_CHILD_SUBREAPER: u64 = 37;
+/// `PR_GET_NAME`: copy the task command name to user memory.
+const PR_GET_NAME: u64 = 16;
+
+/// Per-PID state for dumpable, parent-death signal and child-subreaper flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrctlState {
+    pid: u64,
+    dumpable: u8,
+    pdeathsig: u64,
+    subreaper: bool,
+}
+
+const EMPTY_PRCTL_STATE: PrctlState = PrctlState {
+    pid: 0,
+    dumpable: 1,
+    pdeathsig: 0,
+    subreaper: false,
+};
+
+static PRCTL_STATES: SpinLock<[PrctlState; crate::process::MAX_PROCESSES]> =
+    SpinLock::new([EMPTY_PRCTL_STATE; crate::process::MAX_PROCESSES]);
+
+fn current_pid_key() -> u64 {
+    crate::process::current_pid()
+}
+
+fn prctl_state_for(pid: u64) -> PrctlState {
+    PRCTL_STATES
+        .lock()
+        .iter()
+        .find(|entry| entry.pid == pid)
+        .copied()
+        .unwrap_or(PrctlState {
+            pid,
+            ..EMPTY_PRCTL_STATE
+        })
+}
+
+fn update_prctl_state(pid: u64, update: impl FnOnce(&mut PrctlState)) {
+    let mut states = PRCTL_STATES.lock();
+    if let Some(entry) = states.iter_mut().find(|entry| entry.pid == pid) {
+        update(entry);
+        return;
+    }
+    let snapshot = crate::process::process_snapshot();
+    if let Some(entry) = states.iter_mut().find(|entry| entry.pid == 0) {
+        *entry = PrctlState {
+            pid,
+            ..EMPTY_PRCTL_STATE
+        };
+        update(entry);
+        return;
+    }
+    if let Some(entry) = states.iter_mut().find(|entry| {
+        entry.pid != 0
+            && !snapshot
+                .iter()
+                .flatten()
+                .any(|process| process.pid == entry.pid)
+    }) {
+        *entry = PrctlState {
+            pid,
+            ..EMPTY_PRCTL_STATE
+        };
+        update(entry);
+        return;
+    }
+    let index = usize::try_from(pid % crate::process::MAX_PROCESSES as u64).unwrap_or(0);
+    states[index] = PrctlState {
+        pid,
+        ..EMPTY_PRCTL_STATE
+    };
+    update(&mut states[index]);
+}
+
+/// Parent-death signal configured for `pid`, or 0 when unset.
+pub(crate) fn pdeathsig_for_pid(pid: u64) -> u64 {
+    prctl_state_for(pid).pdeathsig
+}
+
+/// Whether `pid` registered itself as a child subreaper.
+pub(crate) fn is_subreaper_pid(pid: u64) -> bool {
+    prctl_state_for(pid).subreaper
+}
+
+/// Reset PR_SET_DUMPABLE after exec, mirroring Linux's secure-exec handling.
+pub(super) fn reset_dumpable_after_exec(privileged: bool) {
+    let pid = current_pid_key();
+    update_prctl_state(pid, |state| {
+        state.dumpable = if privileged { 0 } else { 1 };
+    });
+}
 
 /// `uname(buf)`: copy a Linux `struct utsname` into the user buffer.
 pub(super) fn sys_uname(ptr: u64) -> i64 {
@@ -176,22 +272,74 @@ const SECURE_ALL_LOCKS: u32 = SECBIT_NOROOT_LOCKED
     | SECBIT_KEEP_CAPS_LOCKED
     | SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED;
 
-/// `prctl(option, ...)`: modelled capability/securebits options plus the
-/// historical success no-op subset.
+/// `prctl(option, ...)`: capability/securebits, dumpable, parent-death and
+/// subreaper options plus the historical success no-op subset.
 ///
-/// `PR_GET_DUMPABLE` reports the traditional dumpable value `1`: util-linux
-/// `agetty` and `login` query it before loading credentials from
-/// `$CREDENTIALS_DIRECTORY`, and `-EINVAL` made them take the wrong branch.
-/// `PR_SET_DUMPABLE` stays an accepted no-op and does not change the reported
-/// value yet.
+/// `PR_GET_DUMPABLE` defaults to `1` (the value util-linux `agetty` and
+/// `login` expect before reading `$CREDENTIALS_DIRECTORY`), and
+/// `PR_SET_DUMPABLE` stores 0/1/2 per PID. `PR_SET_PDEATHSIG` and
+/// `PR_SET_CHILD_SUBREAPER` validate and store their values in the same
+/// per-PID table; `PR_GET_PDEATHSIG`/`PR_GET_CHILD_SUBREAPER` copy the stored
+/// `int` to user memory. Actual parent-death signal delivery and subreaper
+/// reparenting are not wired into `process::exit` yet.
 ///
-/// The no-op options (`PR_SET_NAME`, `PR_SET_DUMPABLE`, `PR_SET_NO_NEW_PRIVS`,
-/// `PR_SET_PDEATHSIG` and `PR_SET_CHILD_SUBREAPER`) never read user memory or
-/// the process table. Everything else runs under the caller credentials and is
-/// persisted only when the operation changes them.
+/// The no-op options (`PR_SET_NAME` and `PR_SET_NO_NEW_PRIVS` when valid)
+/// persist through the process/seccomp state. Credential-related options run
+/// under the caller credentials and are persisted only when they change them.
 pub(super) fn sys_prctl(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
     match option {
-        PR_GET_DUMPABLE => 1,
+        PR_GET_DUMPABLE => i64::from(prctl_state_for(current_pid_key()).dumpable),
+        PR_SET_DUMPABLE => {
+            let pid = current_pid_key();
+            let value = match arg2 {
+                0 => 0,
+                1 => 1,
+                2 => {
+                    if !crate::process::current_credentials_or_root()
+                        .has_cap_effective(kernel_abi::caps::CAP_SYS_ADMIN)
+                    {
+                        return Errno::EPERM.as_i64();
+                    }
+                    2
+                }
+                _ => return Errno::EINVAL.as_i64(),
+            };
+            update_prctl_state(pid, |state| state.dumpable = value);
+            0
+        }
+        PR_GET_PDEATHSIG => {
+            let signal = prctl_state_for(current_pid_key()).pdeathsig;
+            let value = i32::try_from(signal).unwrap_or(0);
+            if write_user(arg2, value) == 0 {
+                0
+            } else {
+                Errno::EFAULT.as_i64()
+            }
+        }
+        PR_SET_PDEATHSIG => {
+            if arg2 > 64 {
+                return Errno::EINVAL.as_i64();
+            }
+            let pid = current_pid_key();
+            update_prctl_state(pid, |state| state.pdeathsig = arg2);
+            0
+        }
+        PR_GET_CHILD_SUBREAPER => {
+            let enabled = i32::from(prctl_state_for(current_pid_key()).subreaper);
+            if write_user(arg2, enabled) == 0 {
+                0
+            } else {
+                Errno::EFAULT.as_i64()
+            }
+        }
+        PR_SET_CHILD_SUBREAPER => {
+            if arg2 > 1 {
+                return Errno::EINVAL.as_i64();
+            }
+            let pid = current_pid_key();
+            update_prctl_state(pid, |state| state.subreaper = arg2 == 1);
+            0
+        }
         PR_GET_NO_NEW_PRIVS => i64::from(crate::process::no_new_privs()),
         PR_SET_NO_NEW_PRIVS => {
             if arg2 != 1 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
@@ -202,7 +350,34 @@ pub(super) fn sys_prctl(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64)
                 Err(error) => error.as_errno().as_i64(),
             }
         }
-        PR_SET_PDEATHSIG | PR_SET_DUMPABLE | PR_SET_NAME | PR_SET_CHILD_SUBREAPER => 0,
+        PR_SET_NAME => {
+            if arg2 == 0 {
+                return Errno::EFAULT.as_i64();
+            }
+            let mut name = [0u8; 16];
+            let mut len = 0usize;
+            while len < 15 {
+                let Ok(byte) = super::user::read_user::<u8>(arg2.saturating_add(len as u64)) else {
+                    return Errno::EFAULT.as_i64();
+                };
+                if byte == 0 {
+                    break;
+                }
+                name[len] = byte;
+                len += 1;
+            }
+            match crate::proc_backend::set_current_comm(&name[..len]) {
+                Ok(()) => 0,
+                Err(error) => error.as_errno().as_i64(),
+            }
+        }
+        PR_GET_NAME => {
+            let comm = crate::proc_backend::current_comm();
+            let mut out = [0u8; 16];
+            let copy = comm.len().min(15);
+            out[..copy].copy_from_slice(&comm[..copy]);
+            write_user(arg2, out)
+        }
         PR_GET_KEEPCAPS | PR_GET_SECUREBITS | PR_CAPBSET_READ | PR_SET_KEEPCAPS
         | PR_SET_SECUREBITS | PR_CAPBSET_DROP | PR_CAP_AMBIENT => apply_prctl(option, arg2, arg3),
         _ => Errno::EINVAL.as_i64(),
@@ -482,10 +657,24 @@ pub(super) fn sys_arch_prctl(code: u64, addr: u64) -> i64 {
     }
 }
 
-/// `getrandom(buf, len, flags)`: fill the buffer from a lazily seeded PRNG.
+/// `GRND_NONBLOCK`: return `EAGAIN` instead of waiting for entropy.
+const GRND_NONBLOCK: u64 = 0x1;
+/// `GRND_RANDOM`: use the blocking entropy pool; modelled as the same DRBG.
+const GRND_RANDOM: u64 = 0x2;
+/// `GRND_INSECURE`: explicitly accept bytes before full entropy credit.
+const GRND_INSECURE: u64 = 0x4;
+
+/// `getrandom(buf, len, flags)`: fill the buffer from the kernel CSPRNG.
+///
+/// Flags and the user range are validated in Linux order: the pointer is
+/// checked before the DRBG readiness check so a bad buffer always reports
+/// `EFAULT`. `GRND_INSECURE` never blocks on entropy credit, `GRND_NONBLOCK`
+/// reports `EAGAIN` when the DRBG is not ready, and the combination of
+/// `GRND_RANDOM` with `GRND_INSECURE` is `EINVAL`. Before returning `EAGAIN`
+/// the syscall retries RDRAND/RDSEED and the legacy virtio-rng device and
+/// mixes whatever it obtains, so hardware entropy is credited even when boot
+/// seeding was not possible.
 pub(super) fn sys_getrandom(ptr: u64, len: u64, flags: u64) -> i64 {
-    // GRND_NONBLOCK=1, GRND_RANDOM=2, GRND_INSECURE=4. The fallback PRNG is
-    // always available, so every accepted flag combination can be satisfied.
     if flags & !0x7 != 0 {
         return Errno::EINVAL.as_i64();
     }
@@ -498,44 +687,43 @@ pub(super) fn sys_getrandom(ptr: u64, len: u64, flags: u64) -> i64 {
     let Some(buffer) = user_slice_mut(ptr, len) else {
         return Errno::EFAULT.as_i64();
     };
-    // Prefer the hardware RNG; a missing or failed device falls back to the
-    // software generator without changing the syscall contract.
-    if crate::virtio_rng::fill_random(buffer).is_ok() {
+    if flags & GRND_RANDOM != 0 && flags & GRND_INSECURE != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    if flags & GRND_INSECURE != 0 {
+        crate::crypto::random::fill_random_insecure(buffer);
         return len as i64;
     }
-    seed_random(ptr);
-    for chunk in buffer.chunks_mut(8) {
-        let bytes = next_random().to_le_bytes();
-        chunk.copy_from_slice(&bytes[..chunk.len()]);
-    }
-    len as i64
-}
-
-/// Seed the generator once from TSC, PID and the output pointer.
-fn seed_random(hint: u64) {
-    let seed = kernel_core::cpu::rdtsc() ^ crate::process::current_pid() ^ hint;
-    // xorshift64* must never run with a zero state.
-    let seed = if seed == 0 {
-        RANDOM_FALLBACK_SEED
-    } else {
-        seed
-    };
-    let _ = RANDOM_STATE.compare_exchange(0, seed, Ordering::Relaxed, Ordering::Relaxed);
-}
-
-/// One xorshift64* step, returning the multiplied output word.
-fn next_random() -> u64 {
-    let mut state = RANDOM_STATE.load(Ordering::Relaxed);
-    loop {
-        let mut next = state;
-        next ^= next >> 12;
-        next ^= next << 25;
-        next ^= next >> 27;
-        match RANDOM_STATE.compare_exchange_weak(state, next, Ordering::Relaxed, Ordering::Relaxed)
-        {
-            Ok(_) => return next.wrapping_mul(XORSHIFT_MULTIPLIER),
-            Err(observed) => state = observed,
+    if !kernel_core::rand::is_ready() && !crate::crypto::random::seed_from_hardware() {
+        let mut hw = [0u8; 32];
+        if crate::virtio_rng::fill_random(&mut hw).is_ok() {
+            crate::crypto::random::mix_entropy(&hw, kernel_core::rand::READY_BITS);
         }
+        hw.fill(0);
+    }
+    if !kernel_core::rand::is_ready() {
+        if flags & GRND_NONBLOCK != 0 {
+            return Errno::EAGAIN.as_i64();
+        }
+        // The scheduler has no sleep primitive for entropy waiting; retry the
+        // hardware/device sources once and fail with EAGAIN instead of
+        // panicking or spinning forever.
+        let mut hw = [0u8; 32];
+        if crate::virtio_rng::fill_random(&mut hw).is_ok() {
+            crate::crypto::random::mix_entropy(&hw, kernel_core::rand::READY_BITS);
+        }
+        hw.fill(0);
+        if !kernel_core::rand::is_ready() {
+            return Errno::EAGAIN.as_i64();
+        }
+    }
+    if crate::crypto::random::fill_random(buffer) {
+        len as i64
+    } else if flags & GRND_NONBLOCK != 0 {
+        Errno::EAGAIN.as_i64()
+    } else {
+        crate::crypto::random::fill_random_insecure(buffer);
+        len as i64
     }
 }
 
@@ -584,6 +772,9 @@ pub(super) fn sys_reboot(magic1: u64, magic2: u64, cmd: u64, _arg: u64) -> i64 {
         );
     if !magic_ok {
         return Errno::EINVAL.as_i64();
+    }
+    if !crate::process::current_credentials_or_root().has_cap_effective(CAP_SYS_BOOT) {
+        return Errno::EPERM.as_i64();
     }
     match cmd {
         LINUX_REBOOT_CMD_POWER_OFF => match crate::acpi::poweroff() {
@@ -675,15 +866,23 @@ mod tests {
     }
 
     #[test]
-    fn prctl_get_dumpable_reports_enabled() {
-        for args in [(0, 0), (1, 0), (2, 0), (u64::MAX, 0)] {
-            assert_eq!(
-                dispatch(nr::PRCTL, PR_GET_DUMPABLE, args.0, args.1, 0, 0, 0),
-                1
-            );
-        }
-        assert_eq!(dispatch(nr::PRCTL, PR_SET_DUMPABLE, 0, 0, 0, 0, 0), 0);
+    fn prctl_get_dumpable_reports_per_process_state() {
+        assert_eq!(dispatch(nr::PRCTL, PR_SET_DUMPABLE, 1, 0, 0, 0, 0), 0);
         assert_eq!(dispatch(nr::PRCTL, PR_GET_DUMPABLE, 0, 0, 0, 0, 0), 1);
+        assert_eq!(dispatch(nr::PRCTL, PR_SET_DUMPABLE, 0, 0, 0, 0, 0), 0);
+        assert_eq!(dispatch(nr::PRCTL, PR_GET_DUMPABLE, 0, 0, 0, 0, 0), 0);
+        assert_eq!(
+            dispatch(nr::PRCTL, PR_SET_DUMPABLE, 3, 0, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::PRCTL, PR_SET_PDEATHSIG, 65, 0, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::PRCTL, PR_SET_CHILD_SUBREAPER, 2, 0, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
         assert_eq!(
             dispatch(nr::PRCTL, 0xdead, 0, 0, 0, 0, 0),
             Errno::EINVAL.as_i64()
@@ -706,5 +905,72 @@ mod tests {
             dispatch(nr::KEYCTL, 99, 0, 0, 0, 0, 0),
             Errno::ENOSYS.as_i64()
         );
+    }
+
+    #[test]
+    fn getrandom_insecure_nonblock_and_prctl_get_pointers() {
+        use core::ffi::c_void;
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut c_void;
+        }
+        // SAFETY: test-only fixed anonymous mapping in the low user window.
+        let page = unsafe {
+            mmap(
+                0x005D_0000 as *mut c_void,
+                0x1000,
+                1 | 2,
+                0x02 | 0x20 | 0x10_0000,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(page as isize, -1);
+        let page = page as u64;
+
+        // GRND_INSECURE always fills, even before full entropy credit.
+        assert_eq!(dispatch(nr::GETRANDOM, page, 32, 4, 0, 0, 0), 32);
+        let mut first = [0u8; 32];
+        // SAFETY: the mapping is a readable/writable page.
+        unsafe { core::ptr::copy_nonoverlapping(page as *const u8, first.as_mut_ptr(), 32) };
+        assert!(first.iter().any(|byte| *byte != 0));
+        assert_eq!(dispatch(nr::GETRANDOM, page, 32, 4, 0, 0, 0), 32);
+        let mut second = [0u8; 32];
+        // SAFETY: the mapping is a readable/writable page.
+        unsafe { core::ptr::copy_nonoverlapping(page as *const u8, second.as_mut_ptr(), 32) };
+        assert_ne!(first, second);
+
+        // GRND_RANDOM and GRND_INSECURE are mutually exclusive.
+        assert_eq!(
+            dispatch(nr::GETRANDOM, page, 32, 6, 0, 0, 0),
+            Errno::EINVAL.as_i64()
+        );
+        // GRND_NONBLOCK never blocks: it either returns bytes (when hardware
+        // entropy seeded the DRBG) or EAGAIN.
+        let nonblock = dispatch(nr::GETRANDOM, page, 32, 1, 0, 0, 0);
+        assert!(
+            nonblock == 32 || nonblock == Errno::EAGAIN.as_i64(),
+            "unexpected nonblocking getrandom result: {nonblock}"
+        );
+
+        assert_eq!(
+            dispatch(nr::PRCTL, PR_GET_PDEATHSIG, 0, 0, 0, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::PRCTL, PR_GET_CHILD_SUBREAPER, page, 0, 0, 0, 0),
+            0
+        );
+        assert_eq!(dispatch(nr::PRCTL, PR_SET_PDEATHSIG, 15, 0, 0, 0, 0), 0);
+        assert_eq!(dispatch(nr::PRCTL, PR_GET_PDEATHSIG, page, 0, 0, 0, 0), 0);
+        // SAFETY: the mapping is a readable page and the syscall wrote an i32.
+        let pending = unsafe { core::ptr::read_unaligned(page as *const i32) };
+        assert_eq!(pending, 15);
     }
 }

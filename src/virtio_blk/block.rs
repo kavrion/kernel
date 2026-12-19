@@ -11,7 +11,7 @@
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::block::BlockDevice;
 
-use super::{MAX_BULK_REQUEST_BYTES, SECTOR_SIZE, read_sectors, write_sectors};
+use super::{MAX_BULK_REQUEST_BYTES, SECTOR_SIZE, flush, read_sectors, write_sectors};
 
 /// Kernel block device backed by the initialized legacy virtio-blk queue.
 pub struct VirtioBlockDevice;
@@ -61,6 +61,10 @@ impl BlockDevice for VirtioBlockDevice {
                 .ok_or(KernelError::InvalidArgument)?;
         }
         Ok(())
+    }
+
+    fn flush(&self) -> KernelResult<()> {
+        flush()
     }
 }
 

@@ -136,4 +136,26 @@ mod tests {
         );
         crate::process::test_support::clear();
     }
+
+    #[test]
+    fn syslog_privileged_actions_require_cap_syslog() {
+        let _table = crate::process::test_support::TABLE_TEST_LOCK.lock();
+        crate::process::test_support::clear();
+        crate::process::test_support::install(0, 1, TaskState::Running);
+        crate::process::test_support::set_current(0);
+        crate::process::test_support::set_credentials(0, crate::process::Credentials::nobody());
+        assert_eq!(
+            dispatch(nr::SYSLOG, ACTION_CLEAR, 0, 0, 0, 0, 0),
+            Errno::EPERM.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::SYSLOG, ACTION_CONSOLE_LEVEL, 0, 1, 0, 0, 0),
+            Errno::EPERM.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::SYSLOG, ACTION_READ_CLEAR, 0, 0, 0, 0, 0),
+            Errno::EPERM.as_i64()
+        );
+        crate::process::test_support::clear();
+    }
 }

@@ -40,6 +40,7 @@ pub(crate) fn prepare_exec_threads() -> KernelResult<()> {
     let user = caller.user;
     let fs_base = caller.fs_base;
     let caller_root = caller.root;
+    let caller_cred = caller.cred;
 
     // Remove every sibling thread except the leader slot and the caller.
     for slot in 0..MAX_PROCESSES {
@@ -74,6 +75,7 @@ pub(crate) fn prepare_exec_threads() -> KernelResult<()> {
         leader_process.kstack_top = kstack_top;
         leader_process.user = user;
         leader_process.fs_base = fs_base;
+        leader_process.cred = caller_cred;
         leader_process.clear_child_tid = 0;
         leader_process.stop_signal = 0;
         leader_process.stop_reported = false;

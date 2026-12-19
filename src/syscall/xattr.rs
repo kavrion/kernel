@@ -102,6 +102,15 @@ pub(super) fn set_xattr_inode(
         if let Err(error) = crate::process::FileCapability::parse(value) {
             return error.as_errno().as_i64();
         }
+        // Filesystems with persistent xattr support (ext4) store the
+        // capability on disk; the RAM table remains the fallback for drivers
+        // that reject security.* attributes (tmpfs, 9p, devfs).
+        match inode.set_xattr(name, value, flags) {
+            Ok(()) => return 0,
+            Err(KernelError::NotSupported) => {}
+            Err(KernelError::Abi(Errno::EOPNOTSUPP)) => {}
+            Err(error) => return error.as_errno().as_i64(),
+        }
         return match crate::vfs::store_capability(inode.as_ref(), path, value, flags) {
             Ok(()) => 0,
             Err(error) => error.as_errno().as_i64(),
@@ -117,6 +126,17 @@ fn remove_xattr_inode(inode: &InodeRef, path: Option<&str>, name: &str) -> i64 {
     if name == crate::vfs::SECURITY_CAPABILITY {
         if let Err(error) = crate::vfs::require_setfcap() {
             return error.as_errno().as_i64();
+        }
+        match inode.remove_xattr(name) {
+            Ok(()) => return 0,
+            Err(KernelError::NotSupported) | Err(KernelError::Abi(Errno::EOPNOTSUPP)) => {}
+            Err(KernelError::Abi(Errno::ENODATA)) => {
+                return match crate::vfs::remove_capability(inode.as_ref(), path) {
+                    Ok(()) => 0,
+                    Err(error) => error.as_errno().as_i64(),
+                };
+            }
+            Err(error) => return error.as_errno().as_i64(),
         }
         return match crate::vfs::remove_capability(inode.as_ref(), path) {
             Ok(()) => 0,

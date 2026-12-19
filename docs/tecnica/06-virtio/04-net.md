@@ -105,22 +105,30 @@ Ningún fallo bloquea el boot.
 `10.0.2.15/24`, gateway `10.0.2.2` y DNS `10.0.2.3`. Los logs son
 `kernel: e1000e mac=... link=...`/`none`/`error` cuando aplica,
 `kernel: net device=virtio|e1000e`, `kernel: net ok`, `kernel: net none` o
-`kernel: net error`. Sobre esa pila, `kernel/src/net.rs` implementa
+`kernel: net error`. Sobre esa pila, `kernel/src/net.rs` (con `net/udp_socket.rs`) implementa
 `UdpSocket`/`IcmpSocket`/`TcpSocket`/`NetSocket`/`UnixSocket`, las syscalls
 41-55, los flags de `socket` (`SOCK_CLOEXEC`/`SOCK_NONBLOCK`) e
 `IPPROTO_TCP`/`IPPROTO_UDP`/`IPPROTO_ICMP`; los sockets ICMP incluyen ping
 `SOCK_DGRAM` (id/checksum del kernel), `SOCK_RAW` con `CAP_NET_RAW` y entrega
 local de loopback/IP propia; `setsockopt`/`getsockopt` cubren timestamps
 OLD/NEW, `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_PEERCRED`, `SO_PEERGROUPS`,
-buffers duplicados y `*BUFFORCE`,
+`SO_KEEPALIVE`/`TCP_KEEP*`, `SO_RCVBUF`/`SO_SNDBUF`, `SO_BINDTODEVICE`,
+`SO_PRIORITY`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `IP_TOS`/`IP_RECVTTL`/`IP_RETOPTS`/
+`IP_PKTINFO`, `SO_ERROR`, `TCP_NODELAY`, `*BUFFORCE`,
 `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` y `SOL_NETLINK`; `sendmsg`/`recvmsg`
 están cableados para todas las familias, con `sendmsg` AF_UNIX a
 `sockaddr_un`/peer y `SCM_RIGHTS` en ambos sentidos; `sendto`/`recvfrom` sobre
-TCP con dirección nula usan el stream conectado. El bloqueo es `Pending::NetRead`/
-`NetAccept` (ver `04-ipc-terminal-proc.md` y `05-vfs-y-descriptores.md`). El
-smoke `net-smoke.py` valida UDP echo, `tcp-smoke.py` el cliente TCP,
-`e1000e-smoke.py` el fallback
-sin virtio-net (MAC/link/DHCP/resolv.conf/UDP) y `xpm-net-smoke.py` la
+TCP con dirección nula usan el stream conectado y `MSG_PEEK`/`MSG_DONTWAIT`
+funcionan en TCP. La pila TCP es fiable (retransmisión SYN/datos/FIN, RTO/RTT,
+reensamblado fuera de orden, ventana del peer y `window scale` del peer,
+congestión mínima, keepalive, `TIME_WAIT`, errores ICMP a sockets y cola de
+envío de 128 KiB/`SO_SNDBUF`); `net/dhcp_runtime.rs` renueva/rebindea el lease
+y aplica IP/máscara/gateway/DNS a `NetConfig`; `net/route.rs` aplica las
+mutaciones rtnetlink (`ip link/addr/route/neigh`) a la pila viva y a la caché
+ARP. El bloqueo es `Pending::NetRead`/`NetAccept` (ver
+`04-ipc-terminal-proc.md` y `05-vfs-y-descriptores.md`). El smoke
+`net-smoke.py` valida UDP echo, `tcp-smoke.py` el cliente TCP,
+`e1000e-smoke.py` el fallback sin virtio-net y `xpm-net-smoke.py` la
 sincronización/búsqueda HTTP de `xpm` con QEMU user-mode networking.
 
 ## Limitaciones
@@ -131,7 +139,10 @@ sincronización/búsqueda HTTP de `xpm` con QEMU user-mode networking.
   consulta el used ring.
 - Una operación en vuelo por dirección y una sola cola RX/TX; sin buffers RX
   fusionables, GSO, checksum offload ni control de link.
-- MTU fija de 1500 y una sola interfaz; la configuración IP es estática.
+- MTU fija de 1500 y una sola interfaz; la configuración IP puede cambiar por
+  DHCP/rtnetlink, pero no hay rutas múltiples ni IPv6. El RX usa un único
+  buffer virtio: las ráfagas que QEMU no puede entregar se recuperan por
+  retransmisión TCP.
 - Los dos `DmaBuffer` de 4 páginas no se liberan: no hay API de liberación de
   frames para DMA.
 

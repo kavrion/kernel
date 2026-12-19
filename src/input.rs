@@ -47,16 +47,17 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use kernel_abi::Errno;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
-use kernel_drivers::virtio_input::VirtioInput;
+use kernel_drivers::virtio_input::{VirtioInput, VirtioInputEvent};
 use kernel_fs::char::CharDevice;
 #[cfg(all(target_arch = "x86_64", not(test)))]
 use kernel_fs::devfs;
-use kernel_gfx::input::{EventQueue, InputEvent};
+use kernel_gfx::input::{EventQueue, InputEvent, PushOutcome};
 
 mod clients;
 mod evdev;
 mod ioctl;
 mod probe;
+mod ps2;
 mod queue;
 mod xhci;
 
@@ -73,7 +74,7 @@ pub(crate) const INPUT_MAJOR: u32 = 13;
 /// `event0` minor; device `index` uses `INPUT_MINOR + index`.
 pub(crate) const INPUT_MINOR: u32 = 64;
 /// Maximum number of evdev nodes published (`event0`..`event7`).
-pub(crate) const MAX_INPUT_DEVICES: usize = 8;
+pub(crate) const MAX_INPUT_DEVICES: usize = 32;
 /// Size of one Linux `input_event` on x86_64.
 pub(crate) const INPUT_EVENT_BYTES: usize = evdev::INPUT_EVENT_BYTES;
 /// POLLIN readiness bit used by the event node.
@@ -104,6 +105,7 @@ struct InputDevice {
 enum Backend {
     Virtio(InputDevice),
     Xhci(xhci::XhciInput),
+    Ps2(ps2::Ps2Input),
 }
 
 /// Global input state: optional backend, per-open client queues, metadata and
@@ -148,41 +150,89 @@ impl Input {
         let Some(backend) = backend.as_mut() else {
             return false;
         };
-        let (sec, usec) = split_monotonic_nanos(kernel_core::arch::monotonic_nanos());
-        let mut broadcast = EventBroadcast {
-            legacy: queue,
-            clients,
-            grab: *grab,
-            sec,
-            usec,
-        };
-        match backend {
-            Backend::Virtio(device) => {
-                let mut sink = QueueSink {
-                    broadcast: &mut broadcast,
-                    state,
-                    abs_info: &mut info.abs_info,
-                };
-                let InputDevice { virtio, ring } = device;
-                let queued = match virtio.poll_events(ring, &mut sink) {
-                    Ok(report) => report.events != 0,
-                    Err(_) => false,
-                };
-                let _ = ring.flush();
-                queued
-            }
-            Backend::Xhci(device) => {
-                let mut sink = XhciQueueSink {
-                    broadcast: &mut broadcast,
-                    state,
-                    abs_info: &mut info.abs_info,
-                };
-                match device.poll(&mut sink) {
-                    Ok(report) => report.events != 0,
-                    Err(_) => false,
+        let now_ns = kernel_core::arch::monotonic_nanos();
+        let (sec, usec) = split_monotonic_nanos(now_ns);
+        let route_console = info.classify() == InputClass::Keyboard && grab.is_none();
+        let queued = {
+            let mut broadcast = EventBroadcast {
+                legacy: queue,
+                clients,
+                grab: *grab,
+                sec,
+                usec,
+            };
+            match backend {
+                Backend::Virtio(device) => {
+                    let mut sink = QueueSink {
+                        broadcast: &mut broadcast,
+                        state,
+                        abs_info: &mut info.abs_info,
+                        now_ns,
+                        route_console,
+                    };
+                    let InputDevice { virtio, ring } = device;
+                    let queued = match virtio.poll_events(ring, &mut sink) {
+                        Ok(report) => report.events != 0,
+                        Err(_) => false,
+                    };
+                    let _ = ring.flush();
+                    queued
+                }
+                Backend::Xhci(device) => {
+                    let mut sink = XhciQueueSink {
+                        broadcast: &mut broadcast,
+                        state,
+                        abs_info: &mut info.abs_info,
+                        now_ns,
+                        route_console,
+                    };
+                    match device.poll(&mut sink) {
+                        Ok(report) => report.events != 0,
+                        Err(_) => false,
+                    }
+                }
+                Backend::Ps2(device) => {
+                    let events = device.poll();
+                    let mut any = false;
+                    for wire in events {
+                        evdev::observe_event_at(&wire, state, &mut info.abs_info, now_ns);
+                        if route_console
+                            && let Some(byte) = evdev::route_console_event(&wire, state)
+                        {
+                            let _ = crate::console::push_keyboard_input(byte);
+                        }
+                        match broadcast.push(evdev::public_event(wire)) {
+                            PushOutcome::Queued => any = true,
+                            PushOutcome::Dropped => {
+                                state.dropped = state.dropped.saturating_add(1);
+                            }
+                        }
+                    }
+                    any
                 }
             }
+        };
+        let mut queued = queued;
+        while let Some(code) = state.next_repeat(now_ns) {
+            let wire = VirtioInputEvent {
+                type_: evdev::EV_KEY,
+                code,
+                value: 2,
+            };
+            if route_console && let Some(byte) = evdev::route_console_event(&wire, state) {
+                let _ = crate::console::push_keyboard_input(byte);
+            }
+            let mut broadcast = EventBroadcast {
+                legacy: queue,
+                clients,
+                grab: *grab,
+                sec,
+                usec,
+            };
+            let _ = broadcast.push(evdev::public_event(wire));
+            queued = true;
         }
+        queued
     }
 }
 
@@ -203,6 +253,9 @@ fn to_sysfs_info(info: &InputInfo) -> kernel_fs::sysfs::InputDeviceInfo {
     sysfs.sw_bits = u64::from_le_bytes(info.sw_bits);
     sysfs.led_bits = u64::from_le_bytes(info.led_bits);
     sysfs.snd_bits = u64::from_le_bytes(info.snd_bits);
+    let mut ff_bits = [0u8; 8];
+    ff_bits.copy_from_slice(&info.ff_bits[..8]);
+    sysfs.ff_bits = u64::from_le_bytes(ff_bits);
     sysfs.prop_bits = u64::from_le_bytes(info.prop_bits);
     for (index, axis) in info.abs_info.iter().enumerate() {
         if let Some(target) = sysfs.abs_info.get_mut(index) {
@@ -274,7 +327,10 @@ pub(crate) fn init() -> KernelResult<()> {
                 } else {
                     crate::console::EARLY_CONSOLE.write_str("kernel: virtio-input error\n");
                 }
-                init_xhci()
+                match init_xhci() {
+                    Ok(()) => Ok(()),
+                    Err(_) => init_ps2(),
+                }
             }
         }
     }
@@ -305,6 +361,35 @@ fn init_xhci() -> KernelResult<()> {
     let device = xhci::XhciInput::new(probe.controller);
     install_all(Vec::from([(Backend::Xhci(device), info)]))?;
     crate::console::EARLY_CONSOLE.write_str("kernel: xhci ready\n");
+    Ok(())
+}
+
+/// Publish the PS/2 fallback when neither virtio-input nor xHCI provided a
+/// keyboard or pointer.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn init_ps2() -> KernelResult<()> {
+    use kernel_core::console::Console;
+
+    let devices = match ps2::probe() {
+        Ok(devices) => devices,
+        Err(KernelError::NotFound) => {
+            crate::console::EARLY_CONSOLE.write_str("kernel: ps2 none\n");
+            return Err(KernelError::NotFound);
+        }
+        Err(error) => {
+            crate::console::EARLY_CONSOLE.write_str("kernel: ps2 error\n");
+            return Err(error);
+        }
+    };
+    let count = devices.len();
+    let devices: Vec<(Backend, InputInfo)> = devices
+        .into_iter()
+        .map(|(device, info)| (Backend::Ps2(device), info))
+        .collect();
+    install_all(devices)?;
+    crate::console::EARLY_CONSOLE.write_str("kernel: ps2 ready devices=");
+    crate::console::EARLY_CONSOLE.write_u64(count as u64);
+    crate::console::EARLY_CONSOLE.write_str("\n");
     Ok(())
 }
 
@@ -582,9 +667,40 @@ impl InputFile {
     }
 }
 
+/// Handle an evdev output write (LED/SND/FF events) from userland.
+fn write_events_for(device: usize, data: &[u8]) -> KernelResult<usize> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    if !data.len().is_multiple_of(INPUT_EVENT_BYTES) {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    let mut guard = INPUTS.lock();
+    let input = guard
+        .get_mut(device)
+        .ok_or(KernelError::Abi(Errno::ENODEV))?;
+    let mut offset = 0;
+    while offset + INPUT_EVENT_BYTES <= data.len() {
+        let record = &data[offset..offset + INPUT_EVENT_BYTES];
+        let type_ = u16::from_le_bytes([record[16], record[17]]);
+        let code = u16::from_le_bytes([record[18], record[19]]);
+        let value = i32::from_le_bytes([record[20], record[21], record[22], record[23]]);
+        let event = VirtioInputEvent { type_, code, value };
+        if !evdev::handle_output_event(&event, &mut input.state) {
+            return Err(KernelError::Abi(Errno::EINVAL));
+        }
+        offset += INPUT_EVENT_BYTES;
+    }
+    Ok(offset)
+}
+
 impl CharDevice for InputFile {
     fn read(&self, _offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
         read_events_for(self.device, Some(self.id), self.clock_id(), buffer)
+    }
+
+    fn write(&self, _offset: u64, data: &[u8]) -> KernelResult<usize> {
+        write_events_for(self.device, data)
     }
 
     fn poll(&self, events: i16) -> i16 {
@@ -621,6 +737,10 @@ impl CharDevice for InputNode {
 
     fn read(&self, _offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
         read_events_for(self.device, None, DEFAULT_CLOCK, buffer)
+    }
+
+    fn write(&self, _offset: u64, data: &[u8]) -> KernelResult<usize> {
+        write_events_for(self.device, data)
     }
 
     fn poll(&self, events: i16) -> i16 {

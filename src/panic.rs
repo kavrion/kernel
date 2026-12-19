@@ -28,6 +28,24 @@ fn panic(info: &PanicInfo<'_>) -> ! {
         );
     }
     let _ = out.write_str("\n");
+    #[cfg(target_arch = "x86_64")]
+    {
+        let regs = kernel_core::arch::x86_64::crash::crash_registers();
+        let _ = write!(
+            out,
+            "kernel: panic: cr0={:#018x} cr2={:#018x} cr3={:#018x} cr4={:#018x}\n",
+            regs.cr0, regs.cr2, regs.cr3, regs.cr4
+        );
+        let _ = write!(
+            out,
+            "kernel: panic: efer={:#018x} rsp={:#018x} rbp={:#018x}\n",
+            regs.efer, regs.rsp, regs.rbp
+        );
+    }
+    let _ = out.write_str("kernel: panic: halting CPU\n");
+    #[cfg(target_arch = "x86_64")]
+    kernel_core::arch::x86_64::crash::halt_forever();
+    #[cfg(not(target_arch = "x86_64"))]
     loop {
         kernel_core::cpu::halt();
     }

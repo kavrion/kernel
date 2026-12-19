@@ -7,7 +7,7 @@ use kernel_drivers::virtio_input;
 use kernel_gfx::input::{EventQueue, InputEvent, PushOutcome};
 
 use super::EvdevState;
-use super::evdev::{self, observe_event, public_event};
+use super::evdev::{self, observe_event_at, public_event, route_console_event};
 
 /// Per-open evdev client queue.
 ///
@@ -69,12 +69,19 @@ pub(super) struct XhciQueueSink<'a, 'b> {
     pub(super) broadcast: &'a mut EventBroadcast<'b>,
     pub(super) state: &'a mut EvdevState,
     pub(super) abs_info: &'a mut [evdev::InputAbsInfo; evdev::ABS_CNT],
+    pub(super) now_ns: u64,
+    pub(super) route_console: bool,
 }
 
 impl kernel_drivers::xhci::HostEventSink for XhciQueueSink<'_, '_> {
     fn push_event(&mut self, type_: u16, code: u16, value: i32) -> bool {
         let wire = virtio_input::VirtioInputEvent { type_, code, value };
-        observe_event(&wire, self.state, self.abs_info);
+        observe_event_at(&wire, self.state, self.abs_info, self.now_ns);
+        if self.route_console
+            && let Some(byte) = route_console_event(&wire, self.state)
+        {
+            let _ = crate::console::push_keyboard_input(byte);
+        }
         let input = public_event(wire);
         match self.broadcast.push(input) {
             PushOutcome::Queued => true,
@@ -91,11 +98,18 @@ pub(super) struct QueueSink<'a, 'b> {
     pub(super) broadcast: &'a mut EventBroadcast<'b>,
     pub(super) state: &'a mut EvdevState,
     pub(super) abs_info: &'a mut [evdev::InputAbsInfo; evdev::ABS_CNT],
+    pub(super) now_ns: u64,
+    pub(super) route_console: bool,
 }
 
 impl virtio_input::EventSink for QueueSink<'_, '_> {
     fn push_event(&mut self, event: virtio_input::VirtioInputEvent) -> bool {
-        observe_event(&event, self.state, self.abs_info);
+        observe_event_at(&event, self.state, self.abs_info, self.now_ns);
+        if self.route_console
+            && let Some(byte) = route_console_event(&event, self.state)
+        {
+            let _ = crate::console::push_keyboard_input(byte);
+        }
         let input = public_event(event);
         match self.broadcast.push(input) {
             PushOutcome::Queued => true,

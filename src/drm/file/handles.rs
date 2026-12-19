@@ -5,11 +5,11 @@ use alloc::vec::Vec;
 
 use kernel_gfx::drm::{
     DRM_CLIENT_CAP_ASPECT_RATIO, DRM_CLIENT_CAP_ATOMIC, DRM_CLIENT_CAP_UNIVERSAL_PLANES,
-    DRM_CLIENT_NAME_MAX_LEN, DRM_MODE_OBJECT_PLANE, DrmError, DrmModeFbCmd, DrmModeFbCmd2,
-    DumbBuffer,
+    DRM_CLIENT_NAME_MAX_LEN, DRM_MODE_OBJECT_PLANE, DrmClipRect, DrmError, DrmModeFbCmd,
+    DrmModeFbCmd2, DumbBuffer,
 };
 
-use crate::drm::props::{PRIMARY_PLANE_ID, PROP_FB_ID};
+use crate::drm::props::{CURSOR_PLANE_ID, PRIMARY_PLANE_ID, PROP_FB_ID};
 use crate::fd::DmaBufObject;
 
 use super::super::backend::{AtomicProp, PlaneInfo};
@@ -310,7 +310,7 @@ impl DrmFile {
         value: u64,
     ) -> Result<(), DrmError> {
         if obj_type == DRM_MODE_OBJECT_PLANE
-            && obj_id == PRIMARY_PLANE_ID
+            && (obj_id == PRIMARY_PLANE_ID || obj_id == CURSOR_PLANE_ID)
             && prop_id == PROP_FB_ID
             && value != 0
         {
@@ -325,7 +325,7 @@ impl DrmFile {
     pub(crate) fn check_atomic_ownership(&self, props: &[AtomicProp]) -> Result<(), DrmError> {
         for prop in props {
             if prop.obj_type == DRM_MODE_OBJECT_PLANE
-                && prop.obj_id == PRIMARY_PLANE_ID
+                && (prop.obj_id == PRIMARY_PLANE_ID || prop.obj_id == CURSOR_PLANE_ID)
                 && prop.prop_id == PROP_FB_ID
                 && prop.value != 0
             {
@@ -337,10 +337,15 @@ impl DrmFile {
     }
 
     /// `MODE_DIRTYFB`.
-    pub(crate) fn dirty_fb(&self, fb_id: u32, flags: u32, num_clips: u32) -> Result<(), DrmError> {
+    pub(crate) fn dirty_fb(
+        &self,
+        fb_id: u32,
+        flags: u32,
+        clips: &[DrmClipRect],
+    ) -> Result<(), DrmError> {
         if !self.owned.lock().fbs.contains(&fb_id) {
             return Err(DrmError::NotFound);
         }
-        self.backend.dirty_fb(fb_id, flags, num_clips)
+        self.backend.dirty_fb(fb_id, flags, clips)
     }
 }

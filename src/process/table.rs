@@ -1,8 +1,13 @@
 //! Process table, per-process state and slot management.
 
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::ops::{Deref, DerefMut, Index, IndexMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use kernel_abi::Errno;
+use kernel_abi::caps::CAP_SYS_RESOURCE;
+use kernel_abi::structs::Rlimit;
 use kernel_core::arch::x86_64::exceptions::InterruptFrame;
 use kernel_core::arch::x86_64::syscall::{USER_BASE, set_kernel_stack};
 use kernel_core::arch::x86_64::tss;
@@ -24,30 +29,31 @@ use super::{CWD_MAX, DEFAULT_UMASK, KERNEL_STACK_SIZE, MAX_PROCESSES};
 // Every process, PID 1 included, gets a heap-backed stack so the deep
 // `clone_address_space` path never overruns a 16 KiB static stack.
 
-/// Inline current working directory, always absolute and without a NUL.
+/// Current working directory, always absolute and without a NUL.
 ///
-/// The storage is fixed so `fork` and scheduling never allocate. `set` is the
-/// only mutator and keeps the UTF-8 invariant because it copies a `&str`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The root is allocation-free; longer paths live behind an `Arc` so
+/// `fork`/`clone` share the immutable bytes without copying up to [`CWD_MAX`]
+/// bytes. `set` is the only mutator, allocates fallibly and keeps the UTF-8
+/// invariant because it copies a `&str`.
+#[derive(Clone, Debug)]
 pub struct Cwd {
-    bytes: [u8; CWD_MAX],
-    len: usize,
+    bytes: Option<Arc<Vec<u8>>>,
 }
 
 impl Cwd {
     /// Root directory, the value used by PID 1 and before process init.
-    pub const fn root() -> Self {
-        let mut bytes = [0u8; CWD_MAX];
-        bytes[0] = b'/';
-        Self { bytes, len: 1 }
+    pub fn root() -> Self {
+        Self { bytes: None }
     }
 
     /// View the stored path.
     pub fn as_str(&self) -> &str {
-        let len = self.len.min(CWD_MAX);
-        // `set` only stores `&str` bytes, so invalid UTF-8 means a broken
-        // invariant; report `/` instead of panicking.
-        core::str::from_utf8(&self.bytes[..len]).unwrap_or("/")
+        match &self.bytes {
+            None => "/",
+            // `set` only stores `&str` bytes, so invalid UTF-8 means a broken
+            // invariant; report `/` instead of panicking.
+            Some(bytes) => core::str::from_utf8(bytes.as_slice()).unwrap_or("/"),
+        }
     }
 
     /// Replace the path, rejecting relative paths, embedded NULs and paths
@@ -59,12 +65,27 @@ impl Cwd {
         if path.len() > CWD_MAX {
             return Err(KernelError::Abi(Errno::ENAMETOOLONG));
         }
-        self.bytes = [0u8; CWD_MAX];
-        self.bytes[..path.len()].copy_from_slice(path.as_bytes());
-        self.len = path.len();
+        if path == "/" {
+            self.bytes = None;
+            return Ok(());
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(path.len())
+            .map_err(|_| KernelError::NoMemory)?;
+        bytes.extend_from_slice(path.as_bytes());
+        self.bytes = Some(Arc::new(bytes));
         Ok(())
     }
 }
+
+impl PartialEq for Cwd {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for Cwd {}
 
 impl Default for Cwd {
     fn default() -> Self {
@@ -107,7 +128,80 @@ impl Default for AltStack {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Number of Linux `RLIMIT_*` resources (0..=15).
+pub const RLIMIT_COUNT: usize = 16;
+/// Linux `RLIMIT_*` resource numbers (x86_64).
+pub const RLIMIT_CPU: u64 = 0;
+pub const RLIMIT_FSIZE: u64 = 1;
+pub const RLIMIT_DATA: u64 = 2;
+pub const RLIMIT_STACK: u64 = 3;
+pub const RLIMIT_CORE: u64 = 4;
+pub const RLIMIT_RSS: u64 = 5;
+pub const RLIMIT_NPROC: u64 = 6;
+pub const RLIMIT_NOFILE: u64 = 7;
+pub const RLIMIT_MEMLOCK: u64 = 8;
+pub const RLIMIT_AS: u64 = 9;
+pub const RLIMIT_LOCKS: u64 = 10;
+pub const RLIMIT_SIGPENDING: u64 = 11;
+pub const RLIMIT_MSGQUEUE: u64 = 12;
+pub const RLIMIT_NICE: u64 = 13;
+pub const RLIMIT_RTPRIO: u64 = 14;
+pub const RLIMIT_RTTIME: u64 = 15;
+/// Linux `RLIM_INFINITY`.
+pub const RLIM_INFINITY: u64 = u64::MAX;
+
+const RLIMIT_STACK_INDEX: usize = RLIMIT_STACK as usize;
+const RLIMIT_CORE_INDEX: usize = RLIMIT_CORE as usize;
+const RLIMIT_NOFILE_INDEX: usize = RLIMIT_NOFILE as usize;
+const RLIMIT_MEMLOCK_INDEX: usize = RLIMIT_MEMLOCK as usize;
+
+const fn default_rlimit(resource: usize) -> Rlimit {
+    let infinite = Rlimit {
+        rlim_cur: RLIM_INFINITY,
+        rlim_max: RLIM_INFINITY,
+    };
+    match resource {
+        RLIMIT_STACK_INDEX => Rlimit {
+            rlim_cur: 8 * 1024 * 1024,
+            rlim_max: 8 * 1024 * 1024,
+        },
+        RLIMIT_CORE_INDEX => Rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        },
+        RLIMIT_NOFILE_INDEX => Rlimit {
+            rlim_cur: crate::fd::FD_MAX as u64,
+            rlim_max: crate::fd::FD_MAX as u64,
+        },
+        RLIMIT_MEMLOCK_INDEX => Rlimit {
+            rlim_cur: 64 * 1024,
+            rlim_max: 64 * 1024,
+        },
+        _ => infinite,
+    }
+}
+
+/// Default per-process resource limits.
+pub const DEFAULT_RLIMITS: [Rlimit; RLIMIT_COUNT] = [
+    default_rlimit(0),
+    default_rlimit(1),
+    default_rlimit(2),
+    default_rlimit(3),
+    default_rlimit(4),
+    default_rlimit(5),
+    default_rlimit(6),
+    default_rlimit(7),
+    default_rlimit(8),
+    default_rlimit(9),
+    default_rlimit(10),
+    default_rlimit(11),
+    default_rlimit(12),
+    default_rlimit(13),
+    default_rlimit(14),
+    default_rlimit(15),
+];
+
+#[derive(Clone, Debug)]
 pub(super) struct Process {
     pub(super) pid: u64,
     pub(super) ppid: u64,
@@ -175,13 +269,82 @@ pub(super) struct Process {
     ///
     /// PID 1 starts as root; `fork` and `CLONE_THREAD` copy the caller's value.
     pub(super) cred: Credentials,
+    /// Per-process Linux resource limits shared by the thread group.
+    pub(super) limits: [Rlimit; RLIMIT_COUNT],
     /// Robust futex list saved by `set_robust_list` (stored, not processed).
     pub(super) robust_list: RobustList,
     pub(super) exit_status: i32,
 }
 
+/// Heap-backed slot vector that still exposes slice-like access.
+///
+/// Keeping the slots on the heap avoids placing a multi-megabyte array on the
+/// kernel stack when tests or early code construct a temporary table. The
+/// global table starts empty and is initialized fallibly before first use.
+pub(super) struct ProcessSlots {
+    slots: Vec<Option<Process>>,
+}
+
+impl ProcessSlots {
+    pub(super) const fn empty() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    pub(super) fn try_init(&mut self) -> KernelResult<()> {
+        if self.slots.len() == MAX_PROCESSES {
+            return Ok(());
+        }
+        if self.slots.len() > MAX_PROCESSES {
+            self.slots.truncate(MAX_PROCESSES);
+            return Ok(());
+        }
+        let missing = MAX_PROCESSES - self.slots.len();
+        self.slots
+            .try_reserve_exact(missing)
+            .map_err(|_| KernelError::NoMemory)?;
+        self.slots.resize_with(MAX_PROCESSES, || None);
+        Ok(())
+    }
+
+    fn ensure_init(&mut self) {
+        if self.slots.len() != MAX_PROCESSES {
+            let _ = self.try_init();
+        }
+    }
+}
+
+impl Deref for ProcessSlots {
+    type Target = [Option<Process>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.slots
+    }
+}
+
+impl DerefMut for ProcessSlots {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.ensure_init();
+        &mut self.slots
+    }
+}
+
+impl Index<usize> for ProcessSlots {
+    type Output = Option<Process>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.slots[index]
+    }
+}
+
+impl IndexMut<usize> for ProcessSlots {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        self.ensure_init();
+        &mut self.slots[index]
+    }
+}
+
 pub(super) struct ProcessTable {
-    pub(super) slots: [Option<Process>; MAX_PROCESSES],
+    pub(super) slots: ProcessSlots,
     pub(super) current: usize,
     pub(super) next_pid: u64,
 }
@@ -202,16 +365,23 @@ pub struct ProcessInfo {
 }
 
 impl ProcessTable {
-    pub(super) const fn new() -> Self {
+    pub(super) const fn empty() -> Self {
         Self {
-            slots: [None; MAX_PROCESSES],
+            slots: ProcessSlots::empty(),
             current: 0,
             next_pid: 2,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn new() -> Self {
+        let mut table = Self::empty();
+        let _ = table.slots.try_init();
+        table
+    }
 }
 
-pub(super) static PROCESSES: SpinLock<ProcessTable> = SpinLock::new(ProcessTable::new());
+pub(super) static PROCESSES: SpinLock<ProcessTable> = SpinLock::new(ProcessTable::empty());
 pub(super) static INIT: Once = Once::new();
 pub(super) static INIT_OK: AtomicBool = AtomicBool::new(false);
 
@@ -298,8 +468,8 @@ impl ProcessInfo {
 ///
 /// Stacks are allocated lazily on first use and owned by the slot while it is
 /// live: allocating every slot eagerly would reserve
-/// `MAX_PROCESSES * KERNEL_STACK_SIZE` (32 MiB at 256 slots) at boot even when
-/// most slots stay empty. Reaped slots release their stack back to the heap so
+/// `MAX_PROCESSES * KERNEL_STACK_SIZE` (256 MiB at 2048 slots) at boot even
+/// when most slots stay empty. Reaped slots release their stack back to the heap so
 /// a burst of short-lived children does not pin one 128 KiB stack per slot
 /// used and fragment the arena. PID 1 also uses a heap stack; the passed
 /// bootstrap stack is only a fallback.
@@ -328,6 +498,9 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
         let stack_top = kernel_stack_top(0).unwrap_or(bootstrap_stack);
         {
             let mut table = PROCESSES.lock();
+            if table.slots.try_init().is_err() {
+                return;
+            }
             table.slots[0] = Some(Process {
                 pid: 1,
                 ppid: 0,
@@ -361,6 +534,7 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
                 altstack: AltStack::disabled(),
                 umask: DEFAULT_UMASK,
                 cred: Credentials::root(),
+                limits: DEFAULT_RLIMITS,
                 robust_list: RobustList::EMPTY,
                 exit_status: 0,
             });
@@ -470,8 +644,16 @@ pub fn set_current_root(root: Frame) -> KernelResult<()> {
     if !INIT_OK.load(Ordering::Acquire) {
         return Err(KernelError::WouldBlock);
     }
-    let mut table = PROCESSES.lock();
-    set_root(&mut table, root)
+    let previous = {
+        let mut table = PROCESSES.lock();
+        let previous = process_root(&table).unwrap_or_default();
+        set_root(&mut table, root)?;
+        previous
+    };
+    if previous != root {
+        super::mm::release_root_for_exec(previous);
+    }
+    Ok(())
 }
 
 /// User FS base (TLS pointer) of the running process, or 0 before init.
@@ -626,6 +808,122 @@ pub fn set_current_umask(mask: u32) -> KernelResult<u32> {
     update_umask(&mut table, mask)
 }
 
+/// Current limit for Linux `RLIMIT_*` resource `resource`.
+///
+/// Unknown resource numbers are `EINVAL`. Before the process table exists the
+/// default limit is returned so early callers and unit tests observe a usable
+/// value.
+pub fn current_rlimit(resource: u64) -> KernelResult<Rlimit> {
+    let index = usize::try_from(resource).map_err(|_| KernelError::Abi(Errno::EINVAL))?;
+    if index >= RLIMIT_COUNT {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    if !INIT_OK.load(Ordering::Acquire) {
+        return Ok(DEFAULT_RLIMITS[index]);
+    }
+    let table = PROCESSES.lock();
+    Ok(resource_process(&table).map_or(DEFAULT_RLIMITS[index], |process| process.limits[index]))
+}
+
+/// Replace one resource limit of the current process (thread-group shared) and
+/// return the previous value.
+///
+/// The new soft limit must not exceed the hard limit. Raising the hard limit
+/// requires `CAP_SYS_RESOURCE`. Before the process table exists the request is
+/// accepted as a no-op returning the default, matching the previous global
+/// rlimit surface.
+pub fn set_current_rlimit(resource: u64, limit: Rlimit) -> KernelResult<Rlimit> {
+    let index = usize::try_from(resource).map_err(|_| KernelError::Abi(Errno::EINVAL))?;
+    if index >= RLIMIT_COUNT {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    if limit.rlim_cur > limit.rlim_max {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    if !INIT_OK.load(Ordering::Acquire) {
+        return Ok(DEFAULT_RLIMITS[index]);
+    }
+    let mut table = PROCESSES.lock();
+    let Some(process) = resource_process_mut(&mut table) else {
+        return Ok(DEFAULT_RLIMITS[index]);
+    };
+    let previous = process.limits[index];
+    if limit.rlim_max > previous.rlim_max && !process.cred.has_cap_effective(CAP_SYS_RESOURCE) {
+        return Err(KernelError::Abi(Errno::EPERM));
+    }
+    process.limits[index] = limit;
+    Ok(previous)
+}
+
+/// Soft limit of `resource` for process slot `slot`.
+///
+/// Used by enforcement hooks outside the process module (`fd_insert`, mmap).
+/// It merges the process-table copy with the per-PID table maintained by
+/// `syscall::process` so a limit lowered through `prlimit64` is enforced.
+pub(crate) fn rlimit_cur_for_slot(slot: usize, resource: usize) -> u64 {
+    if resource >= RLIMIT_COUNT {
+        return RLIM_INFINITY;
+    }
+    if !INIT_OK.load(Ordering::Acquire) {
+        return DEFAULT_RLIMITS[resource].rlim_cur;
+    }
+    let table = PROCESSES.lock();
+    rlimit_cur_for_table(&table, slot, resource)
+}
+
+/// Soft limit of `resource` for process slot `slot` using an already-locked
+/// process table.
+///
+/// Completion paths run with `PROCESSES` held and must use this variant so
+/// descriptor installation or address-space checks never re-lock the table.
+pub(crate) fn rlimit_cur_for_table(table: &ProcessTable, slot: usize, resource: usize) -> u64 {
+    if resource >= RLIMIT_COUNT {
+        return RLIM_INFINITY;
+    }
+    if !INIT_OK.load(Ordering::Acquire) {
+        return DEFAULT_RLIMITS[resource].rlim_cur;
+    }
+    let leader = resource_slot_for(table, slot);
+    let (own, pid) = match table.slots.get(leader).and_then(|slot| slot.as_ref()) {
+        Some(process) => (process.limits[resource].rlim_cur, Some(process.pid)),
+        None => (DEFAULT_RLIMITS[resource].rlim_cur, None),
+    };
+    match pid {
+        Some(pid) => crate::syscall::limit_of_pid_for_enforcement(pid, resource as u64)
+            .map_or(own, |limit| own.min(limit.rlim_cur)),
+        None => own,
+    }
+}
+
+/// Read all resource limits for `pid` from the syscall-layer table.
+///
+/// Used when copying limits into a child on `fork`/`clone` so limits lowered
+/// or raised through `prlimit64` survive process creation.
+pub(super) fn external_limits_for_pid(pid: u64) -> [Rlimit; RLIMIT_COUNT] {
+    let mut limits = DEFAULT_RLIMITS;
+    for (index, slot) in limits.iter_mut().enumerate() {
+        if let Some(limit) = crate::syscall::limit_of_pid_for_enforcement(pid, index as u64) {
+            *slot = limit;
+        }
+    }
+    limits
+}
+
+/// Combine two limit tables by taking the stricter soft and hard limits.
+pub(super) fn merge_limits(
+    left: &[Rlimit; RLIMIT_COUNT],
+    right: &[Rlimit; RLIMIT_COUNT],
+) -> [Rlimit; RLIMIT_COUNT] {
+    let mut merged = DEFAULT_RLIMITS;
+    for index in 0..RLIMIT_COUNT {
+        merged[index] = Rlimit {
+            rlim_cur: left[index].rlim_cur.min(right[index].rlim_cur),
+            rlim_max: left[index].rlim_max.min(right[index].rlim_max),
+        };
+    }
+    merged
+}
+
 fn current_ids() -> (u64, u64) {
     if !INIT_OK.load(Ordering::Acquire) {
         return (1, 0);
@@ -749,7 +1047,7 @@ pub(super) fn set_mmap_base(table: &mut ProcessTable, base: u64) -> KernelResult
 }
 
 pub(super) fn process_cwd(table: &ProcessTable) -> Cwd {
-    resource_process(table).map_or(Cwd::root(), |process| process.cwd)
+    resource_process(table).map_or_else(Cwd::root, |process| process.cwd.clone())
 }
 
 pub(super) fn set_cwd(table: &mut ProcessTable, path: &str) -> KernelResult<()> {
@@ -758,7 +1056,7 @@ pub(super) fn set_cwd(table: &mut ProcessTable, path: &str) -> KernelResult<()> 
 }
 
 pub(super) fn process_fs_root(table: &ProcessTable) -> Cwd {
-    resource_process(table).map_or(Cwd::root(), |process| process.fs_root)
+    resource_process(table).map_or_else(Cwd::root, |process| process.fs_root.clone())
 }
 
 pub(super) fn set_fs_root(table: &mut ProcessTable, path: &str) -> KernelResult<()> {
@@ -785,14 +1083,21 @@ pub(super) fn process_tgid(table: &ProcessTable) -> u64 {
     current_process(table).map_or(1, |process| process.tgid)
 }
 
-/// Copy the live process table into a fixed snapshot.
+/// Copy the live process table into a heap snapshot.
 ///
-/// The lock is held only for the copy. Procfs uses the snapshot to format
-/// files and to resolve a PID to its descriptor and VMA slots without keeping
-/// `PROCESSES` locked.
-pub fn process_snapshot() -> [Option<ProcessInfo>; MAX_PROCESSES] {
+/// The snapshot keeps the same slot positions as the process table and is
+/// allocated fallibly on the heap so a large table never places a multi-KiB
+/// array on the kernel stack. The lock is held only for the copy. Procfs uses
+/// the snapshot to format files and to resolve a PID to its descriptor and VMA
+/// slots without keeping `PROCESSES` locked.
+pub fn process_snapshot() -> Vec<Option<ProcessInfo>> {
     let table = PROCESSES.lock();
-    let mut snapshot = [None; MAX_PROCESSES];
+    let len = table.slots.len();
+    let mut snapshot = Vec::new();
+    if snapshot.try_reserve_exact(len).is_err() {
+        return Vec::new();
+    }
+    snapshot.resize_with(len, || None);
     for (slot, entry) in table.slots.iter().enumerate() {
         if let Some(process) = entry {
             snapshot[slot] = Some(ProcessInfo {
@@ -827,7 +1132,7 @@ pub fn fs_root_of(pid: u64) -> Option<Cwd> {
         .iter()
         .flatten()
         .find(|process| process.pid == pid)
-        .map(|process| process.fs_root)
+        .map(|process| process.fs_root.clone())
 }
 
 /// Current working directory of `pid`, or `None` when it does not exist.
@@ -840,7 +1145,7 @@ pub fn cwd_of(pid: u64) -> Option<Cwd> {
         .iter()
         .flatten()
         .find(|process| process.pid == pid)
-        .map(|process| process.cwd)
+        .map(|process| process.cwd.clone())
 }
 
 /// Whether the real process table has been initialized.
@@ -890,7 +1195,7 @@ pub(super) fn current_process_mut(table: &mut ProcessTable) -> Option<&mut Proce
 /// A full table reports `NoMemory` (`ENOMEM`) instead of `WouldBlock`
 /// (`EAGAIN`): `fork`/`clone` fail with `ENOMEM` when the fixed process table
 /// has no free slot, and a reaped slot is returned by the next call.
-pub(super) fn free_slot(slots: &[Option<Process>; MAX_PROCESSES]) -> KernelResult<usize> {
+pub(super) fn free_slot(slots: &[Option<Process>]) -> KernelResult<usize> {
     slots
         .iter()
         .enumerate()

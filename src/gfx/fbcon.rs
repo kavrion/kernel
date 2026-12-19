@@ -50,6 +50,14 @@ struct State {
 /// Global console state. `None` keeps the boot serial-only.
 static FBCON: SpinLock<Option<State>> = SpinLock::new(None);
 
+/// Firmware framebuffer geometry recorded at boot for the DRM fallback.
+#[derive(Clone, Copy, Debug)]
+struct BootScanout {
+    info: FramebufferInfo,
+}
+
+static BOOT_SCANOUT: SpinLock<Option<BootScanout>> = SpinLock::new(None);
+
 /// Selected layout of the text band.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Geometry {
@@ -95,6 +103,9 @@ pub fn format_from_boot(format: BootPixelFormat) -> Option<PixelFormat> {
 /// by another [`FbMem`], or a text grid that does not fit leave the console
 /// disabled and only log `kernel: fbcon off reason=...`.
 pub fn init(info: FramebufferInfo, format: PixelFormat) {
+    // Record the firmware scanout even if the text console cannot use it, so
+    // the simple-framebuffer DRM backend can still drive real UEFI display.
+    *BOOT_SCANOUT.lock() = Some(BootScanout { info });
     let mode = match check_mode(format, info.width, info.height, info.stride) {
         Ok(mode) => mode,
         Err(error) => {
@@ -133,6 +144,104 @@ pub fn off(reason: &'static str) {
     console.write_str("kernel: fbcon off reason=");
     console.write_str(reason);
     console.write_str("\n");
+}
+
+/// Firmware scanout geometry `(width, height, stride)` when a usable GOP
+/// framebuffer was handed over at boot.
+pub fn scanout_geometry() -> Option<(u32, u32, u32)> {
+    let info = (*BOOT_SCANOUT.lock())?.info;
+    if info.width == 0 || info.height == 0 || info.stride < info.width.saturating_mul(4) {
+        return None;
+    }
+    Some((info.width, info.height, info.stride))
+}
+
+/// Pack one RGB triple into the target pixel format.
+fn pack_target(format: PixelFormat, red: u8, green: u8, blue: u8) -> u32 {
+    match format {
+        PixelFormat::Rgb => u32::from(red) | (u32::from(green) << 8) | (u32::from(blue) << 16),
+        PixelFormat::Bgr => u32::from(blue) | (u32::from(green) << 8) | (u32::from(red) << 16),
+        PixelFormat::BitMask | PixelFormat::Unknown => 0,
+    }
+}
+
+/// Copy a rectangle of an XRGB8888/ARGB8888 scanout buffer into the firmware
+/// framebuffer owned by the text console.
+///
+/// `src` is the dumb-buffer byte slice (`B,G,R,X` per pixel on little-endian
+/// x86_64), `src_pitch` its stride in bytes and `src_height` its visible
+/// height. The rectangle is clipped to both the source and the screen. Returns
+/// `false` when no live firmware framebuffer is available or the source is too
+/// small; callers fall back to keeping the memory backend visible only in
+/// headless tests.
+pub fn blit_rect(
+    src: &[u8],
+    src_pitch: u32,
+    src_height: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    let Some(mut guard) = FBCON.try_lock() else {
+        return false;
+    };
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    let target_width = state.framebuffer.width;
+    let target_height = state.framebuffer.height;
+    let target_stride = state.framebuffer.stride as usize;
+    let target_format = state.framebuffer.format;
+    if !matches!(target_format, PixelFormat::Rgb | PixelFormat::Bgr) {
+        return false;
+    }
+    if width == 0 || height == 0 || x >= target_width || y >= target_height {
+        return true;
+    }
+    let copy_w = width.min(target_width - x);
+    let copy_h = height.min(target_height - y);
+    let src_stride = src_pitch as usize;
+    let required = (src_stride.saturating_mul(src_height as usize)).max(4);
+    if src.len() < required {
+        return false;
+    }
+    let len = state.memory.len();
+    let mut written = false;
+    let result = state.memory.with_mut(len, |bytes| {
+        for row in 0..copy_h as usize {
+            let src_row = (y as usize + row) * src_stride + (x as usize) * 4;
+            let dst_row = (y as usize + row) * target_stride + (x as usize) * 4;
+            if src_row + (copy_w as usize) * 4 > src.len()
+                || dst_row + (copy_w as usize) * 4 > bytes.len()
+            {
+                return;
+            }
+            for column in 0..copy_w as usize {
+                let s = src_row + column * 4;
+                let blue = src[s];
+                let green = src[s + 1];
+                let red = src[s + 2];
+                let pixel = pack_target(target_format, red, green, blue).to_le_bytes();
+                let d = dst_row + column * 4;
+                bytes[d..d + 4].copy_from_slice(&pixel);
+            }
+        }
+        written = true;
+    });
+    result.is_ok() && written
+}
+
+/// Blank the firmware framebuffer to black (DPMS off).
+pub fn blank() -> bool {
+    let Some(mut guard) = FBCON.try_lock() else {
+        return false;
+    };
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    let len = state.memory.len();
+    state.memory.with_mut(len, |bytes| bytes.fill(0)).is_ok()
 }
 
 /// Mirror raw console bytes into the framebuffer, best effort.
@@ -384,6 +493,25 @@ mod tests {
             );
         }
         assert_eq!(ModeError::InvalidGeometry.reason(), "invalid-geometry");
+    }
+
+    #[test]
+    fn packs_target_pixels_like_the_console_surface() {
+        assert_eq!(
+            pack_target(PixelFormat::Rgb, 0x12, 0x34, 0x56).to_le_bytes(),
+            [0x12, 0x34, 0x56, 0x00]
+        );
+        assert_eq!(
+            pack_target(PixelFormat::Bgr, 0x12, 0x34, 0x56).to_le_bytes(),
+            [0x56, 0x34, 0x12, 0x00]
+        );
+        assert_eq!(pack_target(PixelFormat::BitMask, 1, 2, 3), 0);
+    }
+
+    #[test]
+    fn blit_rect_without_a_framebuffer_is_a_no_op() {
+        assert!(!blit_rect(&[0u8; 16], 16, 1, 0, 0, 1, 1));
+        assert!(!blank());
     }
 
     #[test]

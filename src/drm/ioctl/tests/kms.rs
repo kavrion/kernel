@@ -105,7 +105,7 @@ fn resources_connector_planes_and_properties_are_exposed() {
     assert_eq!(first.connection, DRM_MODE_CONNECTED);
     assert_eq!(first.count_modes, 1);
     assert_eq!(first.count_encoders, 1);
-    assert_eq!(first.count_props, 2);
+    assert_eq!(first.count_props, 3);
     user.write_struct(
         0,
         DrmModeGetConnector {
@@ -114,7 +114,7 @@ fn resources_connector_planes_and_properties_are_exposed() {
             props_ptr: props,
             prop_values_ptr: values,
             count_modes: 1,
-            count_props: 2,
+            count_props: 3,
             count_encoders: 1,
             connector_id: MOCK_CONNECTOR_ID,
             ..Default::default()
@@ -130,8 +130,13 @@ fn resources_connector_planes_and_properties_are_exposed() {
     let mode =
         DrmModeModeInfo::decode(&user.read_bytes(512, core::mem::size_of::<DrmModeModeInfo>()));
     assert_eq!(mode.geometry(), (1024, 768, 60));
-    assert_eq!(user.read_u32s(832, 2), vec![PROP_DPMS, PROP_CRTC_ID]);
-    assert_eq!(user.read_u64s(960, 2), vec![0, 0]);
+    assert_eq!(
+        user.read_u32s(832, 3),
+        vec![PROP_DPMS, PROP_CRTC_ID, crate::drm::props::PROP_EDID]
+    );
+    let properties = user.read_u64s(960, 3);
+    assert_eq!(&properties[..2], &[0, 0]);
+    assert!(properties[2] != 0);
 
     // GETPLANERESOURCES / GETPLANE with a primary plane.
     user.write_struct(
@@ -146,13 +151,13 @@ fn resources_connector_planes_and_properties_are_exposed() {
         dispatch_with(&file, DRM_IOCTL_MODE_GETPLANERESOURCES, arg, &mut user),
         Ok(0)
     );
-    assert_eq!(user.read_struct::<DrmModeGetPlaneRes>(0).count_planes, 1);
+    assert_eq!(user.read_struct::<DrmModeGetPlaneRes>(0).count_planes, 2);
     let planes = user.ptr(1024);
     user.write_struct(
         0,
         DrmModeGetPlaneRes {
             plane_id_ptr: planes,
-            count_planes: 1,
+            count_planes: 2,
             pad: 0,
         },
     );
@@ -160,7 +165,10 @@ fn resources_connector_planes_and_properties_are_exposed() {
         dispatch_with(&file, DRM_IOCTL_MODE_GETPLANERESOURCES, arg, &mut user),
         Ok(0)
     );
-    assert_eq!(user.read_u32s(1024, 1), vec![PRIMARY_PLANE_ID]);
+    assert_eq!(
+        user.read_u32s(1024, 2),
+        vec![PRIMARY_PLANE_ID, crate::drm::props::CURSOR_PLANE_ID]
+    );
     let formats = user.ptr(1088);
     user.write_struct(
         0,
@@ -317,36 +325,43 @@ fn resources_connector_planes_and_properties_are_exposed() {
 
     // OBJ_GETPROPERTIES initial values.
     let (ids, values, count) = object_properties(&file, MOCK_CRTC_ID, DRM_MODE_OBJECT_CRTC);
-    assert_eq!(count, 4);
+    assert_eq!(count, 6);
     assert_eq!(
         ids,
         vec![
             PROP_ACTIVE,
             PROP_MODE_ID,
             PROP_GAMMA_LUT_SIZE,
-            PROP_DEGAMMA_LUT_SIZE
+            PROP_DEGAMMA_LUT_SIZE,
+            crate::drm::props::PROP_GAMMA_LUT,
+            crate::drm::props::PROP_DEGAMMA_LUT
         ]
     );
-    assert_eq!(values, vec![0, 0, 0, 0]);
+    assert_eq!(values, vec![0, 0, 0, 0, 0, 0]);
     let (ids, values, _) = object_properties(&file, MOCK_CONNECTOR_ID, DRM_MODE_OBJECT_CONNECTOR);
-    assert_eq!(ids, vec![PROP_DPMS, PROP_CRTC_ID]);
-    assert_eq!(values, vec![0, 0]);
+    assert_eq!(
+        ids,
+        vec![PROP_DPMS, PROP_CRTC_ID, crate::drm::props::PROP_EDID]
+    );
+    assert_eq!(&values[..2], &[0, 0]);
+    assert!(values[2] != 0);
     let (ids, _, count) = object_properties(&file, PRIMARY_PLANE_ID, DRM_MODE_OBJECT_PLANE);
-    assert_eq!(count, 11);
+    assert_eq!(count, 12);
     assert!(ids.contains(&PROP_TYPE));
     assert!(ids.contains(&PROP_FB_ID));
     // Any-typed queries used by libdrm/Aquamarine's getDRMProp resolve the
     // object id across CRTC, connector, encoder and plane. The legacy ids
     // collide on 1, so CRTC and connector properties are merged.
     let (ids, values, count) = object_properties(&file, MOCK_CRTC_ID, DRM_MODE_OBJECT_ANY);
-    assert_eq!(count, 6);
+    assert_eq!(count, 9);
     assert!(ids.contains(&PROP_ACTIVE));
     assert!(ids.contains(&PROP_MODE_ID));
     assert!(ids.contains(&PROP_DPMS));
     assert!(ids.contains(&PROP_CRTC_ID));
     assert!(ids.contains(&PROP_GAMMA_LUT_SIZE));
     assert!(ids.contains(&PROP_DEGAMMA_LUT_SIZE));
-    assert_eq!(values, vec![0, 0, 0, 0, 0, 0]);
+    assert_eq!(&values[..8], &[0, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(values[8] != 0);
     let (ids, values_plane, _) = object_properties(&file, PRIMARY_PLANE_ID, DRM_MODE_OBJECT_ANY);
     let type_index = ids.iter().position(|id| *id == PROP_TYPE).unwrap();
     assert_eq!(values_plane[type_index], 1);

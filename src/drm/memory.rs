@@ -84,6 +84,26 @@ impl DumbMemory {
             self.base
         }
     }
+
+    /// Byte slice over the buffer's frame run (bare metal) or an empty slice
+    /// on host builds where frames have no backing memory.
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        let length = self
+            .frames
+            .count
+            .saturating_mul(kernel_core::mem::PAGE_SIZE);
+        // SAFETY: the frame run was allocated contiguously for this buffer,
+        // the boot identity map covers all Conventional RAM for the kernel
+        // lifetime, and the immutable slice is only read while the caller
+        // holds the backend state lock (no device can write to dumb frames).
+        unsafe { core::slice::from_raw_parts(self.frames.first.start().get() as *const u8, length) }
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        &[]
+    }
 }
 
 impl Drop for DumbMemory {

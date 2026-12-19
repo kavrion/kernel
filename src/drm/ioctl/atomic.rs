@@ -7,9 +7,9 @@ use kernel_core::{KernelError, KernelResult};
 use kernel_gfx::drm::*;
 
 use crate::drm::props::{
-    PRIMARY_PLANE_ID, PROP_ACTIVE, PROP_CRTC_H, PROP_CRTC_ID, PROP_CRTC_W, PROP_CRTC_X,
-    PROP_CRTC_Y, PROP_DPMS, PROP_FB_ID, PROP_MODE_ID, PROP_SRC_H, PROP_SRC_W, PROP_SRC_X,
-    PROP_SRC_Y, PROP_TYPE, is_known_property,
+    CURSOR_PLANE_ID, PRIMARY_PLANE_ID, PROP_ACTIVE, PROP_CRTC_H, PROP_CRTC_ID, PROP_CRTC_W,
+    PROP_CRTC_X, PROP_CRTC_Y, PROP_DEGAMMA_LUT, PROP_DPMS, PROP_FB_ID, PROP_GAMMA_LUT,
+    PROP_MODE_ID, PROP_SRC_H, PROP_SRC_W, PROP_SRC_X, PROP_SRC_Y, PROP_TYPE, is_known_property,
 };
 
 use super::super::backend::AtomicProp;
@@ -88,7 +88,10 @@ pub(super) fn mode_atomic<U: UserCopy>(
 }
 
 fn is_crtc_property(id: u32) -> bool {
-    matches!(id, PROP_ACTIVE | PROP_MODE_ID)
+    matches!(
+        id,
+        PROP_ACTIVE | PROP_MODE_ID | PROP_GAMMA_LUT | PROP_DEGAMMA_LUT
+    )
 }
 
 fn is_connector_property(id: u32) -> bool {
@@ -121,7 +124,7 @@ fn classify_object(obj_id: u32, prop_id: u32) -> KernelResult<u32> {
     if !is_known_property(prop_id) {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
-    if obj_id == PRIMARY_PLANE_ID {
+    if obj_id == PRIMARY_PLANE_ID || obj_id == CURSOR_PLANE_ID {
         if is_plane_property(prop_id) {
             return Ok(DRM_MODE_OBJECT_PLANE);
         }

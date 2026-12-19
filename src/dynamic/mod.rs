@@ -665,22 +665,7 @@ fn copy_into_frame(frame: Frame, offset: usize, data: &[u8]) -> Option<()> {
     Some(())
 }
 
-/// Fill 16 bytes from virtio-rng, falling back to an xorshift seeded with the
-/// timestamp counter and the current PID.
+/// Fill 16 bytes from the kernel CSPRNG (used by the dynamic stack builder).
 pub(crate) fn random_bytes() -> [u8; 16] {
-    let mut bytes = [0u8; 16];
-    if crate::virtio_rng::fill_random(&mut bytes).is_ok() {
-        return bytes;
-    }
-
-    let mut state = kernel_core::cpu::rdtsc()
-        ^ crate::process::current_pid().rotate_left(32)
-        ^ 0x9e37_79b9_7f4a_7c15;
-    for byte in &mut bytes {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        *byte = state as u8;
-    }
-    bytes
+    crate::crypto::random::at_random()
 }

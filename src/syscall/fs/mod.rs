@@ -41,7 +41,7 @@ pub(super) fn masked_mknod_mode(mode: u32) -> Mode {
 
 pub(super) use io::{
     sys_close, sys_dup, sys_dup2, sys_dup3, sys_fcntl, sys_fsync, sys_getdents, sys_getdents64,
-    sys_preadv, sys_pwrite64, sys_pwritev,
+    sys_preadv, sys_pwrite64, sys_pwritev, sys_syncfs,
 };
 #[cfg(test)]
 pub(super) use meta::metadata_at;

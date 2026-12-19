@@ -7,7 +7,7 @@ use kernel_abi::Errno;
 use kernel_core::{KernelError, KernelResult};
 use kernel_gfx::drm::*;
 
-use crate::drm::props::{PLANE_FORMATS, PRIMARY_PLANE_ID};
+use crate::drm::props::{CURSOR_PLANE_ID, GAMMA_LUT_SIZE, PLANE_FORMATS, PRIMARY_PLANE_ID};
 
 use super::super::file::DrmFile;
 use super::super::kernel_error;
@@ -81,7 +81,7 @@ pub(super) fn get_crtc<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> K
     request.fb_id = state.fb_id;
     request.x = state.x;
     request.y = state.y;
-    request.gamma_size = 0;
+    request.gamma_size = GAMMA_LUT_SIZE;
     request.mode_valid = u32::from(state.mode.is_some());
     request.mode = state.mode.map(DrmModeModeInfo::from).unwrap_or_default();
     write_arg(user, arg, request)
@@ -109,6 +109,63 @@ pub(super) fn set_crtc<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> K
         connectors: &connectors,
     };
     file.set_crtc(&set).map_err(kernel_error)?;
+    Ok(0)
+}
+
+pub(super) fn get_gamma<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> KernelResult<i64> {
+    let mut request = read_arg::<U, DrmModeCrtcLut>(user, arg)?;
+    let ramp = file.gamma_ramp(request.crtc_id).map_err(kernel_error)?;
+    let capacity = usize::try_from(request.gamma_size).unwrap_or(0);
+    request.gamma_size = GAMMA_LUT_SIZE;
+    if capacity > 0 {
+        if request.red == 0 || request.green == 0 || request.blue == 0 {
+            return Err(KernelError::Abi(Errno::EFAULT));
+        }
+        let count = capacity.min(GAMMA_LUT_SIZE as usize);
+        let mut bytes = Vec::with_capacity(count * 2);
+        for channel in 0..3 {
+            bytes.clear();
+            for index in 0..count {
+                let value = ramp[index * 3 + channel];
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            let pointer = match channel {
+                0 => request.red,
+                1 => request.green,
+                _ => request.blue,
+            };
+            user.copy_out(pointer, &bytes).map_err(KernelError::Abi)?;
+        }
+    }
+    write_arg(user, arg, request)
+}
+
+pub(super) fn set_gamma<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> KernelResult<i64> {
+    let request = read_arg::<U, DrmModeCrtcLut>(user, arg)?;
+    if request.gamma_size != GAMMA_LUT_SIZE {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    if request.red == 0 || request.green == 0 || request.blue == 0 {
+        return Err(KernelError::Abi(Errno::EFAULT));
+    }
+    let size = usize::try_from(GAMMA_LUT_SIZE).map_err(|_| KernelError::Abi(Errno::EINVAL))? * 2;
+    let mut bytes = vec![0u8; size];
+    let mut ramp = vec![0u16; GAMMA_LUT_SIZE as usize * 3];
+    for channel in 0..3 {
+        let pointer = match channel {
+            0 => request.red,
+            1 => request.green,
+            _ => request.blue,
+        };
+        user.copy_in(pointer, &mut bytes)
+            .map_err(KernelError::Abi)?;
+        for index in 0..GAMMA_LUT_SIZE as usize {
+            let value = u16::from_le_bytes([bytes[index * 2], bytes[index * 2 + 1]]);
+            ramp[index * 3 + channel] = value;
+        }
+    }
+    file.set_gamma_ramp(request.crtc_id, ramp)
+        .map_err(kernel_error)?;
     Ok(0)
 }
 
@@ -274,6 +331,7 @@ pub(super) fn dirty_fb<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> K
     if request.num_clips > DRM_MODE_FB_DIRTY_MAX_CLIPS {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
+    let mut clips = Vec::new();
     if request.num_clips > 0 {
         if request.clips_ptr == 0 {
             return Err(KernelError::Abi(Errno::EFAULT));
@@ -281,16 +339,27 @@ pub(super) fn dirty_fb<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> K
         let bytes = (request.num_clips as usize)
             .checked_mul(core::mem::size_of::<DrmClipRect>())
             .ok_or(KernelError::Abi(Errno::EINVAL))?;
-        let _ = read_bytes(user, request.clips_ptr, bytes)?;
+        let raw = read_bytes(user, request.clips_ptr, bytes)?;
+        clips
+            .try_reserve_exact(request.num_clips as usize)
+            .map_err(|_| KernelError::NoMemory)?;
+        for chunk in raw.as_chunks::<8>().0 {
+            clips.push(DrmClipRect {
+                x1: i16::from_le_bytes([chunk[0], chunk[1]]),
+                y1: i16::from_le_bytes([chunk[2], chunk[3]]),
+                x2: i16::from_le_bytes([chunk[4], chunk[5]]),
+                y2: i16::from_le_bytes([chunk[6], chunk[7]]),
+            });
+        }
     }
-    file.dirty_fb(request.fb_id, request.flags, request.num_clips)
+    file.dirty_fb(request.fb_id, request.flags, &clips)
         .map_err(kernel_error)?;
     Ok(0)
 }
 
 pub(super) fn get_plane_resources<U: UserCopy>(arg: u64, user: &mut U) -> KernelResult<i64> {
     let mut request = read_arg::<U, DrmModeGetPlaneRes>(user, arg)?;
-    let ids = [PRIMARY_PLANE_ID];
+    let ids = [PRIMARY_PLANE_ID, CURSOR_PLANE_ID];
     let capacity = request.count_planes as usize;
     copy_out_u32_array(user, request.plane_id_ptr, capacity, &ids)?;
     request.count_planes = ids.len() as u32;
@@ -326,6 +395,18 @@ pub(super) fn close_fb<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> K
         return Err(KernelError::Abi(Errno::EINVAL));
     }
     file.close_fb(request.fb_id).map_err(kernel_error)?;
+    Ok(0)
+}
+
+/// `CRTC_QUEUE_SEQUENCE`: queue a sequence completion event (software flips
+/// complete immediately, so the event is signaled at the current sequence).
+pub(super) fn crtc_queue_sequence<U: UserCopy>(
+    file: &DrmFile,
+    arg: u64,
+    user: &mut U,
+) -> KernelResult<i64> {
+    let request = read_arg::<U, DrmCrtcQueueSequence>(user, arg)?;
+    file.queue_sequence(&request).map_err(kernel_error)?;
     Ok(0)
 }
 

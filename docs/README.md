@@ -304,7 +304,7 @@ Este mapa agrupa por subsistema para localizar rápido el punto de entrada.
 | DRM e input | [`src/drm/`](../src/drm/), [`src/input.rs`](../src/input.rs), [`src/input/`](../src/input/) | `/dev/dri/card0` y `/dev/dri/renderD128` con backend memoria/virtio-gpu (dumb, GEM, PRIME/dma-buf con fds reales, propiedades/blobs y `OBJ_GETPROPERTIES` con `ANY`, plano primario, `MODE_ATOMIC`, `MODE_CLOSEFB`, `CRTC_GET_SEQUENCE`, eventos vblank, master); evdev con `InputFile` por open, grab, `EVIOCGBIT/GABS/GKEY/GLED/GSW/GSND` y reloj monótono/realtime | DRM: `DRM_CAP_PRIME=IMPORT\|EXPORT`, `ADDFB2` admite `DRM_MODE_FB_MODIFIERS` con `LINEAR`, propiedades `GAMMA_LUT_SIZE`/`DEGAMMA_LUT_SIZE` a 0 y eventos de flip FIFO sin `EBUSY`; sin cursor, flip asíncrono, modifiers con tiling ni syncobj; leases solo `LIST_LESSEES` vacío y `EOPNOTSUPP`; un plano primario a pantalla completa. Input: un solo `/dev/input/event0`, virtio-input por polling sin MSI-X y fallback xHCI con MSI-X opcional (0x52)/IRQ, sin repeat ni multitouch |
 | TPM | [`src/tpm.rs`](../src/tpm.rs) | TPM 2.0 CRB sobre `TPM2` ACPI: transporte MMIO, `GetCapability`, lectura y `PCR_Extend` SHA-256 de PCR 16 con initramfs/imagen de kernel, y `CharDevice` raw para `/dev/tpm0` (`TPM_MAX_BUFFER=4096`) | Solo CRB polling (start method 7); sin TIS, TPM 1.2, `/dev/tpmrm0`, log de eventos ni sellado/atestación; fallo no bloqueante |
 | Drivers legacy | [`src/virtio_blk.rs`](../src/virtio_blk.rs), [`src/virtio_rng.rs`](../src/virtio_rng.rs), [`src/virtio_net.rs`](../src/virtio_net.rs), [`src/virtio_9p.rs`](../src/virtio_9p.rs) | virtio-blk/rng/net/9p 0.9 sobre PCI I/O BAR, polling, adaptador de bloque, búfer bulk opcional de hasta 1 MiB en virtio-blk, registro `vda`/`vdaN`, `NetDevice`, `NinePChannel` y mount tag | `virtio_net.rs` (~805) supera el límite duro; `virtio_blk.rs` (~658) tiene el adaptador y tests en `virtio_blk/{block,tests}.rs`; `virtio_9p.rs` ronda 687; sin IRQ ni liberación de DMA |
-| Red | [`src/net.rs`](../src/net.rs), [`src/net/unix_socket.rs`](../src/net/unix_socket.rs), [`src/net/rights.rs`](../src/net/rights.rs), [`src/net/sockopt.rs`](../src/net/sockopt.rs), [`src/net/route.rs`](../src/net/route.rs), [`src/net/netlink_socket.rs`](../src/net/netlink_socket.rs), [`src/net/uevent.rs`](../src/net/uevent.rs), [`src/syscall/net.rs`](../src/syscall/net.rs) | Pila IPv4 global sobre `Nic` (virtio-net/e1000e, DHCP o fallback estático), sockets UDP/ICMP/TCP y `AF_UNIX`, netlink `ROUTE`/`KOBJECT_UEVENT`/`GENERIC` mínimo con inventario de `lo`/interfaz (`lo` ifindex 1, `eth0` ifindex 2), direcciones, rutas derivadas y vecinos ARP, GET/NEW/SET/DEL, ACK/DONE con `nlmsg_pid` del emisor, tolerancia al padding de ceros de iproute2, Ethernet físico sin `IFLA_INFO_KIND=ether`, multicast de enlaces/direcciones/rutas/vecinos, snapshot uevent con `IFINDEX` y hook de sysfs, `SOL_NETLINK` booleano con `NETLINK_PKTINFO`, syscalls 41-55 (`socketpair`, `sendmsg`/`recvmsg`, `setsockopt`/`getsockopt`), timestamps OLD/NEW, `SCM_CREDENTIALS`, `SCM_RIGHTS`, `SO_RCVBUF`/`SO_SNDBUF` duplicados y `*BUFFORCE`, `SO_PEERCRED`/`SO_PEERGROUPS`/`SO_PASSPIDFD`, sockets ICMP ping/raw, filtros estructurales | Una interfaz, `recv` bloquea con `Pending::NetRead`, TCP cliente y servidor (`listen`/`accept`/`accept4`), sin retransmisión/RTT/ventana, un MSS por `send`, sin IPv6, `SCM_PIDFD`, filtros BPF reales, FIB mutable ni TLVs de ACK extendido; `SCM_RIGHTS` comparte el mismo `FdObject` también cross-slot (sockets, pipes y ficheros) |
+| Red | [`src/net.rs`](../src/net.rs), [`src/net/udp_socket.rs`](../src/net/udp_socket.rs), [`src/net/tcp_socket.rs`](../src/net/tcp_socket.rs), [`src/net/dhcp_runtime.rs`](../src/net/dhcp_runtime.rs), [`src/net/route.rs`](../src/net/route.rs), [`src/net/sockopt.rs`](../src/net/sockopt.rs), [`src/net/unix_socket.rs`](../src/net/unix_socket.rs), [`src/net/rights.rs`](../src/net/rights.rs), [`src/net/netlink_socket.rs`](../src/net/netlink_socket.rs), [`src/net/uevent.rs`](../src/net/uevent.rs), [`src/syscall/net.rs`](../src/syscall/net.rs) | Pila IPv4 global sobre `Nic` (virtio-net/e1000e, DHCP o fallback), TCP fiable (retransmisión/RTO, OOO, ventana del peer y `window scale` del peer, congestión mínima, keepalive, `TIME_WAIT`, errores ICMP), sockets UDP/ICMP/TCP y `AF_UNIX`, netlink `ROUTE`/`KOBJECT_UEVENT`/`GENERIC` con provider mutable (flags/addr/route/neighbor aplicados a pila/FIB/ARP), `SOL_NETLINK` booleano con `NETLINK_PKTINFO`, syscalls 41-55, timestamps OLD/NEW, `SCM_CREDENTIALS`, `SCM_RIGHTS`, `SO_RCVBUF`/`SO_SNDBUF`, `SO_KEEPALIVE`/`TCP_KEEP*`, `SO_BINDTODEVICE`, `SO_PRIORITY`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_ERROR`, `IP_TOS`/`IP_RECVTTL`/`IP_RETOPTS`/`IP_PKTINFO`, `SO_PEERCRED`/`SO_PEERGROUPS`/`SO_PASSPIDFD`, sockets ICMP ping/raw y snapshot de red para `/proc/net` | Una interfaz, `recv` bloquea con `Pending::NetRead`, `SO_RCVTIMEO` con bucle de poll, `SO_PRIORITY` sin qdisc, `resolv.conf` solo al arranque, sin IPv6, `SCM_PIDFD`, filtros BPF reales, SACK/SYN cookies/PMTU ni TLVs de ACK extendido; `SCM_RIGHTS` comparte el mismo `FdObject` también cross-slot |
 | Tests | `src/**/tests.rs` y módulos `#[cfg(test)]` | Tests de host de scheduler, syscalls, procesos, VFS, fds, PTY, red y drivers | No tocan CR3, UART ni frames reales; serializan con locks de test |
 
 Regla de tamaño: límite blando de 600 líneas por archivo y duro de 800. A fecha
@@ -455,19 +455,23 @@ de los locks POSIX de `fcntl` (hoy se validan como no-op) y la resolución de
 `dirfd` por dentry: la ruta guardada puede quedar obsoleta tras un rename de
 directorio o un cambio de montaje. La red es una sola interfaz (virtio-net legacy o el fallback e1000e)
 con configuración DHCP/estática de QEMU (`10.0.2.15/24`, gw `10.0.2.2`, DNS
-`10.0.2.3`): DHCP solo en el arranque, sin renovación ni DNS en kernel, sin
-IPv6; `O_NONBLOCK`/`SOCK_NONBLOCK` y `MSG_DONTWAIT` se modelan en sockets de
-red y `accept4`; `sendmsg`/`recvmsg` cubren IPv4, UNIX y netlink;
-los sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` ya funcionan y el DNS
-externo no se puede verificar en el entorno; el netlink `ROUTE` tolera el
-padding de ceros de iproute2 y publica `lo`/`eth0` con `IFINDEX` en sysfs y en
-el snapshot uevent;
+`10.0.2.3`): DHCP de arranque con renovación/rebinding en runtime y aplicación
+de IP/máscara/gateway/DNS en memoria (el fichero `resolv.conf` se escribe al
+arrancar), sin IPv6; `O_NONBLOCK`/`SOCK_NONBLOCK` y `MSG_DONTWAIT` se modelan
+en sockets de red y `accept4`; `sendmsg`/`recvmsg` cubren IPv4, UNIX y
+netlink; los sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` ya funcionan y los errores
+ICMP type 3/11 se entregan a TCP/UDP; el netlink `ROUTE` tolera padding de
+ceros de iproute2, publica `lo`/`eth0` con `IFINDEX` y aplica mutaciones
+reales de enlaces/direcciones/rutas/vecinos a la pila/FIB/ARP;
 `setsockopt`/`getsockopt` cubren `SOL_SOCKET` (timestamps, credenciales,
-`SO_PEERCRED`, `SO_PEERGROUPS`, `SO_PASSPIDFD`, `SO_RCVBUF`/`SO_SNDBUF` y `*BUFFORCE`,
-filtros estructurales) y `SOL_NETLINK`; TCP cliente y servidor (`listen`/`accept`/`accept4`),
-con ventana de recepción dinámica (máximo 64 KiB, sin window scaling; ACK de
-actualización al drenar), sin retransmisión/RTO/window scaling y con un MSS por
-`send`; `sendto`/`recvfrom` TCP con dirección nula usan el stream;
+`SO_PEERCRED`, `SO_PEERGROUPS`, `SO_PASSPIDFD`, `SO_RCVBUF`/`SO_SNDBUF`,
+`SO_KEEPALIVE`/`TCP_KEEP*`, `SO_BINDTODEVICE`, `SO_PRIORITY`,
+`SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_ERROR`, `IP_TOS`/`IP_RECVTTL`/`IP_RETOPTS`/
+`IP_PKTINFO`, `*BUFFORCE`, filtros estructurales) y `SOL_NETLINK`; TCP cliente
+y servidor (`listen`/`accept`/`accept4`) fiable con retransmisión/RTO, OOO,
+ventana del peer y `window scale` del peer, congestión mínima, keepalive,
+`TIME_WAIT` y cola de envío/backpressure; `sendto`/`recvfrom` TCP con dirección
+nula usan el stream y `MSG_PEEK`/`MSG_DONTWAIT` funcionan;
 `recv` bloquea con `Pending::NetRead` salvo `O_NONBLOCK`/`MSG_DONTWAIT`, y la
 pila descarta fragmentos IPv4. El resto devuelve
 `-ENOSYS` con un log único
@@ -631,13 +635,13 @@ variables (`NET`, `TCP`, `EXT4`, `PARTITION`, `DYN`, `BASH`, `PTY`, `PTYJOB`,
   implementados. Los smokes `mesa` y `wayland` pasan sin shim (`F6_SYSTEMD_SHIM=0`,
   `WAYLAND_SMOKE_SHIM=0`) y no están cableados en `matrix-smoke.sh`; lo mismo
   aplica a `sandbox-smoke.py`, `secureboot-smoke.py` y `tpm-smoke.py`.
-- **Deuda de red**: sin retransmisión/RTO/window scaling ni reensamblado
-  fuera de orden (la ventana de recepción ya es dinámica), IPv6/DHCP/DNS en
-  kernel, `SCM_PIDFD`, filtros BPF reales, timestamps de hardware ni
-  reensamblado de fragmentos IPv4; netlink `ROUTE` tiene provider del kernel
-  con inventario `lo`/interfaz, direcciones, rutas derivadas de la configuración
-  de arranque y vecinos ARP, GETLINK/GETADDR/GETROUTE/GETNEIGH, ACK/DONE,
-  mutaciones con multicast a los grupos rtnetlink, `SOL_NETLINK` booleano con
+- **Deuda de red**: IPv6, `SCM_PIDFD`, filtros BPF reales, timestamps de
+  hardware, SACK selectivo/SYN cookies/PMTU, reensamblado de fragmentos IPv4,
+  `SO_RCVTIMEO` sin deadline en `Pending::NetRead`, `SO_PRIORITY` sin qdisc y
+  actualización de `/etc/resolv.conf` tras renovación DHCP; netlink `ROUTE`
+  tiene provider mutable del kernel con inventario `lo`/interfaz, direcciones,
+  rutas y vecinos ARP aplicados a la pila, GETLINK/GETADDR/GETROUTE/GETNEIGH,
+  ACK/DONE, mutaciones con multicast a los grupos rtnetlink, `SOL_NETLINK` booleano con
   `NETLINK_PKTINFO`/cmsg y `NETLINK_GENERIC` mínimo de controlador, pero no
   tiene FIB mutable/rutas multipath ni TLVs de ACK extendido; `getsockopt`
   cubre `SOL_SOCKET`/`SOL_NETLINK`, TCP acepta un MSS por `send` y la pila usa

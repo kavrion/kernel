@@ -40,6 +40,18 @@ pub(super) fn version<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> Ke
     write_arg(user, arg, version)
 }
 
+/// `SET_VERSION`: libdrm's `drmSetInterfaceVersion` negotiates the libdrm
+/// interface (major 1) and the DDX driver version. Accept major 1 and report
+/// the same values back.
+pub(super) fn set_version<U: UserCopy>(arg: u64, user: &mut U) -> KernelResult<i64> {
+    let mut request = read_arg::<U, DrmSetVersion>(user, arg)?;
+    if request.drm_di_major != 1 {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    request.drm_dd_major = 1;
+    write_arg(user, arg, request)
+}
+
 pub(super) fn get_cap<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> KernelResult<i64> {
     let mut capability = read_arg::<U, DrmGetCap>(user, arg)?;
     capability.value = file.get_cap(capability.capability).map_err(kernel_error)?;

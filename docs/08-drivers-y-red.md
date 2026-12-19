@@ -360,21 +360,30 @@ valor con topes Linux y `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` exigen
 `CAP_NET_ADMIN`; `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` validan la estructura del
 filtro y `SOL_NETLINK` implementa ADD/DROP/LIST_MEMBERSHIPS.
 Sobre TCP, `sendto`/`recvfrom` con dirección nula usan el stream conectado
-(`sendto` no nula da `EISCONN`). `recv`/`read` bloquean con `Pending::NetRead`
-y `accept` con `Pending::NetAccept`; `send`/`write` no bloquean y TCP acepta
-como mucho un MSS por llamada. `kernel::net::poll` drena la NIC desde el
-timer, la salida de syscall y el idle del scheduler, y `wake_net_waiters`
-despierta `NetRead`/`NetAccept`/`Poll`/`Epoll`; las escrituras y lecturas de
-streams y seqpacket `AF_UNIX` despiertan ambos extremos cuando cambian datos o
-capacidad.
+(`sendto` no nula da `EISCONN`); `MSG_PEEK` copia sin consumir y
+`MSG_DONTWAIT` devuelve `EAGAIN`. `recv`/`read` bloquean con
+`Pending::NetRead` y `accept` con `Pending::NetAccept`; `send`/`write` aceptan
+datos en la cola TCP (128 KiB o `SO_SNDBUF`) y aplican backpressure. El TCP de
+`kernel-net` es fiable (retransmisión SYN/datos/FIN, RTT/RTO, reensamblado
+fuera de orden, ventana dinámica y `window scale` del peer, congestión mínima,
+keepalive, `TIME_WAIT`, errores ICMP a sockets); `net/dhcp_runtime.rs` renueva
+y aplica leases (IP/máscara/gateway/DNS) y `net/route.rs` aplica mutaciones
+rtnetlink a la pila/FIB/ARP viva. `setsockopt`/`getsockopt` aplican además
+`SO_KEEPALIVE`/`TCP_KEEP*`, `SO_RCVBUF`/`SO_SNDBUF`, `SO_BINDTODEVICE`,
+`SO_PRIORITY`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `IP_TOS`,
+`IP_RECVTTL`/`IP_RETOPTS`/`IP_PKTINFO` y `SO_ERROR`. `kernel::net::poll` drena
+la NIC y ejecuta temporizadores/DHCP desde el timer, la salida de syscall y el
+idle del scheduler, y `wake_net_waiters` despierta
+`NetRead`/`NetAccept`/`Poll`/`Epoll`; las escrituras y lecturas de streams y
+seqpacket `AF_UNIX` despiertan ambos extremos cuando cambian datos o capacidad.
 
 Limitaciones de red: una sola interfaz (virtio-net o e1000e, nunca ambas),
-con `O_NONBLOCK`/`SOCK_NONBLOCK` y `MSG_DONTWAIT` en sockets de red, ventana
-TCP de recepción dinámica (máximo 64 KiB, sin window scaling; ACK de
-actualización al drenar) y `sendmsg` TCP/UDP; sin retransmisión/RTO/window
-scaling, TCP con un MSS por `send`, sin IPv6, sin reensamblado de fragmentos
-IPv4 ni timestamps de hardware; no hay errores ICMP completos, pero
-`ping_group_range` ya es el sysctl
+con `O_NONBLOCK`/`SOCK_NONBLOCK` y `MSG_DONTWAIT` en sockets de red, sin SACK
+selectivo/SYN cookies/PMTU, `window scale` del peer con nuestro campo sin
+escalar, sin IPv6, sin reensamblado de fragmentos IPv4 ni timestamps de
+hardware; `SO_RCVTIMEO` usa un bucle acotado de poll y `SO_PRIORITY` no tiene
+qdisc; el DNS externo se actualiza en `NetConfig` pero `/etc/resolv.conf` no
+se reescribe en renovaciones; `ping_group_range` ya es el sysctl
 `/proc/sys/net/ipv4/ping_group_range` (0644, escritura validada que actualiza
 el rango efectivo vía `icmp_socket`); `ping` funciona con `SOCK_DGRAM` (usuario
 `x` y root) y `SOCK_RAW` (root), y un rango `low > high` deniega con `EACCES`

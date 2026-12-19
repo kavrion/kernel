@@ -145,14 +145,17 @@ pub struct ExecImage {
 /// File capabilities compute:
 ///
 /// ```text
+/// P'(ambient)   = (file has capabilities) ? 0 : P(ambient)
 /// P'(permitted) = (P(inheritable) & F(inheritable))
 ///               | (F(permitted) & P(bounding)) | P'(ambient)
 /// P'(effective) = F(effective) ? P'(permitted) : P'(ambient)
 /// ```
 ///
-/// with the ambient set cleared when a non-empty file capability is applied.
-/// Without file capabilities, root keeps the bounding set and other processes
-/// keep only the ambient set, matching `Credentials::after_exec`.
+/// A privileged process (real or effective UID 0 without `SECBIT_NOROOT`)
+/// ignores the file capability sets and keeps `bounding | inheritable |
+/// ambient` in permitted; effective follows `euid == 0` or the file effective
+/// bit. Ambient is cleared when a non-empty file capability applies or on a
+/// setuid/setgid transition.
 pub fn apply_exec_credentials(creds: &mut Credentials, image: &ExecImage, no_new_privs: bool) {
     let old = *creds;
     let suppressed = no_new_privs || image.nosuid;
@@ -185,6 +188,10 @@ pub fn apply_exec_credentials(creds: &mut Credentials, image: &ExecImage, no_new
     if !suppressed && (image.setuid || image.setgid) {
         ambient = 0;
     }
+    if applied_caps.is_some() {
+        // A privileged file with capabilities always cancels ambient.
+        ambient = 0;
+    }
     if setid_changed && (old.euid == 0 && creds.euid != 0 || old.uid == 0 && creds.uid != 0) {
         ambient = 0;
     }
@@ -192,34 +199,39 @@ pub fn apply_exec_credentials(creds: &mut Credentials, image: &ExecImage, no_new
         ambient = 0;
     }
 
+    let root_privileged = (creds.uid == 0 || creds.euid == 0) && !old.has_securebit(SECBIT_NOROOT);
+    let file_effective = image
+        .file_caps
+        .filter(|_| applied_caps.is_some())
+        .is_some_and(|caps| caps.effective);
     let (permitted, effective) = if let Some(caps) = applied_caps {
-        let root_process = (old.uid == 0 || old.euid == 0) && !old.has_securebit(SECBIT_NOROOT);
-        let (file_permitted, file_inheritable, file_effective) = if root_process {
-            (
-                CapabilitySets::ALL_KNOWN,
-                CapabilitySets::ALL_KNOWN,
-                old.euid == 0,
-            )
+        if root_privileged {
+            let permitted = (old.caps.bounding | old.caps.inheritable | ambient) & KNOWN_CAPS;
+            let effective = if creds.euid == 0 || file_effective {
+                permitted
+            } else {
+                ambient & KNOWN_CAPS
+            };
+            (permitted, effective)
         } else {
-            (caps.permitted, caps.inheritable, caps.effective)
-        };
-        let base = (old.caps.inheritable & file_inheritable) | (file_permitted & old.caps.bounding);
-        // A privileged file capability (one that raises the permitted set)
-        // invalidates ambient capabilities.
-        let with_ambient = (base | ambient) & KNOWN_CAPS;
-        if with_ambient & !old.caps.permitted != 0 {
-            ambient = 0;
+            let base =
+                (old.caps.inheritable & caps.inheritable) | (caps.permitted & old.caps.bounding);
+            let permitted = (base | ambient) & KNOWN_CAPS;
+            let effective = if caps.effective {
+                permitted
+            } else {
+                ambient & KNOWN_CAPS
+            };
+            (permitted, effective)
         }
-        let permitted = (base | ambient) & KNOWN_CAPS;
-        let effective = if file_effective {
+    } else if root_privileged {
+        let permitted = (old.caps.bounding | old.caps.inheritable | ambient) & KNOWN_CAPS;
+        let effective = if creds.euid == 0 {
             permitted
         } else {
-            old.caps.effective & KNOWN_CAPS
+            ambient & KNOWN_CAPS
         };
         (permitted, effective)
-    } else if creds.euid == 0 && !old.has_securebit(SECBIT_NOROOT) {
-        let permitted = (old.caps.bounding | ambient) & KNOWN_CAPS;
-        (permitted, permitted)
     } else {
         (ambient & KNOWN_CAPS, ambient & KNOWN_CAPS)
     };

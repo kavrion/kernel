@@ -5,13 +5,14 @@
 
 use super::{
     CapabilitySets, Credentials, MAX_GROUPS, SECBIT_KEEP_CAPS, SECBIT_NO_SETUID_FIXUP,
-    SECBIT_NOROOT, credentials_in, credentials_of_in, set_credentials_in, set_credentials_of_in,
+    SECBIT_NOROOT, credentials_in, credentials_of_in, fallback_credentials, set_credentials_in,
+    set_credentials_of_in,
 };
 use crate::process::fork::child_credentials;
 use crate::process::table::{Process, ProcessTable};
 use crate::process::test_support;
 use kernel_abi::Errno;
-use kernel_abi::caps::{CAP_CHOWN, CAP_LAST_CAP, CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
+use kernel_abi::caps::{CAP_CHOWN, CAP_KILL, CAP_LAST_CAP, CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
 use kernel_core::KernelError;
 use kernel_core::task::TaskState;
 
@@ -448,4 +449,63 @@ fn gid_changes_do_not_touch_capabilities() {
     assert_eq!(creds.apply_setgid(1000), Ok(()));
     assert_eq!(creds.caps.effective, 1 << CAP_SETGID);
     assert_eq!(creds.caps.permitted, 1 << CAP_SETGID);
+}
+
+#[test]
+fn failed_credential_lookup_falls_back_to_nobody() {
+    let mut table = ProcessTable::new();
+    assert_eq!(fallback_credentials(&table), Credentials::root());
+    table.slots[0] = Some(slot(1));
+    table.current = 1;
+    let fallback = fallback_credentials(&table);
+    assert_eq!(fallback, Credentials::nobody());
+    assert_ne!(fallback.euid, 0);
+    assert!(!fallback.has_cap_effective(CAP_SYS_ADMIN));
+    assert!(!fallback.has_cap_effective(CAP_KILL));
+}
+
+#[test]
+fn kill_permission_checks_uid_and_cap_kill() {
+    let _guard = test_support::TABLE_TEST_LOCK.lock();
+    test_support::clear();
+    test_support::install(0, 100, TaskState::Running);
+    test_support::install_child(1, 200, 100, TaskState::Runnable);
+    test_support::set_current(0);
+
+    let mut sender = Credentials::nobody();
+    sender.uid = 1000;
+    sender.euid = 1000;
+    sender.suid = 1000;
+    let mut target = Credentials::root();
+    target.uid = 2000;
+    target.euid = 2000;
+    target.suid = 2000;
+    target.caps = CapabilitySets::empty();
+    test_support::set_credentials(0, sender);
+    test_support::set_credentials(1, target);
+
+    assert_eq!(
+        test_support::send_signal_raw(200, 15),
+        Err(KernelError::Abi(Errno::EPERM))
+    );
+    assert_eq!(test_support::sig_pending(1), 0);
+
+    let mut privileged = sender;
+    privileged.caps.effective = 1 << CAP_KILL;
+    privileged.caps.permitted = 1 << CAP_KILL;
+    test_support::set_credentials(0, privileged);
+    assert_eq!(test_support::send_signal_raw(200, 15), Ok(()));
+    assert_eq!(test_support::sig_pending(1), 1 << (15 - 1));
+
+    test_support::set_sig_pending(1, 0);
+    let mut owner = Credentials::root();
+    owner.uid = 2000;
+    owner.euid = 2000;
+    owner.suid = 2000;
+    owner.caps = CapabilitySets::empty();
+    test_support::set_credentials(0, owner);
+    assert_eq!(test_support::send_signal_raw(200, 15), Ok(()));
+    assert_eq!(test_support::sig_pending(1), 1 << (15 - 1));
+
+    test_support::clear();
 }

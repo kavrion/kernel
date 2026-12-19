@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use kernel_abi::Errno;
 use kernel_core::KernelError;
-use kernel_drivers::virtio_input::VirtioInputDevIds;
+use kernel_drivers::virtio_input::{VirtioInputDevIds, VirtioInputEvent};
 use kernel_gfx::input::{EventQueue, InputEvent, PushOutcome};
 
 use super::evdev::{self, InputAbsInfo, InputInfo};
@@ -531,4 +531,158 @@ fn malformed_requests_and_faults_are_rejected() {
             "{request:#x}"
         );
     }
+}
+
+#[test]
+fn repeat_settings_and_multitouch_slots_roundtrip() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    install_rich();
+
+    let user = ok_request(1, ioctl::EVIOCGREP, FAKE_BASE);
+    let rep = user.read_bytes(0, 8);
+    assert_eq!(u32::from_le_bytes(rep[0..4].try_into().unwrap()), 250);
+    assert_eq!(u32::from_le_bytes(rep[4..8].try_into().unwrap()), 33);
+
+    let mut user = FakeUser::new();
+    let mut clock = ioctl::DEFAULT_CLOCK;
+    user.write_bytes(0, &400u32.to_le_bytes());
+    user.write_bytes(4, &50u32.to_le_bytes());
+    assert_eq!(
+        call(1, &mut clock, ioctl::EVIOCSREP, FAKE_BASE, &mut user),
+        Ok(0)
+    );
+    // A zero repeat period is rejected.
+    user.write_bytes(4, &0u32.to_le_bytes());
+    assert_eq!(
+        call(1, &mut clock, ioctl::EVIOCSREP, FAKE_BASE, &mut user),
+        Err(KernelError::Abi(Errno::EINVAL))
+    );
+    let user = ok_request(1, ioctl::EVIOCGREP, FAKE_BASE);
+    let rep = user.read_bytes(0, 8);
+    assert_eq!(u32::from_le_bytes(rep[0..4].try_into().unwrap()), 400);
+    assert_eq!(u32::from_le_bytes(rep[4..8].try_into().unwrap()), 50);
+
+    // Populate two multitouch slots through the event path.
+    let mut state = evdev::EvdevState::new();
+    let mut abs = [InputAbsInfo::ZERO; evdev::ABS_CNT];
+    let events = [
+        (evdev::EV_ABS, 0x2f, 0),
+        (evdev::EV_ABS, 0x35, 120),
+        (evdev::EV_ABS, 0x36, 340),
+        (evdev::EV_ABS, 0x2f, 1),
+        (evdev::EV_ABS, 0x35, 500),
+    ];
+    for (type_, code, value) in events {
+        evdev::observe_event(
+            &VirtioInputEvent { type_, code, value },
+            &mut state,
+            &mut abs,
+        );
+    }
+    {
+        let mut guard = INPUTS.lock();
+        guard[0].state = state;
+    }
+    let mut user = FakeUser::new();
+    let mut clock = ioctl::DEFAULT_CLOCK;
+    let size = 4 + 2 * 4;
+    let request = ioc(2, 0x0a, size);
+    user.write_i32(0, 0x35);
+    assert_eq!(call(1, &mut clock, request, FAKE_BASE, &mut user), Ok(0));
+    assert_eq!(user.read_i32(0), 0x35);
+    assert_eq!(user.read_i32(4), 120);
+    assert_eq!(user.read_i32(8), 500);
+    // Non-MT codes are rejected.
+    user.write_i32(0, 0x00);
+    assert_eq!(
+        call(1, &mut clock, request, FAKE_BASE, &mut user),
+        Err(KernelError::Abi(Errno::EINVAL))
+    );
+}
+
+#[test]
+fn force_feedback_effects_upload_and_erase() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    install_rich();
+    {
+        let mut guard = INPUTS.lock();
+        let info = &mut guard[0].info;
+        info.ff_bits[10] = 0x01; // FF_RUMBLE (0x50)
+        info.ff_bits_len = 16;
+        info.rebuild_ev_bits();
+    }
+    let user = ok_request(1, ioctl::EVIOCGEFFECTS, FAKE_BASE);
+    assert_eq!(user.read_i32(0), 4);
+
+    let mut user = FakeUser::new();
+    let mut clock = ioctl::DEFAULT_CLOCK;
+    let mut effect = [0u8; 48];
+    effect[0] = 0x50; // FF_RUMBLE
+    effect[2..4].copy_from_slice(&(-1i16).to_le_bytes());
+    user.write_bytes(0, &effect);
+    assert_eq!(
+        call(1, &mut clock, ioctl::EVIOCSFF, FAKE_BASE, &mut user),
+        Ok(0)
+    );
+    let id = i16::from_le_bytes([user.bytes[2], user.bytes[3]]);
+    assert!(id >= 0);
+    user.write_i32(16, i32::from(id));
+    let id_ptr = user.ptr(16);
+    assert_eq!(
+        call(1, &mut clock, ioctl::EVIOCRMFF, id_ptr, &mut user),
+        Ok(0)
+    );
+    // Without EV_FF the ioctl is rejected.
+    install_rich();
+    assert_eq!(
+        call(1, &mut clock, ioctl::EVIOCSFF, FAKE_BASE, &mut user),
+        Err(KernelError::Abi(Errno::EINVAL))
+    );
+}
+
+#[test]
+fn output_led_write_and_console_key_routing() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    install_rich();
+    let mut record = [0u8; INPUT_EVENT_BYTES];
+    record[16..18].copy_from_slice(&evdev::EV_LED.to_le_bytes());
+    record[18..20].copy_from_slice(&0u16.to_le_bytes());
+    record[20..24].copy_from_slice(&0i32.to_le_bytes());
+    assert_eq!(write_events_for(0, &record), Ok(INPUT_EVENT_BYTES));
+    let user = ok_request(1, ioctl::EVIOCGLED_16, FAKE_BASE);
+    assert_eq!(user.read_bytes(0, 1), vec![0x00]);
+    assert_eq!(
+        write_events_for(0, &[0u8; 7]),
+        Err(KernelError::Abi(Errno::EINVAL))
+    );
+
+    let mut state = evdev::EvdevState::new();
+    let press = |code, value| VirtioInputEvent {
+        type_: evdev::EV_KEY,
+        code,
+        value,
+    };
+    assert_eq!(
+        evdev::route_console_event(&press(30, 1), &mut state),
+        Some(b'a')
+    );
+    assert_eq!(evdev::route_console_event(&press(42, 1), &mut state), None);
+    assert_eq!(
+        evdev::route_console_event(&press(30, 1), &mut state),
+        Some(b'A')
+    );
+    assert_eq!(evdev::route_console_event(&press(30, 0), &mut state), None);
+    assert_eq!(evdev::route_console_event(&press(42, 0), &mut state), None);
+    assert_eq!(
+        evdev::route_console_event(&press(30, 1), &mut state),
+        Some(b'a')
+    );
+    assert_eq!(
+        evdev::route_console_event(&press(57, 1), &mut state),
+        Some(b' ')
+    );
+    assert_eq!(
+        evdev::route_console_event(&press(28, 1), &mut state),
+        Some(b'\n')
+    );
 }

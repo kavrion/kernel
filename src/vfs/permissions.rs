@@ -62,7 +62,14 @@ pub(crate) fn assign_new_owner(inode: &dyn Inode) -> KernelResult<()> {
     if inode.uid() == uid && inode.gid() == gid {
         return Ok(());
     }
-    inode.set_owner(uid, gid)
+    match inode.set_owner(uid, gid) {
+        Ok(()) => Ok(()),
+        // Filesystems without ownership semantics (9p with security_model=none,
+        // FAT mounts, etc.) may reject chown; creation still succeeds with the
+        // ownership reported by the server, matching Linux VFS behaviour.
+        Err(KernelError::Abi(Errno::EPERM | Errno::EOPNOTSUPP | Errno::ENOSYS)) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Check creating an entry inside `parent` (`W | X`).

@@ -47,6 +47,7 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: i32) -> Proc
         altstack: AltStack::disabled(),
         umask: DEFAULT_UMASK,
         cred: Credentials::root(),
+        limits: crate::process::DEFAULT_RLIMITS,
         robust_list: RobustList::EMPTY,
         exit_status,
     }

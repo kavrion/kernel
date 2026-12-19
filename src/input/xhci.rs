@@ -22,7 +22,7 @@ use kernel_core::mem::PhysAddr;
 use kernel_core::mmio::MmioRegion;
 use kernel_core::{KernelError, KernelResult};
 use kernel_drivers::pci::{
-    Bar, CAP_ID_MSIX, LegacyPciConfig, MAX_DEVICE, MsixCapability, PciAddress, PciConfig,
+    Bar, CAP_ID_MSIX, MsixCapability, PciAddress, PciConfig, PciEnumerator, PciScanConfig,
     find_capability, read_bars,
 };
 use kernel_drivers::xhci::{
@@ -33,16 +33,12 @@ use kernel_drivers::xhci::{
 use super::{EV_BITS_BYTES, InputInfo};
 use crate::mmio_mapper::ActivePageTablesMapper;
 
-/// PCI bus scanned for the xHCI function (q35 root bus).
-const PCI_BUS: u8 = 0;
 /// PCI command register offset.
 const PCI_COMMAND: u16 = 0x04;
 /// PCI command: respond to memory-space accesses.
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 /// PCI command: become a bus master (needed for DMA).
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
-/// `0xffff` is the "no device" vendor id.
-const PCI_NO_VENDOR: u16 = 0xffff;
 /// PCI class: serial bus controller.
 const PCI_CLASS_SERIAL: u8 = 0x0c;
 /// PCI subclass: USB controller.
@@ -110,37 +106,17 @@ pub(crate) struct XhciIds {
     pub(crate) version: u16,
 }
 
-/// Locate `0c:03:30` on bus 0.
-fn find_xhci(config: &LegacyPciConfig) -> KernelResult<PciAddress> {
-    for device in 0..=MAX_DEVICE {
-        let first = PciAddress::new(PCI_BUS, device, 0)?;
-        if config.vendor_id(first)? == PCI_NO_VENDOR {
-            continue;
-        }
-        let functions = if config.header_type(first)? & 0x80 != 0 {
-            8
-        } else {
-            1
-        };
-        for function in 0..functions {
-            let address = PciAddress::new(PCI_BUS, device, function)?;
-            if config.vendor_id(address)? == PCI_NO_VENDOR {
-                continue;
-            }
-            let class = config.class(address)?;
-            if class.base == PCI_CLASS_SERIAL
-                && class.subclass == PCI_CLASS_USB
-                && class.interface == PCI_CLASS_XHCI
-            {
-                return Ok(address);
-            }
-        }
-    }
-    Err(KernelError::NotFound)
+/// Locate the first xHCI function (`0c:03:30`) in the PCI hierarchy.
+fn find_xhci(config: &mut crate::acpi::PciAccess) -> KernelResult<PciAddress> {
+    let inventory = PciEnumerator::new(PciScanConfig::full()).scan(config)?;
+    inventory
+        .find_class(PCI_CLASS_SERIAL, PCI_CLASS_USB, PCI_CLASS_XHCI)
+        .map(|device| device.address)
+        .ok_or(KernelError::NotFound)
 }
 
 /// Enable memory-space decoding and bus mastering.
-fn enable_pci(config: &mut LegacyPciConfig, address: PciAddress) -> KernelResult<()> {
+fn enable_pci(config: &mut crate::acpi::PciAccess, address: PciAddress) -> KernelResult<()> {
     let command = config.read16(address, PCI_COMMAND)?;
     config.write16(
         address,
@@ -245,7 +221,7 @@ fn log_error(stage: &str, name: &str) {
 /// leaves the polling path untouched.
 fn enable_msix(
     controller: &mut XhciController<MmioRegion, DmaBuffer>,
-    config: &mut LegacyPciConfig,
+    config: &mut crate::acpi::PciAccess,
     address: PciAddress,
     bars: &[Bar; 6],
     mapper: &mut ActivePageTablesMapper,
@@ -296,16 +272,19 @@ fn enable_msix(
 
 /// Probe and initialize the xHCI keyboard.
 pub(crate) fn probe() -> KernelResult<XhciProbe> {
-    let mut config = LegacyPciConfig;
-    let address = match find_xhci(&config) {
+    crate::acpi::with_pci_config(probe_with_config)
+}
+
+fn probe_with_config(config: &mut crate::acpi::PciAccess) -> KernelResult<XhciProbe> {
+    let address = match find_xhci(config) {
         Ok(address) => address,
         // No xHCI function is a normal boot, not a probe error.
         Err(KernelError::NotFound) => return Err(KernelError::NotFound),
         Err(error) => return Err(fail("pci", error)),
     };
-    let bars = read_bars(&mut config, address).map_err(|error| fail("bars", error))?;
+    let bars = read_bars(config, address).map_err(|error| fail("bars", error))?;
     let (bar, bar_size) = bar0(&bars).map_err(|error| fail("bar", error))?;
-    enable_pci(&mut config, address).map_err(|error| fail("enable", error))?;
+    enable_pci(config, address).map_err(|error| fail("enable", error))?;
 
     let mut mapper = ActivePageTablesMapper::new().map_err(|error| fail("mapper", error))?;
     let region = MmioRegion::map(&mut mapper, bar, bar_size).map_err(|error| fail("map", error))?;
@@ -320,7 +299,7 @@ pub(crate) fn probe() -> KernelResult<XhciProbe> {
         Err(XhciError::NoDevice) => return Err(KernelError::NotFound),
         Err(error) => return Err(fail_xhci("start", error)),
     };
-    let vectors = enable_msix(&mut controller, &mut config, address, &bars, &mut mapper);
+    let vectors = enable_msix(&mut controller, config, address, &bars, &mut mapper);
     let console = &crate::console::EARLY_CONSOLE;
     console.write_str("kernel: xhci msix=");
     console.write_str(if vectors > 0 { "1" } else { "0" });

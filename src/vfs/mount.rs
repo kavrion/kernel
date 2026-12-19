@@ -18,7 +18,7 @@ use kernel_fs::partition::read_partitions_with_capacity;
 use kernel_fs::path;
 use kernel_fs::tmpfs::Tmpfs;
 use kernel_fs::vfs::InodeRef;
-use kernel_fs::{Cgroup2Fs, DevFs, DevPtsFs, OverlayFs, ProcFs, SysFs};
+use kernel_fs::{Cgroup2Fs, DevFs, DevPtsFs, OverlayFs, ProcFs, SysFs, VFatFs};
 
 use crate::vfs::backing::OverlayBackingInode;
 use crate::vfs::mutate::mkdir;
@@ -43,6 +43,16 @@ pub(crate) const MS_REMOUNT: u32 = 32;
 const MS_MANDLOCK: u32 = 64;
 const MS_NOATIME: u32 = 1024;
 const MS_NODIRATIME: u32 = 2048;
+/// Linux `MS_NOSYMFOLLOW` (bit 8).
+pub(crate) const MS_NOSYMFOLLOW: u32 = 256;
+
+/// Internal per-mount flag bit for `nosymfollow`.
+///
+/// `kernel-fs::MountFlags` has no public spare bit for this Linux feature, so
+/// the kernel composition layer tracks it in an otherwise-unused bit of the
+/// same `MountFlags` value. The bit is preserved across bind/move/clone and
+/// updated explicitly by remount and `mount_setattr`.
+pub(crate) const MOUNT_FLAG_NOSYMFOLLOW: u32 = 1 << 31;
 pub(crate) const MS_BIND: u32 = 4096;
 pub(crate) const MS_MOVE: u32 = 8192;
 pub(crate) const MS_REC: u32 = 16384;
@@ -91,6 +101,9 @@ pub(crate) fn mount_flags_from_ms(flags: u32) -> MountFlags {
     }
     if flags & MS_RELATIME != 0 {
         mount_flags |= MountFlags::RELATIME;
+    }
+    if flags & MS_NOSYMFOLLOW != 0 {
+        mount_flags |= MountFlags(MOUNT_FLAG_NOSYMFOLLOW);
     }
     mount_flags
 }
@@ -143,6 +156,9 @@ pub(crate) fn mount_flags_from_attr(attrs: u32) -> KernelResult<MountFlags> {
     if attrs & mount_abi::MOUNT_ATTR_STRICTATIME == 0 && attrs & mount_abi::MOUNT_ATTR_NOATIME == 0
     {
         flags |= MountFlags::RELATIME;
+    }
+    if attrs & mount_abi::MOUNT_ATTR_NOSYMFOLLOW != 0 {
+        flags |= MountFlags(MOUNT_FLAG_NOSYMFOLLOW);
     }
     Ok(flags)
 }
@@ -220,6 +236,11 @@ pub fn mount_with_data(
 
     if flags & MS_REMOUNT != 0 {
         let target = absolute_mount_path(target)?;
+        let requested_nosymfollow = flags & MS_NOSYMFOLLOW != 0;
+        let current_nosymfollow = mount_nosymfollow_for_path(&target);
+        if requested_nosymfollow != current_nosymfollow {
+            return Err(KernelError::NotSupported);
+        }
         let requested = mount_flags_from_ms(flags);
         return bump_result(with_vfs(|vfs| {
             vfs.remount(&target, requested, flags & MS_BIND != 0)
@@ -312,6 +333,11 @@ pub fn mount_with_data(
         "ext4" => {
             let device = block_device_from_source(source)?;
             let filesystem = Ext4Fs::new(device)?;
+            with_vfs(|vfs| vfs.mount_fs(&target, &filesystem, source, mount_flags))
+        }
+        "vfat" | "msdos" | "fat" => {
+            let device = block_device_from_source(source)?;
+            let filesystem = VFatFs::new(device)?;
             with_vfs(|vfs| vfs.mount_fs(&target, &filesystem, source, mount_flags))
         }
         _ => Err(KernelError::Abi(Errno::ENODEV)),
@@ -494,7 +520,20 @@ pub fn mount_table_try() -> Option<Vec<MountPoint>> {
     mounts_current_try()
 }
 
+/// Whether the mount covering `path` carries the kernel-tracked nosymfollow
+/// flag.
+fn mount_nosymfollow_for_path(path: &str) -> bool {
+    let mounts = mounts_current();
+    kernel_fs::mount::covering_mount(&mounts, path)
+        .is_some_and(|mount| mount.flags().bits() & MOUNT_FLAG_NOSYMFOLLOW != 0)
+}
+
 /// Apply `mount_setattr(2)` attribute changes in the calling namespace.
+///
+/// `MOUNT_ATTR_NOSYMFOLLOW` is carried by the kernel-tracked mount bit set at
+/// mount creation (`MS_NOSYMFOLLOW`/`fsmount`); changing only that bit through
+/// `mount_setattr` is rejected with `EOPNOTSUPP` instead of being silently
+/// ignored. Other attribute bits are delegated to the VFS.
 pub(crate) fn set_mount_attrs(
     target: &str,
     attr_set: u32,
@@ -503,8 +542,19 @@ pub(crate) fn set_mount_attrs(
 ) -> KernelResult<()> {
     permissions::require_sys_admin()?;
     let target = absolute_mount_path(target)?;
+    kernel_fs::mount::MountAttrUpdate::new(attr_set, attr_clr).validate()?;
+    let nosymfollow = mount_abi::MOUNT_ATTR_NOSYMFOLLOW;
+    let current = mount_nosymfollow_for_path(&target);
+    if attr_set & nosymfollow != 0 && !current {
+        return Err(KernelError::NotSupported);
+    }
+    if attr_clr & nosymfollow != 0 && current {
+        return Err(KernelError::NotSupported);
+    }
+    let standard_set = attr_set & !nosymfollow;
+    let standard_clr = attr_clr & !nosymfollow;
     bump_result(with_vfs(|vfs| {
-        vfs.set_mount_attrs(&target, attr_set, attr_clr, recursive)
+        vfs.set_mount_attrs(&target, standard_set, standard_clr, recursive)
     }))
 }
 
@@ -537,4 +587,25 @@ pub(crate) fn attach_detached_tree(tree: &DetachedMountTree, target: &str) -> Ke
         return Err(KernelError::Abi(Errno::ENOTDIR));
     }
     bump_result(with_vfs(|vfs| vfs.attach_mount_tree(tree, &target)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nosymfollow_flags_are_tracked_by_both_mount_apis() {
+        let legacy = mount_flags_from_ms(MS_NOSYMFOLLOW);
+        assert_eq!(
+            legacy.bits() & MOUNT_FLAG_NOSYMFOLLOW,
+            MOUNT_FLAG_NOSYMFOLLOW
+        );
+        let attr = mount_flags_from_attr(kernel_abi::mount::MOUNT_ATTR_NOSYMFOLLOW)
+            .expect("nosymfollow attr");
+        assert_eq!(attr.bits() & MOUNT_FLAG_NOSYMFOLLOW, MOUNT_FLAG_NOSYMFOLLOW);
+        assert_eq!(
+            mount_flags_from_ms(MS_RDONLY).bits() & MOUNT_FLAG_NOSYMFOLLOW,
+            0
+        );
+    }
 }

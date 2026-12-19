@@ -248,7 +248,7 @@ pub fn wait4(pid: i64, status_ptr: u64, options: i32) -> KernelResult<i64> {
 /// released first; this keeps the lock order for the frame allocator honest.
 pub(super) fn release_reaped(reaped: Option<Frame>) {
     if let Some(root) = reaped {
-        crate::init::destroy_address_space(root);
+        super::mm::destroy_address_space_cow(root);
     }
 }
 
@@ -479,7 +479,7 @@ fn write_wait_status(status_ptr: u64, status: i32) -> bool {
 /// once per resume (`continue_pending`). `WUNTRACED` gates stop events and
 /// `WCONTINUED` gates continue events.
 pub(super) fn wait_child_event(
-    slots: &mut [Option<Process>; MAX_PROCESSES],
+    slots: &mut [Option<Process>],
     parent: u64,
     parent_pgid: u64,
     pid: i64,
@@ -516,7 +516,7 @@ pub(super) fn wait_child_event(
 /// `Ok(None)`; no matching children return `ECHILD`.
 #[cfg(test)]
 pub(super) fn wait_child(
-    slots: &mut [Option<Process>; MAX_PROCESSES],
+    slots: &mut [Option<Process>],
     parent: u64,
     pid: i64,
 ) -> KernelResult<Option<(u64, i32)>> {
@@ -529,7 +529,7 @@ pub(super) fn wait_child(
 /// filters work without a second table walk by the caller. The root is left
 /// untouched; the caller decides when it is safe to destroy it.
 pub(super) fn wait_child_root(
-    slots: &mut [Option<Process>; MAX_PROCESSES],
+    slots: &mut [Option<Process>],
     parent: u64,
     pid: i64,
     reaped_root: &mut Option<Frame>,
@@ -543,7 +543,7 @@ pub(super) fn wait_child_root(
 }
 
 pub(super) fn wait_child_with_pgid(
-    slots: &mut [Option<Process>; MAX_PROCESSES],
+    slots: &mut [Option<Process>],
     parent: u64,
     parent_pgid: u64,
     pid: i64,
