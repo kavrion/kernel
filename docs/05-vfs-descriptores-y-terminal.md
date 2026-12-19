@@ -26,10 +26,11 @@ offset  campo       tipo          offset  campo       tipo
 
 `vfs::Metadata` es el subconjunto portable que produce `kernel-fs`:
 `{ ino, mode, size, uid, gid, nlink, atime, mtime, ctime }`. `metadata_for`
-consulta los getters del `Inode`; tmpfs guarda y devuelve los valores reales y
+consulta los getters del `Inode`; tmpfs guarda los valores reales con
+timestamps de reloj de pared (`realtime_epoch` + uptime) actualizados en
+creación, `write`, `truncate`, `set_times` y mutaciones de directorio/enlaces, y
 overlay delega en upper o lower, mientras que cpio, ext4, devfs y procfs heredan
-los defaults del trait (`uid = gid = 0`, `nlink = 1`, timestamps a cero) hasta
-que implementen sus propios metadatos.
+los defaults del trait (`uid = gid = 0`, `nlink = 1`, timestamps a cero).
 
 `stat_to_abi` rellena `st_ino` y `st_mode` desde el inodo (el modo incluye los
 bits de tipo `S_IF*`), `st_nlink`/`st_uid`/`st_gid` y los tres timestamps desde
@@ -95,8 +96,8 @@ falla la calibración). `CLOCK_REALTIME` suma el epoch del CMOS RTC instalado al
 arrancar (`set_realtime_epoch`), con respaldo `1767225600`
 (2026-01-01T00:00:00Z); los monótonos parten de 0. `clock_getres` informa del
 periodo del TSC (1 ns típico), de un tick nominal en el fallback o de 1 ms para
-los `*_COARSE`. `nanosleep`/`clock_nanosleep` validan los argumentos pero no
-bloquean.
+los `*_COARSE`. `nanosleep`/`clock_nanosleep` validan los argumentos y duermen
+con un deadline monótono sobre `Pending::Poll` vacío (sin busy-wait).
 
 `kernel_main` monta un tmpfs en `/` con contenido de demostración:
 
@@ -111,8 +112,10 @@ bloquean.
 | `/proc` | directorio | 0o555 | target de montaje; el procfs estático se adjunta con `mount` |
 | `/overlay` | overlay | 0o755 | demo read/write: lower tmpfs con `hello.txt` y `dir/a`, upper y work tmpfs; los logs son `kernel: overlay ok` o `kernel: overlay error` |
 
-`mkdir`/`mkdirat` no aplican el `umask` del proceso y `mkdir("/")` responde
-`-EEXIST` para que `mkdir -p /` de busybox funcione. tmpfs guarda
+`mkdir`/`mkdirat`, `mknod`/`mknodat` y la creación por `open(O_CREAT)`/`creat`
+aplican el `umask` del proceso en `syscall/fs` (solo se enmascaran los bits rwx;
+tipo y setuid/setgid/sticky se conservan, y `chmod` no se ve afectado).
+`mkdir("/")` responde `-EEXIST` para que `mkdir -p /` de busybox funcione. tmpfs guarda
 uid/gid/nlink/timestamps, crea ficheros regulares y FIFOs con `mknod`, crea
 symlinks y hard links, renombra con `take_child`/`put_child`, aplica
 `chmod`/`chown`/`utimensat` y guarda xattrs `user.*`. Overlay añade symlinks,
@@ -177,10 +180,12 @@ inodo (`cache_id`, `filesystem_id + ino` o dominio de montaje sintético); el
 owner se libera en el `Drop` del último objeto de descriptor (`FileObject` o
 `FdObject`).
 
-El heap es una arena estática de 128 MiB gestionada por `libs/free-list-alloc`
+El heap es una arena estática de 512 MiB gestionada por `libs/free-list-alloc`
 (lista libre ordenada, first-fit, split y coalescing; `alloc`/`dealloc` reales).
-Debe caber el initramfs completo (~1.2 MiB), las pilas de kernel (32 × 128 KiB =
-4 MiB) y las estructuras del VFS; los bloques liberados se reutilizan.
+Debe caber el initramfs completo (~1.2 MiB), las pilas de kernel asignadas
+perezosamente y liberadas al cosechar (128 KiB por slot vivo, hasta 32 MiB con
+256 slots), las tablas de descriptores del heap (8 KiB por slot con tabla) y
+las estructuras del VFS; los bloques liberados se reutilizan.
 
 ## I/O vectorizado y terminal
 
@@ -188,9 +193,12 @@ Debe caber el initramfs completo (~1.2 MiB), las pilas de kernel (32 × 128 KiB 
 (`{ base: u64, len: u64 }`). Se valida `iovcnt <= 1024` (`-EINVAL`) y cada
 iovec se lee con `read_user_u64`, de modo que un array fuera de la ventana o un
 `base + len` que cruza `USER_LIMIT` devuelve `-EFAULT` sin desbordar. Los
-buffers se validan todos antes de transferir; después se recorren en orden y se
-acumula el total. Una transferencia corta corta el bucle: `writev` devuelve los
-bytes escritos y `readv` devuelve 0 solo si la primera lectura es 0.
+buffers se validan todos antes de transferir. En sockets, `writev` reúne los
+iovecs en un único mensaje (datagram/seqpacket) o en el prefijo que cabe
+(stream), y `readv` lee un mensaje y lo esparce entre los iovecs; así systemd
+recibe en un solo datagrama `uid`, `gid` y el nombre de unidad. En el resto de
+descriptores se recorren en orden acumulando el total; una transferencia corta
+corta el bucle y `readv` devuelve 0 solo si la primera lectura es 0.
 
 El objeto del fd decide la dirección: la consola 0 es legible, 1/2
 escribibles y un fichero admite ambos según `open`. Un fd redirigido con
@@ -199,7 +207,8 @@ mirar el número de fd.
 
 `fcntl` mantiene el bit `FD_CLOEXEC` (`F_GETFD`/`F_SETFD`), duplica con
 `F_DUPFD`/`F_DUPFD_CLOEXEC` desde `arg` y consulta o fija `O_NONBLOCK` en
-pipes/PTY; un fd cerrado devuelve `-EBADF` y el resto `-EINVAL`. Los locks
+pipes/PTY/eventfd/sockets/consola/ficheros (`FIONBIO` comparte el mismo camino);
+un fd cerrado devuelve `-EBADF` y el resto `-EINVAL`. Los locks
 POSIX (`F_SETLK`/`F_SETLKW`/`F_GETLK`) ya se validan: el descriptor debe estar
 abierto, `struct flock` (32 bytes) se copia y valida (`l_type`/`l_whence`) y
 `F_GETLK` devuelve `F_UNLCK`; no hay tabla de conflictos entre procesos todavía,

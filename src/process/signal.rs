@@ -816,7 +816,7 @@ pub(super) fn deliver_pending(
     frame: *mut InterruptFrame,
 ) -> DeliveryOutcome {
     loop {
-        let Some((pending, blocked, in_sigsuspend, old_mask)) = table
+        let Some((pending, blocked, in_sigsuspend, old_mask, altstack)) = table
             .slots
             .get(index)
             .and_then(|slot| slot.as_ref())
@@ -826,6 +826,7 @@ pub(super) fn deliver_pending(
                     process.sig_blocked,
                     process.in_sigsuspend,
                     process.sigsuspend_old_mask,
+                    process.altstack,
                 )
             })
         else {
@@ -858,8 +859,9 @@ pub(super) fn deliver_pending(
                     .get(index)
                     .and_then(|slot| slot.as_ref())
                     .map_or(Frame::default(), |process| process.root);
+                let alt = (!altstack.is_disabled()).then_some((altstack.sp, altstack.size));
                 let delivered =
-                    signals::deliver(frame, root, signal, action, blocked, restore_mask);
+                    signals::deliver(frame, root, signal, action, blocked, restore_mask, alt);
                 if let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut())
                     && delivered
                 {

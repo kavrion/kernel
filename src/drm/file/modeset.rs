@@ -20,6 +20,28 @@ impl DrmFile {
         monotonic_timestamp_u32(kernel_core::arch::monotonic_nanos())
     }
 
+    /// Signal completion of the flip just applied by the backend.
+    ///
+    /// The memory and virtio-gpu 2D backends program (and for virtio-gpu,
+    /// transfer and flush) the new scanout synchronously inside the commit, so
+    /// the flip is complete when the ioctl reaches this point. Queueing the
+    /// event here is therefore equivalent to Linux's vblank delivery for a
+    /// synchronous flip, and a later commit never sees `EBUSY` because an
+    /// earlier flip event is still unread: each commit completes its own flip
+    /// and appends a `FLIP_COMPLETE` record to the file's FIFO event queue.
+    fn complete_flip(&self, user_data: u64, crtc_id: u32) {
+        let sequence = self.backend.vblank_sequence();
+        let (tv_sec, tv_usec) = Self::now_timestamp();
+        self.push_event(vblank_event(
+            DRM_EVENT_FLIP_COMPLETE,
+            user_data,
+            tv_sec,
+            tv_usec,
+            sequence,
+            crtc_id,
+        ));
+    }
+
     /// `MODE_SETCRTC`.
     pub(crate) fn set_crtc(&self, request: &SetCrtcRequest<'_>) -> Result<(), DrmError> {
         if request.fb_id != 0 && !self.owned.lock().fbs.contains(&request.fb_id) {
@@ -41,16 +63,7 @@ impl DrmFile {
         self.backend.page_flip(flip)?;
         self.flush_closing_fbs();
         if flip.flags & DRM_MODE_PAGE_FLIP_EVENT != 0 {
-            let sequence = self.backend.vblank_sequence();
-            let (tv_sec, tv_usec) = Self::now_timestamp();
-            self.push_event(vblank_event(
-                DRM_EVENT_FLIP_COMPLETE,
-                flip.user_data,
-                tv_sec,
-                tv_usec,
-                sequence,
-                flip.crtc_id,
-            ));
+            self.complete_flip(flip.user_data, flip.crtc_id);
         }
         Ok(())
     }
@@ -117,16 +130,7 @@ impl DrmFile {
             self.flush_closing_fbs();
         }
         if !test_only && page_flip_event {
-            let sequence = self.backend.vblank_sequence();
-            let (tv_sec, tv_usec) = Self::now_timestamp();
-            self.push_event(vblank_event(
-                DRM_EVENT_FLIP_COMPLETE,
-                user_data,
-                tv_sec,
-                tv_usec,
-                sequence,
-                MOCK_CRTC_ID,
-            ));
+            self.complete_flip(user_data, MOCK_CRTC_ID);
         }
         let _ = result;
         Ok(())

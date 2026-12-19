@@ -279,3 +279,369 @@ fn settimeofday_validates_arguments_and_updates_realtime_epoch() {
     kernel_core::time::set_realtime_epoch(previous_epoch as u64);
     test_support::clear();
 }
+
+#[test]
+fn nanosleep_and_clock_nanosleep_validate_and_short_circuit() {
+    use crate::process::test_support::{self, TABLE_TEST_LOCK};
+    use crate::syscall::dispatch;
+    use kernel_abi::syscall::nr;
+    use kernel_core::task::TaskState;
+
+    let _guard = TIMER_TEST_LOCK.lock();
+    let _vfs = crate::vfs::TEST_LOCK.lock();
+    let _table = TABLE_TEST_LOCK.lock();
+    test_support::clear();
+    test_support::install(0, 1, TaskState::Running);
+    test_support::set_current(0);
+
+    let page = scratch_page();
+    write_bytes(page, 0, &0i64.to_le_bytes());
+    write_bytes(page, 8, &0i64.to_le_bytes());
+    assert_eq!(dispatch(nr::NANOSLEEP, page, 0, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(
+            nr::CLOCK_NANOSLEEP,
+            CLOCK_MONOTONIC as u64,
+            0,
+            page,
+            0,
+            0,
+            0
+        ),
+        0
+    );
+    // A past absolute deadline returns immediately with success.
+    write_bytes(page, 0, &1i64.to_le_bytes());
+    write_bytes(page, 8, &0i64.to_le_bytes());
+    assert_eq!(
+        dispatch(
+            nr::CLOCK_NANOSLEEP,
+            CLOCK_MONOTONIC as u64,
+            1u64,
+            page,
+            0,
+            0,
+            0
+        ),
+        0
+    );
+    // Invalid timespecs and flags are EINVAL.
+    write_bytes(page, 8, &1_000_000_000i64.to_le_bytes());
+    assert_eq!(
+        dispatch(nr::NANOSLEEP, page, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    write_bytes(page, 0, &(-1i64).to_le_bytes());
+    write_bytes(page, 8, &0i64.to_le_bytes());
+    assert_eq!(
+        dispatch(
+            nr::CLOCK_NANOSLEEP,
+            CLOCK_MONOTONIC as u64,
+            0,
+            page,
+            0,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(
+            nr::CLOCK_NANOSLEEP,
+            CLOCK_MONOTONIC as u64,
+            2,
+            page,
+            0,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    // A non-zero relative sleep validates the remain pointer before blocking.
+    write_bytes(page, 0, &5i64.to_le_bytes());
+    write_bytes(page, 8, &0i64.to_le_bytes());
+    assert_eq!(
+        dispatch(nr::NANOSLEEP, page, u64::MAX, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    test_support::clear();
+}
+
+#[test]
+fn posix_timers_create_settime_gettime_overrun_and_delete() {
+    use crate::process::test_support::{self, TABLE_TEST_LOCK};
+    use crate::syscall::dispatch;
+    use kernel_abi::signal::{SI_TIMER, SIGALRM, sigev};
+    use kernel_abi::structs::SigEvent;
+    use kernel_abi::syscall::nr;
+    use kernel_core::task::TaskState;
+
+    let _guard = TIMER_TEST_LOCK.lock();
+    let _vfs = crate::vfs::TEST_LOCK.lock();
+    let _table = TABLE_TEST_LOCK.lock();
+    super::posix::reset_for_tests();
+    test_support::clear();
+    test_support::install(0, 1, TaskState::Running);
+    test_support::set_current(0);
+    let page = scratch_page();
+
+    // Default sigevent: SIGALRM, SIGEV_SIGNAL. The ID pointer is a 32-bit int.
+    let id_ptr = page + 0x300;
+    let old_ptr = page + 0x340;
+    let new_ptr = page + 0x380;
+    let curr_ptr = page + 0x3c0;
+    write_bytes(id_ptr, 0, &0xaaaa_aaaa_aaaa_aaaau64.to_le_bytes());
+    assert_eq!(
+        dispatch(nr::TIMER_CREATE, CLOCK_MONOTONIC as u64, 0, id_ptr, 0, 0, 1),
+        0
+    );
+    // SAFETY: id_ptr is inside the mapped scratch page and was written above.
+    let timer_id = unsafe { (id_ptr as *const i32).read_unaligned() };
+    assert!(timer_id >= 0);
+    // Only four bytes were written.
+    // SAFETY: bytes id_ptr+4..id_ptr+8 stay inside the scratch page.
+    let untouched = unsafe { core::ptr::read_unaligned((id_ptr + 4) as *const u32) };
+    assert_eq!(untouched, 0xaaaa_aaaa);
+
+    // Arm a relative five-second timer and query it.
+    write_bytes(new_ptr, 0, &0i64.to_le_bytes());
+    write_bytes(new_ptr, 8, &0i64.to_le_bytes());
+    write_bytes(new_ptr, 16, &5i64.to_le_bytes());
+    write_bytes(new_ptr, 24, &0i64.to_le_bytes());
+    assert_eq!(
+        dispatch(
+            nr::TIMER_SETTIME,
+            timer_id as u64,
+            0,
+            new_ptr,
+            old_ptr,
+            0,
+            0
+        ),
+        0
+    );
+    // Old state was disarmed.
+    // SAFETY: old_ptr..old_ptr+32 stays in the scratch page.
+    let old = unsafe { core::ptr::read_unaligned(old_ptr as *const Itimerspec) };
+    assert_eq!(old.it_value, Timespec::ZERO);
+    assert_eq!(old.it_interval, Timespec::ZERO);
+
+    assert_eq!(
+        dispatch(nr::TIMER_GETTIME, timer_id as u64, curr_ptr, 0, 0, 0, 0),
+        0
+    );
+    // SAFETY: curr_ptr..curr_ptr+32 stays in the scratch page.
+    let curr = unsafe { core::ptr::read_unaligned(curr_ptr as *const Itimerspec) };
+    assert_eq!(curr.it_interval, Timespec::ZERO);
+    let remaining = curr.it_value.tv_sec * 1_000_000_000 + curr.it_value.tv_nsec;
+    assert!(remaining > 0 && remaining <= 5_000_000_000);
+    assert_eq!(
+        dispatch(nr::TIMER_GETOVERRUN, timer_id as u64, 0, 0, 0, 0, 0),
+        0
+    );
+
+    // Absolute time in the past fires immediately and queues SI_TIMER data.
+    write_bytes(new_ptr, 0, &0i64.to_le_bytes());
+    write_bytes(new_ptr, 8, &0i64.to_le_bytes());
+    write_bytes(new_ptr, 16, &1i64.to_le_bytes());
+    write_bytes(new_ptr, 24, &0i64.to_le_bytes());
+    assert_eq!(
+        dispatch(nr::TIMER_SETTIME, timer_id as u64, 1u64, new_ptr, 0, 0, 0),
+        0
+    );
+    // A one-second absolute deadline may still be in the future on the host
+    // clock; advance the timer scanner explicitly.
+    super::posix::expire_timers(monotonic_nanos().saturating_add(2_000_000_000));
+    let queued = crate::fd::take_queued_siginfo(0, SIGALRM as u64)
+        .expect("timer expiration queues SI_TIMER siginfo");
+    assert_eq!(queued.code, SI_TIMER);
+    assert_eq!(queued.pid, timer_id as u32);
+    // Disarmed after the one-shot expiration.
+    assert_eq!(
+        dispatch(nr::TIMER_GETTIME, timer_id as u64, curr_ptr, 0, 0, 0, 0),
+        0
+    );
+    // SAFETY: curr_ptr..curr_ptr+32 stays in the scratch page.
+    let curr = unsafe { core::ptr::read_unaligned(curr_ptr as *const Itimerspec) };
+    assert_eq!(curr.it_value, Timespec::ZERO);
+
+    // Periodic SIGEV_NONE timer accumulates overrun when expirations are late.
+    let event_ptr = page + 0x400;
+    write_bytes(event_ptr, 0, &0x1234_5678_9abc_def0u64.to_le_bytes());
+    write_bytes(event_ptr, 8, &0i32.to_le_bytes());
+    write_bytes(event_ptr, 12, &sigev::NONE.to_le_bytes());
+    write_bytes(event_ptr, 16, &0i32.to_le_bytes());
+    write_bytes(event_ptr, 20, &[0u8; 44]);
+    assert_eq!(
+        dispatch(
+            nr::TIMER_CREATE,
+            CLOCK_MONOTONIC as u64,
+            event_ptr,
+            id_ptr,
+            0,
+            0,
+            0
+        ),
+        0
+    );
+    // SAFETY: id_ptr stays inside the mapped scratch page.
+    let periodic_id = unsafe { (id_ptr as *const i32).read_unaligned() };
+    write_bytes(new_ptr, 0, &2i64.to_le_bytes());
+    write_bytes(new_ptr, 8, &0i64.to_le_bytes());
+    write_bytes(new_ptr, 16, &5i64.to_le_bytes());
+    write_bytes(new_ptr, 24, &0i64.to_le_bytes());
+    assert_eq!(
+        dispatch(nr::TIMER_SETTIME, periodic_id as u64, 0, new_ptr, 0, 0, 0),
+        0
+    );
+    super::posix::expire_timers(monotonic_nanos().saturating_add(15_000_000_000));
+    let overrun = dispatch(nr::TIMER_GETOVERRUN, periodic_id as u64, 0, 0, 0, 0, 0);
+    assert!(overrun >= 4, "expected accumulated overruns, got {overrun}");
+
+    // Invalid selectors and repeated delete.
+    assert_eq!(
+        dispatch(nr::TIMER_CREATE, 99, 0, id_ptr, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    let bad_event = SigEvent {
+        sigev_notify: sigev::THREAD,
+        ..SigEvent::default()
+    };
+    let bad_event_ptr = page + 0x440;
+    // SAFETY: the full SigEvent fits inside the scratch page.
+    unsafe { (bad_event_ptr as *mut SigEvent).write_unaligned(bad_event) };
+    assert_eq!(
+        dispatch(
+            nr::TIMER_CREATE,
+            CLOCK_MONOTONIC as u64,
+            bad_event_ptr,
+            id_ptr,
+            0,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TIMER_SETTIME, timer_id as u64, 8, new_ptr, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TIMER_DELETE, timer_id as u64, 0, 0, 0, 0, 0),
+        0
+    );
+    assert_eq!(
+        dispatch(nr::TIMER_DELETE, timer_id as u64, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::TIMER_DELETE, periodic_id as u64, 0, 0, 0, 0, 0),
+        0
+    );
+    super::posix::reset_for_tests();
+    test_support::clear();
+}
+
+#[test]
+fn timeval_conversions_and_itimer_microseconds_round_trip() {
+    use crate::syscall::dispatch;
+    use kernel_abi::structs::Timeval;
+    use kernel_abi::syscall::nr;
+
+    let _guard = TIMER_TEST_LOCK.lock();
+    assert_eq!(
+        timeval_to_nanos(Timeval {
+            tv_sec: 1,
+            tv_usec: 250_000,
+        }),
+        Ok(1_250_000_000)
+    );
+    assert_eq!(
+        timeval_to_nanos(Timeval {
+            tv_sec: 0,
+            tv_usec: 1_000_000,
+        }),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        timeval_to_nanos(Timeval {
+            tv_sec: -1,
+            tv_usec: 0,
+        }),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        nanos_to_timeval(1_250_000_999),
+        Timeval {
+            tv_sec: 1,
+            tv_usec: 250_000,
+        }
+    );
+
+    // setitimer/getitimer exchange a real itimerval (microseconds), not
+    // itimerspec nanoseconds.
+    let page = scratch_page();
+    let request = page + 0x80;
+    let old = page + 0xc0;
+    let current = page + 0x100;
+    // it_interval = 0, it_value = 250 ms (tv_sec at 16, tv_usec at 24)
+    let zero = [0u8; 16];
+    write_bytes(request, 0, &zero);
+    write_bytes(request, 16, &0i64.to_le_bytes());
+    write_bytes(request, 24, &250_000i64.to_le_bytes());
+    assert_eq!(dispatch(nr::SETITIMER, 0, request, old, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::GETITIMER, 0, current, 0, 0, 0, 0), 0);
+    // SAFETY: current stays inside the mapped scratch page.
+    let value = unsafe { (current as *const kernel_abi::structs::Itimerval).read_unaligned() };
+    assert_eq!(value.it_interval.tv_sec, 0);
+    assert!(value.it_value.tv_sec == 0 || value.it_value.tv_sec == 1);
+    assert!(value.it_value.tv_usec > 0);
+    // Disarm to leave no global timer for other tests.
+    write_bytes(request, 16, &0i64.to_le_bytes());
+    write_bytes(request, 24, &0i64.to_le_bytes());
+    assert_eq!(dispatch(nr::SETITIMER, 0, request, 0, 0, 0, 0), 0);
+}
+
+#[test]
+fn getrusage_reports_cpu_time_in_linux_timeval_layout() {
+    use crate::process::test_support::{self, TABLE_TEST_LOCK};
+    use crate::syscall::dispatch;
+    use kernel_abi::syscall::nr;
+    use kernel_core::task::TaskState;
+
+    let _guard = TIMER_TEST_LOCK.lock();
+    let _table = TABLE_TEST_LOCK.lock();
+    test_support::clear();
+    test_support::install(0, 1, TaskState::Running);
+    test_support::set_current(0);
+    test_support::set_cpu_time_ns(0, 1_500_000_000, 2_250_000);
+    let page = scratch_page();
+
+    assert_eq!(dispatch(nr::GETRUSAGE, 0, page, 0, 0, 0, 0), 0);
+    // SAFETY: `page` is the mapped scratch page with at least 144 bytes.
+    let usage = unsafe { core::slice::from_raw_parts(page as *const u8, 144) };
+    assert_eq!(i64::from_le_bytes(usage[0..8].try_into().unwrap()), 1);
+    assert_eq!(
+        i64::from_le_bytes(usage[8..16].try_into().unwrap()),
+        500_000
+    );
+    assert_eq!(i64::from_le_bytes(usage[16..24].try_into().unwrap()), 0);
+    assert_eq!(i64::from_le_bytes(usage[24..32].try_into().unwrap()), 2_250);
+    assert!(usage[32..].iter().all(|byte| *byte == 0));
+
+    // RUSAGE_THREAD shares the task's counters; children stay zero.
+    assert_eq!(dispatch(nr::GETRUSAGE, 1, page, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::GETRUSAGE, (-1i64) as u64, page, 0, 0, 0, 0), 0);
+    // SAFETY: same scratch page.
+    let usage = unsafe { core::slice::from_raw_parts(page as *const u8, 32) };
+    assert!(usage.iter().all(|byte| *byte == 0));
+    assert_eq!(
+        dispatch(nr::GETRUSAGE, 2, page, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETRUSAGE, 0, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    test_support::clear();
+}

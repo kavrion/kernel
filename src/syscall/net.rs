@@ -65,17 +65,17 @@ use kernel_abi::Errno;
 use kernel_abi::caps::{CAP_NET_ADMIN, CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
 use kernel_abi::structs::{Timespec, Timeval, Ucred};
 use kernel_core::KernelError;
-use kernel_net::Ipv4Addr;
 use kernel_net::netlink::{self, NetlinkProtocol, NetlinkSocketType};
 use kernel_net::unix::{self, UnixAddr, UnixSocketType};
+use kernel_net::{IcmpKind, Ipv4Addr};
 
 use crate::net::cmsg;
 use crate::net::rights::{deliver_rights, intake_rights};
 use crate::net::{
     NetSocket, NetlinkSocket, SO_ACCEPTCONN, SO_ATTACH_FILTER, SO_DETACH_FILTER, SO_DOMAIN,
-    SO_ERROR, SO_PEERCRED, SO_PROTOCOL, SO_RCVBUFFORCE, SO_SNDBUFFORCE, SO_TIMESTAMPING_NEW,
-    SO_TIMESTAMPING_OLD, SO_TYPE, SOCKOPT_INT_LEN, SOCKOPT_TIMEVAL_LEN, SOL_SOCKET, SockOptValue,
-    SockOptions, TCP_MAX_BACKLOG, TimestampState,
+    SO_ERROR, SO_PEERCRED, SO_PEERGROUPS, SO_PROTOCOL, SO_RCVBUFFORCE, SO_SNDBUFFORCE,
+    SO_TIMESTAMPING_NEW, SO_TIMESTAMPING_OLD, SO_TYPE, SOCKOPT_INT_LEN, SOCKOPT_TIMEVAL_LEN,
+    SOL_SOCKET, SockOptValue, SockOptions, TCP_MAX_BACKLOG, TimestampState,
 };
 
 use super::user::{read_user, user_slice, user_slice_mut, write_user};
@@ -106,6 +106,8 @@ const SOCK_NONBLOCK: u64 = 0x0000_0800;
 const SOCK_TYPE_MASK: u64 = !(SOCK_CLOEXEC | SOCK_NONBLOCK);
 /// `IPPROTO_TCP`.
 const IPPROTO_TCP: u64 = 6;
+/// `IPPROTO_ICMP`.
+const IPPROTO_ICMP: u64 = 1;
 /// `IPPROTO_UDP`.
 const IPPROTO_UDP: u64 = 17;
 /// `MSG_PEEK`: the receive queues only expose destructive pops.
@@ -794,7 +796,8 @@ fn listen_backlog(backlog: u64) -> usize {
 /// non-blocking bit is stored on the socket so reads return `EAGAIN` instead
 /// of sleeping.
 /// Protocol 0 is valid for every type; explicit `IPPROTO_TCP`/`IPPROTO_UDP`
-/// are accepted only for their matching `AF_INET` socket type. `AF_UNIX`
+/// are accepted only for their matching `AF_INET` socket type, and
+/// `IPPROTO_ICMP` is accepted for `SOCK_DGRAM`/`SOCK_RAW` ping sockets. `AF_UNIX`
 /// supports `SOCK_STREAM`, `SOCK_DGRAM` and `SOCK_SEQPACKET`. `AF_NETLINK` supports
 /// `SOCK_RAW`/`SOCK_DGRAM` with `NETLINK_ROUTE` (0) or
 /// `NETLINK_KOBJECT_UEVENT` (15); other protocols are `EPROTONOSUPPORT` and
@@ -831,13 +834,31 @@ pub(super) fn sys_socket(domain: u64, kind: u64, protocol: u64) -> i64 {
             }
         }
         domain if domain == u64::from(AF_INET) => match sock_type {
+            SOCK_DGRAM if protocol == IPPROTO_ICMP => {
+                let creds = crate::process::current_credentials_or_root();
+                if !crate::net::ping_dgram_allowed(&creds) {
+                    return Errno::EACCES.as_i64();
+                }
+                crate::fd::fd_icmp_socket_alloc(slot(), IcmpKind::Datagram, nonblock, cloexec)
+            }
             SOCK_DGRAM if protocol == 0 || protocol == IPPROTO_UDP => {
-                crate::fd::fd_socket_alloc(slot(), cloexec)
+                let socket = crate::net::UdpSocket::new();
+                socket.set_nonblock(nonblock);
+                crate::fd::fd_socket_install(slot(), NetSocket::Udp(socket), cloexec)
             }
             SOCK_STREAM if protocol == 0 || protocol == IPPROTO_TCP => {
-                crate::fd::fd_tcp_socket_alloc(slot(), cloexec)
+                let socket = crate::net::TcpSocket::new();
+                socket.set_nonblock(nonblock);
+                crate::fd::fd_socket_install(slot(), NetSocket::Tcp(socket), cloexec)
             }
-            SOCK_DGRAM | SOCK_STREAM => return Errno::EPROTONOSUPPORT.as_i64(),
+            SOCK_RAW if protocol == IPPROTO_ICMP => {
+                let creds = crate::process::current_credentials_or_root();
+                if !crate::net::raw_icmp_allowed(&creds) {
+                    return Errno::EPERM.as_i64();
+                }
+                crate::fd::fd_icmp_socket_alloc(slot(), IcmpKind::Raw, nonblock, cloexec)
+            }
+            SOCK_RAW | SOCK_DGRAM | SOCK_STREAM => return Errno::EPROTONOSUPPORT.as_i64(),
             _ => return Errno::EINVAL.as_i64(),
         },
         domain if domain == u64::from(AF_NETLINK) => {
@@ -882,6 +903,7 @@ pub(super) fn sys_bind(fd: u64, addr: u64, len: u64) -> i64 {
     };
     let result = match (&*socket, address) {
         (NetSocket::Udp(socket), SocketAddress::Inet(ip, port)) => socket.bind(ip, port),
+        (NetSocket::Icmp(socket), SocketAddress::Inet(ip, port)) => socket.bind(ip, port),
         (NetSocket::Tcp(socket), SocketAddress::Inet(ip, port)) => socket.bind(ip, port),
         (NetSocket::Unix(socket), SocketAddress::Unix(address)) => match &address {
             UnixAddr::Path(path) => {
@@ -924,6 +946,7 @@ pub(super) fn sys_connect(fd: u64, addr: u64, len: u64) -> i64 {
     };
     let result = match (&*socket, address) {
         (NetSocket::Udp(socket), SocketAddress::Inet(ip, port)) => socket.connect((ip, port)),
+        (NetSocket::Icmp(socket), SocketAddress::Inet(ip, _)) => socket.connect(ip),
         (NetSocket::Tcp(socket), SocketAddress::Inet(ip, port)) => socket.connect((ip, port)),
         (NetSocket::Unix(socket), SocketAddress::Unix(address)) => socket.connect(&address),
         _ => return Errno::EINVAL.as_i64(),
@@ -976,6 +999,26 @@ pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, add
             };
             match socket.send_to((ip, port), data) {
                 Ok(()) => len as i64,
+                Err(error) => error.as_errno().as_i64(),
+            }
+        }
+        NetSocket::Icmp(socket) => {
+            let dst = if addr == 0 {
+                match socket.peer_addr() {
+                    Some((ip, _)) => ip,
+                    None => return Errno::ENOTCONN.as_i64(),
+                }
+            } else {
+                match parse_sockaddr(addr, addrlen) {
+                    Ok((ip, _)) => ip,
+                    Err(errno) => return errno.as_i64(),
+                }
+            };
+            match socket.send_to(dst, data) {
+                Ok(sent) => match i64::try_from(sent) {
+                    Ok(sent) => sent,
+                    Err(_) => Errno::EOVERFLOW.as_i64(),
+                },
                 Err(error) => error.as_errno().as_i64(),
             }
         }
@@ -1186,18 +1229,34 @@ pub(super) fn sys_recvfrom(
             Err(error) => error.as_errno().as_i64(),
         };
     }
-    if peek {
-        return Errno::EINVAL.as_i64();
-    }
-    if matches!(&*socket, NetSocket::Tcp(_)) {
+    if let NetSocket::Tcp(tcp) = &*socket {
         // TCP has no datagram source: `addr`/`addrlen_ptr` may be null and
         // are ignored, as Linux does for recvfrom on a connected stream.
-        return match socket.read(buffer) {
+        // MSG_PEEK reads headers without consuming (wget probes headers).
+        let result = if peek {
+            tcp.peek(buffer)
+        } else {
+            socket.read(buffer)
+        };
+        return match result {
             Ok(read) => match i64::try_from(read) {
                 Ok(read) => read,
                 Err(_) => Errno::EOVERFLOW.as_i64(),
             },
-            Err(KernelError::WouldBlock) if nonblock => Errno::EAGAIN.as_i64(),
+            Err(KernelError::WouldBlock) if nonblock || socket.nonblock() => Errno::EAGAIN.as_i64(),
+            Err(KernelError::WouldBlock) if peek => {
+                // Blocking peek with an empty queue: drain once and retry
+                // without consuming bytes; wget/curl already waited readable.
+                crate::net::poll();
+                match tcp.peek(buffer) {
+                    Ok(read) => match i64::try_from(read) {
+                        Ok(read) => read,
+                        Err(_) => Errno::EOVERFLOW.as_i64(),
+                    },
+                    Err(KernelError::WouldBlock) => Errno::EAGAIN.as_i64(),
+                    Err(error) => error.as_errno().as_i64(),
+                }
+            }
             Err(KernelError::WouldBlock) => {
                 match crate::process::block_on_net_read(socket, buf, len as u64, None) {
                     Ok(()) => 0,
@@ -1206,6 +1265,9 @@ pub(super) fn sys_recvfrom(
             }
             Err(error) => error.as_errno().as_i64(),
         };
+    }
+    if peek {
+        return Errno::EINVAL.as_i64();
     }
     if let Err(errno) = prepare_sockaddr_out(addr, addrlen_ptr, true) {
         return errno.as_i64();
@@ -1220,7 +1282,7 @@ pub(super) fn sys_recvfrom(
                 Err(_) => Errno::EOVERFLOW.as_i64(),
             }
         }
-        Ok(None) if nonblock => Errno::EAGAIN.as_i64(),
+        Ok(None) if nonblock || socket.nonblock() => Errno::EAGAIN.as_i64(),
         // All sockets are blocking: store the validated pointers and let the
         // completion retry with CR3 active. `from` carries the optional source
         // address pair even when the caller passed a null sockaddr.
@@ -1254,6 +1316,10 @@ fn socket_option_value(
             SO_TYPE => {
                 return Ok(SockOptValue::Int(match socket {
                     NetSocket::Udp(_) => SOCK_DGRAM as i32,
+                    NetSocket::Icmp(socket) => match socket.kind() {
+                        IcmpKind::Datagram => SOCK_DGRAM as i32,
+                        IcmpKind::Raw => SOCK_RAW as i32,
+                    },
                     NetSocket::Tcp(_) => SOCK_STREAM as i32,
                     NetSocket::Unix(socket) => match socket.kind() {
                         UnixSocketType::Datagram => SOCK_DGRAM as i32,
@@ -1267,12 +1333,15 @@ fn socket_option_value(
                 return Ok(SockOptValue::Int(match socket {
                     NetSocket::Unix(_) => i32::from(AF_UNIX),
                     NetSocket::Netlink(_) => i32::from(AF_NETLINK),
-                    NetSocket::Udp(_) | NetSocket::Tcp(_) => i32::from(AF_INET),
+                    NetSocket::Udp(_) | NetSocket::Icmp(_) | NetSocket::Tcp(_) => {
+                        i32::from(AF_INET)
+                    }
                 }));
             }
             SO_PROTOCOL => {
                 return Ok(SockOptValue::Int(match socket {
                     NetSocket::Udp(_) => IPPROTO_UDP as i32,
+                    NetSocket::Icmp(_) => IPPROTO_ICMP as i32,
                     NetSocket::Tcp(_) => IPPROTO_TCP as i32,
                     NetSocket::Unix(_) => 0,
                     NetSocket::Netlink(socket) => socket.protocol().raw() as i32,
@@ -1401,6 +1470,51 @@ pub(super) fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
     }
 }
 
+/// Answer `SO_PEERGROUPS`: the connected `AF_UNIX` peer's supplementary
+/// groups as an array of native `gid_t` values.
+///
+/// A socket without a recorded peer identity (unconnected or non-local
+/// families) returns `ENOTCONN`, matching Linux. The required byte length is
+/// written back to `optlen`; a short buffer reports `ERANGE` without copying.
+fn get_peer_groups(socket: &NetSocket, optval: u64, optlen: u64) -> i64 {
+    let groups = match socket.peer_groups() {
+        Some(groups) => groups,
+        None => return Errno::ENOTCONN.as_i64(),
+    };
+    let some_required = groups.len().checked_mul(core::mem::size_of::<u32>());
+    let required = match some_required.and_then(|bytes| u32::try_from(bytes).ok()) {
+        Some(required) => required,
+        None => return Errno::EOVERFLOW.as_i64(),
+    };
+    let capacity: u32 = match read_user(optlen) {
+        Ok(capacity) => capacity,
+        Err(errno) => return errno.as_i64(),
+    };
+    if capacity < required {
+        if write_user(optlen, required) != 0 {
+            return Errno::EFAULT.as_i64();
+        }
+        return Errno::ERANGE.as_i64();
+    }
+    if required > 0 {
+        if optval == 0 {
+            return Errno::EFAULT.as_i64();
+        }
+        let Some(destination) = user_slice_mut(optval, required as usize) else {
+            return Errno::EFAULT.as_i64();
+        };
+        for (index, gid) in groups.iter().enumerate() {
+            let offset = index * core::mem::size_of::<u32>();
+            destination[offset..offset + core::mem::size_of::<u32>()]
+                .copy_from_slice(&gid.to_ne_bytes());
+        }
+    }
+    if write_user(optlen, required) != 0 {
+        return Errno::EFAULT.as_i64();
+    }
+    0
+}
+
 /// `getsockopt(fd, level, optname, optval, optlen)` for the stored options
 /// and the `SOL_SOCKET` queries used by plain HTTP clients.
 ///
@@ -1415,6 +1529,9 @@ pub(super) fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
         Ok(socket) => socket,
         Err(errno) => return errno.as_i64(),
     };
+    if level == SOL_SOCKET && optname == SO_PEERGROUPS {
+        return get_peer_groups(&socket, optval, optlen);
+    }
     if level == SOL_NETLINK {
         let NetSocket::Netlink(netlink) = &*socket else {
             return Errno::ENOPROTOOPT.as_i64();
@@ -1616,17 +1733,10 @@ pub(super) fn sys_accept(fd: u64, addr: u64, addrlen_ptr: u64, flags: u64) -> i6
     let listener_nonblock = socket.nonblock();
     // `accept4`'s SOCK_NONBLOCK is an accepted-descriptor flag, not a request
     // to make accept itself non-blocking. Only the listener's O_NONBLOCK
-    // decides whether an empty queue returns EAGAIN.
-    let nonblocking = if unix {
-        listener_nonblock
-    } else {
-        nonblock || listener_nonblock
-    };
-    let accepted = if unix {
-        socket.accept(nonblock)
-    } else {
-        socket.accept(nonblock || listener_nonblock)
-    };
+    // decides whether an empty queue returns EAGAIN, and the accepted
+    // descriptor inherits only `accept4`'s flag.
+    let nonblocking = listener_nonblock;
+    let accepted = socket.accept(nonblock);
     match accepted {
         Ok(Some(accepted)) => {
             if unix {
@@ -1704,9 +1814,12 @@ fn unix_send_errno(error: KernelError, dest: Option<&UnixAddr>) -> Errno {
     }
 }
 
-/// `sendmsg(2)` for `AF_UNIX` and `AF_NETLINK`.
+/// `sendmsg(2)` for IPv4, `AF_UNIX` and `AF_NETLINK`.
 ///
-/// Validates the control cmsgs and dispatches by socket family. `AF_UNIX`
+/// Validates the control cmsgs and dispatches by socket family. IPv4 TCP
+/// gathers a bounded prefix across the iovecs and forwards it to the connected
+/// stream (partial writes are reported to the caller); IPv4 UDP accepts a
+/// `sockaddr_in` destination or falls back to the connected peer. `AF_UNIX`
 /// datagrams and seqpacket flatten their bounded payload, while streams copy
 /// only a bounded prefix (the channel capacity) and return the partial write;
 /// datagrams accept an explicit `sockaddr_un` (pathname or abstract namespace)
@@ -1828,6 +1941,40 @@ fn sendmsg_with_socket(socket: &NetSocket, msg: u64) -> i64 {
                 }
             }
         }
+        NetSocket::Icmp(icmp) => {
+            let destination = if header.name_len == 0 {
+                match icmp.peer_addr() {
+                    Some((ip, _)) => ip,
+                    None => return Errno::ENOTCONN.as_i64(),
+                }
+            } else {
+                match parse_address(header.name_ptr, u64::from(header.name_len)) {
+                    Ok(SocketAddress::Inet(ip, _)) => ip,
+                    Ok(SocketAddress::Unix(_) | SocketAddress::Netlink { .. }) => {
+                        return Errno::EINVAL.as_i64();
+                    }
+                    Err(errno) => return errno.as_i64(),
+                }
+            };
+            let control = match parse_user_send_control(header.control_ptr, header.control_len) {
+                Ok(control) => control,
+                Err(errno) => return errno.as_i64(),
+            };
+            if !control.rights.is_empty() {
+                return Errno::EINVAL.as_i64();
+            }
+            let payload = match collect_send_payload(header.iov_ptr, header.iov_len) {
+                Ok(payload) => payload,
+                Err(errno) => return errno.as_i64(),
+            };
+            match icmp.send_to(destination, &payload) {
+                Ok(sent) => match i64::try_from(sent) {
+                    Ok(sent) => sent,
+                    Err(_) => Errno::EOVERFLOW.as_i64(),
+                },
+                Err(error) => error.as_errno().as_i64(),
+            }
+        }
         NetSocket::Netlink(netlink) => {
             let (pid, groups) = if header.name_len == 0 {
                 (0, 0)
@@ -1867,7 +2014,64 @@ fn sendmsg_with_socket(socket: &NetSocket, msg: u64) -> i64 {
                 Err(error) => error.as_errno().as_i64(),
             }
         }
-        _ => Errno::EOPNOTSUPP.as_i64(),
+        NetSocket::Tcp(tcp) => {
+            if header.name_len != 0 {
+                return Errno::EISCONN.as_i64();
+            }
+            let control = match parse_user_send_control(header.control_ptr, header.control_len) {
+                Ok(control) => control,
+                Err(errno) => return errno.as_i64(),
+            };
+            if !control.rights.is_empty() || control.credentials.is_some() {
+                return Errno::EINVAL.as_i64();
+            }
+            let payload =
+                match collect_send_prefix(header.iov_ptr, header.iov_len, RECVMSG_MAX_BYTES) {
+                    Ok(payload) => payload,
+                    Err(errno) => return errno.as_i64(),
+                };
+            match tcp.send(&payload) {
+                Ok(sent) => match i64::try_from(sent) {
+                    Ok(sent) => sent,
+                    Err(_) => Errno::EOVERFLOW.as_i64(),
+                },
+                Err(error) => error.as_errno().as_i64(),
+            }
+        }
+        NetSocket::Udp(udp) => {
+            let destination = if header.name_len == 0 {
+                match udp.peer_addr() {
+                    Some(peer) => peer,
+                    None => return Errno::ENOTCONN.as_i64(),
+                }
+            } else {
+                match parse_address(header.name_ptr, u64::from(header.name_len)) {
+                    Ok(SocketAddress::Inet(ip, port)) => (ip, port),
+                    Ok(SocketAddress::Unix(_) | SocketAddress::Netlink { .. }) => {
+                        return Errno::EINVAL.as_i64();
+                    }
+                    Err(errno) => return errno.as_i64(),
+                }
+            };
+            let control = match parse_user_send_control(header.control_ptr, header.control_len) {
+                Ok(control) => control,
+                Err(errno) => return errno.as_i64(),
+            };
+            if !control.rights.is_empty() || control.credentials.is_some() {
+                return Errno::EINVAL.as_i64();
+            }
+            let payload = match collect_send_payload(header.iov_ptr, header.iov_len) {
+                Ok(payload) => payload,
+                Err(errno) => return errno.as_i64(),
+            };
+            match udp.send_to(destination, &payload) {
+                Ok(()) => match i64::try_from(payload.len()) {
+                    Ok(sent) => sent,
+                    Err(_) => Errno::EOVERFLOW.as_i64(),
+                },
+                Err(error) => error.as_errno().as_i64(),
+            }
+        }
     }
 }
 
@@ -2131,14 +2335,18 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
         return errno.as_i64();
     }
     let mut total = 0usize;
+    let mut first_iovec: Option<(u64, usize)> = None;
     for index in 0..count {
-        let (_, len) = match super::io::read_iovec(header.iov_ptr, index as u64) {
+        let (base, len) = match super::io::read_iovec(header.iov_ptr, index as u64) {
             Ok(iovec) => iovec,
             Err(errno) => return errno.as_i64(),
         };
         let Ok(len) = usize::try_from(len) else {
             return Errno::EINVAL.as_i64();
         };
+        if index == 0 {
+            first_iovec = Some((base, len));
+        }
         total = match total.checked_add(len) {
             Some(total) => total,
             None => return Errno::EINVAL.as_i64(),
@@ -2285,12 +2493,85 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
             }
             copied
         }
-        NetSocket::Tcp(tcp) => {
+        NetSocket::Icmp(icmp) => {
             if peek {
                 return Errno::EINVAL.as_i64();
             }
             let mut buffer = alloc::vec![0u8; total];
-            let read = match tcp.read(&mut buffer) {
+            match icmp.recv_from_detail(&mut buffer) {
+                Ok(Some((source_ip, copied, full_len))) => {
+                    let copied = match scatter_iovecs(header.iov_ptr, count, &buffer[..copied]) {
+                        Ok(copied) => copied,
+                        Err(errno) => return errno.as_i64(),
+                    };
+                    if let Err(errno) =
+                        store_recvmsg_inet_name(msg, name_ptr, name_len, source_ip, 0)
+                    {
+                        return errno.as_i64();
+                    }
+                    let base_flags = if copied < full_len { MSG_TRUNC } else { 0 };
+                    if let Err(errno) = write_recvmsg_control(RecvmsgControl {
+                        msg,
+                        control_ptr,
+                        control_len,
+                        creds: None,
+                        timestamp_state: icmp.timestamp_state(),
+                        rights: &[],
+                        cloexec: false,
+                        base_flags,
+                        pktinfo_group: None,
+                    }) {
+                        return errno.as_i64();
+                    }
+                    if trunc_flag { full_len } else { copied }
+                }
+                Ok(None) => {
+                    let nonblocking = nonblock || icmp.nonblock();
+                    if nonblocking {
+                        return Errno::EAGAIN.as_i64();
+                    }
+                    let Some((base, len)) = first_iovec else {
+                        return Errno::EAGAIN.as_i64();
+                    };
+                    if count != 1 {
+                        return Errno::EAGAIN.as_i64();
+                    }
+                    let block_len = len.min(RECVMSG_MAX_BYTES) as u64;
+                    if control_ptr != 0 && write_user(msg + MSGHDR_CONTROLLEN, 0u64) != 0 {
+                        return Errno::EFAULT.as_i64();
+                    }
+                    if write_user(msg + MSGHDR_FLAGS, 0u32) != 0 {
+                        return Errno::EFAULT.as_i64();
+                    }
+                    let from = if name_ptr != 0 && name_len >= SOCKADDR_IN_SIZE as u32 {
+                        Some((name_ptr, msg + MSGHDR_NAMELEN))
+                    } else {
+                        if name_ptr != 0 && write_user(msg + MSGHDR_NAMELEN, 0u32) != 0 {
+                            return Errno::EFAULT.as_i64();
+                        }
+                        None
+                    };
+                    return match crate::process::block_on_net_read(
+                        alloc::sync::Arc::clone(&socket),
+                        base,
+                        block_len,
+                        from,
+                    ) {
+                        Ok(()) => 0,
+                        Err(error) => error.as_errno().as_i64(),
+                    };
+                }
+                Err(error) => return error.as_errno().as_i64(),
+            }
+        }
+        NetSocket::Tcp(tcp) => {
+            let mut buffer = alloc::vec![0u8; total];
+            let result = if peek {
+                tcp.peek(&mut buffer)
+            } else {
+                tcp.read(&mut buffer)
+            };
+            let read = match result {
                 Ok(read) => read,
                 Err(KernelError::WouldBlock) => return Errno::EAGAIN.as_i64(),
                 Err(error) => return error.as_errno().as_i64(),
@@ -2401,6 +2682,12 @@ mod rights_tests;
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64", not(miri)))]
 mod route_tests;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64", not(miri)))]
+mod vector_tests;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64", not(miri)))]
+mod icmp_tests;
 
 /// Host integration tests for the `AF_UNIX` syscall surface.
 ///
@@ -2687,6 +2974,46 @@ mod unix_tests {
         assert_eq!(fd_read(0, second, &mut buffer).unwrap(), 1);
         fd_close(0, first).unwrap();
         fd_close(0, second).unwrap();
+        cleanup();
+    }
+
+    #[test]
+    fn inet_sockets_store_and_update_nonblock() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        let _page = setup();
+        let nonblock = kernel_abi::flags::OpenFlags::NONBLOCK.bits();
+        let tcp = dispatch(
+            nr::SOCKET,
+            AF_INET as u64,
+            SOCK_STREAM | SOCK_NONBLOCK,
+            0,
+            0,
+            0,
+            0,
+        );
+        assert!(tcp >= 3, "tcp fd = {tcp}");
+        let tcp = tcp as u64;
+        assert_eq!(fd_status_flags(0, tcp).unwrap() & nonblock, nonblock);
+        assert!(crate::fd::fd_socket(0, tcp).unwrap().nonblock());
+        assert_eq!(dispatch(nr::FCNTL, tcp, 4, 0, 0, 0, 0), 0);
+        assert_eq!(fd_status_flags(0, tcp).unwrap() & nonblock, 0);
+        assert!(!crate::fd::fd_socket(0, tcp).unwrap().nonblock());
+        fd_close(0, tcp).unwrap();
+
+        let udp = dispatch(
+            nr::SOCKET,
+            AF_INET as u64,
+            SOCK_DGRAM | SOCK_NONBLOCK,
+            0,
+            0,
+            0,
+            0,
+        );
+        assert!(udp >= 3, "udp fd = {udp}");
+        let udp = udp as u64;
+        assert_eq!(fd_status_flags(0, udp).unwrap() & nonblock, nonblock);
+        assert!(crate::fd::fd_socket(0, udp).unwrap().nonblock());
+        fd_close(0, udp).unwrap();
         cleanup();
     }
 

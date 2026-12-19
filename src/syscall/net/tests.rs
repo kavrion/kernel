@@ -210,9 +210,21 @@ fn sendto_and_recvfrom_accept_benign_flags_and_reject_peek() {
         Errno::ENETDOWN.as_i64()
     );
 
-    // MSG_PEEK (no non-destructive queue peek yet) and unknown bits are
-    // rejected on both directions.
-    for flags in [MSG_PEEK, 0x8000, 1 << 20] {
+    // MSG_PEEK is accepted on TCP receive (non-destructive peek) and reaches
+    // the stack, while unknown bits are rejected on both directions.
+    assert_eq!(
+        dispatch(nr::SENDTO, tcp, 0, 0, MSG_PEEK, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::RECVFROM, tcp, 0, 0, MSG_PEEK, 0, 0),
+        Errno::ENETDOWN.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::RECVFROM, udp, 0, 0, MSG_PEEK, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    for flags in [0x8000, 1 << 20] {
         assert_eq!(
             dispatch(nr::SENDTO, tcp, 0, 0, flags, 0, 0),
             Errno::EINVAL.as_i64(),

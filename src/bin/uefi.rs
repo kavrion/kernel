@@ -38,12 +38,14 @@ const MAX_REGIONS: usize = 256;
 const MAX_CMDLINE: usize = 512;
 /// Bootstrap heap used by the firmware side and by the kernel after the
 /// handoff. The initramfs is read into it before `ExitBootServices` (the
-/// busybox fixture pushes the cpio past 1 MiB) and the kernel later allocates
-/// VFS/process structures and 8 x 64 KiB kernel stacks. Unlike the old bump
-/// allocator, freed blocks are reused. 128 MiB leaves room for the fixture and
-/// for fragmentation without stealing a large slice of physical memory
-/// (QEMU/OVMF runs with 2 GiB).
-const HEAP_SIZE: usize = 128 * 1024 * 1024;
+/// offline userland cpio is ~21 MiB and embedded KBI payloads can be larger)
+/// and the kernel later allocates VFS/process/VMA structures, the page cache,
+/// transient executable images (large static binaries such as `xwww` are
+/// ~42 MiB) and 128 KiB kernel stacks. Unlike a bump allocator, freed blocks
+/// are reused; 512 MiB keeps the largest free block well above the biggest
+/// image even after a full desktop session and leaves ~3.5 GiB of free frames
+/// in a 4 GiB QEMU/OVMF guest.
+const HEAP_SIZE: usize = 512 * 1024 * 1024;
 
 #[repr(align(16))]
 struct HeapArena(UnsafeCell<[u8; HEAP_SIZE]>);
@@ -111,6 +113,28 @@ impl LockedHeap {
     }
 }
 
+/// Log one allocation failure with the remaining arena statistics.
+///
+/// Runs outside the heap lock so reading the free list cannot re-enter the
+/// allocator. Only the final failure path calls this; handled `ENOMEM`
+/// attempts keep retrying after reclaiming the page cache.
+fn log_alloc_failure(heap: &LockedHeap, layout: Layout) {
+    serial_write(b"kernel-uefi: alloc failed size=");
+    serial_write_u64(layout.size() as u64);
+    serial_write(b" align=");
+    serial_write_u64(layout.align() as u64);
+    let _guard = heap.lock();
+    // SAFETY: the lock is held; reading an uninitialized allocator is valid.
+    let allocator = unsafe { &*heap.allocator.get() };
+    if unsafe { *heap.initialized.get() } {
+        serial_write(b" free=");
+        serial_write_u64(allocator.free_bytes() as u64);
+        serial_write(b" largest=");
+        serial_write_u64(allocator.largest_free() as u64);
+    }
+    serial_write(b"\n");
+}
+
 struct HeapGuard<'a> {
     heap: &'a LockedHeap,
 }
@@ -123,18 +147,34 @@ impl Drop for HeapGuard<'_> {
 
 unsafe impl GlobalAlloc for LockedHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let _guard = self.lock();
-        // SAFETY: the lock is held; initialization only touches statics.
-        unsafe { self.ensure_init() };
-        // SAFETY: the lock is held and `ensure_init` has run.
-        if unsafe { !*self.initialized.get() } {
-            return null_mut();
-        }
-        // SAFETY: the lock is held and the allocator is initialized.
-        let allocator = unsafe { &mut *self.allocator.get() };
-        match allocator.alloc(layout.size(), layout.align()) {
-            Some(ptr) => ptr.as_ptr(),
-            None => null_mut(),
+        let mut attempt = 0u32;
+        let mut reclaim_bytes = layout.size().max(1024 * 1024);
+        loop {
+            let guard = self.lock();
+            // SAFETY: the lock is held; initialization only touches statics.
+            unsafe { self.ensure_init() };
+            // SAFETY: the lock is held and `ensure_init` has run.
+            if unsafe { *self.initialized.get() } {
+                // SAFETY: the lock is held and the allocator is initialized.
+                let allocator = unsafe { &mut *self.allocator.get() };
+                if let Some(ptr) = allocator.alloc(layout.size(), layout.align()) {
+                    return ptr.as_ptr();
+                }
+            }
+            drop(guard);
+            // The page cache is reclaimable: evict unpinned entries and retry
+            // before reporting out-of-memory.
+            if attempt >= 8 {
+                log_alloc_failure(self, layout);
+                return null_mut();
+            }
+            let reclaimed = kernel::page_cache::reclaim(reclaim_bytes);
+            if reclaimed == 0 {
+                log_alloc_failure(self, layout);
+                return null_mut();
+            }
+            attempt += 1;
+            reclaim_bytes = reclaim_bytes.saturating_mul(2);
         }
     }
 
@@ -148,9 +188,33 @@ unsafe impl GlobalAlloc for LockedHeap {
 #[global_allocator]
 static ALLOCATOR: LockedHeap = LockedHeap::new();
 
+/// Serial sink for `core::fmt` output without allocating.
+struct SerialWriter;
+
+impl core::fmt::Write for SerialWriter {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        serial_write(text.as_bytes());
+        Ok(())
+    }
+}
+
 #[panic_handler]
-fn panic(_info: &PanicInfo<'_>) -> ! {
-    serial_write(b"kernel-uefi: panic\n");
+fn panic(info: &PanicInfo<'_>) -> ! {
+    use core::fmt::Write;
+
+    let mut out = SerialWriter;
+    serial_write(b"kernel-uefi: panic: ");
+    let _ = write!(out, "{}", info.message());
+    if let Some(location) = info.location() {
+        let _ = write!(
+            out,
+            " at {}:{}:{}",
+            location.file(),
+            location.line(),
+            location.column()
+        );
+    }
+    serial_write(b"\n");
     loop {
         core::hint::spin_loop();
     }
@@ -168,6 +232,13 @@ fn main() -> Status {
         start,
         len: len as u64,
     });
+    if let Some(range) = kernel_image {
+        serial_write(b"kernel-uefi: image base=");
+        serial_write_hex(range.start);
+        serial_write(b" len=");
+        serial_write_u64(range.len);
+        serial_write(b"\n");
+    }
     let initrd = probe_initrd(loaded_image);
     let cmdline = probe_cmdline();
 
@@ -335,7 +406,13 @@ fn probe_embedded_initrd(image: Option<(u64, usize)>) -> Option<Vec<u8>> {
     serial_write(b"initrd: embedded size=");
     serial_write_u64(data.len() as u64);
     serial_write(b"\n");
-    Some(data.to_vec())
+    let mut copy = Vec::new();
+    if copy.try_reserve_exact(data.len()).is_err() {
+        serial_write(b"initrd: heap exhausted\n");
+        return None;
+    }
+    copy.extend_from_slice(data);
+    Some(copy)
 }
 
 fn probe_initrd_file() -> Option<Vec<u8>> {
@@ -393,6 +470,9 @@ fn probe_cmdline() -> Option<&'static [u8]> {
 
 fn decode_cmdline(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
+    if out.try_reserve(MAX_CMDLINE).is_err() {
+        return out;
+    }
     let utf16 = raw.len() >= 2
         && raw.len().is_multiple_of(2)
         && raw.iter().skip(1).step_by(2).all(|&byte| byte == 0)
@@ -421,6 +501,28 @@ fn decode_cmdline(raw: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+fn serial_write_hex(mut value: u64) {
+    let mut buffer = [0u8; 18];
+    buffer[0] = b'0';
+    buffer[1] = b'x';
+    let mut index = buffer.len();
+    loop {
+        index -= 1;
+        let digit = (value & 0xf) as u8;
+        buffer[index] = if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + digit - 10
+        };
+        value >>= 4;
+        if value == 0 {
+            break;
+        }
+    }
+    serial_write(&buffer[..2]);
+    serial_write(&buffer[index..]);
 }
 
 fn serial_write_u64(mut value: u64) {

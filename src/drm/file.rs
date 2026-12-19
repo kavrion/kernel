@@ -190,7 +190,7 @@ impl DrmFile {
     }
 
     pub(crate) fn auth_magic(&self, magic: u32) -> Result<(), DrmError> {
-        self.backend.auth_magic(magic)
+        self.backend.auth_magic(self.id, magic)
     }
 
     pub(crate) fn get_resources(

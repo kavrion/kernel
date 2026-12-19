@@ -233,6 +233,17 @@ pub(super) fn sys_ppoll(fds: u64, nfds: u64, timespec: u64, _sigmask: u64) -> i6
     poll_common(fds, nfds, immediate, deadline)
 }
 
+/// `epoll_create(size)`: legacy form of `epoll_create1(0)`.
+///
+/// Linux only requires a positive `int size` and ignores the value otherwise;
+/// zero or negative sizes are `EINVAL`.
+pub(super) fn sys_epoll_create(size: u64) -> i64 {
+    if size as u32 as i32 <= 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    sys_epoll_create1(0)
+}
+
 /// `epoll_create1(flags)`: create an epoll descriptor.
 pub(super) fn sys_epoll_create1(flags: u64) -> i64 {
     if flags & !EPOLL_CLOEXEC != 0 {

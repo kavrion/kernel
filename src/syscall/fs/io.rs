@@ -5,7 +5,7 @@ use core::mem::size_of;
 use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::seek;
-use kernel_core::KernelResult;
+use kernel_core::{KernelError, KernelResult};
 
 use super::super::io::{iovec_count, read_iovec, validate_iovecs};
 use super::super::user::{read_user, user_slice, user_slice_mut, write_user};
@@ -58,20 +58,122 @@ pub(crate) fn sys_dup3(old: u64, new: u64, flags: u64) -> i64 {
 }
 
 pub(crate) fn sys_getdents64(fd: u64, ptr: u64, len: u64) -> i64 {
-    sys_getdents_common(fd, ptr, len, crate::vfs::getdents64)
+    sys_getdents_common(fd, ptr, len, false)
 }
 
 /// `getdents(fd, buf, count)`: legacy `struct linux_dirent` records.
 pub(crate) fn sys_getdents(fd: u64, ptr: u64, len: u64) -> i64 {
-    sys_getdents_common(fd, ptr, len, crate::vfs::getdents)
+    sys_getdents_common(fd, ptr, len, true)
 }
 
-pub(crate) fn sys_getdents_common(
-    fd: u64,
-    ptr: u64,
-    len: u64,
-    read: fn(u64, &mut [u8]) -> KernelResult<usize>,
-) -> i64 {
+/// Descriptor-table slot of the running process (slot 0 before init).
+fn active_slot() -> usize {
+    crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0)
+}
+
+const DIRENT64_HEADER: usize = 19;
+const DIRENT_HEADER: usize = 18;
+const DIRENT_ALIGN: usize = 8;
+
+fn record_len(name_len: usize, classic: bool) -> usize {
+    let header = if classic {
+        DIRENT_HEADER
+    } else {
+        DIRENT64_HEADER
+    };
+    (header + name_len + 1).next_multiple_of(DIRENT_ALIGN)
+}
+
+const fn dirent_type(file_type: kernel_fs::vfs::FileType) -> u8 {
+    use kernel_fs::vfs::FileType;
+    match file_type {
+        FileType::Dir => 4,
+        FileType::File => 8,
+        FileType::Symlink => 10,
+        FileType::CharDevice => 2,
+        FileType::BlockDevice => 6,
+        FileType::Fifo => 1,
+        FileType::Socket => 12,
+        FileType::Unknown => 0,
+    }
+}
+
+fn pack_record(
+    record: &mut [u8],
+    entry: &kernel_fs::vfs::DirEntry,
+    next: i64,
+    classic: bool,
+) -> KernelResult<()> {
+    record.fill(0);
+    let length = u16::try_from(record.len()).map_err(|_| KernelError::Abi(Errno::ENAMETOOLONG))?;
+    record[0..8].copy_from_slice(&entry.ino.get().to_le_bytes());
+    let name = entry.name.as_bytes();
+    if classic {
+        record[8..16].copy_from_slice(&(next as u64).to_le_bytes());
+        record[16..18].copy_from_slice(&length.to_le_bytes());
+        record[DIRENT_HEADER..DIRENT_HEADER + name.len()].copy_from_slice(name);
+    } else {
+        record[8..16].copy_from_slice(&next.to_le_bytes());
+        record[16..18].copy_from_slice(&length.to_le_bytes());
+        record[18] = dirent_type(entry.file_type);
+        record[DIRENT64_HEADER..DIRENT64_HEADER + name.len()].copy_from_slice(name);
+    }
+    Ok(())
+}
+
+/// Pack records straight from the shared directory listing.
+///
+/// The descriptor cursor is the index of the next entry, as in Linux. The
+/// inode listing is read once and cached by ext4/tmpfs, so repeated calls do
+/// not rescan a directory or clone all names.
+fn getdents_cached(slot: usize, fd: u64, buffer: &mut [u8], classic: bool) -> KernelResult<usize> {
+    use kernel_abi::types::seek;
+
+    if !matches!(
+        crate::fd::fd_fs_class(slot, fd)?,
+        crate::fd::FdFsClass::File(_)
+    ) {
+        return Err(KernelError::Abi(Errno::ENOTDIR));
+    }
+    let inode = crate::fd::fd_inode(slot, fd)?;
+    // For `O_PATH` descriptors this returns `EBADF` before the directory
+    // check, matching the generic getdents path.
+    let offset = crate::fd::fd_lseek(slot, fd, 0, seek::CUR)?;
+    if !inode.file_type().is_dir() {
+        return Err(KernelError::Abi(Errno::ENOTDIR));
+    }
+    let entries = inode.readdir_cached()?;
+    let mut index = usize::try_from(offset).map_err(|_| KernelError::Abi(Errno::EOVERFLOW))?;
+    if index >= entries.len() {
+        return Ok(0);
+    }
+    let mut written = 0usize;
+    while index < entries.len() {
+        let entry = &entries[index];
+        let length = record_len(entry.name.len(), classic);
+        let remaining = buffer.len().saturating_sub(written);
+        if length > remaining {
+            if written == 0 {
+                return Err(KernelError::Abi(Errno::EINVAL));
+            }
+            break;
+        }
+        let next = i64::try_from(index + 1).map_err(|_| KernelError::Abi(Errno::EOVERFLOW))?;
+        let record = buffer
+            .get_mut(written..written + length)
+            .ok_or(KernelError::Abi(Errno::EINVAL))?;
+        pack_record(record, entry, next, classic)?;
+        written += length;
+        index += 1;
+    }
+    let next_offset = i64::try_from(index).map_err(|_| KernelError::Abi(Errno::EOVERFLOW))?;
+    crate::fd::fd_lseek(slot, fd, next_offset, seek::SET)?;
+    Ok(written)
+}
+
+pub(crate) fn sys_getdents_common(fd: u64, ptr: u64, len: u64, classic: bool) -> i64 {
     if !crate::vfs::is_open(fd) {
         return Errno::EBADF.as_i64();
     }
@@ -84,7 +186,7 @@ pub(crate) fn sys_getdents_common(
     let Some(buffer) = user_slice_mut(ptr, len) else {
         return Errno::EFAULT.as_i64();
     };
-    match read(fd, buffer) {
+    match getdents_cached(active_slot(), fd, buffer, classic) {
         Ok(written) => written as i64,
         Err(error) => error.as_errno().as_i64(),
     }
@@ -305,5 +407,55 @@ pub(crate) fn sys_fsync(fd: u64) -> i64 {
     match crate::vfs::fd_inode(slot, fd) {
         Ok(_) => 0,
         Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+    use alloc::vec;
+
+    use kernel_abi::types::Ino;
+    use kernel_fs::vfs::{DirEntry, FileType};
+
+    #[test]
+    fn packs_dirent64_and_classic_records_with_padding() {
+        let entry = DirEntry::new(
+            String::from("abc"),
+            Ino::new(0x1122_3344_5566_7788),
+            FileType::File,
+        );
+        assert_eq!(record_len(3, false), 24);
+        assert_eq!(record_len(3, true), 24);
+
+        let mut record64 = vec![0xAAu8; record_len(3, false)];
+        pack_record(&mut record64, &entry, 7, false).unwrap();
+        assert_eq!(&record64[0..8], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&record64[8..16], &7i64.to_le_bytes());
+        assert_eq!(&record64[16..18], &24u16.to_le_bytes());
+        assert_eq!(record64[18], 8);
+        assert_eq!(&record64[19..22], b"abc");
+        assert_eq!(&record64[22..24], &[0, 0]);
+
+        let mut classic = vec![0xAAu8; record_len(3, true)];
+        pack_record(&mut classic, &entry, 7, true).unwrap();
+        assert_eq!(&classic[0..8], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&classic[8..16], &7u64.to_le_bytes());
+        assert_eq!(&classic[16..18], &24u16.to_le_bytes());
+        assert_eq!(&classic[18..21], b"abc");
+        assert_eq!(&classic[21..24], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn record_lengths_align_to_eight_bytes() {
+        for name_len in 0..=255usize {
+            let d64 = record_len(name_len, false);
+            let classic = record_len(name_len, true);
+            assert_eq!(d64 % DIRENT_ALIGN, 0);
+            assert_eq!(classic % DIRENT_ALIGN, 0);
+            assert!(d64 > DIRENT64_HEADER + name_len);
+            assert!(classic > DIRENT_HEADER + name_len);
+        }
     }
 }

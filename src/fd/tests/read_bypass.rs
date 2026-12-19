@@ -1,4 +1,4 @@
-//! Host tests for the large-read page-cache bypass.
+//! Host tests for the large-read page-cache bypass and adaptive read-ahead.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -158,7 +158,8 @@ fn read_below_threshold_still_uses_page_cache() {
     let mut buffer = vec![0u8; near];
     assert_eq!(fd_pread(PARENT, fd, &mut buffer, 0).unwrap(), near);
     assert_eq!(buffer, expected(13, 0, near));
-    assert!(inode.reads() > 1);
+    // Adaptive read-ahead fills exactly the pages needed by this read.
+    assert_eq!(inode.reads(), 1);
     let page = crate::page_cache::resident_page(id, 0).unwrap();
     assert_eq!(
         page.as_slice(),
@@ -177,6 +178,25 @@ fn read_below_threshold_still_uses_page_cache() {
     assert_eq!(inode.reads(), reads_after_small);
     assert_eq!(fd_lseek(PARENT, fd, 0, seek::CUR).unwrap(), 100);
 
+    crate::page_cache::invalidate(id);
+    fd_close(PARENT, fd).unwrap();
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn small_read_sets_a_single_page_readahead_window() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let inode = CountingInode::new(7, 64 * crate::page_cache::PAGE as u64, 31, usize::MAX);
+    let id = inode.id();
+    let fd = install(Arc::clone(&inode), OpenFlags::RDONLY);
+    let mut small = [0u8; 64];
+    assert_eq!(fd_pread(PARENT, fd, &mut small, 0).unwrap(), 64);
+    assert_eq!(inode.reads(), 1);
+    assert!(crate::page_cache::resident_page(id, 0).is_some());
+    assert!(crate::page_cache::resident_page(id, 1).is_none());
+    crate::page_cache::invalidate(id);
     fd_close(PARENT, fd).unwrap();
     fd_init(PARENT).unwrap();
 }
@@ -241,6 +261,7 @@ fn large_read_rejects_offsets_beyond_signed_off_t() {
     setup(PARENT);
 
     let inode = CountingInode::new(5, u64::MAX, 23, usize::MAX);
+    let id = inode.id();
     let fd = install(Arc::clone(&inode), OpenFlags::RDONLY);
     let mut buffer = vec![0u8; LARGE_READ_BYPASS];
     let too_far = i64::MAX as u64 + 1;
@@ -261,7 +282,131 @@ fn large_read_rejects_offsets_beyond_signed_off_t() {
     assert_eq!(fd_pread(PARENT, small_fd, &mut buffer, too_far).unwrap(), 0);
     assert_eq!(small.reads(), 0);
 
+    crate::page_cache::invalidate(id);
     fd_close(PARENT, fd).unwrap();
     fd_close(PARENT, small_fd).unwrap();
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn sequential_small_reads_expand_the_readahead_window() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let page = crate::page_cache::PAGE as u64;
+    let total_pages = 48u64;
+    let inode = CountingInode::new(20, total_pages * page, 37, usize::MAX);
+    let id = inode.id();
+    let fd = install(Arc::clone(&inode), OpenFlags::RDONLY);
+    let mut buffer = vec![0u8; page as usize];
+
+    // First read fills only the requested page, recording the cursor.
+    assert_eq!(fd_read(PARENT, fd, &mut buffer).unwrap(), page as usize);
+    assert_eq!(buffer, expected(37, 0, page as usize));
+    assert_eq!(inode.reads(), 1);
+    assert!(crate::page_cache::resident_page(id, 0).is_some());
+    assert!(crate::page_cache::resident_page(id, 1).is_none());
+
+    // The next contiguous read fills one 32-page window in a single call.
+    assert_eq!(fd_read(PARENT, fd, &mut buffer).unwrap(), page as usize);
+    assert_eq!(buffer, expected(37, page, page as usize));
+    assert_eq!(inode.reads(), 2);
+    for resident in 1..32 {
+        assert!(crate::page_cache::resident_page(id, resident).is_some());
+    }
+    assert!(crate::page_cache::resident_page(id, 32).is_none());
+
+    // Cached pages do not touch the inode until the window is exhausted.
+    for index in 2..32u64 {
+        assert_eq!(fd_read(PARENT, fd, &mut buffer).unwrap(), page as usize);
+        assert_eq!(
+            buffer,
+            expected(37, index * page, page as usize),
+            "page {index}"
+        );
+        assert_eq!(inode.reads(), 2);
+    }
+    assert_eq!(fd_read(PARENT, fd, &mut buffer).unwrap(), page as usize);
+    assert_eq!(buffer, expected(37, 32 * page, page as usize));
+    assert_eq!(inode.reads(), 3);
+    for resident in 32..total_pages {
+        assert!(crate::page_cache::resident_page(id, resident).is_some());
+    }
+    for index in 33..total_pages {
+        assert_eq!(fd_read(PARENT, fd, &mut buffer).unwrap(), page as usize);
+        assert_eq!(
+            buffer,
+            expected(37, index * page, page as usize),
+            "page {index}"
+        );
+        assert_eq!(inode.reads(), 3);
+    }
+
+    // EOF stays at the exact file size.
+    assert_eq!(fd_read(PARENT, fd, &mut buffer).unwrap(), 0);
+    assert!(crate::page_cache::resident_page(id, total_pages).is_none());
+
+    crate::page_cache::invalidate(id);
+    fd_close(PARENT, fd).unwrap();
+    fd_init(PARENT).unwrap();
+}
+
+#[test]
+fn sequential_pread_expands_the_window_but_random_reads_do_not() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    let page = crate::page_cache::PAGE as u64;
+    let inode = CountingInode::new(21, 64 * page, 43, usize::MAX);
+    let id = inode.id();
+    let fd = install(Arc::clone(&inode), OpenFlags::RDONLY);
+    let mut buffer = vec![0u8; page as usize];
+
+    // Random offsets only fetch the requested page.
+    assert_eq!(fd_pread(PARENT, fd, &mut buffer, 0).unwrap(), page as usize);
+    assert_eq!(
+        fd_pread(PARENT, fd, &mut buffer, 8 * page).unwrap(),
+        page as usize
+    );
+    assert_eq!(
+        fd_pread(PARENT, fd, &mut buffer, 3 * page).unwrap(),
+        page as usize
+    );
+    assert_eq!(inode.reads(), 3);
+    for resident in 0..16u64 {
+        let expected_resident = matches!(resident, 0 | 3 | 8);
+        assert_eq!(
+            crate::page_cache::resident_page(id, resident).is_some(),
+            expected_resident,
+            "page {resident}"
+        );
+    }
+    assert_eq!(
+        fd_lseek(PARENT, fd, 0, seek::CUR).unwrap(),
+        0,
+        "pread must not move the descriptor cursor"
+    );
+    crate::page_cache::invalidate(id);
+    fd_close(PARENT, fd).unwrap();
+
+    // Two contiguous positional reads trigger the batched window.
+    let inode = CountingInode::new(22, 64 * page, 47, usize::MAX);
+    let id = inode.id();
+    let fd = install(Arc::clone(&inode), OpenFlags::RDONLY);
+    assert_eq!(fd_pread(PARENT, fd, &mut buffer, 0).unwrap(), page as usize);
+    assert_eq!(inode.reads(), 1);
+    assert!(crate::page_cache::resident_page(id, 1).is_none());
+    assert_eq!(
+        fd_pread(PARENT, fd, &mut buffer, page).unwrap(),
+        page as usize
+    );
+    assert_eq!(buffer, expected(47, page, page as usize));
+    assert_eq!(inode.reads(), 2);
+    for resident in 1..32 {
+        assert!(crate::page_cache::resident_page(id, resident).is_some());
+    }
+
+    crate::page_cache::invalidate(id);
+    fd_close(PARENT, fd).unwrap();
     fd_init(PARENT).unwrap();
 }

@@ -29,11 +29,12 @@ use kernel_gfx::drm::{
     DRM_CAP_SYNCOBJ_TIMELINE, DRM_CAP_TIMESTAMP_MONOTONIC, DRM_CAP_VBLANK_HIGH_CRTC,
     DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_MAX_DUMB_HEIGHT, DRM_MAX_DUMB_WIDTH,
     DRM_MODE_CONNECTED, DRM_MODE_CONNECTOR_VIRTUAL, DRM_MODE_ENCODER_VIRTUAL,
-    DRM_MODE_PAGE_FLIP_EVENT, DRM_MODE_PAGE_FLIP_FLAGS, DRM_PRIME_CAP_EXPORT, DRM_PRIME_CAP_IMPORT,
-    DRM_VBLANK_ABSOLUTE, DRM_VBLANK_RELATIVE, DriverVersion, DrmDevice, DrmError, DrmModeFbCmd,
-    DrmModeFbCmd2, DrmModeModeInfo, DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer,
-    DumbLimits, EncoderInfo, MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID, MOCK_MAGIC,
-    PageFlip, ResourceInfo, ScanoutInfo, SetCrtcRequest,
+    DRM_MODE_FB_INTERLACED, DRM_MODE_FB_MODIFIERS, DRM_MODE_PAGE_FLIP_EVENT,
+    DRM_MODE_PAGE_FLIP_FLAGS, DRM_PRIME_CAP_EXPORT, DRM_PRIME_CAP_IMPORT, DRM_VBLANK_ABSOLUTE,
+    DRM_VBLANK_RELATIVE, DriverVersion, DrmDevice, DrmError, DrmModeFbCmd, DrmModeFbCmd2,
+    DrmModeModeInfo, DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer, DumbLimits, EncoderInfo,
+    MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID, MOCK_MAGIC, PageFlip, ResourceInfo,
+    ScanoutInfo, SetCrtcRequest,
 };
 
 use super::memory::DumbMemory;
@@ -145,7 +146,20 @@ impl DrmBackend {
         MOCK_MAGIC
     }
 
-    pub(crate) fn auth_magic(&self, _magic: u32) -> Result<(), DrmError> {
+    /// `AUTH_MAGIC`: authenticate a client from the master file.
+    ///
+    /// Linux only lets the current master authenticate another client. libdrm
+    /// probes master state with `drmAuthMagic(fd, 0)` and treats `-EACCES` as
+    /// "not master" but every other result (including `-EINVAL`) as "master",
+    /// so the owner check must happen before the zero-magic validation.
+    pub(crate) fn auth_magic(&self, owner: u64, magic: u32) -> Result<(), DrmError> {
+        let state = self.state.lock();
+        if state.master != Some(owner) {
+            return Err(DrmError::AccessDenied);
+        }
+        if magic == 0 {
+            return Err(DrmError::InvalidArgument);
+        }
         Ok(())
     }
 
@@ -336,8 +350,11 @@ impl DrmBackend {
     }
 
     pub(crate) fn add_fb2(&self, request: DrmModeFbCmd2) -> Result<u32, DrmError> {
+        let known_flags = DRM_MODE_FB_INTERLACED | DRM_MODE_FB_MODIFIERS;
+        let modifier_requested = request.flags & DRM_MODE_FB_MODIFIERS != 0;
         if request.fb_id != 0
-            || request.flags != 0
+            || request.flags & !known_flags != 0
+            || request.flags & DRM_MODE_FB_INTERLACED != 0
             || !matches!(
                 request.pixel_format,
                 DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888
@@ -345,11 +362,14 @@ impl DrmBackend {
         {
             return Err(DrmError::InvalidArgument);
         }
+        // Linux ignores `modifier[]` unless DRM_MODE_FB_MODIFIERS is set. The
+        // only modifier this linear-only device supports is LINEAR (0), which
+        // GBM/EGL clients may pass explicitly with the flag set.
         if request.handles[0] == 0
             || request.handles[1..].iter().any(|handle| *handle != 0)
             || request.pitches[1..].iter().any(|pitch| *pitch != 0)
             || request.offsets.iter().any(|offset| *offset != 0)
-            || request.modifier.iter().any(|modifier| *modifier != 0)
+            || (modifier_requested && request.modifier.iter().any(|modifier| *modifier != 0))
         {
             return Err(DrmError::InvalidArgument);
         }

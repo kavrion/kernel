@@ -1,9 +1,10 @@
-//! `capget` and `capset`: per-process Linux capability sets (version 3).
+//! `capget` and `capset`: per-process Linux capability sets (versions 1-3).
 //!
-//! Both calls speak the version 3 layout: an eight-byte [`CapUserHeader`]
-//! (version and PID) followed by two twelve-byte [`CapUserData`] entries. The
-//! first entry carries capabilities 0..=31 and the second one 32..=63, so a
-//! two-entry array always covers the 64-bit sets of the process model.
+//! Both calls speak the Linux header layout: an eight-byte [`CapUserHeader`]
+//! (version and PID) followed by one or two twelve-byte [`CapUserData`]
+//! entries. Version 1 carries only capabilities 0..=31; versions 2 and 3 use
+//! two entries (0..=31 and 32..=63). The version field selects how many entries
+//! are copied, so version 1 never touches the second entry in user memory.
 //!
 //! `capget` resolves PID 0 and the caller PID to the running slot; any other
 //! PID is looked up with [`credentials_of`]. There is no permission mediation
@@ -12,19 +13,20 @@
 //! checking that it exists, because cross-process credential writes need the
 //! capability-based permission model this kernel does not have.
 //!
-//! Bits above [`CAP_LAST_CAP`] are not modelled; the version 3 words are
-//! truncated to [`CapabilitySets::ALL_KNOWN`] instead of failing. When the
-//! caller passes another capability version, both calls write the preferred
-//! version 3 back into the user header (keeping the PID field untouched) before
-//! returning `EINVAL`, as Linux's `cap_validate_magic` does. `capget` with a
-//! null data pointer and version 3 returns success, and `capset` keeps the
-//! ambient invariant `ambient ⊆ permitted ∩ inheritable` by clearing stale
-//! ambient bits, matching how Linux recomputes ambient state on a credential
-//! change.
+//! Bits above [`CAP_LAST_CAP`] are not modelled; the words are truncated to
+//! [`CapabilitySets::ALL_KNOWN`] instead of failing. When the caller passes an
+//! unknown capability version, both calls write the preferred version 3 back
+//! into the user header (keeping the PID field untouched) before returning
+//! `EINVAL`, as Linux's `cap_validate_magic` does. `capget` with a null data
+//! pointer returns success after validating the version, and `capset` keeps
+//! the ambient invariant `ambient ⊆ permitted ∩ inheritable` by clearing
+//! stale ambient bits, matching how Linux recomputes ambient state on a
+//! credential change.
 
 use kernel_abi::Errno;
 use kernel_abi::caps::{
-    CAP_LAST_CAP, CAP_SETPCAP, CapUserData, CapUserHeader, LINUX_CAPABILITY_VERSION_3,
+    CAP_LAST_CAP, CAP_SETPCAP, CapUserData, CapUserHeader, LINUX_CAPABILITY_VERSION_2,
+    LINUX_CAPABILITY_VERSION_3, capability_data_entries,
 };
 use kernel_core::KernelResult;
 
@@ -35,8 +37,10 @@ use crate::process::{
 
 use super::user::{read_user, write_user};
 
-/// Number of version 3 data entries.
+/// Number of data entries in the version 2/3 layout.
 const CAP_DATA_ENTRIES: usize = 2;
+/// Size of one `__user_cap_data_struct` entry.
+const CAP_DATA_SIZE: u64 = core::mem::size_of::<CapUserData>() as u64;
 
 /// Resolved capability target of a header PID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,9 +57,10 @@ pub(super) fn sys_capget(header_ptr: u64, data_ptr: u64) -> i64 {
         Ok(header) => header,
         Err(errno) => return errno.as_i64(),
     };
-    if let Err(errno) = validate_header_version(header_ptr, header.version) {
-        return errno.as_i64();
-    }
+    let entries = match validate_header_version(header_ptr, header.version) {
+        Ok(entries) => entries,
+        Err(errno) => return errno.as_i64(),
+    };
     if data_ptr == 0 {
         return 0;
     }
@@ -63,10 +68,7 @@ pub(super) fn sys_capget(header_ptr: u64, data_ptr: u64) -> i64 {
         Ok(data) => data,
         Err(errno) => return errno.as_i64(),
     };
-    if write_user(header_ptr, header) != 0 {
-        return Errno::EFAULT.as_i64();
-    }
-    write_user(data_ptr, data)
+    write_capget_data(data_ptr, data, entries)
 }
 
 /// `capset(header, data)`.
@@ -75,14 +77,15 @@ pub(super) fn sys_capset(header_ptr: u64, data_ptr: u64) -> i64 {
         Ok(header) => header,
         Err(errno) => return errno.as_i64(),
     };
-    if let Err(errno) = validate_header_version(header_ptr, header.version) {
-        return errno.as_i64();
-    }
+    let entries = match validate_header_version(header_ptr, header.version) {
+        Ok(entries) => entries,
+        Err(errno) => return errno.as_i64(),
+    };
     // Linux validates the magic and the target PID before copying the data.
     if let Err(errno) = capset_target(header) {
         return errno.as_i64();
     }
-    let data = match read_user::<[CapUserData; CAP_DATA_ENTRIES]>(data_ptr) {
+    let data = match read_capset_data(data_ptr, entries) {
         Ok(data) => data,
         Err(errno) => return errno.as_i64(),
     };
@@ -92,9 +95,43 @@ pub(super) fn sys_capset(header_ptr: u64, data_ptr: u64) -> i64 {
     }
 }
 
+/// Write `data` in the layout selected by the header version.
+///
+/// Version 1 has a single data entry; versions 2 and 3 write both entries.
+fn write_capget_data(data_ptr: u64, data: [CapUserData; CAP_DATA_ENTRIES], entries: usize) -> i64 {
+    let first = write_user(data_ptr, data[0]);
+    if first != 0 {
+        return first;
+    }
+    if entries < CAP_DATA_ENTRIES {
+        return 0;
+    }
+    let Some(second_ptr) = data_ptr.checked_add(CAP_DATA_SIZE) else {
+        return Errno::EFAULT.as_i64();
+    };
+    write_user(second_ptr, data[1])
+}
+
+/// Read one or two capability data entries according to the version.
+///
+/// Version 1 leaves the high capability word zero, matching Linux when a
+/// 32-bit capability layout is requested from a 64-bit kernel.
+fn read_capset_data(
+    data_ptr: u64,
+    entries: usize,
+) -> Result<[CapUserData; CAP_DATA_ENTRIES], Errno> {
+    let first = read_user::<CapUserData>(data_ptr)?;
+    if entries < CAP_DATA_ENTRIES {
+        return Ok([first, CapUserData::default()]);
+    }
+    let second_ptr = data_ptr.checked_add(CAP_DATA_SIZE).ok_or(Errno::EFAULT)?;
+    let second = read_user::<CapUserData>(second_ptr)?;
+    Ok([first, second])
+}
+
 /// Copy the capability sets selected by `header` into the version 3 layout.
 fn capget_data(header: CapUserHeader) -> Result<[CapUserData; CAP_DATA_ENTRIES], Errno> {
-    validate_version(header.version)?;
+    let _ = validate_version(header.version)?;
     let creds = match target_of(header.pid)? {
         Target::Current => kernel_result(current_credentials()),
         Target::Other(pid) => kernel_result(credentials_of(pid)),
@@ -123,13 +160,13 @@ fn capset_data(data: [CapUserData; CAP_DATA_ENTRIES]) -> Result<(), Errno> {
     kernel_result(set_current_credentials(new))
 }
 
-/// Check the version field and write back [`LINUX_CAPABILITY_VERSION_3`].
+/// Check the version field and return the number of data entries.
 ///
-/// Linux stores its preferred version in the user header before returning
+/// Linux stores its preferred version 3 in the user header before returning
 /// `EINVAL`, keeping `pid` untouched; a failed write is `EFAULT`.
-fn validate_header_version(header_ptr: u64, version: u32) -> Result<(), Errno> {
-    if version == LINUX_CAPABILITY_VERSION_3 {
-        return Ok(());
+fn validate_header_version(header_ptr: u64, version: u32) -> Result<usize, Errno> {
+    if let Some(entries) = capability_data_entries(version) {
+        return Ok(entries);
     }
     if write_user::<u32>(header_ptr, LINUX_CAPABILITY_VERSION_3) != 0 {
         return Err(Errno::EFAULT);
@@ -137,10 +174,12 @@ fn validate_header_version(header_ptr: u64, version: u32) -> Result<(), Errno> {
     Err(Errno::EINVAL)
 }
 
-/// Check the only supported capability header version without user memory.
-fn validate_version(version: u32) -> Result<(), Errno> {
-    if version == LINUX_CAPABILITY_VERSION_3 {
-        Ok(())
+/// Check a supported capability header version without touching user memory.
+fn validate_version(version: u32) -> Result<usize, Errno> {
+    if version == LINUX_CAPABILITY_VERSION_2 || version == LINUX_CAPABILITY_VERSION_3 {
+        Ok(CAP_DATA_ENTRIES)
+    } else if capability_data_entries(version).is_some() {
+        Ok(1)
     } else {
         Err(Errno::EINVAL)
     }
@@ -299,11 +338,20 @@ mod tests {
 
     #[test]
     fn header_version_and_target_rules() {
-        assert_eq!(validate_version(LINUX_CAPABILITY_VERSION_3), Ok(()));
+        assert_eq!(validate_version(LINUX_CAPABILITY_VERSION_3), Ok(2));
+        assert_eq!(validate_version(LINUX_CAPABILITY_VERSION_2), Ok(2));
+        assert_eq!(
+            validate_version(kernel_abi::caps::LINUX_CAPABILITY_VERSION_1),
+            Ok(1)
+        );
         assert_eq!(validate_version(0x2008_0521), Err(Errno::EINVAL));
         assert_eq!(
             validate_header_version(0, LINUX_CAPABILITY_VERSION_3),
-            Ok(())
+            Ok(2)
+        );
+        assert_eq!(
+            validate_header_version(0, kernel_abi::caps::LINUX_CAPABILITY_VERSION_1),
+            Ok(1)
         );
         assert_eq!(validate_header_version(0, 0x2008_0521), Err(Errno::EFAULT));
         assert_eq!(target_of(0), Ok(Target::Current));
@@ -562,5 +610,114 @@ mod tests {
         let after = unsafe { (fourth as *const CapUserHeader).read_unaligned() };
         assert_eq!(after.version, LINUX_CAPABILITY_VERSION_3);
         assert_eq!(after.pid, 55);
+
+        // Versions 1 and 2 accept a null data pointer too and keep the
+        // requested header version untouched on success.
+        let fifth = page + 320;
+        for (offset, version) in [
+            (0usize, kernel_abi::caps::LINUX_CAPABILITY_VERSION_1),
+            (16, LINUX_CAPABILITY_VERSION_2),
+        ] {
+            let ptr = fifth + offset as u64;
+            // SAFETY: `ptr` stays inside the mapped test page.
+            unsafe { (ptr as *mut CapUserHeader).write_unaligned(header(version, 88)) };
+            assert_eq!(dispatch(nr::CAPGET, ptr, 0, 0, 0, 0, 0), 0);
+            // SAFETY: same mapped header read back after the success.
+            let after = unsafe { (ptr as *const CapUserHeader).read_unaligned() };
+            assert_eq!(after.version, version);
+            assert_eq!(after.pid, 88);
+        }
+    }
+
+    #[test]
+    fn capability_versions_copy_one_or_two_data_entries() {
+        use core::ffi::c_void;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut c_void;
+        }
+
+        const ADDR: usize = 0x005A_0000;
+        const PAGE: usize = 0x1000;
+        static PAGE_PTR: AtomicUsize = AtomicUsize::new(0);
+        let mapped = PAGE_PTR.load(Ordering::Relaxed);
+        let page = if mapped != 0 {
+            mapped as u64
+        } else {
+            // SAFETY: test-only anonymous mapping of an unused fixed page in
+            // the low user window; arguments match the Linux mmap ABI.
+            let ptr = unsafe {
+                mmap(
+                    ADDR as *mut c_void,
+                    PAGE,
+                    1 | 2,
+                    0x02 | 0x20 | 0x10_0000,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(ptr as isize, -1, "mmap of the capability data page failed");
+            assert_eq!(ptr as usize, ADDR);
+            PAGE_PTR.store(ptr as usize, Ordering::Relaxed);
+            ptr as u64
+        };
+
+        let pattern = (1u64 << 0) | (1u64 << 31) | (1u64 << 32);
+        let data = raw_data(pattern, pattern, pattern);
+
+        // Version 1 writes only the first 12-byte entry; the second entry in
+        // user memory must stay untouched.
+        let v1_dst = page + 64;
+        // SAFETY: `v1_dst..v1_dst+24` stays inside the mapped test page.
+        unsafe { core::ptr::write_bytes(v1_dst as *mut u8, 0xaa, 24) };
+        assert_eq!(write_capget_data(v1_dst, data, 1), 0);
+        // SAFETY: same mapped bytes read back after the helper write.
+        let first = unsafe { (v1_dst as *const CapUserData).read_unaligned() };
+        assert_eq!(first, data[0]);
+        // SAFETY: second entry stays inside the mapped test page.
+        let untouched =
+            unsafe { ((v1_dst + CAP_DATA_SIZE) as *const CapUserData).read_unaligned() };
+        assert_eq!(untouched.effective, 0xaaaa_aaaa);
+
+        // Versions 2 and 3 write both entries.
+        let v2_dst = page + 128;
+        // SAFETY: `v2_dst..v2_dst+24` stays inside the mapped test page.
+        unsafe { core::ptr::write_bytes(v2_dst as *mut u8, 0, 24) };
+        assert_eq!(write_capget_data(v2_dst, data, 2), 0);
+        // SAFETY: both entries stay inside the mapped test page.
+        let both =
+            unsafe { core::ptr::read_unaligned(v2_dst as *const [CapUserData; CAP_DATA_ENTRIES]) };
+        assert_eq!(both, data);
+
+        // Version 1 capset input ignores the second entry (high word zero).
+        let in_ptr = page + 192;
+        // SAFETY: `in_ptr..in_ptr+24` stays inside the mapped test page and
+        // both entries are fully initialized before the read.
+        unsafe {
+            (in_ptr as *mut CapUserData).write_unaligned(CapUserData {
+                effective: 0x0000_0001,
+                permitted: 0x0000_0002,
+                inheritable: 0x0000_0003,
+            });
+            ((in_ptr + CAP_DATA_SIZE) as *mut CapUserData).write_unaligned(CapUserData {
+                effective: 0xffff_ffff,
+                permitted: 0xffff_ffff,
+                inheritable: 0xffff_ffff,
+            });
+        }
+        let parsed_v1 = read_capset_data(in_ptr, 1).expect("v1 capset data");
+        assert_eq!(parsed_v1[0].effective, 1);
+        assert_eq!(parsed_v1[1], CapUserData::default());
+
+        let parsed_v2 = read_capset_data(in_ptr, 2).expect("v2 capset data");
+        assert_eq!(parsed_v2[1].effective, 0xffff_ffff);
     }
 }

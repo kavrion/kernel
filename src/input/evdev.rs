@@ -401,3 +401,11 @@ pub(crate) fn valid_event_type(event_type: u16) -> bool {
 pub(crate) fn public_event(event: VirtioInputEvent) -> InputEvent {
     InputEvent::raw(event.type_, event.code, event.value)
 }
+
+/// Split monotonic nanoseconds into seconds and microseconds for evdev.
+pub(crate) fn split_monotonic_nanos(nanos: u64) -> (i64, i64) {
+    let seconds = i64::try_from(nanos / 1_000_000_000).unwrap_or(i64::MAX);
+    let micros = (nanos % 1_000_000_000) / 1_000;
+    let micros = i64::try_from(micros).unwrap_or(0);
+    (seconds, micros)
+}

@@ -27,6 +27,7 @@
 //! are woken when the timer or a syscall hook drains the NIC with activity.
 
 mod cred;
+mod exec_prep;
 mod exit;
 mod file_caps;
 mod fork;
@@ -56,6 +57,7 @@ pub use cred::{
     current_credentials, current_credentials_or_root, current_egid, current_euid, current_fsgid,
     current_fsuid, current_gid, current_uid, set_credentials_of, set_current_credentials,
 };
+pub(crate) use exec_prep::prepare_exec_threads;
 pub use exit::{exit, exit_group};
 pub use file_caps::{
     ExecImage, FileCapability, apply_exec_credentials, apply_exec_credentials_current,
@@ -64,7 +66,11 @@ pub use fork::{clone_thread, fork, fork_with_stack, fork_with_stack_namespace};
 pub use fpu::reset_fpu_for_exec;
 pub use futex::FutexKey;
 pub(crate) use futex::{block_on_futex, wake_futex};
+pub(crate) use mm::MEM_LOCK;
+#[cfg(not(test))]
+pub(crate) use mm::fault_in_user_range;
 pub use mm::{brk, mmap, mprotect, munmap};
+pub(crate) use mm::{fault_in_user_range_try, madvise_drop};
 #[cfg(test)]
 pub(crate) use pending::PENDING_TEST_LOCK;
 pub(crate) use pending::signal_wait_siginfo;
@@ -72,7 +78,7 @@ pub use pending::{Pending, clear_pending, has_pending, pending, set_pending, tak
 pub(crate) use pending::{
     PipeWaiter, block_on_console_read, block_on_epoll, block_on_eventfd_read, block_on_flock,
     block_on_inotify_read, block_on_net_accept, block_on_net_read, block_on_pipe_read,
-    block_on_pipe_write, block_on_poll, block_on_pty_read, block_on_pty_write,
+    block_on_pipe_write, block_on_poll, block_on_pty_read, block_on_pty_write, block_on_select,
     block_on_signalfd_read, block_on_timerfd_read, block_on_vfork, completion_active,
     wake_eventfd_waiters, wake_flock_waiters, wake_inotify_waiters, wake_net_waiters,
     wake_pipe_waiters, wake_poll_waiters, wake_pty_waiters, wake_vfork_waiters,
@@ -97,12 +103,12 @@ pub use signal::{
 };
 pub use signal::{current_altstack, set_current_altstack};
 pub use table::{
-    ALTSTACK_SS_DISABLE, AltStack, Cwd, ProcessInfo, current_brk, current_cwd, current_fs_base,
-    current_fs_root, current_index, current_mmap_base, current_pid, current_ppid,
-    current_resource_slot, current_root, current_tgid, current_umask, init, process_info,
-    process_snapshot, set_current_brk, set_current_clear_child_tid, set_current_cwd,
-    set_current_fs_base, set_current_fs_root, set_current_mmap_base, set_current_root,
-    set_current_umask,
+    ALTSTACK_SS_DISABLE, AltStack, Cwd, ProcessInfo, account_system_nanos, cpu_time_ns,
+    current_brk, current_cwd, current_fs_base, current_fs_root, current_index, current_mmap_base,
+    current_pid, current_ppid, current_resource_slot, current_root, current_tgid, current_umask,
+    cwd_of, fs_root_of, init, process_info, process_snapshot, process_table_ready, set_current_brk,
+    set_current_clear_child_tid, set_current_cwd, set_current_fs_base, set_current_fs_root,
+    set_current_mmap_base, set_current_root, set_current_umask,
 };
 pub(crate) use tty::{
     clear_current_tty, current_is_session_leader, current_tty, pgrp_in_session, set_current_tty,
@@ -114,13 +120,18 @@ pub use waitid::{SIGINFO_SIZE, waitid};
 #[cfg(test)]
 pub(crate) use waitid::{WaitIdEvent, WaitIdOutcome, waitid_siginfo, waitid_test};
 
-/// Maximum number of processes, including PID 1.
+/// Maximum number of tasks (processes and `CLONE_THREAD` threads), including
+/// PID 1.
 ///
-/// 32 slots leave headroom for systemd, journald and udevd with its workers.
-/// PID 1 occupies slot 0; every slot owns a heap-backed kernel stack. The
-/// static pool in `kernel-core` has one stack per child slot, so its
-/// `CHILD_STACK_PROCESS_LIMIT` must match this constant.
-pub const MAX_PROCESSES: usize = 32;
+/// Every thread is a scheduling slot, so 32 slots exhausted quickly once
+/// systemd, journald, udevd, NetworkManager, logind and a Wayland session with
+/// its helper services and threads were running. 256 slots leave headroom for
+/// the full desktop session while keeping the per-slot static tables small:
+/// kernel stacks are heap-allocated lazily and descriptor tables are allocated
+/// on first use. PID 1 occupies slot 0. The static early child stack pool in
+/// `kernel-core` stays fixed at 31 stacks; its documented process limit must
+/// match this constant.
+pub const MAX_PROCESSES: usize = 256;
 
 const _: () =
     assert!(MAX_PROCESSES == kernel_core::arch::x86_64::syscall::CHILD_STACK_PROCESS_LIMIT);
@@ -244,6 +255,8 @@ pub(crate) mod test_support {
             fs_base: 0,
             fpu: fpu::default_state(),
             vruntime: 0,
+            utime_ns: 0,
+            stime_ns: 0,
             weight: NICE_0_LOAD,
             brk: 0x0060_0000,
             mmap_base: USER_STACK_BOTTOM,
@@ -358,6 +371,14 @@ pub(crate) mod test_support {
     pub(crate) fn set_continue_pending(slot: usize) {
         if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
             process.continue_pending = true;
+        }
+    }
+
+    /// Set accumulated user and system CPU nanoseconds of a fake slot.
+    pub(crate) fn set_cpu_time_ns(slot: usize, user_ns: u64, system_ns: u64) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.utime_ns = user_ns;
+            process.stime_ns = system_ns;
         }
     }
 

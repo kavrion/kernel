@@ -22,9 +22,14 @@
 //! `sig_rsp` is chosen as `((user_rsp - 256) & !15) | 8`: it stays 8 mod 16
 //! like a function entry, and leaves a gap below the interrupted stack.
 //!
-//! Limitations: no `siginfo`, no alternate signal stack, no hardware signal
-//! delivery and a simplified handler mask (the saved mask is restored but the
-//! handler's `sa_mask` is not applied).
+//! `SA_ONSTACK` switches the frame to a configured alternate stack, and
+//! `SA_SIGINFO` handlers receive minimal Linux `siginfo_t`/`ucontext_t`
+//! structures carrying the interrupted general-purpose context (no FP state).
+//! Synchronous ring-3 exceptions (#PF, #GP, #UD, #BP, ...) are mapped to the
+//! matching POSIX signal by the process exception hook.
+//!
+//! Limitations: the saved signal mask is restored but the handler's `sa_mask`
+//! is not applied, and `ucontext_t` omits the floating-point state.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -195,10 +200,20 @@ pub const fn exit_status_from_code(code: i32) -> i32 {
     (code & 0xff) << 8
 }
 
-/// Bytes used by one signal frame on the user stack.
+/// Bytes used by one 200-byte restorer/saved-context frame on the user stack.
 pub const SIGNAL_FRAME_LEN: usize = 200;
-/// Bytes reserved below the interrupted user stack pointer.
-pub const SIGNAL_FRAME_RESERVE: usize = 256;
+/// Offset of the optional SA_SIGINFO `siginfo_t` after the saved frame.
+const SIGINFO_OFFSET: usize = SIGNAL_FRAME_LEN;
+/// Linux `siginfo_t` size on x86_64.
+const SIGINFO_LEN: usize = 128;
+/// Offset of the optional SA_SIGINFO `ucontext_t` after `siginfo_t`.
+const UCONTEXT_OFFSET: usize = SIGINFO_OFFSET + SIGINFO_LEN;
+/// Bytes of `ucontext_t` up to and including `uc_sigmask` (kernel layout).
+const UCONTEXT_LEN: usize = 304;
+/// Total bytes reserved for one delivered signal frame.
+const SIGNAL_FRAME_TOTAL: usize = UCONTEXT_OFFSET + UCONTEXT_LEN;
+/// Bytes reserved below the interrupted user stack pointer for the frame.
+pub const SIGNAL_FRAME_RESERVE: usize = 1024;
 
 /// Distance kept between the signal frame and the interrupted `rsp`.
 const SIGFRAME_GAP: u64 = SIGNAL_FRAME_RESERVE as u64;
@@ -308,6 +323,9 @@ pub fn frame_from_words(words: &[u64; FRAME_WORDS]) -> InterruptFrame {
 /// restorer, when `blocked` contains the signal bit, when the frame pointer is
 /// null, or when the user stack range is not usable. `restore_mask` is stored
 /// in the signal frame and becomes the process mask until `rt_sigreturn`.
+/// `altstack` is the configured `(base, size)` pair; `SA_ONSTACK` uses it when
+/// usable and not already active. `SA_SIGINFO` appends `siginfo_t` and
+/// `ucontext_t` and passes their addresses in `rsi`/`rdx`.
 pub fn deliver(
     frame: *mut InterruptFrame,
     root: Frame,
@@ -315,6 +333,7 @@ pub fn deliver(
     action: SigAction,
     blocked: u64,
     restore_mask: u64,
+    altstack: Option<(u64, u64)>,
 ) -> bool {
     if !valid_signal(signal) || action.handler <= SIG_IGN {
         return false;
@@ -329,10 +348,39 @@ pub fn deliver(
     let Some(saved) = read_frame(frame) else {
         return false;
     };
-    let Some(sig_rsp) = signal_stack_pointer(saved.user_rsp()) else {
-        return false;
+    // SA_ONSTACK: when an alternate stack is configured and the interrupted
+    // context is not already running on it, place the signal frame (and the
+    // handler's stack) at the top of that stack. Runtimes such as Go require
+    // their signal handlers to run on the alternate gsignal stack.
+    let altstack = altstack.filter(|(sp, size)| *size >= 2048 && sp.checked_add(*size).is_some());
+    let on_altstack = altstack.is_some_and(|(sp, size)| {
+        saved.user_rsp() >= sp && saved.user_rsp() < sp.saturating_add(size)
+    });
+    let altstack_rsp = (action.flags & u64::from(kernel_abi::signal::action::SA_ONSTACK) != 0
+        && !on_altstack)
+        .then(|| {
+            let (sp, size) = altstack?;
+            let rsp = signal_stack_pointer(sp.checked_add(size)?)?;
+            (rsp >= sp).then_some(rsp)
+        })
+        .flatten();
+    // SA_ONSTACK with no usable alternate stack falls back to the current
+    // user stack, matching Linux; failing delivery would drop the signal.
+    let sig_rsp = if let Some(rsp) = altstack_rsp {
+        rsp
+    } else {
+        let Some(rsp) = signal_stack_pointer(saved.user_rsp()) else {
+            return false;
+        };
+        rsp
     };
-    let Some(buffer) = crate::syscall::user_slice_mut_for(root, sig_rsp, SIGNAL_FRAME_LEN) else {
+    let siginfo = action.flags & u64::from(kernel_abi::signal::action::SA_SIGINFO) != 0;
+    let frame_bytes = if siginfo {
+        SIGNAL_FRAME_TOTAL
+    } else {
+        SIGNAL_FRAME_LEN
+    };
+    let Some(buffer) = crate::syscall::user_slice_mut_for(root, sig_rsp, frame_bytes) else {
         return false;
     };
 
@@ -345,8 +393,20 @@ pub fn deliver(
         let offset = index * 8;
         buffer[offset..offset + 8].copy_from_slice(&word.to_le_bytes());
     }
+    if siginfo {
+        write_siginfo(
+            &mut buffer[SIGINFO_OFFSET..SIGINFO_OFFSET + SIGINFO_LEN],
+            &saved,
+            signal,
+        );
+        write_ucontext(
+            &mut buffer[UCONTEXT_OFFSET..UCONTEXT_OFFSET + UCONTEXT_LEN],
+            &saved,
+            restore_mask,
+        );
+    }
 
-    write_frame(frame, &handler_frame(action, signal, sig_rsp))
+    write_frame(frame, &handler_frame(action, signal, sig_rsp, siginfo))
 }
 
 /// Build the ring-3 handler context for one delivered signal.
@@ -354,7 +414,17 @@ pub fn deliver(
 /// The handler starts at `action.handler` with `rsp = sig_rsp`, the user
 /// selectors, `IF` set, `rdi = signal` and every other register zeroed. Its
 /// `ret` returns to the restorer stored at `sig_rsp`.
-fn handler_frame(action: SigAction, signal: u64, sig_rsp: u64) -> InterruptFrame {
+fn handler_frame(action: SigAction, signal: u64, sig_rsp: u64, siginfo: bool) -> InterruptFrame {
+    let siginfo_addr = if siginfo {
+        sig_rsp.wrapping_add(SIGINFO_OFFSET as u64)
+    } else {
+        0
+    };
+    let ucontext_addr = if siginfo {
+        sig_rsp.wrapping_add(UCONTEXT_OFFSET as u64)
+    } else {
+        0
+    };
     InterruptFrame {
         r15: 0,
         r14: 0,
@@ -366,8 +436,8 @@ fn handler_frame(action: SigAction, signal: u64, sig_rsp: u64) -> InterruptFrame
         r8: 0,
         rbp: 0,
         rdi: signal,
-        rsi: 0,
-        rdx: 0,
+        rsi: siginfo_addr,
+        rdx: ucontext_addr,
         rcx: 0,
         rbx: 0,
         rax: 0,
@@ -379,6 +449,67 @@ fn handler_frame(action: SigAction, signal: u64, sig_rsp: u64) -> InterruptFrame
         rsp: sig_rsp,
         ss: USER_DATA_SELECTOR as u64,
     }
+}
+
+/// Write a minimal Linux x86_64 `siginfo_t` for `signal`.
+fn write_siginfo(buffer: &mut [u8], saved: &InterruptFrame, signal: u64) {
+    buffer.fill(0);
+    let put32 = |buf: &mut [u8], off: usize, value: u32| {
+        buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put32(buffer, 0, signal as u32);
+    put32(buffer, 4, 0);
+    // Synchronous exceptions (vectors below the timer) carry SI_KERNEL so
+    // runtimes distinguish them from user-sent signals (SI_USER).
+    let code = if saved.vector < 32 && saved.vector != 0 {
+        0x80
+    } else {
+        0
+    };
+    put32(buffer, 8, code);
+}
+
+/// Write the Linux x86_64 `ucontext_t` prefix Go and libc signal handlers read.
+///
+/// Offsets follow the kernel `asm/ucontext.h` layout: registers at
+/// `uc_mcontext` (offset 40) in `sigcontext_64` order, then the signal mask.
+fn write_ucontext(buffer: &mut [u8], saved: &InterruptFrame, mask: u64) {
+    buffer.fill(0);
+    let put = |buf: &mut [u8], off: usize, value: u64| {
+        buf[off..off + 8].copy_from_slice(&value.to_le_bytes());
+    };
+    // uc_flags/uc_link/uc_stack: stack_t starts at 16, mcontext at 40.
+    let context = 40usize;
+    put(buffer, context, saved.r8);
+    put(buffer, context + 8, saved.r9);
+    put(buffer, context + 16, saved.r10);
+    put(buffer, context + 24, saved.r11);
+    put(buffer, context + 32, saved.r12);
+    put(buffer, context + 40, saved.r13);
+    put(buffer, context + 48, saved.r14);
+    put(buffer, context + 56, saved.r15);
+    put(buffer, context + 64, saved.rdi);
+    put(buffer, context + 72, saved.rsi);
+    put(buffer, context + 80, saved.rbp);
+    put(buffer, context + 88, saved.rbx);
+    put(buffer, context + 96, saved.rdx);
+    put(buffer, context + 104, saved.rax);
+    put(buffer, context + 112, saved.rcx);
+    put(buffer, context + 120, saved.rsp);
+    put(buffer, context + 128, saved.rip);
+    put(buffer, context + 136, saved.rflags);
+    // cs/gs/fs/ss are 16-bit fields at offset 144..152.
+    buffer[context + 144..context + 146].copy_from_slice(&(saved.cs as u16).to_le_bytes());
+    buffer[context + 146..context + 148].copy_from_slice(&0u16.to_le_bytes());
+    buffer[context + 148..context + 150].copy_from_slice(&0u16.to_le_bytes());
+    buffer[context + 150..context + 152].copy_from_slice(&(saved.ss as u16).to_le_bytes());
+    put(buffer, context + 152, saved.error_code);
+    put(buffer, context + 160, saved.vector);
+    put(buffer, context + 168, 0);
+    put(buffer, context + 176, 0);
+    put(buffer, context + 184, 0); // fpstate
+    // uc_sigmask follows the 256-byte sigcontext at offset 296.
+    put(buffer, 296, mask);
 }
 
 /// Restore the interrupted context from the signal frame the handler returned
@@ -489,7 +620,7 @@ const _: () = assert!(FRAME_WORDS == 22);
 const _: () = assert!(MAGIC_OFFSET == 184);
 const _: () = assert!(MASK_OFFSET == 192);
 const _: () = assert!(SIGNAL_FRAME_LEN == 200);
-const _: () = assert!(SIGNAL_FRAME_RESERVE == 256);
+const _: () = assert!(SIGNAL_FRAME_RESERVE == 1024);
 const _: () = assert!(SIGRETURN_MAGIC_OFFSET == 176);
 const _: () = assert!(SIGRETURN_MASK_OFFSET == 184);
 
@@ -550,13 +681,51 @@ mod tests {
     }
 
     #[test]
+    fn siginfo_and_ucontext_follow_the_linux_x86_64_layout() {
+        let mut saved = zeroed_frame();
+        saved.r8 = 0x1111;
+        saved.r15 = 0x2222;
+        saved.rdi = 0x3333;
+        saved.rsp = 0x4444;
+        saved.rip = 0x5555;
+        saved.rflags = 0x202;
+        saved.cs = 0x33;
+        saved.ss = 0x2b;
+        saved.vector = 14;
+        saved.error_code = 4;
+        let mut info = [0u8; SIGINFO_LEN];
+        write_siginfo(&mut info, &saved, SIGSEGV);
+        assert_eq!(u32::from_le_bytes(info[0..4].try_into().unwrap()), 11);
+        assert_eq!(u32::from_le_bytes(info[8..12].try_into().unwrap()), 0x80);
+        let mut uc = [0u8; UCONTEXT_LEN];
+        write_ucontext(&mut uc, &saved, 0x1_0000_0000);
+        let get = |off: usize| u64::from_le_bytes(uc[off..off + 8].try_into().unwrap());
+        assert_eq!(get(40), 0x1111);
+        assert_eq!(get(40 + 56), 0x2222);
+        assert_eq!(get(40 + 64), 0x3333);
+        assert_eq!(get(40 + 120), 0x4444);
+        assert_eq!(get(40 + 128), 0x5555);
+        assert_eq!(get(40 + 152), 4);
+        assert_eq!(get(40 + 160), 14);
+        assert_eq!(get(296), 0x1_0000_0000);
+        assert_eq!(
+            u16::from_le_bytes(uc[40 + 144..40 + 146].try_into().unwrap()),
+            0x33
+        );
+        assert_eq!(
+            u16::from_le_bytes(uc[40 + 150..40 + 152].try_into().unwrap()),
+            0x2b
+        );
+    }
+
+    #[test]
     fn signal_frame_layout_is_22_words_plus_restorer_magic_and_mask() {
         assert_eq!(FRAME_WORDS, 22);
         assert_eq!(FRAME_OFFSET, 8);
         assert_eq!(MAGIC_OFFSET, 8 + 22 * 8);
         assert_eq!(MASK_OFFSET, 200 - 8);
         assert_eq!(SIGNAL_FRAME_LEN, 200);
-        assert_eq!(SIGNAL_FRAME_RESERVE, 256);
+        assert_eq!(SIGNAL_FRAME_RESERVE, 1024);
         assert_eq!(SIGRETURN_MAGIC_OFFSET, 176);
         assert_eq!(SIGRETURN_MASK_OFFSET, 184);
         assert_eq!(SIGRETURN_LEN, 192);
@@ -571,7 +740,7 @@ mod tests {
             mask: 0,
         };
         let sig_rsp = 0x007f_f008;
-        let frame = handler_frame(action, SIGCHLD, sig_rsp);
+        let frame = handler_frame(action, SIGCHLD, sig_rsp, false);
 
         assert_eq!(frame.rip, action.handler);
         assert_eq!(frame.rsp, sig_rsp);
@@ -598,8 +767,8 @@ mod tests {
         assert_eq!(frame.r14, 0);
 
         // The handler argument is the delivered signal, not a constant.
-        assert_eq!(handler_frame(action, SIGTERM, sig_rsp).rdi, SIGTERM);
-        assert_eq!(handler_frame(action, 64, sig_rsp).rdi, 64);
+        assert_eq!(handler_frame(action, SIGTERM, sig_rsp, false).rdi, SIGTERM);
+        assert_eq!(handler_frame(action, 64, sig_rsp, false).rdi, 64);
     }
 
     #[test]
@@ -619,7 +788,8 @@ mod tests {
             SIGCHLD,
             usable,
             0,
-            0
+            0,
+            None
         ));
         assert!(!deliver(
             &mut frame,
@@ -630,7 +800,8 @@ mod tests {
                 ..usable
             },
             0,
-            0
+            0,
+            None
         ));
         assert!(!deliver(
             &mut frame,
@@ -641,7 +812,8 @@ mod tests {
                 ..usable
             },
             0,
-            0
+            0,
+            None
         ));
         assert!(!deliver(
             &mut frame,
@@ -652,7 +824,8 @@ mod tests {
                 ..usable
             },
             0,
-            0
+            0,
+            None
         ));
         assert!(!deliver(
             &mut frame,
@@ -660,7 +833,8 @@ mod tests {
             SIGCHLD,
             usable,
             SIGCHLD_BIT,
-            0
+            0,
+            None
         ));
         assert!(!deliver(
             &mut frame,
@@ -668,11 +842,28 @@ mod tests {
             SIGTERM,
             usable,
             signal_bit(SIGTERM),
-            0
+            0,
+            None
         ));
         // Out-of-range signals are rejected before touching the frame.
-        assert!(!deliver(&mut frame, Frame::default(), 0, usable, 0, 0));
-        assert!(!deliver(&mut frame, Frame::default(), 65, usable, 0, 0));
+        assert!(!deliver(
+            &mut frame,
+            Frame::default(),
+            0,
+            usable,
+            0,
+            0,
+            None
+        ));
+        assert!(!deliver(
+            &mut frame,
+            Frame::default(),
+            65,
+            usable,
+            0,
+            0,
+            None
+        ));
     }
 
     #[test]

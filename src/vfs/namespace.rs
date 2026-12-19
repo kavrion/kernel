@@ -126,7 +126,7 @@ pub(crate) fn with_vfs_read<R>(f: impl FnOnce(&Vfs) -> KernelResult<R>) -> Kerne
 
 /// Clone the mount covering `path` in the calling process's namespace.
 pub(crate) fn mount_snapshot_current(path: &str) -> KernelResult<(MountPoint, String)> {
-    with_vfs_read(|vfs| vfs.mount_snapshot(path))
+    with_vfs_read(|vfs| vfs.mount_snapshot_absolute(path))
 }
 
 /// Clone the visible mount table of the calling process's namespace.

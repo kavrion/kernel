@@ -29,7 +29,7 @@
 //! descriptor is closed while the task sleeps.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
@@ -38,6 +38,7 @@ use kernel_core::{KernelError, KernelResult};
 use crate::fd::{EpollState, Eventfd, Inotify, Pipe, PipeReadEnd, PipeWriteEnd, Signalfd, Timerfd};
 use crate::net::NetSocket;
 use crate::pty::{PtyPair, PtySide};
+use crate::syscall::select::SelectState;
 use kernel_fs::vfs::CacheId;
 
 use super::MAX_PROCESSES;
@@ -53,7 +54,7 @@ mod tests;
 
 pub(crate) use accept::block_on_net_accept;
 pub(crate) use complete::complete_pending;
-pub(crate) use deadline::{next_io_deadline, wake_expired_io};
+pub(crate) use deadline::{IdleAction, idle_action, next_io_deadline, wait_until, wake_expired_io};
 pub(crate) use signal_wait::{complete_signal_wait, signal_wait_siginfo};
 
 /// A syscall waiting for an external event before it can return.
@@ -184,6 +185,8 @@ pub enum Pending {
         maxevents: u64,
         deadline: Option<u64>,
     },
+    /// `select`/`pselect6` blocked until a descriptor is ready or timeouts.
+    Select { state: Arc<SelectState> },
     /// `flock` blocked on a conflicting open-file-description lock.
     Flock {
         key: CacheId,
@@ -484,6 +487,9 @@ impl PartialEq for Pending {
                     && left_maxevents == right_maxevents
                     && left_deadline == right_deadline
             }
+            (Self::Select { state: left }, Self::Select { state: right }) => {
+                Arc::ptr_eq(left, right)
+            }
             _ => false,
         }
     }
@@ -504,6 +510,178 @@ pub(crate) enum PipeWaiter {
 /// tables and the signal actions.
 pub(super) static PENDING: SpinLock<[Option<Pending>; MAX_PROCESSES]> =
     SpinLock::new([const { None }; MAX_PROCESSES]);
+
+/// Number of `u64` words covering every process slot.
+const SLOT_WORDS: usize = MAX_PROCESSES.div_ceil(64);
+
+/// Lock-free occupancy summary of [`PENDING`].
+///
+/// The syscall-exit fast path needs to know whether the running slot has a
+/// pending operation and whether any readiness waiter exists without taking
+/// `PENDING`. The bitmask and counters are maintained by [`set_pending`],
+/// [`take_pending`] and [`clear_pending`], which are the only mutators of the
+/// table, so they always match the locked contents.
+static PENDING_SLOTS: [AtomicU64; SLOT_WORDS] = [const { AtomicU64::new(0) }; SLOT_WORDS];
+/// Total occupied pending slots, maintained with every insert/remove.
+static PENDING_TOTAL: AtomicUsize = AtomicUsize::new(0);
+/// Slots waiting on `poll`/`epoll_wait`/`select` readiness.
+static POLL_WAITERS: AtomicUsize = AtomicUsize::new(0);
+/// Slots that can be woken by network activity.
+static NET_WAITERS: AtomicUsize = AtomicUsize::new(0);
+/// Slots that can be woken by serial-console input.
+static CONSOLE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Readiness classes a pending operation belongs to.
+#[derive(Clone, Copy)]
+struct PendingClass {
+    poll: bool,
+    net: bool,
+    console: bool,
+}
+
+impl PendingClass {
+    const NONE: Self = Self {
+        poll: false,
+        net: false,
+        console: false,
+    };
+
+    fn of(pending: &Pending) -> Self {
+        match pending {
+            Pending::Poll { .. } | Pending::Epoll { .. } | Pending::Select { .. } => Self {
+                poll: true,
+                net: true,
+                console: true,
+            },
+            Pending::NetRead { .. } | Pending::NetAccept { .. } => Self {
+                poll: false,
+                net: true,
+                console: false,
+            },
+            Pending::ConsoleRead { .. } => Self {
+                poll: false,
+                net: false,
+                console: true,
+            },
+            Pending::Wait { .. }
+            | Pending::WaitId { .. }
+            | Pending::Vfork { .. }
+            | Pending::Futex { .. }
+            | Pending::SignalWait { .. }
+            | Pending::PipeRead { .. }
+            | Pending::PipeWrite { .. }
+            | Pending::EventfdRead { .. }
+            | Pending::SignalfdRead { .. }
+            | Pending::InotifyRead { .. }
+            | Pending::TimerfdRead { .. }
+            | Pending::PtyRead { .. }
+            | Pending::PtyWrite { .. }
+            | Pending::Flock { .. } => Self::NONE,
+        }
+    }
+}
+
+fn adjust_counter(counter: &AtomicUsize, old: bool, new: bool) {
+    if old && !new {
+        let _ = counter.try_update(Ordering::AcqRel, Ordering::Relaxed, |value| {
+            Some(value.saturating_sub(1))
+        });
+    } else if !old && new {
+        counter.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn set_slot_bit(slot: usize) {
+    if slot < MAX_PROCESSES {
+        PENDING_SLOTS[slot / 64].fetch_or(1u64 << (slot % 64), Ordering::AcqRel);
+    }
+}
+
+fn clear_slot_bit(slot: usize) {
+    if slot < MAX_PROCESSES {
+        PENDING_SLOTS[slot / 64].fetch_and(!(1u64 << (slot % 64)), Ordering::AcqRel);
+    }
+}
+
+fn note_insert(slot: usize, old: Option<PendingClass>, new: PendingClass) {
+    let old_class = old.unwrap_or(PendingClass::NONE);
+    if old.is_none() {
+        set_slot_bit(slot);
+        PENDING_TOTAL.fetch_add(1, Ordering::AcqRel);
+    }
+    adjust_counter(&POLL_WAITERS, old_class.poll, new.poll);
+    adjust_counter(&NET_WAITERS, old_class.net, new.net);
+    adjust_counter(&CONSOLE_WAITERS, old_class.console, new.console);
+}
+
+fn note_remove(slot: usize, removed: PendingClass) {
+    clear_slot_bit(slot);
+    let _ = PENDING_TOTAL.try_update(Ordering::AcqRel, Ordering::Relaxed, |value| {
+        Some(value.saturating_sub(1))
+    });
+    adjust_counter(&POLL_WAITERS, removed.poll, false);
+    adjust_counter(&NET_WAITERS, removed.net, false);
+    adjust_counter(&CONSOLE_WAITERS, removed.console, false);
+}
+
+/// Lock-free check for a pending operation on `slot`.
+pub(crate) fn has_pending_fast(slot: usize) -> bool {
+    if slot >= MAX_PROCESSES {
+        return false;
+    }
+    (PENDING_SLOTS[slot / 64].load(Ordering::Acquire) & (1u64 << (slot % 64))) != 0
+}
+
+/// Whether any process waits on `poll`/`epoll`/`select` readiness.
+pub(crate) fn any_poll_waiters() -> bool {
+    POLL_WAITERS.load(Ordering::Acquire) != 0
+}
+
+/// Whether any process can be woken by network activity.
+pub(crate) fn any_net_waiters() -> bool {
+    NET_WAITERS.load(Ordering::Acquire) != 0
+}
+
+/// Whether any process can be woken by serial-console input.
+pub(crate) fn any_console_waiters() -> bool {
+    CONSOLE_WAITERS.load(Ordering::Acquire) != 0
+}
+
+/// Number of occupied pending slots. Test-only observability helper.
+#[cfg(test)]
+pub(crate) fn pending_total() -> usize {
+    PENDING_TOTAL.load(Ordering::Acquire)
+}
+
+/// Recompute the lock-free summary from the locked table.
+///
+/// Test-only recovery hook used when a test resets the table directly.
+#[cfg(test)]
+pub(crate) fn resync_summary() {
+    let table = PENDING.lock();
+    let mut total = 0usize;
+    let mut poll = 0usize;
+    let mut net = 0usize;
+    let mut console = 0usize;
+    for word in &PENDING_SLOTS {
+        word.store(0, Ordering::Release);
+    }
+    for (slot, entry) in table.iter().enumerate() {
+        let Some(pending) = entry.as_ref() else {
+            continue;
+        };
+        total += 1;
+        set_slot_bit(slot);
+        let class = PendingClass::of(pending);
+        poll += usize::from(class.poll);
+        net += usize::from(class.net);
+        console += usize::from(class.console);
+    }
+    PENDING_TOTAL.store(total, Ordering::Release);
+    POLL_WAITERS.store(poll, Ordering::Release);
+    NET_WAITERS.store(net, Ordering::Release);
+    CONSOLE_WAITERS.store(console, Ordering::Release);
+}
 
 /// Set while [`complete_pending`](complete::complete_pending) holds
 /// `PROCESSES`.
@@ -547,12 +725,16 @@ pub(super) enum PendingOutcome {
 /// second operation can be lost. Any replaced entry is dropped after the
 /// pending lock is released.
 pub fn set_pending(slot: usize, pending: Pending) -> bool {
+    let new_class = PendingClass::of(&pending);
     let replaced = {
         let mut table = PENDING.lock();
-        match table.get_mut(slot) {
-            Some(entry) => entry.replace(pending),
-            None => return false,
-        }
+        let Some(entry) = table.get_mut(slot) else {
+            return false;
+        };
+        let old_class = entry.as_ref().map(PendingClass::of);
+        let replaced = entry.replace(pending);
+        note_insert(slot, old_class, new_class);
+        replaced
     };
     drop(replaced);
     true
@@ -560,12 +742,18 @@ pub fn set_pending(slot: usize, pending: Pending) -> bool {
 
 /// Remove and return the pending operation of `slot`.
 pub fn take_pending(slot: usize) -> Option<Pending> {
-    PENDING.lock().get_mut(slot).and_then(Option::take)
+    let mut table = PENDING.lock();
+    let entry = table.get_mut(slot)?;
+    let removed = entry.take();
+    if let Some(pending) = removed.as_ref() {
+        note_remove(slot, PendingClass::of(pending));
+    }
+    removed
 }
 
 /// Whether `slot` currently has a pending operation.
 pub fn has_pending(slot: usize) -> bool {
-    PENDING.lock().get(slot).is_some_and(Option::is_some)
+    has_pending_fast(slot)
 }
 
 /// Copy the pending operation of `slot`, if any.
@@ -577,7 +765,11 @@ pub fn pending(slot: usize) -> Option<Pending> {
 pub fn clear_pending(slot: usize) {
     let removed = {
         let mut table = PENDING.lock();
-        table.get_mut(slot).and_then(Option::take)
+        let removed = table.get_mut(slot).and_then(Option::take);
+        if let Some(pending) = removed.as_ref() {
+            note_remove(slot, PendingClass::of(pending));
+        }
+        removed
     };
     drop(removed);
 }
@@ -758,6 +950,11 @@ pub(crate) fn block_on_poll(fds_ptr: u64, nfds: u64, deadline: Option<u64>) -> K
     })
 }
 
+/// Block the current process on `select`/`pselect6`.
+pub(crate) fn block_on_select(state: Arc<SelectState>) -> KernelResult<()> {
+    block_on_io(Pending::Select { state })
+}
+
 /// Block the current process on `epoll_wait`/`epoll_pwait`.
 pub(crate) fn block_on_epoll(
     state: Arc<EpollState>,
@@ -786,7 +983,8 @@ pub(super) fn wake_console_waiters_locked(table: &mut ProcessTable) {
     for (slot, entry) in pending.iter().enumerate() {
         if !matches!(
             entry,
-            Some(Pending::ConsoleRead { .. }) | Some(Pending::Poll { .. } | Pending::Epoll { .. })
+            Some(Pending::ConsoleRead { .. })
+                | Some(Pending::Poll { .. } | Pending::Epoll { .. } | Pending::Select { .. })
         ) {
             continue;
         }
@@ -800,6 +998,9 @@ pub(super) fn wake_console_waiters_locked(table: &mut ProcessTable) {
 
 /// Whether any process is blocked reading the serial console.
 pub(crate) fn has_console_waiters(table: &ProcessTable) -> bool {
+    if !any_console_waiters() {
+        return false;
+    }
     let pending = PENDING.lock();
     pending.iter().enumerate().any(|(slot, entry)| {
         matches!(entry, Some(Pending::ConsoleRead { .. }))
@@ -898,7 +1099,9 @@ fn wake_pipe_waiters_locked(table: &mut ProcessTable, pipe: &Arc<Pipe>, waiter: 
             // Poll and epoll waiters can depend on any descriptor. Waking all
             // of them is cheap at MAX_PROCESSES and their completion
             // re-evaluates readiness before deciding to block again.
-            (_, Some(Pending::Poll { .. } | Pending::Epoll { .. })) => true,
+            (_, Some(Pending::Poll { .. } | Pending::Epoll { .. } | Pending::Select { .. })) => {
+                true
+            }
             _ => false,
         };
         if !matches {
@@ -937,7 +1140,7 @@ fn wake_eventfd_waiters_locked(table: &mut ProcessTable, eventfd: &Arc<Eventfd>)
                 eventfd: entry_eventfd,
                 ..
             }) => Arc::ptr_eq(entry_eventfd, eventfd),
-            Some(Pending::Poll { .. } | Pending::Epoll { .. }) => true,
+            Some(Pending::Poll { .. } | Pending::Epoll { .. } | Pending::Select { .. }) => true,
             _ => false,
         };
         if !matches {
@@ -963,7 +1166,12 @@ pub(crate) fn wake_signalfd_waiters(table: &mut ProcessTable) {
     for (slot, entry) in pending.iter().enumerate() {
         let matches = matches!(
             entry,
-            Some(Pending::SignalfdRead { .. } | Pending::Poll { .. } | Pending::Epoll { .. })
+            Some(
+                Pending::SignalfdRead { .. }
+                    | Pending::Poll { .. }
+                    | Pending::Epoll { .. }
+                    | Pending::Select { .. }
+            )
         );
         if !matches {
             continue;
@@ -989,7 +1197,12 @@ pub(crate) fn wake_inotify_waiters() {
     for (slot, entry) in pending.iter().enumerate() {
         let matches = matches!(
             entry,
-            Some(Pending::InotifyRead { .. } | Pending::Poll { .. } | Pending::Epoll { .. })
+            Some(
+                Pending::InotifyRead { .. }
+                    | Pending::Poll { .. }
+                    | Pending::Epoll { .. }
+                    | Pending::Select { .. }
+            )
         );
         if !matches {
             continue;
@@ -1015,7 +1228,7 @@ pub(crate) fn wake_net_waiters() {
         let matches = matches!(
             entry,
             Some(Pending::NetRead { .. } | Pending::NetAccept { .. })
-                | Some(Pending::Poll { .. } | Pending::Epoll { .. })
+                | Some(Pending::Poll { .. } | Pending::Epoll { .. } | Pending::Select { .. })
         );
         if !matches {
             continue;
@@ -1047,7 +1260,10 @@ pub(super) fn wake_poll_waiters_locked(table: &mut ProcessTable) {
     crate::fd::note_activity();
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {
-        if !matches!(entry, Some(Pending::Poll { .. } | Pending::Epoll { .. })) {
+        if !matches!(
+            entry,
+            Some(Pending::Poll { .. } | Pending::Epoll { .. } | Pending::Select { .. })
+        ) {
             continue;
         }
         if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
@@ -1065,12 +1281,15 @@ pub(super) fn wake_poll_waiters_locked(table: &mut ProcessTable) {
 /// retries completion. `Poll`/`Epoll` are included because they may watch a
 /// socket even when their own timeout is absent.
 pub(crate) fn has_net_waiters(table: &ProcessTable) -> bool {
+    if !any_net_waiters() {
+        return false;
+    }
     let pending = PENDING.lock();
     pending.iter().enumerate().any(|(slot, entry)| {
         matches!(
             entry,
             Some(Pending::NetRead { .. } | Pending::NetAccept { .. })
-                | Some(Pending::Poll { .. } | Pending::Epoll { .. })
+                | Some(Pending::Poll { .. } | Pending::Epoll { .. } | Pending::Select { .. })
         ) && table
             .slots
             .get(slot)
@@ -1101,7 +1320,7 @@ pub(super) fn wake_pty_waiters_locked(table: &mut ProcessTable, pair: &Arc<PtyPa
             | Some(Pending::PtyWrite {
                 pair: entry_pair, ..
             }) => Arc::ptr_eq(entry_pair, pair),
-            Some(Pending::Poll { .. } | Pending::Epoll { .. }) => true,
+            Some(Pending::Poll { .. } | Pending::Epoll { .. } | Pending::Select { .. }) => true,
             _ => false,
         };
         if !matches {

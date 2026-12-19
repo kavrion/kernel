@@ -1,9 +1,9 @@
 //! Kernel block-layer adapter for the global virtio-blk driver.
 //!
 //! Both directions translate whole blocks into sector requests and split them
-//! into chunks of at most [`MAX_BULK_REQUEST_BYTES`] (64 sectors, 32 KiB). The
-//! driver itself lowers the chunk size to 4 KiB when its optional bulk DMA
-//! buffer could not be allocated. The legacy device has no negotiated flush
+//! into chunks of at most [`MAX_BULK_REQUEST_BYTES`] (2048 sectors, 1 MiB).
+//! The driver itself lowers the chunk size to the largest bulk DMA buffer it
+//! could allocate (1 MiB down to 32 KiB) or 4 KiB as a last resort. The legacy device has no negotiated flush
 //! feature, so the default no-op `flush` is used: requests complete
 //! synchronously through the used ring and the host persists the image when
 //! QEMU exits.
@@ -114,18 +114,24 @@ mod tests {
         use super::super::{MAX_REQUEST_BYTES, validate_request, validate_request_with_limit};
 
         let bulk = MAX_BULK_REQUEST_BYTES;
-        assert_eq!(bulk, 64 * SECTOR_SIZE);
+        assert_eq!(bulk, 2048 * SECTOR_SIZE);
         assert_eq!(
             validate_request(1024, 0, MAX_REQUEST_BYTES + SECTOR_SIZE),
             Err(KernelError::InvalidArgument)
         );
+        let bulk_sectors = (MAX_BULK_REQUEST_BYTES / SECTOR_SIZE) as u64;
         assert_eq!(
-            validate_request_with_limit(1024, 0, MAX_BULK_REQUEST_BYTES, MAX_BULK_REQUEST_BYTES),
+            validate_request_with_limit(
+                bulk_sectors,
+                0,
+                MAX_BULK_REQUEST_BYTES,
+                MAX_BULK_REQUEST_BYTES
+            ),
             Ok(())
         );
         assert_eq!(
             validate_request_with_limit(
-                1024,
+                bulk_sectors,
                 0,
                 MAX_BULK_REQUEST_BYTES + SECTOR_SIZE,
                 MAX_BULK_REQUEST_BYTES

@@ -14,7 +14,8 @@ use kernel_core::{KernelError, KernelResult};
 use kernel_net::unix::{UnixAddr, UnixSocketType};
 
 use super::{
-    Ipv4Addr, NetlinkSocket, SockOptValue, TcpSocket, TimestampState, UdpSocket, UnixSocket,
+    IcmpSocket, Ipv4Addr, NetlinkSocket, SockOptValue, TcpSocket, TimestampState, UdpSocket,
+    UnixSocket,
 };
 
 /// Network socket behind one descriptor: UDP datagrams, a TCP stream, a
@@ -22,6 +23,8 @@ use super::{
 pub enum NetSocket {
     /// Datagram socket.
     Udp(UdpSocket),
+    /// ICMP ping (`SOCK_DGRAM`) or raw (`SOCK_RAW`) socket.
+    Icmp(IcmpSocket),
     /// Stream socket (client, listener or accepted connection).
     Tcp(TcpSocket),
     /// Local socket (pair, datagram or stream listener/connection).
@@ -93,6 +96,10 @@ impl NetSocket {
                 Some((_, _, len)) => Ok(len),
                 None => Err(KernelError::WouldBlock),
             },
+            Self::Icmp(socket) => match socket.recv(buf)? {
+                Some((_, _, len)) => Ok(len),
+                None => Err(KernelError::WouldBlock),
+            },
             Self::Tcp(socket) => socket.read(buf),
             Self::Unix(socket) => socket.read(buf),
             Self::Netlink(socket) => socket.recv(buf),
@@ -106,6 +113,7 @@ impl NetSocket {
     pub fn recv_from(&self, buf: &mut [u8]) -> KernelResult<Option<(Ipv4Addr, u16, usize)>> {
         match self {
             Self::Udp(socket) => socket.recv_from(buf),
+            Self::Icmp(socket) => socket.recv_from(buf),
             Self::Tcp(_) | Self::Unix(_) | Self::Netlink(_) => {
                 Err(KernelError::Abi(Errno::EOPNOTSUPP))
             }
@@ -119,7 +127,7 @@ impl NetSocket {
     ) -> KernelResult<Option<(Option<UnixAddr>, usize)>> {
         match self {
             Self::Unix(socket) => socket.recv_from(buf),
-            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) => {
+            Self::Udp(_) | Self::Icmp(_) | Self::Tcp(_) | Self::Netlink(_) => {
                 Err(KernelError::Abi(Errno::EOPNOTSUPP))
             }
         }
@@ -128,7 +136,9 @@ impl NetSocket {
     /// Put a stream socket in passive mode; `EOPNOTSUPP` on datagrams.
     pub fn listen(&self, backlog: usize) -> KernelResult<()> {
         match self {
-            Self::Udp(_) | Self::Netlink(_) => Err(KernelError::Abi(Errno::EOPNOTSUPP)),
+            Self::Udp(_) | Self::Icmp(_) | Self::Netlink(_) => {
+                Err(KernelError::Abi(Errno::EOPNOTSUPP))
+            }
             Self::Tcp(socket) => socket.listen(backlog),
             Self::Unix(socket) => socket.listen(backlog),
         }
@@ -137,7 +147,9 @@ impl NetSocket {
     /// Pop an accepted connection; `EOPNOTSUPP` on datagrams.
     pub fn accept(&self, nonblock: bool) -> KernelResult<Option<AcceptedSocket>> {
         match self {
-            Self::Udp(_) | Self::Netlink(_) => Err(KernelError::Abi(Errno::EOPNOTSUPP)),
+            Self::Udp(_) | Self::Icmp(_) | Self::Netlink(_) => {
+                Err(KernelError::Abi(Errno::EOPNOTSUPP))
+            }
             Self::Tcp(socket) => socket
                 .accept(nonblock)
                 .map(|accepted| accepted.map(AcceptedSocket::Tcp)),
@@ -161,6 +173,7 @@ impl NetSocket {
                 socket.send(data)?;
                 Ok(data.len())
             }
+            Self::Icmp(socket) => socket.send(data),
             Self::Tcp(socket) => socket.send(data),
             Self::Unix(socket) => socket.write(data),
             Self::Netlink(socket) => {
@@ -174,7 +187,7 @@ impl NetSocket {
     pub fn send_unix_to(&self, addr: &UnixAddr, data: &[u8]) -> KernelResult<usize> {
         match self {
             Self::Unix(socket) => socket.send_to(addr, data),
-            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) => {
+            Self::Udp(_) | Self::Icmp(_) | Self::Tcp(_) | Self::Netlink(_) => {
                 Err(KernelError::Abi(Errno::EOPNOTSUPP))
             }
         }
@@ -183,7 +196,7 @@ impl NetSocket {
     /// `shutdown(2)` dispatched to the concrete socket.
     pub fn shutdown(&self, how: u64) -> KernelResult<()> {
         match self {
-            Self::Udp(_) | Self::Netlink(_) => Ok(()),
+            Self::Udp(_) | Self::Icmp(_) | Self::Netlink(_) => Ok(()),
             Self::Tcp(socket) => socket.shutdown(how),
             Self::Unix(socket) => socket.shutdown(how),
         }
@@ -193,6 +206,7 @@ impl NetSocket {
     pub fn readable(&self) -> bool {
         match self {
             Self::Udp(socket) => socket.readable(),
+            Self::Icmp(socket) => socket.readable(),
             Self::Tcp(socket) => socket.readable(),
             Self::Unix(socket) => socket.readable(),
             Self::Netlink(socket) => socket.readable(),
@@ -203,6 +217,7 @@ impl NetSocket {
     pub fn writable(&self) -> bool {
         match self {
             Self::Udp(socket) => socket.writable(),
+            Self::Icmp(socket) => socket.writable(),
             Self::Tcp(socket) => socket.writable(),
             Self::Unix(socket) => socket.writable(),
             Self::Netlink(socket) => socket.writable(),
@@ -212,7 +227,7 @@ impl NetSocket {
     /// `POLLHUP` readiness; only local streams report a peer close.
     pub fn hangup(&self) -> bool {
         match self {
-            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) => false,
+            Self::Udp(_) | Self::Icmp(_) | Self::Tcp(_) | Self::Netlink(_) => false,
             Self::Unix(socket) => socket.hangup(),
         }
     }
@@ -221,6 +236,7 @@ impl NetSocket {
     pub fn local_addr(&self) -> Option<(Ipv4Addr, u16)> {
         match self {
             Self::Udp(socket) => socket.local_addr(),
+            Self::Icmp(socket) => socket.local_addr(),
             Self::Tcp(socket) => socket.local_addr(),
             Self::Unix(_) | Self::Netlink(_) => None,
         }
@@ -230,6 +246,7 @@ impl NetSocket {
     pub fn peer_addr(&self) -> Option<(Ipv4Addr, u16)> {
         match self {
             Self::Udp(socket) => socket.peer_addr(),
+            Self::Icmp(socket) => socket.peer_addr(),
             Self::Tcp(socket) => socket.peer_addr(),
             Self::Unix(_) | Self::Netlink(_) => None,
         }
@@ -239,7 +256,7 @@ impl NetSocket {
     pub fn local_unix(&self) -> Option<UnixAddr> {
         match self {
             Self::Unix(socket) => socket.local_addr(),
-            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) => None,
+            Self::Udp(_) | Self::Icmp(_) | Self::Tcp(_) | Self::Netlink(_) => None,
         }
     }
 
@@ -247,7 +264,7 @@ impl NetSocket {
     pub fn peer_unix(&self) -> Option<UnixAddr> {
         match self {
             Self::Unix(socket) => socket.peer_addr(),
-            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) => None,
+            Self::Udp(_) | Self::Icmp(_) | Self::Tcp(_) | Self::Netlink(_) => None,
         }
     }
 
@@ -255,6 +272,7 @@ impl NetSocket {
     pub fn is_connected(&self) -> bool {
         match self {
             Self::Udp(_) | Self::Netlink(_) => false,
+            Self::Icmp(socket) => socket.peer_addr().is_some(),
             Self::Tcp(socket) => socket.peer_addr().is_some(),
             Self::Unix(socket) => socket.is_connected(),
         }
@@ -263,7 +281,7 @@ impl NetSocket {
     /// Whether a stream socket is listening.
     pub fn is_listening(&self) -> bool {
         match self {
-            Self::Udp(_) | Self::Netlink(_) => false,
+            Self::Udp(_) | Self::Icmp(_) | Self::Netlink(_) => false,
             Self::Tcp(socket) => socket.is_listening(),
             Self::Unix(socket) => socket.is_listening(),
         }
@@ -273,25 +291,29 @@ impl NetSocket {
     pub fn unix_kind(&self) -> Option<UnixSocketType> {
         match self {
             Self::Unix(socket) => Some(socket.kind()),
-            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) => None,
+            Self::Udp(_) | Self::Icmp(_) | Self::Tcp(_) | Self::Netlink(_) => None,
         }
     }
 
     /// Stored non-blocking state.
     pub fn nonblock(&self) -> bool {
         match self {
+            Self::Udp(socket) => socket.nonblock(),
+            Self::Tcp(socket) => socket.nonblock(),
             Self::Unix(socket) => socket.nonblock(),
+            Self::Icmp(socket) => socket.nonblock(),
             Self::Netlink(socket) => socket.nonblock(),
-            Self::Udp(_) | Self::Tcp(_) => false,
         }
     }
 
-    /// Store `O_NONBLOCK`/`SOCK_NONBLOCK`; a no-op for IP sockets.
+    /// Store `O_NONBLOCK`/`SOCK_NONBLOCK` on the shared socket description.
     pub fn set_nonblock(&self, nonblock: bool) {
         match self {
+            Self::Udp(socket) => socket.set_nonblock(nonblock),
+            Self::Tcp(socket) => socket.set_nonblock(nonblock),
             Self::Unix(socket) => socket.set_nonblock(nonblock),
+            Self::Icmp(socket) => socket.set_nonblock(nonblock),
             Self::Netlink(socket) => socket.set_nonblock(nonblock),
-            Self::Udp(_) | Self::Tcp(_) => {}
         }
     }
 
@@ -299,6 +321,7 @@ impl NetSocket {
     pub fn set_option(&self, level: u64, optname: u64, value: SockOptValue) -> Result<(), Errno> {
         match self {
             Self::Udp(socket) => socket.set_option(level, optname, value),
+            Self::Icmp(socket) => socket.set_option(level, optname, value),
             Self::Tcp(socket) => socket.set_option(level, optname, value),
             Self::Unix(socket) => socket.set_option(level, optname, value),
             Self::Netlink(socket) => socket.set_option(level, optname, value),
@@ -309,6 +332,7 @@ impl NetSocket {
     pub fn get_option(&self, level: u64, optname: u64) -> Result<SockOptValue, Errno> {
         match self {
             Self::Udp(socket) => socket.get_option(level, optname),
+            Self::Icmp(socket) => socket.get_option(level, optname),
             Self::Tcp(socket) => socket.get_option(level, optname),
             Self::Unix(socket) => socket.get_option(level, optname),
             Self::Netlink(socket) => socket.get_option(level, optname),
@@ -319,6 +343,7 @@ impl NetSocket {
     pub fn timestamp_state(&self) -> TimestampState {
         match self {
             Self::Udp(socket) => socket.timestamp_state(),
+            Self::Icmp(socket) => socket.timestamp_state(),
             Self::Tcp(socket) => socket.timestamp_state(),
             Self::Unix(socket) => socket.timestamp_state(),
             Self::Netlink(socket) => socket.timestamp_state(),
@@ -330,7 +355,7 @@ impl NetSocket {
         match self {
             Self::Unix(socket) => socket.passcred(),
             Self::Netlink(socket) => socket.passcred(),
-            Self::Udp(_) | Self::Tcp(_) => false,
+            Self::Udp(_) | Self::Icmp(_) | Self::Tcp(_) => false,
         }
     }
 
@@ -338,7 +363,15 @@ impl NetSocket {
     pub fn peer_cred(&self) -> Option<Ucred> {
         match self {
             Self::Unix(socket) => Some(socket.peer_cred()),
-            Self::Udp(_) | Self::Tcp(_) | Self::Netlink(_) => None,
+            Self::Udp(_) | Self::Icmp(_) | Self::Tcp(_) | Self::Netlink(_) => None,
+        }
+    }
+
+    /// `SO_PEERGROUPS` supplementary groups of the connected `AF_UNIX` peer.
+    pub fn peer_groups(&self) -> Option<alloc::vec::Vec<u32>> {
+        match self {
+            Self::Unix(socket) => socket.peer_groups(),
+            Self::Udp(_) | Self::Icmp(_) | Self::Tcp(_) | Self::Netlink(_) => None,
         }
     }
 }
@@ -347,6 +380,7 @@ impl core::fmt::Debug for NetSocket {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Udp(_) => f.write_str("NetSocket::Udp"),
+            Self::Icmp(_) => f.write_str("NetSocket::Icmp"),
             Self::Tcp(_) => f.write_str("NetSocket::Tcp"),
             Self::Unix(_) => f.write_str("NetSocket::Unix"),
             Self::Netlink(_) => f.write_str("NetSocket::Netlink"),

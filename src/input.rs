@@ -39,6 +39,7 @@
 
 #[cfg(all(target_arch = "x86_64", not(test)))]
 use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -46,22 +47,24 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use kernel_abi::Errno;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
-use kernel_drivers::virtio_input::{self, VirtioInput};
+use kernel_drivers::virtio_input::VirtioInput;
 use kernel_fs::char::CharDevice;
 #[cfg(all(target_arch = "x86_64", not(test)))]
 use kernel_fs::devfs;
-use kernel_gfx::input::{EventQueue, InputEvent, PushOutcome};
+use kernel_gfx::input::{EventQueue, InputEvent};
 
+mod clients;
 mod evdev;
 mod ioctl;
 mod probe;
 mod queue;
 mod xhci;
 
+use clients::{ClientQueue, EventBroadcast, QueueSink, XhciQueueSink};
 #[cfg(test)]
 pub(super) use evdev::KEY_BITS_BYTES;
 pub(super) use evdev::{EV_BITS_BYTES, InputClass, InputInfo, MAX_NAME_BYTES};
-use evdev::{EvdevState, observe_event, public_event};
+use evdev::{EvdevState, split_monotonic_nanos};
 use ioctl::DEFAULT_CLOCK;
 use queue::ModernInputQueue;
 
@@ -103,10 +106,12 @@ enum Backend {
     Xhci(xhci::XhciInput),
 }
 
-/// Global input state: optional backend, shared queue, metadata and evdev state.
+/// Global input state: optional backend, per-open client queues, metadata and
+/// evdev state.
 struct Input {
     backend: Option<Backend>,
     queue: EventQueue,
+    clients: Vec<Arc<ClientQueue>>,
     info: InputInfo,
     state: EvdevState,
     grab: Option<u64>,
@@ -117,15 +122,17 @@ impl Input {
         Self {
             backend: Some(backend),
             queue: EventQueue::with_who(INPUT_WHO),
+            clients: Vec::new(),
             info,
             state: EvdevState::new(),
             grab: None,
         }
     }
 
-    /// Drain every completed device buffer into the shared queue.
+    /// Drain every completed device buffer and broadcast it to all open
+    /// per-file client queues.
     ///
-    /// Returns `true` when at least one evdev event was queued. Transport
+    /// Returns `true` when at least one evdev event was decoded. Transport
     /// errors are swallowed after flushing the recycled descriptors: the next
     /// timer tick retries, and a permanently broken device simply stops
     /// producing events instead of spamming the console.
@@ -133,19 +140,26 @@ impl Input {
         let Input {
             backend,
             queue,
+            clients,
             info,
             state,
-            grab: _,
+            grab,
         } = self;
         let Some(backend) = backend.as_mut() else {
             return false;
         };
         let (sec, usec) = split_monotonic_nanos(kernel_core::arch::monotonic_nanos());
-        queue.set_now(sec, usec);
+        let mut broadcast = EventBroadcast {
+            legacy: queue,
+            clients,
+            grab: *grab,
+            sec,
+            usec,
+        };
         match backend {
             Backend::Virtio(device) => {
                 let mut sink = QueueSink {
-                    queue,
+                    broadcast: &mut broadcast,
                     state,
                     abs_info: &mut info.abs_info,
                 };
@@ -159,7 +173,7 @@ impl Input {
             }
             Backend::Xhci(device) => {
                 let mut sink = XhciQueueSink {
-                    queue,
+                    broadcast: &mut broadcast,
                     state,
                     abs_info: &mut info.abs_info,
                 };
@@ -172,47 +186,59 @@ impl Input {
     }
 }
 
-/// [`xhci::HostEventSink`] adapter feeding the shared queue and state.
-struct XhciQueueSink<'a> {
-    queue: &'a mut EventQueue,
-    state: &'a mut EvdevState,
-    abs_info: &'a mut [evdev::InputAbsInfo; evdev::ABS_CNT],
-}
-
-impl kernel_drivers::xhci::HostEventSink for XhciQueueSink<'_> {
-    fn push_event(&mut self, type_: u16, code: u16, value: i32) -> bool {
-        let wire = virtio_input::VirtioInputEvent { type_, code, value };
-        observe_event(&wire, self.state, self.abs_info);
-        let input = public_event(wire);
-        match self.queue.push_now(input) {
-            PushOutcome::Queued => true,
-            PushOutcome::Dropped => {
-                self.state.dropped = self.state.dropped.saturating_add(1);
-                false
-            }
+/// Convert one driver snapshot into the public `kernel-fs` sysfs model.
+fn to_sysfs_info(info: &InputInfo) -> kernel_fs::sysfs::InputDeviceInfo {
+    let mut sysfs = kernel_fs::sysfs::InputDeviceInfo::new(&info_string(&info.name, info.name_len));
+    sysfs.phys = info_string(&info.phys, info.phys_len);
+    sysfs.uniq = info_string(&info.uniq, info.uniq_len);
+    sysfs.bustype = info.ids.bustype;
+    sysfs.vendor = info.ids.vendor;
+    sysfs.product = info.ids.product;
+    sysfs.version = info.ids.version;
+    sysfs.ev_bits = u64::from_le_bytes(info.ev_bits);
+    sysfs.key_bits = key_words(&info.key_bits);
+    sysfs.rel_bits = u64::from_le_bytes(info.rel_bits);
+    sysfs.abs_bits = u64::from_le_bytes(info.abs_bits);
+    sysfs.msc_bits = u64::from_le_bytes(info.msc_bits);
+    sysfs.sw_bits = u64::from_le_bytes(info.sw_bits);
+    sysfs.led_bits = u64::from_le_bytes(info.led_bits);
+    sysfs.snd_bits = u64::from_le_bytes(info.snd_bits);
+    sysfs.prop_bits = u64::from_le_bytes(info.prop_bits);
+    for (index, axis) in info.abs_info.iter().enumerate() {
+        if let Some(target) = sysfs.abs_info.get_mut(index) {
+            target.minimum = axis.minimum;
+            target.maximum = axis.maximum;
+            target.fuzz = axis.fuzz;
+            target.flat = axis.flat;
+            target.resolution = axis.resolution;
         }
     }
+    sysfs
 }
 
-/// [`virtio_input::EventSink`] adapter feeding the shared queue and state.
-struct QueueSink<'a> {
-    queue: &'a mut EventQueue,
-    state: &'a mut EvdevState,
-    abs_info: &'a mut [evdev::InputAbsInfo; evdev::ABS_CNT],
+fn info_string(bytes: &[u8], len: usize) -> String {
+    let end = len.min(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-impl virtio_input::EventSink for QueueSink<'_> {
-    fn push_event(&mut self, event: virtio_input::VirtioInputEvent) -> bool {
-        observe_event(&event, self.state, self.abs_info);
-        let input = public_event(event);
-        match self.queue.push_now(input) {
-            PushOutcome::Queued => true,
-            PushOutcome::Dropped => {
-                self.state.dropped = self.state.dropped.saturating_add(1);
-                false
-            }
+fn key_words(bytes: &[u8; evdev::KEY_BITS_BYTES]) -> [u64; evdev::KEY_BITS_BYTES / 8] {
+    let (chunks, _) = bytes.as_chunks::<8>();
+    let mut words = [0u64; evdev::KEY_BITS_BYTES / 8];
+    for (index, chunk) in chunks.iter().enumerate() {
+        if let Some(slot) = words.get_mut(index) {
+            *slot = u64::from_le_bytes(*chunk);
         }
     }
+    words
+}
+
+/// Live evdev inventory served to `/sys/class/input/eventN`.
+fn sysfs_input_devices() -> Vec<kernel_fs::sysfs::InputDeviceInfo> {
+    let guard = INPUTS.lock();
+    guard
+        .iter()
+        .map(|input| to_sysfs_info(&input.info))
+        .collect()
 }
 
 /// Probe and publish `/dev/input/event0` (and `/dev/input/event1`, ...) when
@@ -229,6 +255,7 @@ pub(crate) fn init() -> KernelResult<()> {
     {
         use kernel_core::console::Console;
 
+        kernel_fs::sysfs::set_input_devices_hook(sysfs_input_devices);
         if PRESENT.load(Ordering::Acquire) {
             return Err(KernelError::AlreadyExists);
         }
@@ -386,6 +413,27 @@ pub(crate) fn read_events(buffer: &mut [u8]) -> KernelResult<usize> {
     read_events_for(0, None, DEFAULT_CLOCK, buffer)
 }
 
+fn pop_queue_into(queue: &mut EventQueue, clock_id: i32, buffer: &mut [u8]) -> KernelResult<usize> {
+    let mut count = 0;
+    while (count + 1) * INPUT_EVENT_BYTES <= buffer.len() {
+        let Some(record) = queue.pop() else {
+            break;
+        };
+        let start = count * INPUT_EVENT_BYTES;
+        encode_event_clock(
+            &record.event,
+            clock_id,
+            &mut buffer[start..start + INPUT_EVENT_BYTES],
+        );
+        count += 1;
+    }
+    if count == 0 {
+        Err(KernelError::WouldBlock)
+    } else {
+        Ok(count * INPUT_EVENT_BYTES)
+    }
+}
+
 fn read_events_for(
     device: usize,
     file_id: Option<u64>,
@@ -405,24 +453,14 @@ fn read_events_for(
     {
         return Err(KernelError::WouldBlock);
     }
-    let mut count = 0;
-    while (count + 1) * INPUT_EVENT_BYTES <= buffer.len() {
-        let Some(record) = input.queue.pop() else {
-            break;
-        };
-        let start = count * INPUT_EVENT_BYTES;
-        encode_event_clock(
-            &record.event,
-            clock_id,
-            &mut buffer[start..start + INPUT_EVENT_BYTES],
-        );
-        count += 1;
+    let client =
+        file_id.and_then(|id| input.clients.iter().find(|client| client.id == id).cloned());
+    if let Some(client) = client {
+        drop(guard);
+        let mut queue = client.queue.lock();
+        return pop_queue_into(&mut queue, clock_id, buffer);
     }
-    if count == 0 {
-        Err(KernelError::WouldBlock)
-    } else {
-        Ok(count * INPUT_EVENT_BYTES)
-    }
+    pop_queue_into(&mut input.queue, clock_id, buffer)
 }
 
 /// Readiness of the event node for `poll` (legacy no-owner helper).
@@ -442,11 +480,16 @@ fn poll_ready_for(device: usize, file_id: Option<u64>, events: i16) -> i16 {
     {
         return 0;
     }
-    if events & POLLIN != 0 && !input.queue.is_empty() {
-        POLLIN
-    } else {
-        0
+    if events & POLLIN == 0 {
+        return 0;
     }
+    if let Some(client) =
+        file_id.and_then(|id| input.clients.iter().find(|client| client.id == id).cloned())
+    {
+        let ready = !client.queue.lock().is_empty();
+        return if ready { POLLIN } else { 0 };
+    }
+    if !input.queue.is_empty() { POLLIN } else { 0 }
 }
 
 /// Encode one queued event with the default monotonic clock.
@@ -475,14 +518,6 @@ fn encode_event_clock(event: &InputEvent, clock_id: i32, out: &mut [u8]) {
     slot[20..24].copy_from_slice(&event.value.to_le_bytes());
 }
 
-/// Split monotonic nanoseconds into seconds and microseconds for evdev.
-fn split_monotonic_nanos(nanos: u64) -> (i64, i64) {
-    let seconds = i64::try_from(nanos / 1_000_000_000).unwrap_or(i64::MAX);
-    let micros = (nanos % 1_000_000_000) / 1_000;
-    let micros = i64::try_from(micros).unwrap_or(0);
-    (seconds, micros)
-}
-
 /// Device-specific ioctl dispatcher (legacy no-owner wrapper for tests).
 #[cfg(test)]
 fn ioctl(request: u32, arg: u64) -> KernelResult<i64> {
@@ -500,6 +535,16 @@ fn release_grab(device: usize, file_id: u64) {
     }
 }
 
+/// Remove a closed file's client queue from `device`.
+fn unregister_client(device: usize, file_id: u64) {
+    let mut guard = INPUTS.lock();
+    if let Some(input) = guard.get_mut(device)
+        && let Some(index) = input.clients.iter().position(|client| client.id == file_id)
+    {
+        input.clients.swap_remove(index);
+    }
+}
+
 /// Per-open evdev file state: device index, unique id, timestamp clock.
 pub(crate) struct InputFile {
     device: usize,
@@ -509,9 +554,20 @@ pub(crate) struct InputFile {
 
 impl InputFile {
     fn new(device: usize) -> Self {
+        let id = allocate_file_id();
+        let client = Arc::new(ClientQueue {
+            id,
+            queue: SpinLock::new(EventQueue::with_who(INPUT_WHO)),
+        });
+        {
+            let mut guard = INPUTS.lock();
+            if let Some(input) = guard.get_mut(device) {
+                input.clients.push(client);
+            }
+        }
         Self {
             device,
-            id: allocate_file_id(),
+            id,
             clock_id: AtomicI32::new(DEFAULT_CLOCK),
         }
     }
@@ -548,6 +604,7 @@ impl CharDevice for InputFile {
 impl Drop for InputFile {
     fn drop(&mut self) {
         release_grab(self.device, self.id);
+        unregister_client(self.device, self.id);
     }
 }
 

@@ -29,12 +29,15 @@ mod namespace;
 mod net;
 mod poll;
 mod process;
+mod quota;
 mod seccomp;
-mod select;
+pub(crate) mod select;
 mod signal;
 mod splice;
+mod syslog;
 mod time;
 pub(crate) mod user;
+mod vector;
 mod xattr;
 
 #[cfg(test)]
@@ -63,8 +66,8 @@ use caps::{sys_capget, sys_capset};
 use clone3::sys_clone3;
 use close_range::sys_close_range;
 use compat::{
-    sys_kcmp, sys_sched_getparam, sys_sched_getscheduler, sys_sched_setparam,
-    sys_sched_setscheduler,
+    sys_kcmp, sys_sched_get_priority_max, sys_sched_get_priority_min, sys_sched_getparam,
+    sys_sched_getscheduler, sys_sched_setparam, sys_sched_setscheduler,
 };
 use cred::{
     sys_getgroups, sys_getresgid, sys_getresuid, sys_setfsgid, sys_setfsuid, sys_setgid,
@@ -73,29 +76,32 @@ use cred::{
 use fchdir::sys_fchdir;
 use flock::sys_flock;
 use fs::{
-    sys_access, sys_chdir, sys_chmod, sys_chown, sys_chroot, sys_close, sys_dup, sys_dup2,
-    sys_dup3, sys_faccessat, sys_faccessat2, sys_fallocate, sys_fchmod, sys_fchmodat,
+    sys_access, sys_chdir, sys_chmod, sys_chown, sys_chroot, sys_close, sys_creat, sys_dup,
+    sys_dup2, sys_dup3, sys_faccessat, sys_faccessat2, sys_fallocate, sys_fchmod, sys_fchmodat,
     sys_fchmodat2, sys_fchown, sys_fchownat, sys_fcntl, sys_fstat, sys_fstatfs, sys_fsync,
     sys_ftruncate, sys_getcwd, sys_getdents, sys_getdents64, sys_linkat, sys_lstat, sys_mkdir,
     sys_mkdirat, sys_mknod, sys_mknodat, sys_mount, sys_newfstatat, sys_openat, sys_pivot_root,
     sys_preadv, sys_pwrite64, sys_pwritev, sys_readlink, sys_readlinkat, sys_rename, sys_renameat,
-    sys_rmdir, sys_stat, sys_statfs, sys_statx, sys_symlinkat, sys_sync, sys_truncate, sys_umount2,
-    sys_unlink, sys_unlinkat, sys_utimensat,
+    sys_renameat2, sys_rmdir, sys_stat, sys_statfs, sys_statx, sys_symlinkat, sys_sync,
+    sys_truncate, sys_umount2, sys_unlink, sys_unlinkat, sys_utimensat,
 };
 use fs_extra::{sys_copy_file_range, sys_fadvise64, sys_openat2, sys_setxattrat};
 use futex::{sys_futex, sys_get_robust_list, sys_set_robust_list};
 use inotify::{sys_inotify_add_watch, sys_inotify_init, sys_inotify_init1, sys_inotify_rm_watch};
 use io::{
-    sys_ioctl, sys_lseek, sys_pipe, sys_pipe2, sys_pread64, sys_read, sys_readv, sys_sendfile,
-    sys_write, sys_writev,
+    sys_ioctl, sys_lseek, sys_pipe, sys_pipe2, sys_pread64, sys_read, sys_sendfile, sys_write,
 };
 use ioprio::{sys_ioprio_get, sys_ioprio_set};
 use misc::{
     sys_arch_prctl, sys_eventfd, sys_eventfd2, sys_getrandom, sys_keyctl, sys_memfd_create,
     sys_prctl, sys_reboot, sys_sysinfo, sys_uname,
 };
-use misc_extra::{sys_add_key, sys_bpf, sys_name_to_handle_at, sys_rseq};
-use mm::{sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_msync, sys_munmap};
+use misc_extra::{
+    sys_add_key, sys_bpf, sys_get_mempolicy, sys_ioperm, sys_name_to_handle_at, sys_rseq,
+};
+use mm::{
+    sys_brk, sys_madvise, sys_mincore, sys_mmap, sys_mprotect, sys_mremap, sys_msync, sys_munmap,
+};
 use mount_api::{
     sys_fsconfig, sys_fsmount, sys_fsopen, sys_fspick, sys_mount_setattr, sys_move_mount,
     sys_open_tree,
@@ -107,8 +113,8 @@ use net::{
     sys_shutdown, sys_socket, sys_socketpair,
 };
 use poll::{
-    sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait, sys_epoll_pwait2, sys_epoll_wait, sys_poll,
-    sys_ppoll,
+    sys_epoll_create, sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait, sys_epoll_pwait2,
+    sys_epoll_wait, sys_poll, sys_ppoll,
 };
 pub(crate) use process::inherit_priority;
 use process::{
@@ -116,6 +122,7 @@ use process::{
     sys_pidfd_send_signal, sys_prlimit64, sys_sched_getaffinity, sys_set_tid_address,
     sys_setpriority, sys_umask, sys_vhangup, sys_wait4, sys_waitid,
 };
+use quota::sys_quotactl_fd;
 use seccomp::{enforce as seccomp_enforce, sys_seccomp};
 use select::{sys_pselect6, sys_select};
 use signal::{
@@ -124,14 +131,18 @@ use signal::{
     sys_sigaltstack, sys_signalfd4, sys_tgkill,
 };
 use splice::sys_splice;
+use syslog::sys_syslog;
 pub(crate) use time::{
-    ALARM_SLOTS, next_alarm_deadline, take_expired_timers, tick_deadline_for, timespec_to_nanos,
+    ALARM_SLOTS, calibrated_nanos_per_tick, next_alarm_deadline, take_expired_timers,
+    tick_deadline_for, timespec_to_nanos,
 };
 use time::{
     sys_alarm, sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_getitimer,
     sys_getrusage, sys_gettimeofday, sys_nanosleep, sys_setitimer, sys_settimeofday, sys_time,
+    sys_timer_create, sys_timer_delete, sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime,
     sys_timerfd_create, sys_timerfd_gettime, sys_timerfd_settime,
 };
+use vector::{sys_readv, sys_writev};
 use xattr::{
     sys_fgetxattr, sys_flistxattr, sys_fremovexattr, sys_fsetxattr, sys_getxattr, sys_lgetxattr,
     sys_listxattr, sys_llistxattr, sys_lremovexattr, sys_lsetxattr, sys_removexattr, sys_setxattr,
@@ -243,8 +254,6 @@ pub const TIMER_TICKS_PER_SEC: u64 = 100;
 pub const REALTIME_EPOCH: i64 = kernel_core::time::FALLBACK_REALTIME_EPOCH;
 /// Nominal `clock_getres` resolution: one millisecond.
 const CLOCK_RESOLUTION_NS: i64 = 1_000_000;
-/// `TIMER_ABSTIME` flag accepted by `clock_nanosleep`.
-const TIMER_ABSTIME: u64 = 1;
 
 /// `mmap` flag bits (Linux x86_64).
 #[cfg(test)]
@@ -264,10 +273,27 @@ static RANDOM_STATE: AtomicU64 = AtomicU64::new(0);
 const RANDOM_FALLBACK_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 const XORSHIFT_MULTIPLIER: u64 = 0x2545_f491_4f6c_dd1d;
 
-/// Dispatch a syscall by number.
+/// Dispatch a syscall by number and account its kernel execution time.
 ///
 /// Arguments arrive raw and each implementation decodes the ones it needs.
+/// Once the real process table exists, the elapsed monotonic time between
+/// entry and return is charged to the caller's `stime`; blocking syscalls
+/// return immediately after installing their pending entry, so sleeping does
+/// not inflate system time.
 pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
+    if !crate::process::process_table_ready() {
+        return dispatch_inner(number, a1, a2, a3, a4, a5, a6);
+    }
+    let started = kernel_core::arch::monotonic_nanos();
+    let result = dispatch_inner(number, a1, a2, a3, a4, a5, a6);
+    let elapsed = kernel_core::arch::monotonic_nanos().saturating_sub(started);
+    if elapsed != 0 {
+        crate::process::account_system_nanos(elapsed);
+    }
+    result
+}
+
+fn dispatch_inner(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
     if let Some(result) = seccomp_enforce(number, a1, a2, a3, a4, a5, a6) {
         return result;
     }
@@ -280,6 +306,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::SELECT => sys_select(a1, a2, a3, a4, a5),
         nr::PSELECT6 => sys_pselect6(a1, a2, a3, a4, a5, a6),
         nr::PPOLL => sys_ppoll(a1, a2, a3, a4),
+        nr::EPOLL_CREATE => sys_epoll_create(a1),
         nr::EPOLL_CREATE1 => sys_epoll_create1(a1),
         nr::EPOLL_CTL => sys_epoll_ctl(a1, a2, a3, a4),
         nr::EPOLL_WAIT => sys_epoll_wait(a1, a2, a3, a4),
@@ -290,6 +317,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::PREADV => sys_preadv(a1, a2, a3, a4),
         nr::PWRITEV => sys_pwritev(a1, a2, a3, a4),
         nr::OPEN => sys_openat(at::FDCWD as i64, a1, a2, a3),
+        nr::CREAT => sys_creat(a1, a2),
         nr::OPENAT => sys_openat(a1 as i64, a2, a3, a4),
         nr::OPENAT2 => sys_openat2(a1, a2, a3, a4),
         nr::CLOSE => sys_close(a1),
@@ -304,9 +332,10 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::FSTATFS => sys_fstatfs(a1, a2),
         nr::ACCESS => sys_access(a1, a2),
         nr::LSEEK => sys_lseek(a1, a2, a3),
-        nr::NANOSLEEP => sys_nanosleep(a1),
+        nr::NANOSLEEP => sys_nanosleep(a1, a2),
         nr::GETTIMEOFDAY => sys_gettimeofday(a1),
         nr::GETRUSAGE => sys_getrusage(a1, a2),
+        nr::SYSLOG => sys_syslog(a1, a2, a3),
         nr::SETTIMEOFDAY => sys_settimeofday(a1, a2),
         nr::TIME => sys_time(a1),
         nr::FADVISE64 => sys_fadvise64(a1, a2, a3, a4),
@@ -317,7 +346,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::RSEQ => sys_rseq(a1, a2, a3, a4),
         nr::CLOCK_GETTIME => sys_clock_gettime(a1, a2),
         nr::CLOCK_GETRES => sys_clock_getres(a1, a2),
-        nr::CLOCK_NANOSLEEP => sys_clock_nanosleep(a1, a2, a3),
+        nr::CLOCK_NANOSLEEP => sys_clock_nanosleep(a1, a2, a3, a4),
         nr::GETITIMER => sys_getitimer(a1, a2),
         nr::ALARM => sys_alarm(a1),
         nr::SETITIMER => sys_setitimer(a1, a2, a3),
@@ -336,6 +365,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::READLINKAT => sys_readlinkat(a1, a2, a3, a4),
         nr::MMAP => sys_mmap(a1, a2, a3, a4, a5, a6),
         nr::MADVISE => sys_madvise(a1, a2, a3),
+        nr::MINCORE => sys_mincore(a1, a2, a3),
         nr::MPROTECT => sys_mprotect(a1, a2, a3),
         nr::MUNMAP => sys_munmap(a1, a2),
         nr::MREMAP => sys_mremap(a1, a2, a3, a4, a5),
@@ -394,6 +424,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::FSMOUNT => sys_fsmount(a1, a2, a3),
         nr::FSPICK => sys_fspick(a1, a2, a3),
         nr::MOUNT_SETATTR => sys_mount_setattr(a1, a2, a3, a4, a5),
+        nr::QUOTACTL_FD => sys_quotactl_fd(a1, a2, a3, a4),
         nr::UNSHARE => sys_unshare(a1),
         nr::SETNS => sys_setns(a1, a2),
         nr::UNLINK => sys_unlink(a1),
@@ -410,6 +441,7 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::LINKAT => sys_linkat(a1, a2, a3, a4, a5),
         nr::RENAME => sys_rename(a1, a2),
         nr::RENAMEAT => sys_renameat(a1, a2, a3, a4),
+        nr::RENAMEAT2 => sys_renameat2(a1, a2, a3, a4, a5),
         nr::CHMOD => sys_chmod(a1, a2),
         nr::FCHMOD => sys_fchmod(a1, a2),
         nr::FCHMODAT => sys_fchmodat(a1, a2, a3),
@@ -472,6 +504,13 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::INOTIFY_RM_WATCH => sys_inotify_rm_watch(a1, a2),
         nr::SIGNALFD => sys_signalfd4(a1, a2, a3, 0),
         nr::SIGNALFD4 => sys_signalfd4(a1, a2, a3, a4),
+        nr::TIMER_CREATE => sys_timer_create(a1, a2, a3),
+        nr::TIMER_SETTIME => sys_timer_settime(a1, a2, a3, a4),
+        nr::TIMER_GETTIME => sys_timer_gettime(a1, a2),
+        nr::TIMER_GETOVERRUN => sys_timer_getoverrun(a1),
+        nr::TIMER_DELETE => sys_timer_delete(a1),
+        nr::IOPERM => sys_ioperm(a1, a2, a3),
+        nr::GET_MEMPOLICY => sys_get_mempolicy(a1, a2, a3, a4, a5),
         nr::TIMERFD_CREATE => sys_timerfd_create(a1, a2),
         nr::TIMERFD_SETTIME => sys_timerfd_settime(a1, a2, a3, a4),
         nr::TIMERFD_GETTIME => sys_timerfd_gettime(a1, a2),
@@ -512,6 +551,8 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
         nr::SCHED_GETPARAM => sys_sched_getparam(a1, a2),
         nr::SCHED_SETSCHEDULER => sys_sched_setscheduler(a1, a2, a3),
         nr::SCHED_GETSCHEDULER => sys_sched_getscheduler(a1),
+        nr::SCHED_GET_PRIORITY_MAX => sys_sched_get_priority_max(a1),
+        nr::SCHED_GET_PRIORITY_MIN => sys_sched_get_priority_min(a1),
         nr::KCMP => sys_kcmp(a1, a2, a3, a4, a5),
         nr::EXIT => {
             crate::process::exit(a1 as i32);

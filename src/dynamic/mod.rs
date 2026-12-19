@@ -26,9 +26,8 @@
 //! uses the same placement policy with `interpreter = None`, `AT_BASE = 0`
 //! and its own entry point (`bias + e_entry`).
 
-use alloc::collections::BTreeMap;
-use alloc::collections::btree_map::Entry;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use kernel_core::arch::x86_64::syscall::USER_BASE;
 use kernel_core::mem::{Frame, PAGE_SIZE, PageFlags};
@@ -36,12 +35,12 @@ use kernel_core::paging::{FrameSource, PageTableBuilder, PageTableMemory};
 use kernel_core::user_space::USER_HIGH_BASE;
 use kernel_fs::path::MAX_PATH_LEN;
 use kernel_libs::elf::{
-    ET_DYN, ET_EXEC, Elf64Header, PHDR_SIZE, PT_GNU_STACK, PT_INTERP, ProgramHeader,
+    ET_DYN, ET_EXEC, Elf64Header, ElfError, PHDR_SIZE, PT_GNU_STACK, PT_INTERP, ProgramHeader,
 };
 
 use crate::user::{
     self, LoadedUser, USER_HIGH_INTERP_LIMIT, USER_HIGH_MAIN_BASE, USER_HIGH_MAIN_LIMIT,
-    USER_HIGH_STACK_BOTTOM, USER_HIGH_STACK_TOP, USER_RW, USER_STACK_BOTTOM,
+    USER_HIGH_STACK_BOTTOM, USER_HIGH_STACK_TOP, USER_LOW_DYN_LIMIT, USER_RW, USER_STACK_BOTTOM,
 };
 
 mod stack;
@@ -144,12 +143,12 @@ pub(crate) fn plan_main(header: &Elf64Header, elf: &[u8]) -> Option<MainPlan> {
         ET_DYN => {
             let low = USER_BASE.checked_sub(min_page).and_then(|bias| {
                 let end = bias.checked_add(max_end)?;
-                (end <= USER_STACK_BOTTOM).then_some((bias, end))
+                (end <= USER_LOW_DYN_LIMIT).then_some((bias, end))
             });
             match low {
                 Some((bias, end)) => {
                     let brk = user::page_align_up(end)?;
-                    if brk > USER_STACK_BOTTOM {
+                    if brk > USER_LOW_DYN_LIMIT {
                         return None;
                     }
                     (bias, brk, false, end)
@@ -171,11 +170,16 @@ pub(crate) fn plan_main(header: &Elf64Header, elf: &[u8]) -> Option<MainPlan> {
     };
 
     let entry = bias.checked_add(header.e_entry)?;
+    let low_entry_limit = if header.e_type == ET_EXEC {
+        USER_STACK_BOTTOM
+    } else {
+        USER_LOW_DYN_LIMIT
+    };
     if high {
         if !(USER_HIGH_MAIN_BASE..USER_HIGH_MAIN_LIMIT).contains(&entry) || entry >= end {
             return None;
         }
-    } else if !(USER_BASE..USER_STACK_BOTTOM).contains(&entry) || entry >= end {
+    } else if !(USER_BASE..low_entry_limit).contains(&entry) || entry >= end {
         return None;
     }
     let phdr = program_header_address(header, elf, bias)?;
@@ -297,8 +301,8 @@ pub(crate) fn load<M: PageTableMemory, F: FrameSource>(
     main: &MainPlan,
     interpreter: Option<(&[u8], &InterpPlan)>,
     stack: &HighStack,
-) -> Option<LoadedUser> {
-    let mut pages = BTreeMap::new();
+) -> Result<LoadedUser, ElfError> {
+    let mut pages = PageMap::new();
     let main_bounds = if main.high {
         (USER_HIGH_MAIN_BASE, USER_HIGH_MAIN_LIMIT)
     } else {
@@ -322,7 +326,7 @@ pub(crate) fn load<M: PageTableMemory, F: FrameSource>(
 
     map_stack(builder, stack)?;
 
-    Some(LoadedUser {
+    Ok(LoadedUser {
         entry,
         stack_top: stack.start,
         brk: main.brk,
@@ -335,6 +339,27 @@ struct ImagePage {
     flags: PageFlags,
 }
 
+/// Sorted page map with fallible growth.
+///
+/// A `BTreeMap` node allocation panics on allocator OOM, so large user
+/// images use a sorted vector whose one-slot reservation goes through
+/// `try_reserve` and maps failure to [`ElfError::NoMemory`].
+struct PageMap {
+    entries: Vec<(u64, ImagePage)>,
+}
+
+impl PageMap {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn entry_mut(&mut self, index: usize) -> &mut ImagePage {
+        &mut self.entries[index].1
+    }
+}
+
 /// Copy every `PT_LOAD` of one image into fresh frames and map them.
 ///
 /// File bytes are written first and `.bss` is zeroed in the same frames, then
@@ -345,83 +370,122 @@ fn load_image<M: PageTableMemory, F: FrameSource>(
     elf: &[u8],
     bias: u64,
     bounds: (u64, u64),
-    pages: &mut BTreeMap<u64, ImagePage>,
-) -> Option<()> {
-    let header = Elf64Header::parse(elf).ok()?;
-    header.validate_image(elf).ok()?;
-    let file_len = u64::try_from(elf.len()).ok()?;
+    pages: &mut PageMap,
+) -> Result<(), ElfError> {
+    let header = Elf64Header::parse(elf)?;
+    header.validate_image(elf)?;
+    let file_len = u64::try_from(elf.len()).map_err(|_| ElfError::Overflow)?;
 
     for index in 0..usize::from(header.e_phnum) {
-        let phase = header.program_header(elf, index).ok()?;
+        let phase = header.program_header(elf, index)?;
         if !phase.is_load() || phase.p_memsz == 0 {
             continue;
         }
         if phase.p_filesz > phase.p_memsz {
-            return None;
+            return Err(ElfError::InvalidSegment { index });
         }
-        let flags = segment_flags(&phase)?;
-        let vaddr = bias.checked_add(phase.p_vaddr)?;
-        let memory_end = vaddr.checked_add(phase.p_memsz)?;
-        let file_end = vaddr.checked_add(phase.p_filesz)?;
-        let file_offset_end = phase.p_offset.checked_add(phase.p_filesz)?;
+        let flags = segment_flags(&phase).ok_or(ElfError::InvalidSegment { index })?;
+        let vaddr = bias.checked_add(phase.p_vaddr).ok_or(ElfError::Overflow)?;
+        let memory_end = vaddr.checked_add(phase.p_memsz).ok_or(ElfError::Overflow)?;
+        let file_end = vaddr
+            .checked_add(phase.p_filesz)
+            .ok_or(ElfError::Overflow)?;
+        let file_offset_end = phase
+            .p_offset
+            .checked_add(phase.p_filesz)
+            .ok_or(ElfError::Overflow)?;
         if file_offset_end > file_len {
-            return None;
+            return Err(ElfError::SegmentOutOfBounds { index });
         }
-        let end = user::page_align_up(memory_end)?;
+        let end = user::page_align_up(memory_end).ok_or(ElfError::Overflow)?;
         if vaddr < bounds.0 || end > bounds.1 {
-            return None;
+            return Err(ElfError::SegmentOutOfBounds { index });
         }
 
         let mut page = user::page_align_down(vaddr);
         while page < end {
-            let page_end = page.checked_add(PAGE)?;
-            let slot = match pages.entry(page) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let frame = builder.frames_mut().alloc_frame()?;
+            let page_end = page.checked_add(PAGE).ok_or(ElfError::Overflow)?;
+            let position = pages
+                .entries
+                .binary_search_by_key(&page, |(candidate, _)| *candidate);
+            let slot_index = match position {
+                Ok(index) => index,
+                Err(index) => {
+                    // Reserve the vector slot before allocating the frame so
+                    // an exhausted heap never leaks a page.
+                    pages
+                        .entries
+                        .try_reserve(1)
+                        .map_err(|_| ElfError::NoMemory)?;
+                    let frame = builder
+                        .frames_mut()
+                        .alloc_frame()
+                        .ok_or(ElfError::NoMemory)?;
                     zero_frame(frame);
-                    entry.insert(ImagePage { frame, flags })
+                    pages
+                        .entries
+                        .insert(index, (page, ImagePage { frame, flags }));
+                    index
                 }
             };
+            let slot = pages.entry_mut(slot_index);
             let merged = slot.flags.union(flags);
             if merged.is_wx() {
-                return None;
+                return Err(ElfError::InvalidSegment { index });
             }
             slot.flags = merged;
+            let frame = slot.frame;
 
             let copy_start = core::cmp::max(page, vaddr);
             let copy_end = core::cmp::min(page_end, file_end);
             if copy_start < copy_end {
-                let source =
-                    usize::try_from(phase.p_offset.checked_add(copy_start.checked_sub(vaddr)?)?)
-                        .ok()?;
-                let len = usize::try_from(copy_end.checked_sub(copy_start)?).ok()?;
-                let destination = usize::try_from(copy_start.checked_sub(page)?).ok()?;
-                let data = elf.get(source..source.checked_add(len)?)?;
-                copy_into_frame(slot.frame, destination, data)?;
+                let source = usize::try_from(
+                    phase
+                        .p_offset
+                        .checked_add(copy_start.checked_sub(vaddr).ok_or(ElfError::Overflow)?)
+                        .ok_or(ElfError::Overflow)?,
+                )
+                .map_err(|_| ElfError::Overflow)?;
+                let len =
+                    usize::try_from(copy_end.checked_sub(copy_start).ok_or(ElfError::Overflow)?)
+                        .map_err(|_| ElfError::Overflow)?;
+                let destination =
+                    usize::try_from(copy_start.checked_sub(page).ok_or(ElfError::Overflow)?)
+                        .map_err(|_| ElfError::Overflow)?;
+                let source_end = source.checked_add(len).ok_or(ElfError::Overflow)?;
+                let data = elf
+                    .get(source..source_end)
+                    .ok_or(ElfError::SegmentOutOfBounds { index })?;
+                copy_into_frame(frame, destination, data)
+                    .ok_or(ElfError::InvalidSegment { index })?;
             }
 
             let bss_start = core::cmp::max(page, file_end);
             let bss_end = core::cmp::min(page_end, memory_end);
             if bss_start < bss_end {
-                let destination = usize::try_from(bss_start.checked_sub(page)?).ok()?;
-                let len = usize::try_from(bss_end.checked_sub(bss_start)?).ok()?;
-                zero_frame_range(slot.frame, destination, len)?;
+                let destination =
+                    usize::try_from(bss_start.checked_sub(page).ok_or(ElfError::Overflow)?)
+                        .map_err(|_| ElfError::Overflow)?;
+                let len =
+                    usize::try_from(bss_end.checked_sub(bss_start).ok_or(ElfError::Overflow)?)
+                        .map_err(|_| ElfError::Overflow)?;
+                zero_frame_range(frame, destination, len)
+                    .ok_or(ElfError::InvalidSegment { index })?;
             }
             page = page_end;
         }
     }
 
-    for (page, entry) in pages.iter() {
+    for (page, entry) in pages.entries.iter() {
         if *page < bounds.0 || *page >= bounds.1 {
             continue;
         }
         if entry.flags.is_wx() {
-            return None;
+            return Err(ElfError::InvalidSegment { index: 0 });
         }
-        user::map_page(builder, *page, entry.frame.start(), entry.flags).ok()?;
+        user::map_page(builder, *page, entry.frame.start(), entry.flags)?;
     }
-    Some(())
+    Ok(())
 }
 
 /// Final page permissions for one `PT_LOAD` segment.
@@ -515,33 +579,50 @@ fn register_image_vmas(vmas: &mut crate::process::VmaTable, elf: &[u8], bias: u6
 fn map_stack<M: PageTableMemory, F: FrameSource>(
     builder: &mut PageTableBuilder<M, F>,
     stack: &HighStack,
-) -> Option<()> {
+) -> Result<(), ElfError> {
     let stack_end = stack
         .start
-        .checked_add(u64::try_from(stack.bytes.len()).ok()?)?;
+        .checked_add(u64::try_from(stack.bytes.len()).map_err(|_| ElfError::Overflow)?)
+        .ok_or(ElfError::Overflow)?;
     if stack.start < USER_HIGH_STACK_BOTTOM || stack_end > USER_HIGH_STACK_TOP {
-        return None;
+        return Err(ElfError::SegmentOutOfBounds { index: 0 });
     }
 
     let mut page = USER_HIGH_STACK_BOTTOM;
     while page < USER_HIGH_STACK_TOP {
-        let frame = builder.frames_mut().alloc_frame()?;
+        let frame = builder
+            .frames_mut()
+            .alloc_frame()
+            .ok_or(ElfError::NoMemory)?;
         zero_frame(frame);
 
-        let page_end = page.checked_add(PAGE)?;
+        let page_end = page.checked_add(PAGE).ok_or(ElfError::Overflow)?;
         let copy_start = core::cmp::max(page, stack.start);
         let copy_end = core::cmp::min(page_end, stack_end);
         if copy_start < copy_end {
-            let source = usize::try_from(copy_start.checked_sub(stack.start)?).ok()?;
-            let len = usize::try_from(copy_end.checked_sub(copy_start)?).ok()?;
-            let destination = usize::try_from(copy_start.checked_sub(page)?).ok()?;
-            let data = stack.bytes.get(source..source.checked_add(len)?)?;
-            copy_into_frame(frame, destination, data)?;
+            let source = usize::try_from(
+                copy_start
+                    .checked_sub(stack.start)
+                    .ok_or(ElfError::Overflow)?,
+            )
+            .map_err(|_| ElfError::Overflow)?;
+            let len = usize::try_from(copy_end.checked_sub(copy_start).ok_or(ElfError::Overflow)?)
+                .map_err(|_| ElfError::Overflow)?;
+            let destination =
+                usize::try_from(copy_start.checked_sub(page).ok_or(ElfError::Overflow)?)
+                    .map_err(|_| ElfError::Overflow)?;
+            let source_end = source.checked_add(len).ok_or(ElfError::Overflow)?;
+            let data = stack
+                .bytes
+                .get(source..source_end)
+                .ok_or(ElfError::Overflow)?;
+            copy_into_frame(frame, destination, data)
+                .ok_or(ElfError::InvalidSegment { index: 0 })?;
         }
-        user::map_page(builder, page, frame.start(), USER_RW).ok()?;
+        user::map_page(builder, page, frame.start(), USER_RW)?;
         page = page_end;
     }
-    Some(())
+    Ok(())
 }
 
 /// Zero a freshly allocated identity-mapped frame.

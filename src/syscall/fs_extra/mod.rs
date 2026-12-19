@@ -18,11 +18,16 @@ use kernel_abi::flags::OpenFlags;
 use kernel_abi::flags::xattr::{CREATE as XATTR_CREATE, REPLACE as XATTR_REPLACE};
 use kernel_abi::structs::{OpenHow, XattrArgs};
 use kernel_abi::types::at;
-use kernel_fs::vfs::FileType;
 
 use super::fs::{decode_dirfd, resolve_dirfd, resolve_dirfd_nofollow, sys_openat};
 use super::user::{read_user, user_cstr, user_slice, user_slice_mut};
 use super::xattr::{fd_inode, read_name, read_value, set_xattr_inode, write_inode_path};
+
+mod copy;
+
+#[cfg(test)]
+pub(super) use copy::COPY_CHUNK;
+pub(super) use copy::{clone_file_range, sys_copy_file_range};
 
 const OPEN_HOW_SIZE: usize = size_of::<OpenHow>();
 const MAX_OPEN_HOW_SIZE: usize = 4096;
@@ -56,8 +61,6 @@ const AT_EMPTY_PATH: u32 = at::EMPTY_PATH as u32;
 
 const FADV_NORMAL: i32 = 0;
 const FADV_NOREUSE: i32 = 5;
-
-const COPY_CHUNK: usize = 4096;
 
 const MAX_XATTR_ARGS_SIZE: usize = 4096;
 
@@ -211,153 +214,6 @@ fn set_position(slot: usize, fd: u64, position: u64) -> Result<(), Errno> {
     crate::fd::fd_lseek(slot, fd, position, kernel_abi::types::seek::SET)
         .map(|_| ())
         .map_err(|error| error.as_errno())
-}
-
-fn classify_copy_fd(slot: usize, fd: u64, readable: bool) -> Result<(), Errno> {
-    let inode = crate::fd::fd_inode(slot, fd).map_err(|error| error.as_errno())?;
-    if inode.file_type() != FileType::File {
-        return Err(Errno::EINVAL);
-    }
-    let flags = crate::fd::fd_status_flags(slot, fd).map_err(|error| error.as_errno())?;
-    if flags & O_PATH as u32 != 0 {
-        return Err(Errno::EBADF);
-    }
-    let access = flags & 0o3;
-    if readable && access == 0o1 {
-        return Err(Errno::EBADF);
-    }
-    if !readable && access == 0o0 {
-        return Err(Errno::EBADF);
-    }
-    Ok(())
-}
-
-/// `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)`: copy bytes
-/// between regular files through pread/pwrite.
-pub(super) fn sys_copy_file_range(
-    fd_in_arg: u64,
-    off_in: u64,
-    fd_out_arg: u64,
-    off_out: u64,
-    len: u64,
-    flags: u64,
-) -> i64 {
-    if flags != 0 {
-        return Errno::EINVAL.as_i64();
-    }
-    let fd_in = match decode_fd(fd_in_arg) {
-        Ok(fd) => fd,
-        Err(errno) => return errno.as_i64(),
-    };
-    let fd_out = match decode_fd(fd_out_arg) {
-        Ok(fd) => fd,
-        Err(errno) => return errno.as_i64(),
-    };
-    let slot = active_slot();
-    if let Err(errno) = classify_copy_fd(slot, fd_in, true) {
-        return errno.as_i64();
-    }
-    if let Err(errno) = classify_copy_fd(slot, fd_out, false) {
-        return errno.as_i64();
-    }
-    let in_offset = match read_offset(off_in) {
-        Ok(offset) => offset,
-        Err(errno) => return errno.as_i64(),
-    };
-    let out_offset = match read_offset(off_out) {
-        Ok(offset) => offset,
-        Err(errno) => return errno.as_i64(),
-    };
-    let mut in_pos = match in_offset {
-        Some(position) => position,
-        None => match current_position(slot, fd_in) {
-            Ok(position) => position,
-            Err(errno) => return errno.as_i64(),
-        },
-    };
-    let mut out_pos = match out_offset {
-        Some(position) => position,
-        None => match current_position(slot, fd_out) {
-            Ok(position) => position,
-            Err(errno) => return errno.as_i64(),
-        },
-    };
-    if len == 0 {
-        return 0;
-    }
-    let mut buffer = [0u8; COPY_CHUNK];
-    let mut total = 0u64;
-    let mut error = None;
-    while total < len {
-        let want = usize::try_from((len - total).min(COPY_CHUNK as u64)).unwrap_or(COPY_CHUNK);
-        let read = match crate::fd::fd_pread(slot, fd_in, &mut buffer[..want], in_pos) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(failure) => {
-                if total == 0 {
-                    error = Some(failure.as_errno());
-                }
-                break;
-            }
-        };
-        let mut written = 0usize;
-        while written < read {
-            match crate::fd::fd_pwrite(slot, fd_out, &buffer[written..read], out_pos) {
-                Ok(0) => break,
-                Ok(count) => {
-                    let Ok(next_out) = advance_offset(out_pos, count) else {
-                        if total == 0 && written == 0 {
-                            error = Some(Errno::EOVERFLOW);
-                        }
-                        break;
-                    };
-                    written += count;
-                    out_pos = next_out;
-                }
-                Err(failure) => {
-                    if total == 0 && written == 0 {
-                        error = Some(failure.as_errno());
-                    }
-                    break;
-                }
-            }
-        }
-        if written > 0 {
-            match advance_offset(in_pos, written) {
-                Ok(next_in) => in_pos = next_in,
-                Err(errno) => {
-                    if total == 0 {
-                        error = Some(errno);
-                    }
-                    total += written as u64;
-                    break;
-                }
-            }
-            total += written as u64;
-        }
-        if written < read {
-            break;
-        }
-    }
-    if total > 0 || error.is_none() {
-        if off_in != 0 {
-            let _ = write_offset(off_in, in_pos);
-        } else if total > 0 && set_position(slot, fd_in, in_pos).is_err() {
-            error = Some(Errno::EOVERFLOW);
-        }
-        if off_out != 0 {
-            let _ = write_offset(off_out, out_pos);
-        } else if total > 0 && set_position(slot, fd_out, out_pos).is_err() {
-            error = Some(Errno::EOVERFLOW);
-        }
-    }
-    match error {
-        Some(errno) if total == 0 => errno.as_i64(),
-        _ => match i64::try_from(total) {
-            Ok(total) => total,
-            Err(_) => Errno::EOVERFLOW.as_i64(),
-        },
-    }
 }
 
 /// `setxattrat(dfd, path, at_flags, name, args, size)`: path/dirfd-aware

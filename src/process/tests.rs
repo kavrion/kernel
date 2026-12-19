@@ -18,7 +18,7 @@ use super::table::{
     process_umask, resource_index, resource_slot_for, set_brk, set_cwd, set_fs_base, set_fs_root,
     set_mmap_base, set_root, update_umask,
 };
-use super::wait::{note_child_exit, wait_child, wake_for_sigchld};
+use super::wait::{note_child_exit, parent_auto_reaps, wait_child, wake_for_sigchld};
 use super::*;
 use crate::sched::{self, NICE_0_LOAD};
 use crate::signals::{
@@ -68,6 +68,8 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: i32) -> Proc
         fs_base: 0x1000 * pid,
         fpu: fpu::default_state(),
         vruntime: 0,
+        utime_ns: 0,
+        stime_ns: 0,
         weight: NICE_0_LOAD,
         brk: 0x0060_0000,
         mmap_base: USER_STACK_BOTTOM,
@@ -749,6 +751,36 @@ fn exec_resets_captured_handlers_but_keeps_sig_ign() {
 }
 
 #[test]
+fn parent_auto_reap_honours_explicit_sig_ign_and_nocldwait() {
+    let _guard = SIGNAL_TEST_LOCK.lock();
+    let mut table = ProcessTable::new();
+    table.slots[0] = Some(fake_process(1, 0, TaskState::Running, 0));
+    assert!(!parent_auto_reaps(&table, 1));
+    set_action_for_slot(
+        0,
+        SIGCHLD,
+        SigAction {
+            handler: SIG_IGN,
+            ..SigAction::default()
+        },
+    );
+    assert!(parent_auto_reaps(&table, 1));
+    set_action_for_slot(
+        0,
+        SIGCHLD,
+        SigAction {
+            flags: u64::from(kernel_abi::signal::action::SA_NOCLDWAIT),
+            ..SigAction::default()
+        },
+    );
+    assert!(parent_auto_reaps(&table, 1));
+    clear_actions_for_slot(0);
+    assert!(!parent_auto_reaps(&table, 1));
+    assert!(!parent_auto_reaps(&table, 0));
+    assert!(!parent_auto_reaps(&table, 99));
+}
+
+#[test]
 fn begin_sigsuspend_before_init_does_not_block() {
     assert!(!INIT.is_completed());
     assert_eq!(begin_sigsuspend(0), Ok(true));
@@ -1184,50 +1216,59 @@ fn kernel_stacks_are_aligned_and_distinct() {
 fn process_tables_fit_the_documented_static_footprint() {
     use core::mem::size_of;
 
-    // Measured with the pinned Rust 1.100.0 toolchain for MAX_PROCESSES = 32.
+    // Measured with the pinned Rust 1.100.0 toolchain for MAX_PROCESSES = 256.
     let process_slot = size_of::<Option<Process>>();
-    assert_eq!(process_slot, 1632);
+    assert_eq!(process_slot, 1648);
     let process_table = MAX_PROCESSES * process_slot;
-    assert_eq!(process_table, 52_224);
+    assert_eq!(process_table, 421_888);
 
     assert_eq!(size_of::<Vma>(), 56);
     assert_eq!(size_of::<Option<Vma>>(), 56);
     // VMA tables are heap-backed and created lazily per process slot; only
-    // the 32 optional Vec headers live in the static table.
+    // the optional table headers live in the static array.
     let vma_table = MAX_PROCESSES * size_of::<Option<VmaTable>>();
-    assert_eq!(vma_table, 768);
+    assert_eq!(vma_table, 6_144);
 
     assert_eq!(size_of::<Option<Pending>>(), 48);
     let pending_table = MAX_PROCESSES * size_of::<Option<Pending>>();
-    assert_eq!(pending_table, 1_536);
+    assert_eq!(pending_table, 12_288);
 
     assert_eq!(size_of::<SigAction>(), 32);
     let signal_table = MAX_PROCESSES * crate::signals::SIGNAL_COUNT * size_of::<SigAction>();
-    assert_eq!(signal_table, 65_536);
+    assert_eq!(signal_table, 524_288);
 
-    let stack_tops = MAX_PROCESSES * size_of::<u64>();
-    assert_eq!(stack_tops, 256);
-    // The 32 heap-backed 128 KiB stacks live in the 64 MiB arena (4 MiB).
-    assert_eq!(MAX_PROCESSES * KERNEL_STACK_SIZE, 4 * 1024 * 1024);
-    // The static child pool in kernel-core is 31 * 16 KiB = 496 KiB, plus
-    // the 16 KiB native syscall stack.
+    let stack_tops = MAX_PROCESSES * size_of::<Option<alloc::boxed::Box<[u128]>>>();
+    assert_eq!(stack_tops, 4_096);
+    // Each slot can own a lazily heap-allocated 128 KiB kernel stack; the
+    // worst-case reservation is 32 MiB inside the 128 MiB heap arena, but an
+    // unused or reaped slot costs only its nullable box entry in the static
+    // stack table.
+    assert_eq!(MAX_PROCESSES * KERNEL_STACK_SIZE, 32 * 1024 * 1024);
+    // The static early child pool in kernel-core stays fixed at 31 * 16 KiB =
+    // 496 KiB, plus the 16 KiB native syscall stack; the rest of the slots use
+    // the lazily allocated heap stacks.
     let child_stacks = kernel_core::arch::x86_64::syscall::CHILD_STACK_COUNT
         * kernel_core::arch::x86_64::syscall::CHILD_STACK_SIZE;
     assert_eq!(child_stacks, 496 * 1024);
     let syscall_stack = kernel_core::arch::x86_64::syscall::SYSCALL_STACK_SIZE;
 
-    // FD_TABLES is 32 * 512 * 16 = 256 KiB (asserted in fd/table.rs). The
-    // static tables stay below 1 MiB; the per-process VMA storage is allocated
-    // lazily on the heap so 8192 mappings fit without bloating the image.
+    // FD_TABLES keeps only the slot-to-box index in BSS; each 512-entry
+    // table (8 KiB) is allocated lazily on the heap on first use.
+    let fd_tables = crate::fd::FD_TABLE_STATIC_BYTES;
+    assert_eq!(fd_tables, 2_048);
+    assert_eq!(crate::fd::FD_MAX, 512);
+
+    // Static tables stay below 2 MiB; per-process VMA storage, descriptor
+    // tables and kernel stacks are heap-backed.
     let total = process_table
-        + 256 * 1024
+        + fd_tables
         + vma_table
         + pending_table
         + signal_table
         + stack_tops
         + child_stacks
         + syscall_stack;
-    assert_eq!(total, 906_752);
+    assert_eq!(total, 1_495_040);
 }
 
 #[test]

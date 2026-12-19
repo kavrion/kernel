@@ -16,11 +16,12 @@ pub use io::{LARGE_READ_BYPASS, fd_lseek, fd_pread, fd_pwrite, fd_read, fd_write
 pub(crate) use meta::is_devfs_console_file;
 pub use meta::{
     FdFsClass, fd_access, fd_console_readable, fd_fs_class, fd_get_cloexec, fd_getdents,
-    fd_getdents_classic, fd_inode, fd_is_console, fd_is_tty, fd_pipe_read, fd_pipe_write,
-    fd_pty_nonblock, fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags,
+    fd_getdents_classic, fd_inode, fd_is_console, fd_is_nonblock, fd_is_tty, fd_pipe_read,
+    fd_pipe_write, fd_pty_nonblock, fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags,
 };
 pub use open::{fd_dir_path, fd_flock_target, fd_flock_unlock, fd_open, fd_recorded_path};
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -31,11 +32,11 @@ use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::vfs::InodeRef;
 
-use crate::net::{NetSocket, TcpSocket, UdpSocket, UnixSocket};
+use crate::net::{IcmpKind, IcmpSocket, NetSocket, TcpSocket, UdpSocket, UnixSocket};
 use crate::pty::{self, PtyEnd, PtyPath};
 
 use super::pipe::Pipe;
-use super::table::{FD_TABLES, FdObject, FdSlot, fd_index, fd_insert, table_mut};
+use super::table::{FD_TABLES, FdObject, FdSlot, FdTable, fd_index, fd_insert, table_mut};
 
 /// Initialize the descriptor table of process `slot`.
 pub fn fd_init(slot: usize) -> KernelResult<()> {
@@ -65,26 +66,31 @@ pub fn fd_copy(parent: usize, child: usize) -> KernelResult<()> {
     if parent >= crate::process::MAX_PROCESSES || parent == child {
         return Err(KernelError::InvalidArgument);
     }
-    if !tables
-        .get(child)
-        .ok_or(KernelError::InvalidArgument)?
-        .is_empty()
+    if tables.get(parent).is_none() || tables.get(child).is_none() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if let Some(existing) = tables[child].as_ref()
+        && !existing.is_empty()
     {
         return Err(KernelError::Busy);
     }
     let (left, right) = tables.split_at_mut(parent.max(child));
-    let (parent_table, child_table) = if parent < child {
+    let (parent_entry, child_entry) = if parent < child {
         (&left[parent], &mut right[0])
     } else {
         (&right[0], &mut left[child])
     };
-    for (destination, source) in child_table.slots.iter_mut().zip(parent_table.slots.iter()) {
-        *destination = source.as_ref().map(|entry| FdSlot {
-            object: Arc::clone(&entry.object),
-            cloexec: entry.cloexec,
-            token: entry.token,
-        });
+    let mut child_table = FdTable::new();
+    if let Some(parent_table) = parent_entry.as_deref() {
+        for (destination, source) in child_table.slots.iter_mut().zip(parent_table.slots.iter()) {
+            *destination = source.as_ref().map(|entry| FdSlot {
+                object: Arc::clone(&entry.object),
+                cloexec: entry.cloexec,
+                token: entry.token,
+            });
+        }
     }
+    *child_entry = Some(Box::new(child_table));
     Ok(())
 }
 
@@ -130,7 +136,7 @@ fn notify_close_writes(targets: Vec<(String, InodeRef)>) {
 pub fn fd_close_all(slot: usize) {
     let (removed, had_socket) = {
         let mut tables = FD_TABLES.lock();
-        let Some(table) = tables.get_mut(slot) else {
+        let Some(table) = tables.get_mut(slot).and_then(Option::as_deref_mut) else {
             return;
         };
         let mut removed = Vec::new();
@@ -151,7 +157,7 @@ pub fn fd_close_all(slot: usize) {
 pub fn fd_close_cloexec(slot: usize) {
     let (removed, had_socket) = {
         let mut tables = FD_TABLES.lock();
-        let Some(table) = tables.get_mut(slot) else {
+        let Some(table) = tables.get_mut(slot).and_then(Option::as_deref_mut) else {
             return;
         };
         let mut removed = Vec::new();
@@ -188,6 +194,22 @@ pub fn fd_socket_alloc(slot: usize, cloexec: bool) -> KernelResult<u64> {
     fd_insert(
         slot,
         FdObject::Socket(Arc::new(NetSocket::Udp(UdpSocket::new()))),
+        cloexec,
+    )
+}
+
+/// Instala un socket ICMP (`SOCK_DGRAM` ping o `SOCK_RAW`) nuevo.
+pub fn fd_icmp_socket_alloc(
+    slot: usize,
+    kind: IcmpKind,
+    nonblock: bool,
+    cloexec: bool,
+) -> KernelResult<u64> {
+    let socket = IcmpSocket::new(kind);
+    socket.set_nonblock(nonblock);
+    fd_insert(
+        slot,
+        FdObject::Socket(Arc::new(NetSocket::Icmp(socket))),
         cloexec,
     )
 }

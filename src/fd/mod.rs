@@ -94,11 +94,11 @@ pub use ops::{
     FdFsClass, LARGE_READ_BYPASS, fd_access, fd_add_seals, fd_close, fd_close_all,
     fd_close_cloexec, fd_console_readable, fd_copy, fd_dir_path, fd_fallocate, fd_flock_target,
     fd_flock_unlock, fd_fs_class, fd_get_cloexec, fd_get_seals, fd_getdents, fd_getdents_classic,
-    fd_init, fd_inode, fd_install_pty_slave, fd_is_console, fd_is_open, fd_is_tty, fd_lseek,
-    fd_memfd_alloc, fd_open, fd_pipe, fd_pipe_read, fd_pipe_write, fd_pread, fd_pty,
-    fd_pty_nonblock, fd_pwrite, fd_read, fd_recorded_path, fd_set_cloexec, fd_set_status_flags,
-    fd_socket, fd_socket_alloc, fd_stat, fd_status_flags, fd_tcp_socket_alloc, fd_truncate,
-    fd_unix_socket_alloc, fd_write,
+    fd_icmp_socket_alloc, fd_init, fd_inode, fd_install_pty_slave, fd_is_console, fd_is_nonblock,
+    fd_is_open, fd_is_tty, fd_lseek, fd_memfd_alloc, fd_open, fd_pipe, fd_pipe_read, fd_pipe_write,
+    fd_pread, fd_pty, fd_pty_nonblock, fd_pwrite, fd_read, fd_recorded_path, fd_set_cloexec,
+    fd_set_status_flags, fd_socket, fd_socket_alloc, fd_stat, fd_status_flags, fd_tcp_socket_alloc,
+    fd_truncate, fd_unix_socket_alloc, fd_write,
 };
 pub use pidfd::{fd_pidfd_open, fd_pidfd_pid};
 pub use pipe::{PIPE_CAPACITY, Pipe, PipeReadEnd, PipeWriteEnd};
@@ -113,6 +113,8 @@ pub use signalfd::{
     fd_signalfd_update,
 };
 pub use socket::{fd_socket_install, fd_tcp_accepted};
+#[cfg(test)]
+pub(crate) use table::FD_TABLE_STATIC_BYTES;
 pub(crate) use table::same_open_file;
 pub use table::{CharObject, FD_MAX, FdObject, FdSlot, FileObject};
 pub(crate) use timerfd::epoll_next_deadline as timerfd_epoll_next_deadline;

@@ -506,7 +506,7 @@ static COOKIE: AtomicU32 = AtomicU32::new(0);
 fn live_objects() -> Vec<Arc<Inotify>> {
     let tables = FD_TABLES.lock();
     let mut objects: Vec<Arc<Inotify>> = Vec::new();
-    for table in tables.iter() {
+    for table in tables.iter().flatten() {
         for slot in table.slots.iter().flatten() {
             let entry = slot.object.lock();
             if let FdObject::Inotify(object) = &*entry

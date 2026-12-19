@@ -51,9 +51,11 @@ fn connector_properties_and_plane_metadata_are_coherent() {
     let crtc_props = device
         .object_properties(MOCK_CRTC_ID, DRM_MODE_OBJECT_CRTC)
         .unwrap();
-    assert_eq!(crtc_props.len(), 2);
+    assert_eq!(crtc_props.len(), 4);
     assert_eq!(crtc_props[0], (crate::drm::props::PROP_ACTIVE, 0));
     assert_eq!(crtc_props[1], (crate::drm::props::PROP_MODE_ID, 0));
+    assert_eq!(crtc_props[2], (crate::drm::props::PROP_GAMMA_LUT_SIZE, 0));
+    assert_eq!(crtc_props[3], (crate::drm::props::PROP_DEGAMMA_LUT_SIZE, 0));
 
     let plane = device
         .plane_info(crate::drm::props::PRIMARY_PLANE_ID)
@@ -74,6 +76,8 @@ fn object_properties_any_resolves_crtc_connector_and_plane() {
     assert!(crtc.contains(&(crate::drm::props::PROP_MODE_ID, 0)));
     assert!(crtc.contains(&(crate::drm::props::PROP_CRTC_ID, 0)));
     assert!(crtc.contains(&(crate::drm::props::PROP_DPMS, 0)));
+    assert!(crtc.contains(&(crate::drm::props::PROP_GAMMA_LUT_SIZE, 0)));
+    assert!(crtc.contains(&(crate::drm::props::PROP_DEGAMMA_LUT_SIZE, 0)));
 
     let plane = device
         .object_properties(crate::drm::props::PRIMARY_PLANE_ID, DRM_MODE_OBJECT_ANY)
@@ -96,6 +100,44 @@ fn object_properties_any_resolves_crtc_connector_and_plane() {
         device.object_properties(99, 0xdead),
         Err(DrmError::InvalidArgument)
     );
+}
+
+#[test]
+fn add_fb2_accepts_linear_modifier_flag_and_ignores_unflagged_modifiers() {
+    let device = backend();
+    let dumb = device.create_dumb(DumbBuffer::new(1280, 800, 32)).unwrap();
+    let base = DrmModeFbCmd2 {
+        width: 1280,
+        height: 800,
+        pixel_format: DRM_FORMAT_XRGB8888,
+        handles: [dumb.handle, 0, 0, 0],
+        pitches: [dumb.pitch, 0, 0, 0],
+        ..DrmModeFbCmd2::default()
+    };
+    // GBM/Mesa may pass DRM_MODE_FB_MODIFIERS with LINEAR (0).
+    let mut linear = base;
+    linear.flags = DRM_MODE_FB_MODIFIERS;
+    let fb = device.add_fb2(linear).unwrap();
+    assert_eq!(device.get_fb2(fb).unwrap().fb_id, fb);
+    device.remove_fb(fb).unwrap();
+
+    // Non-linear modifiers are rejected when the modifiers flag is set.
+    let mut tiled = base;
+    tiled.flags = DRM_MODE_FB_MODIFIERS;
+    tiled.modifier[0] = 1;
+    assert_eq!(device.add_fb2(tiled), Err(DrmError::InvalidArgument));
+
+    // Without the modifiers flag Linux ignores modifier[].
+    let mut ignored = base;
+    ignored.modifier[0] = 1;
+    device.add_fb2(ignored).unwrap();
+
+    let mut interlaced = base;
+    interlaced.flags = DRM_MODE_FB_INTERLACED;
+    assert_eq!(device.add_fb2(interlaced), Err(DrmError::InvalidArgument));
+    let mut unknown = base;
+    unknown.flags = 0x10;
+    assert_eq!(device.add_fb2(unknown), Err(DrmError::InvalidArgument));
 }
 
 #[test]

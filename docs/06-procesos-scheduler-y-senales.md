@@ -8,12 +8,14 @@ el estado de las esperas y de los grupos, en
 
 ## Procesos y scheduler con preempción por timer
 
-`process` mantiene una tabla global `SpinLock<ProcessTable>` con 32 slots
-(`MAX_PROCESSES`, PID 1 en el slot 0 y 31 hijos). Cada `Process` guarda `pid`, `ppid`, el estado
+`process` mantiene una tabla global `SpinLock<ProcessTable>` con 256 slots
+(`MAX_PROCESSES`, PID 1 en el slot 0 y 255 hijos; los hilos consumen slots).
+Cada `Process` guarda `pid`, `ppid`, el estado
 (`kernel_core::task::TaskState`), el `Frame` raíz de sus page tables, el tope de
 su pila de kernel, el `InterruptFrame` guardado **por valor** (`Process::user`),
 el `fs_base` (base del segmento FS, puntero TLS), el estado FPU/SSE por tarea
-(`FpuState`, 512 bytes FXSAVE), el `vruntime` (`u64`, inicia en 0) y el peso
+(`FpuState`, 512 bytes FXSAVE), el `vruntime` (`u64`, inicia en 0), la
+contabilidad de CPU `utime_ns`/`stime_ns` (`u64`, inician en 0) y el peso
 (`weight: u32`, inicia en `NICE_0_LOAD`), el cwd inline (`Cwd`), la máscara
 de señales bloqueadas (`sig_blocked: u64`), la máscara de pendientes
 (`sig_pending: u64`, señal `n` = bit `n-1`), el estado de `rt_sigsuspend`
@@ -23,26 +25,34 @@ slot (`SpinLock<[[SigAction; 64]; MAX_PROCESSES]>`) para no inflar `Process` y
 las comparten `fork` (copia), `execve` (handlers capturados a `SIG_DFL`,
 `SIG_IGN` se conserva, pending a 0) y `exit` (limpia).
 PID 1 se crea en `process::init` con el root de arranque y una pila de kernel
-de 128 KiB en el heap; los hijos reciben otra pila de 128 KiB del mismo pool
-(`STACK_TOPS`, reservado una vez en `process::init` con 32 entradas, 4 MiB en
-la arena de 128 MiB). Las pilas estáticas de 16 KiB de `kernel-core` (una pila
-de syscall y un pool de 31 pilas hijas, `CHILD_STACK_PROCESS_LIMIT = 32`)
-quedan como respaldo de la entrada temprana, pero el planificador ya no las
+de 128 KiB asignada en el heap; cada slot reserva su pila de 128 KiB de forma
+perezosa la primera vez que la usa (`KERNEL_STACKS` guarda la caja; hasta
+32 MiB en la arena de 512 MiB) y la devuelve al heap al cosechar el slot. Las
+pilas estáticas de 16 KiB de `kernel-core`
+(una pila de syscall y un pool fijo de 31 pilas hijas,
+`CHILD_STACK_PROCESS_LIMIT = 256`) quedan como respaldo de la entrada
+temprana, pero el planificador ya no las
 usa: `clone_address_space` es demasiado profundo para ellas y desbordaba la
 zona GS adyacente.
 
-El coste estático de las tablas por proceso es de unos 2.61 MiB de BSS:
-`PROCESSES` 51 200 B (32 × 1 600 B), `FD_TABLES` 256 KiB (32 × 512 × 16),
-`VMA_TABLES` 1 792 KiB (32 × 1024 × 56), `SIG_ACTIONS` 64 KiB (32 × 64 × 32),
-`PENDING` 1 536 B (32 × 48) y `STACK_TOPS` 256 B, más 512 KiB del pool estático
-de `kernel-core` (31 × 16 KiB + pila de syscall). En QEMU con 2 GiB de RAM es
-una fracción despreciable y deja margen para systemd, journald y udevd con
-workers; 16 slots dejarían solo 15 hijos y es insuficiente para una ráfaga de
-udev. El detalle está en
+El coste estático de las tablas por proceso es de unos 1.42 MiB de BSS:
+`PROCESSES` 421 888 B (256 × 1 648 B), `FD_TABLES` 2 048 B de índice (las
+tablas de 8 KiB van al heap bajo demanda), `VMA_TABLES` 6 144 B (cabeceras;
+los slots VMA van al heap), `SIG_ACTIONS` 512 KiB (256 × 64 × 32), `PENDING`
+12 288 B (256 × 48) y `KERNEL_STACKS` 4 096 B, más 512 KiB del pool estático de
+`kernel-core` (31 × 16 KiB + pila de syscall). Las pilas de 128 KiB se asignan
+perezosamente en el heap; 256 slots e hilos comparten el límite y dejan margen
+para systemd, journald, udevd, NetworkManager, logind y una sesión Wayland con
+sus servicios auxiliares. El detalle está en
 [tecnica/02-procesos-scheduler-senales.md](tecnica/02-procesos-scheduler-senales.md#tabla-de-procesos).
 
 El scheduler combina dos hooks. `on_syscall_exit`, registrado con
-`set_syscall_exit_hook`, se ejecuta al final de cada syscall nativa.
+`set_syscall_exit_hook`, se ejecuta al final de cada syscall nativa. Incluye un
+fast path para el caso común (tarea `Running` sin señales, `Pending`, alarma
+vencida ni otro `Runnable` con menor `vruntime`): actualiza el frame, recarga
+el FPU y vuelve sin locks de `PENDING`; los sondeos de red/entrada/consola se
+limitan a una vez cada 250 µs y los despertadores se descubren por bitmask
+atómica en `pending.rs`.
 `on_timer`, registrado con `set_timer_hook`, se ejecuta en cada tick del LAPIC
 (vector 32) que interrumpió ring 3; el handler ya envió el EOI. Ambos copian el
 contexto actual a `Process::user`, eligen el proceso `Runnable` con menor
@@ -92,7 +102,11 @@ hereda `weight` y `vruntime` del padre; como el padre tiene índice menor, gana
 el empate y no se produce un cambio inútil al crear al hijo. Esta política es
 CFS-like, no EEVDF: no hay deadline, slice objetivo, `min_vruntime` global ni
 medición precisa del tiempo de CPU; el quantum es un tick del LAPIC y el
-`vruntime` solo se actualiza en timer, `sched_yield` y (heredado) `fork`. La
+`vruntime` solo se actualiza en timer, `sched_yield` y (heredado) `fork`;
+`utime_ns` suma un tick calibrado por cada preempción de timer en ring 3 y
+`stime_ns` suma el tiempo medido alrededor de `dispatch` (el hook de salida no lo
+carga en `vruntime`). `getrusage` y `/proc/<pid>/stat` convierten ambos a
+`timeval`/ticks `USER_HZ=100`; `RUSAGE_CHILDREN`/`cutime`/`cstime` siguen a cero. La
 inanición está acotada porque toda tarea `Runnable` con menor `vruntime` gana
 en la siguiente selección, pero no hay garantía de latencia.
 
@@ -246,15 +260,19 @@ El despertar del padre lo hace `exit`/la muerte por señal: además de poner
 acepta al hijo que salió, lo marca `Runnable`. Si el padre no espera, el zombie
 permanece en la tabla hasta `wait4`. Una señal entregable cancela la espera con
 `-EINTR` (sin `SA_RESTART`); `SIGKILL` termina el proceso y limpia el pending.
-La tabla `Pending` está indexada por slot (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`, 32 × 48 B) y
+La tabla `Pending` está indexada por slot (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`, 256 × 48 B) y
 contiene `Wait`, `WaitId`, `Vfork`, `ConsoleRead`, `SignalWait`, `PipeRead`,
 `PipeWrite`, `EventfdRead`, `SignalfdRead`, `InotifyRead`, `TimerfdRead`,
 `PtyRead`, `PtyWrite`, `NetRead`, `NetAccept`, `Poll`, `Epoll`, `Futex` y
 `Flock`; se vacía al reapear, en `exit`/muerte por señal y al reutilizar un slot
 en `fork`, para que un slot reutilizado no herede una espera.
 
-`futex(uaddr, op, val, timeout, uaddr2, val3)` implementa `WAIT`/`WAKE` y sus
-variantes `WAIT_BITSET`/`WAKE_BITSET` (con o sin `FUTEX_PRIVATE_FLAG`). El
+`futex(uaddr, op, val, timeout, uaddr2, val3)` implementa `WAIT`/`WAKE`,
+sus variantes `WAIT_BITSET`/`WAKE_BITSET` (con o sin `FUTEX_PRIVATE_FLAG`) y
+las operaciones PI `LOCK_PI`/`LOCK_PI2`/`TRYLOCK_PI`/`UNLOCK_PI` (el TID
+propietario ocupa los 30 bits bajos; `UNLOCK_PI` valida dueño y transfiere la
+propiedad al primer waiter bloqueado, y `LOCK_PI` duerme con `Pending::Futex`
+en contienda; glibc usa `UNLOCK_PI` sobre 0 como sonda y espera `EPERM`). El
 waiter se indexa por `(tgid, uaddr)`: los hilos del mismo proceso comparten el
 dominio; `fork` crea otro tgid y páginas privadas. `WAIT` lee el `u32` de
 `uaddr` (`-EFAULT`), devuelve `-EAGAIN` si ya no vale `val` y, si coincide,
@@ -267,7 +285,7 @@ wake, comprobado en el timer/los hooks existentes (sin hrtimers dedicados).
 `WAKE`/`WAKE_BITSET` no leen el puntero, despiertan hasta `val` waiters
 `Blocked` de la misma clave (`val == 0` no despierta a nadie), los marcan
 `Runnable` y devuelven cuántos despertó. No hay `REQUEUE`, `WAKE_OP` ni
-prioridad heredada.
+requeue PI para condvar; las operaciones PI de mutex están cubiertas.
 `set_robust_list` guarda `head`/`len` (24) en el proceso y `get_robust_list`
 los devuelve; la lista no se recorre al salir, así que los robust mutexes aún
 no se liberan al morir.

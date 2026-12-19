@@ -328,3 +328,84 @@ fn close_fb_is_deferred_until_scanout_moves_and_leases_are_empty() {
     );
     cleanup();
 }
+
+#[test]
+fn gbm_style_imported_dumb_addfb2_matches_direct_dumb() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    let backend = setup();
+    let owner = DrmFile::new(backend.clone());
+    let compositor = DrmFile::new(backend.clone());
+    let dumb = create_dumb(&owner, 1280, 800);
+    assert_eq!(dumb.pitch, 5120);
+    assert_eq!(dumb.size, 4_096_000);
+
+    // GBM exports the scanout bo as a dma-buf and the compositor imports it
+    // into its own DRM file before AddFB2.
+    let mut user = FakeUser::new();
+    user.write_struct(
+        0,
+        DrmPrimeHandle {
+            handle: dumb.handle,
+            flags: DRM_CLOEXEC | DRM_RDWR,
+            fd: 0,
+        },
+    );
+    let arg = user.ptr(0);
+    assert_eq!(
+        dispatch_with(&owner, DRM_IOCTL_PRIME_HANDLE_TO_FD, arg, &mut user),
+        Ok(0)
+    );
+    let exported = user.read_struct::<DrmPrimeHandle>(0);
+    user.write_struct(
+        0,
+        DrmPrimeHandle {
+            handle: 0,
+            flags: DRM_CLOEXEC,
+            fd: exported.fd,
+        },
+    );
+    assert_eq!(
+        dispatch_with(&compositor, DRM_IOCTL_PRIME_FD_TO_HANDLE, arg, &mut user),
+        Ok(0)
+    );
+    let imported = user.read_struct::<DrmPrimeHandle>(0);
+
+    let add_fb = |handle: u32, pitch: u32, flags: u32, modifier: u64| -> Result<u32, KernelError> {
+        let mut add = FakeUser::new();
+        add.write_struct(
+            0,
+            DrmModeFbCmd2 {
+                width: 1280,
+                height: 800,
+                pixel_format: DRM_FORMAT_XRGB8888,
+                flags,
+                handles: [handle, 0, 0, 0],
+                pitches: [pitch, 0, 0, 0],
+                modifier: [modifier, 0, 0, 0],
+                ..DrmModeFbCmd2::default()
+            },
+        );
+        let arg = add.ptr(0);
+        dispatch_with(&compositor, DRM_IOCTL_MODE_ADDFB2, arg, &mut add)?;
+        Ok(add.read_struct::<DrmModeFbCmd2>(0).fb_id)
+    };
+
+    let imported_fb = add_fb(imported.handle, dumb.pitch, DRM_MODE_FB_MODIFIERS, 0).unwrap();
+    let direct_dumb = create_dumb(&compositor, 1280, 800);
+    let direct_fb = add_fb(direct_dumb.handle, direct_dumb.pitch, 0, 0).unwrap();
+    assert_ne!(imported_fb, direct_fb);
+    // A short pitch or non-linear modifier is still rejected.
+    assert!(matches!(
+        add_fb(imported.handle, 4096, 0, 0),
+        Err(KernelError::Abi(Errno::EINVAL))
+    ));
+    assert!(matches!(
+        add_fb(imported.handle, dumb.pitch, DRM_MODE_FB_MODIFIERS, 1),
+        Err(KernelError::Abi(Errno::EINVAL))
+    ));
+
+    crate::fd::fd_close(0, exported.fd as u64).unwrap();
+    drop(compositor);
+    drop(owner);
+    cleanup();
+}

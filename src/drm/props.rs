@@ -29,6 +29,8 @@ pub(crate) const PROP_SRC_X: u32 = 0x10a;
 pub(crate) const PROP_SRC_Y: u32 = 0x10b;
 pub(crate) const PROP_SRC_W: u32 = 0x10c;
 pub(crate) const PROP_SRC_H: u32 = 0x10d;
+pub(crate) const PROP_GAMMA_LUT_SIZE: u32 = 0x10e;
+pub(crate) const PROP_DEGAMMA_LUT_SIZE: u32 = 0x10f;
 
 /// One enum value and its symbolic name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,8 +100,9 @@ const PLANE_TYPE_ENUMS: [PropertyEnum; 3] = [
 const SIGNED_COORD_VALUES: [u64; 2] = [(i32::MIN as i64) as u64, (i32::MAX as i64) as u64];
 const SIZE_VALUES: [u64; 2] = [0, i32::MAX as u64];
 const SOURCE_VALUES: [u64; 2] = [0, u32::MAX as u64];
+const NO_LUT_VALUES: [u64; 2] = [0, 0];
 
-static PROPERTIES: [PropertyDef; 14] = [
+static PROPERTIES: [PropertyDef; 16] = [
     PropertyDef {
         id: PROP_DPMS,
         name: "DPMS",
@@ -198,10 +201,33 @@ static PROPERTIES: [PropertyDef; 14] = [
         values: &SOURCE_VALUES,
         enums: &[],
     },
+    // The CRTC has no programmable gamma/degamma LUT. Exposing the standard
+    // size properties with value 0 lets clients (Aquamarine, KMS probes) query
+    // them without treating the missing property as an error and skip gamma
+    // programming cleanly.
+    PropertyDef {
+        id: PROP_GAMMA_LUT_SIZE,
+        name: "GAMMA_LUT_SIZE",
+        flags: DRM_MODE_PROP_RANGE | DRM_MODE_PROP_IMMUTABLE,
+        values: &NO_LUT_VALUES,
+        enums: &[],
+    },
+    PropertyDef {
+        id: PROP_DEGAMMA_LUT_SIZE,
+        name: "DEGAMMA_LUT_SIZE",
+        flags: DRM_MODE_PROP_RANGE | DRM_MODE_PROP_IMMUTABLE,
+        values: &NO_LUT_VALUES,
+        enums: &[],
+    },
 ];
 
 /// Property ids attached to the CRTC.
-const CRTC_PROPERTIES: [u32; 2] = [PROP_ACTIVE, PROP_MODE_ID];
+const CRTC_PROPERTIES: [u32; 4] = [
+    PROP_ACTIVE,
+    PROP_MODE_ID,
+    PROP_GAMMA_LUT_SIZE,
+    PROP_DEGAMMA_LUT_SIZE,
+];
 /// Property ids attached to the connector.
 const CONNECTOR_PROPERTIES: [u32; 2] = [PROP_DPMS, PROP_CRTC_ID];
 /// Property ids attached to the primary plane.
@@ -367,7 +393,23 @@ mod tests {
 
     #[test]
     fn object_property_lists_are_coherent() {
-        assert_eq!(crtc_properties(), &[PROP_ACTIVE, PROP_MODE_ID]);
+        assert_eq!(
+            crtc_properties(),
+            &[
+                PROP_ACTIVE,
+                PROP_MODE_ID,
+                PROP_GAMMA_LUT_SIZE,
+                PROP_DEGAMMA_LUT_SIZE
+            ]
+        );
+        let gamma = property(PROP_GAMMA_LUT_SIZE).unwrap();
+        assert_eq!(gamma.name, "GAMMA_LUT_SIZE");
+        assert_eq!(gamma.flags, DRM_MODE_PROP_RANGE | DRM_MODE_PROP_IMMUTABLE);
+        assert_eq!(gamma.values, &[0, 0]);
+        assert_eq!(
+            property(PROP_DEGAMMA_LUT_SIZE).unwrap().name,
+            "DEGAMMA_LUT_SIZE"
+        );
         assert_eq!(connector_properties(), &[PROP_DPMS, PROP_CRTC_ID]);
         assert_eq!(plane_properties().len(), 11);
         assert!(plane_properties().contains(&PROP_FB_ID));

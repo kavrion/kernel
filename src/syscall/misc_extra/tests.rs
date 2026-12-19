@@ -286,3 +286,68 @@ fn bpf_and_rseq_validate_inputs_before_unsupported_errors() {
     );
     cleanup();
 }
+
+#[test]
+fn ioperm_and_get_mempolicy_validate_arguments() {
+    let _lock = TEST_LOCK.lock();
+    let _table = TABLE_TEST_LOCK.lock();
+    setup();
+    let page = scratch_page();
+
+    // Port range checked first, then EPERM because no I/O bitmap exists.
+    assert_eq!(
+        dispatch(nr::IOPERM, 0, 8, 1, 0, 0, 0),
+        Errno::EPERM.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::IOPERM, 65_535, 2, 1, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::IOPERM, u64::MAX, 1, 1, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+
+    let mode_ptr = page + 0x500;
+    let mask_ptr = page + 0x540;
+    write_bytes(mode_ptr, 0, &0x5555_5555i32.to_le_bytes());
+    write_bytes(mask_ptr, 0, &[0xffu8; 16]);
+    assert_eq!(
+        dispatch(nr::GET_MEMPOLICY, mode_ptr, mask_ptr, 64, 0, 0, 0),
+        0
+    );
+    // SAFETY: mode_ptr is inside the mapped scratch page.
+    let mode = unsafe { (mode_ptr as *const i32).read_unaligned() };
+    assert_eq!(mode, 0);
+    // SAFETY: mask_ptr..mask_ptr+8 stays inside the mapped scratch page.
+    let mask = unsafe { (mask_ptr as *const u64).read_unaligned() };
+    assert_eq!(mask, 0);
+
+    write_bytes(mask_ptr, 0, &[0xffu8; 16]);
+    assert_eq!(
+        dispatch(nr::GET_MEMPOLICY, mode_ptr, mask_ptr, 64, 0, 4, 0),
+        0
+    );
+    // SAFETY: mask_ptr..mask_ptr+8 stays inside the mapped scratch page.
+    let mask = unsafe { (mask_ptr as *const u64).read_unaligned() };
+    assert_eq!(mask, 1);
+
+    assert_eq!(
+        dispatch(nr::GET_MEMPOLICY, mode_ptr, mask_ptr, 64, 0, 0x80, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GET_MEMPOLICY, mode_ptr, mask_ptr, 4096, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(dispatch(nr::GET_MEMPOLICY, 0, 0, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(nr::GET_MEMPOLICY, u64::MAX, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GET_MEMPOLICY, 0, u64::MAX, 64, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+    cleanup();
+}

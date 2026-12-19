@@ -147,6 +147,9 @@ pub fn init() -> KernelResult<()> {
         // Keep the page cache coherent with writable filesystems (tmpfs,
         // overlay and ext4 RW); immutable cpio never notifies.
         kernel_fs::set_modify_hook(crate::page_cache::invalidate);
+        crate::page_cache::set_capacity(crate::page_cache::capacity_for_memory(
+            kernel_fs::tmpfs::total_memory_bytes(),
+        ));
         // Slot 0 gets the console descriptors first; process::init installs
         // PID 1's table again once the process exists.
         INIT_OK.store(
@@ -175,7 +178,9 @@ fn setup() -> KernelResult<()> {
     // Install the live procfs backend before the mount target exists; a later
     // `mount -t proc` then serves kernel state instead of the static fallback.
     crate::proc_backend::install();
-    let tmpfs = Tmpfs::new();
+    // Keep the demo/initramfs root at 0755; only mounts without an explicit
+    // mode use the sticky tmpfs default (for example /dev/shm).
+    let tmpfs = Tmpfs::with_mount_data("mode=0755")?;
     let mut vfs = VFS.lock();
     vfs.mount_fs("/", &tmpfs, "tmpfs", MountFlags::empty())?;
     for directory in [

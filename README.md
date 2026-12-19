@@ -24,7 +24,9 @@ login de x/kavrion usa `zsh`, genera `/etc/udev/hwdb.bin` y enmascara
 con provider de la NIC activa (dumps, ACK/DONE con `nlmsg_pid` del emisor,
 mutaciones, grupos, opciones y `NETLINK_GENERIC`), `lo`/`eth0` en sysfs con
 `IFINDEX` en `/sys/class/net/*/uevent` y en el snapshot `KOBJECT_UEVENT`,
-tolerancia al padding de ceros de iproute2, y la corrección del slot de
+tolerancia al padding de ceros de iproute2, sockets ICMP `SOCK_DGRAM`/`SOCK_RAW`
+(`ping -c 1` verificado con usuario `x` y root) y `SO_PEERGROUPS` en `AF_UNIX`
+(dbús sin fallback NSS), además de la corrección del slot de
 recursos (`resource_slot_for`) en el completion de `poll`/`epoll` en hilos.
 El initramfs copia `/etc/resolv.conf` al root y el `argv` de `init.c` termina
 en NULL (el defecto anterior daba `execve rc=-14`). Detalle en

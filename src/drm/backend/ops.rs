@@ -51,7 +51,7 @@ pub(crate) trait DrmBackendOps: Send + Sync {
     fn is_master(&self, owner: u64) -> bool;
 
     fn get_magic(&self) -> u32;
-    fn auth_magic(&self, magic: u32) -> Result<(), DrmError>;
+    fn auth_magic(&self, owner: u64, magic: u32) -> Result<(), DrmError>;
     fn vblank_sequence(&self) -> u32;
 
     fn get_resources(

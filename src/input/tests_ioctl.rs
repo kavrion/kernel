@@ -134,6 +134,7 @@ fn install_rich() {
     guard.push(Input {
         backend: None,
         queue: EventQueue::with_who(INPUT_WHO),
+        clients: Vec::new(),
         info,
         state,
         grab: None,

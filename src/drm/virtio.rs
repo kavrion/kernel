@@ -261,8 +261,8 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         self.inner.get_magic()
     }
 
-    fn auth_magic(&self, magic: u32) -> Result<(), DrmError> {
-        self.inner.auth_magic(magic)
+    fn auth_magic(&self, owner: u64, magic: u32) -> Result<(), DrmError> {
+        self.inner.auth_magic(owner, magic)
     }
 
     fn vblank_sequence(&self) -> u32 {
@@ -480,7 +480,11 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         test_only: bool,
     ) -> Result<AtomicResult, DrmError> {
         let result = self.inner.atomic_commit(props, test_only)?;
-        if !test_only && result.changed {
+        // Every applied active commit re-transfers the visible framebuffer,
+        // even when it reuses the previous fb id: clients (Hyprland/GL) can
+        // redraw into the same buffer and rely on the flip to flush it. A
+        // disabling commit goes through `sync_scanout` to detach scanout.
+        if !test_only && (result.changed || result.active) {
             self.sync_scanout()?;
         }
         Ok(result)

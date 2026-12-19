@@ -196,6 +196,45 @@ fn vfs_executable_reads_regular_files_and_rejects_placeholders() {
 }
 
 #[test]
+fn executable_with_trailing_debug_data_reads_only_the_loaded_prefix() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    crate::vfs::init().unwrap();
+    let _ = crate::vfs::rmdir("/f6-exec-prefix");
+    crate::vfs::mkdir("/f6-exec-prefix", Mode::new(0o755)).unwrap();
+
+    // A valid ELF whose loadable segment ends at 0x200 followed by a large
+    // non-loaded tail (mirroring unstripped .debug_* sections).
+    let image = build_image(
+        ET_EXEC,
+        USER_BASE,
+        &[segment(PT_LOAD, PF_R | PF_X, 0x100, USER_BASE, 0x100)],
+        0x200,
+    );
+    let mut padded = image.clone();
+    padded.extend(core::iter::repeat_n(0u8, 0x800));
+    write_vfs_file("/f6-exec-prefix/debug-heavy", &padded);
+
+    let loaded = read_executable_with_limit("/f6-exec-prefix/debug-heavy", 0x200).unwrap();
+    assert_eq!(loaded, image);
+    // A segment that itself needs more than the limit is rejected.
+    assert_eq!(
+        read_executable_with_limit("/f6-exec-prefix/debug-heavy", 0x100).unwrap_err(),
+        KernelError::Abi(Errno::ENOEXEC)
+    );
+    // Malformed data beyond the limit is still rejected as ENOEXEC.
+    let mut broken = padded;
+    broken[0] = 0;
+    write_vfs_file("/f6-exec-prefix/broken-large", &broken);
+    assert_eq!(
+        read_executable_with_limit("/f6-exec-prefix/broken-large", 0x200).unwrap_err(),
+        KernelError::Abi(Errno::ENOEXEC)
+    );
+    let _ = crate::vfs::unlink("/f6-exec-prefix/debug-heavy");
+    let _ = crate::vfs::unlink("/f6-exec-prefix/broken-large");
+    let _ = crate::vfs::rmdir("/f6-exec-prefix");
+}
+
+#[test]
 fn interpreter_path_is_resolved_inside_the_logical_root() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     crate::vfs::init().unwrap();

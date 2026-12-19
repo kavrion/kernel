@@ -1654,7 +1654,10 @@ fn fcntl_models_descriptor_flags_and_duplication() {
     assert_eq!(dispatch(nr::FCNTL, 0, F_GETFD, 0, 0, 0, 0), 1);
     assert_eq!(dispatch(nr::FCNTL, 0, F_SETFD, 0, 0, 0, 0), 0);
     assert_eq!(dispatch(nr::FCNTL, 0, F_GETFD, 0, 0, 0, 0), 0);
-    assert_eq!(dispatch(nr::FCNTL, 1, F_GETFL, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(nr::FCNTL, 1, F_GETFL, 0, 0, 0, 0),
+        i64::from(OpenFlags::WRONLY.bits())
+    );
     assert_eq!(dispatch(nr::FCNTL, 1, F_SETFL, 0, 0, 0, 0), 0);
 
     let dup = dispatch(nr::FCNTL, 0, F_DUPFD, 0, 0, 0, 0);
@@ -2605,7 +2608,7 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
     assert!(unix >= 0, "AF_UNIX datagram socket: {unix}");
     dispatch(nr::CLOSE, unix as u64, 0, 0, 0, 0, 0);
     assert_eq!(
-        dispatch(nr::SOCKET, 2, 2, 1, 0, 0, 0),
+        dispatch(nr::SOCKET, 2, 2, 253, 0, 0, 0),
         Errno::EPROTONOSUPPORT.as_i64()
     );
     assert_eq!(

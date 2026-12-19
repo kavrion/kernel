@@ -285,7 +285,14 @@ pub fn mount_with_data(
         "sysfs" => with_vfs(|vfs| vfs.mount_fs(&target, &SysFs::new(), source, mount_flags)),
         "cgroup2" => {
             kernel_fs::cgroup2::set_process_hooks(crate::process::current_pid, |pid| {
-                crate::process::process_info(pid).is_some() || pid == 1
+                pid == 1
+                    || crate::process::process_info(pid).is_some_and(|info| {
+                        !matches!(
+                            info.state,
+                            kernel_core::task::TaskState::Zombie
+                                | kernel_core::task::TaskState::Dead
+                        )
+                    })
             });
             let result = with_vfs(|vfs| {
                 vfs.mount_fs(
@@ -298,6 +305,7 @@ pub fn mount_with_data(
             if result.is_ok() {
                 *CGROUP_MOUNT_TARGET.lock() = Some(target.clone());
                 kernel_fs::cgroup2::set_event_hook(crate::vfs::state::cgroup_event_hook);
+                kernel_fs::cgroup2::set_pid_cgroup_hook(crate::proc_backend::set_process_cgroup);
             }
             result
         }
@@ -423,6 +431,8 @@ pub(crate) fn clear_cgroup_mount(target: &str, detach: bool) -> bool {
     };
     if covered {
         *slot = None;
+        kernel_fs::cgroup2::clear_pid_cgroup_hook();
+        crate::proc_backend::clear_process_cgroups();
     }
     covered
 }

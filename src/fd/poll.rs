@@ -112,7 +112,7 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
     }
     let mut counter = None;
     let revents = match &mut *entry {
-        FdObject::Console { read, write } => {
+        FdObject::Console { read, write, .. } => {
             let mut revents = 0;
             if *read && events & POLLIN != 0 && crate::syscall::console_has_input() {
                 revents |= POLLIN;
@@ -196,9 +196,10 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
             }
             revents
         }
-        // Nested epoll descriptors are not modelled: they never report
-        // readiness on their own.
-        FdObject::Epoll(_) | FdObject::Namespace(_) => 0,
+        // Polling an epoll descriptor reports POLLIN while it has ready
+        // events; nested epoll instances are supported recursively.
+        FdObject::Epoll(state) => super::epoll::epoll_fd_poll(slot, state.as_ref(), events),
+        FdObject::Namespace(_) => 0,
         FdObject::Eventfd(eventfd) => {
             counter = debug_counter(eventfd.as_ref(), "count");
             let (readable, writable) = eventfd.poll();
@@ -696,7 +697,7 @@ mod pty_tests {
         assert_eq!(crate::fd::fd_is_tty(0, master), Some(true));
         assert_eq!(
             crate::fd::fd_status_flags(0, master).unwrap(),
-            OpenFlags::NONBLOCK.bits()
+            OpenFlags::RDWR.bits() | OpenFlags::NONBLOCK.bits()
         );
         assert_eq!(
             crate::fd::fd_lseek(0, master, 0, 0).unwrap_err(),

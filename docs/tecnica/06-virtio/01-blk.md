@@ -10,7 +10,7 @@ Driver mínimo para el dispositivo legacy virtio-blk 0.9 sobre PCI
 después de `paging active` y antes de `process::init`/userland, cuando la
 identidad y el direct map ya están activos y `DmaBuffer` puede tocar los frames.
 No hay IRQ ni block layer genérico; el driver dispone de un búfer DMA extra
-opcional para peticiones de hasta 32 KiB y se integra con devfs (registro de
+opcional (hasta 256 páginas, 1 MiB, con fallback 128/64/32/16/8 páginas) para peticiones de hasta 1 MiB y se integra con devfs (registro de
 nodos de bloque) y con el VFS (ext4 read-only/read-write y montaje por
 fuente). Las cachés de bloques e inodos de ext4 viven en `kernel-fs`.
 
@@ -29,7 +29,7 @@ fuente). Las cachés de bloques e inodos de ext4 viven en `kernel-fs`.
 4. Asigna antes de tocar el dispositivo un `DmaBuffer` contiguo de 4 páginas
    (16 KiB) con `DmaBuffer::alloc` para anillos, header y datos inline; si
    falla devuelve `NoMemory` y el dispositivo queda intacto. Después intenta
-   reservar un segundo `DmaBuffer` opcional de 8 páginas contiguas (32 KiB)
+   reservar un segundo `DmaBuffer` opcional de hasta 256 páginas contiguas (1 MiB, con fallback)
    para payloads mayores; si falla, el driver sigue funcionando con peticiones
    de 4 KiB.
 5. Secuencia legacy: status `0` (reset), `ACKNOWLEDGE|DRIVER`, lectura e
@@ -72,8 +72,9 @@ supera 4 KiB, y los offsets de `RingLayout` no cambian.
 
 Cada `read_sectors(sector, out)` o `write_sectors(sector, data)` valida que la
 longitud sea distinta de cero, múltiplo de 512 y que `sector + sectores` no
-desborde ni supere `capacity`; las peticiones internas admiten hasta 32 KiB
-(64 sectores) si el búfer bulk está disponible y 4 KiB (8 sectores) si no.
+desborde ni supere `capacity`; las peticiones internas admiten hasta 1 MiB
+(2048 sectores) si el búfer bulk completo está disponible (o el bulk menor
+conseguido) y 4 KiB (8 sectores) si no.
 `VirtioBlk::read_sectors`/`write_sectors` trocean rangos mayores en tantas
 peticiones como haga falta. Cada petición:
 
@@ -127,8 +128,8 @@ Ningún fallo bloquea el boot.
 - `pub fn read_sectors(sector: u64, out: &mut [u8]) -> KernelResult<()>`.
 - `pub fn write_sectors(sector: u64, data: &[u8]) -> KernelResult<()>`.
 - `VirtioBlockDevice`: adaptador `kernel_fs::block::BlockDevice` en
-  `virtio_blk/block.rs`; trocea en peticiones de hasta 32 KiB (64 sectores) que
-  el driver reduce a 4 KiB si no hay búfer bulk, valida rango, expone
+  `virtio_blk/block.rs`; trocea en peticiones de hasta 1 MiB (2048 sectores) que
+  el driver reduce al búfer bulk disponible (o 4 KiB si no hay), valida rango, expone
   `is_writable() = true` y usa `REQ_OUT` para `write_blocks`. `flush` es no-op
   porque no se negocia `VIRTIO_BLK_F_FLUSH`; el host persiste la imagen al
   cerrar QEMU.
@@ -165,8 +166,14 @@ ext4 válida en `/mnt`; si no hay tabla o ninguna partición sirve, cae al disco
 completo (`mount_ext4`). `Ext4Fs::new` valida superbloque y descriptores mediante
 `libs/ext4-ro`; el I/O de montaje ocurre antes de tomar el lock del VFS. El
 parser y el dispositivo quedan bajo un `SpinLock` propio; el dispositivo lleva
-una caché de bloques de 4 KiB por montaje (2 MiB, read-ahead de 32 KiB que
-aprovecha las peticiones bulk de virtio-blk, invalidación en escrituras) y los
+una caché de bloques LRU de 4 KiB por montaje (512 entradas, 2 MiB, read-ahead
+de 32 KiB; las lecturas y escrituras grandes >=64 KiB saltan la caché de
+metadatos y van directas al dispositivo en una petición bulk). Las escrituras
+pequeñas se aplican a la caché y se marcan sucias; el `barrier()` de fin de
+operación ext4 las vuelca juntas, coalesciendo bloques contiguos en una
+petición, y tras cada operación el dispositivo queda actualizado. La caché de
+directorios usa entradas `Pending` y las mutaciones de ext4 usan las APIs por
+inodo de `ext4-ro`, que reutiliza el último bloque de tabla de inodos. Los
 inodos comparten un `InodeSlot` cacheado con su tamaño atómico. Las lecturas
 regulares por descriptor pasan por el page cache read-through de `kernel`.
 
@@ -183,12 +190,12 @@ memoria. Ninguno altera el arranque normal.
 - Solo LBA con sectores de 512 bytes; MBR/GPT se parsean para publicar
   `vdaN`, pero no hay block layer genérico con flush ni writeback (ext4 usa el
   adaptador directo `VirtioBlockDevice` y sus cachés en `kernel-fs`).
-- Sin segmentos múltiples; el payload máximo es 32 KiB con el búfer bulk
+- Sin segmentos múltiples; el payload máximo es 1 MiB con el búfer bulk completo (o el bulk conseguido)
   opcional y 4 KiB si no se pudo reservar.
 - Los nodos de bloque no tienen major/minor reales ni eventos hotplug; el
   registro de devfs es de solo lectura para ellos.
 - Una petición en vuelo y sin reutilización concurrente de la cola.
-- Los `DmaBuffer` (4 páginas de anillos y hasta 8 del bulk) no se liberan:
+- Los `DmaBuffer` (4 páginas de anillos y hasta 256 del bulk) no se liberan:
   `kernel-core` todavía no tiene una API de liberación de frames para DMA.
 
 ## Guía de uso

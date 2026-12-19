@@ -36,7 +36,7 @@ impl DrmDevice for DrmBackend {
     }
 
     fn auth_magic(&mut self, magic: u32) -> Result<(), DrmError> {
-        DrmBackend::auth_magic(self, magic)
+        DrmBackend::auth_magic(self, 0, magic)
     }
 
     fn dumb_limits(&self) -> DumbLimits {
@@ -153,8 +153,8 @@ impl DrmBackendOps for DrmBackend {
         DrmBackend::get_magic(self)
     }
 
-    fn auth_magic(&self, magic: u32) -> Result<(), DrmError> {
-        DrmBackend::auth_magic(self, magic)
+    fn auth_magic(&self, owner: u64, magic: u32) -> Result<(), DrmError> {
+        DrmBackend::auth_magic(self, owner, magic)
     }
 
     fn vblank_sequence(&self) -> u32 {

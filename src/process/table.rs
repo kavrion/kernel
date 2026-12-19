@@ -77,9 +77,8 @@ pub const ALTSTACK_SS_DISABLE: u32 = 2;
 
 /// Per-process alternate signal stack saved by `sigaltstack(2)`.
 ///
-/// Signal delivery still uses the current user stack (the kernel does not
-/// switch to `sp` yet); this records the Linux-visible state so programs such
-/// as systemd and libgcc can query and reconfigure it.
+/// Signal delivery switches to this stack for handlers installed with
+/// `SA_ONSTACK`, matching the Linux ABI used by Go, Qt and libc runtimes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AltStack {
     pub sp: u64,
@@ -145,6 +144,10 @@ pub(super) struct Process {
     pub(super) fpu: FpuState,
     /// Virtual runtime accumulated while running, in nice-0 tick units.
     pub(super) vruntime: u64,
+    /// User-mode CPU time accumulated from timer ticks, in nanoseconds.
+    pub(super) utime_ns: u64,
+    /// Kernel-mode CPU time accumulated around syscalls, in nanoseconds.
+    pub(super) stime_ns: u64,
     /// Scheduling weight; fixed at [`NICE_0_LOAD`] until a nice syscall exists.
     pub(super) weight: u32,
     /// Current program break (end of the brk heap).
@@ -291,10 +294,17 @@ impl ProcessInfo {
     }
 }
 
-/// Heap-backed kernel stack tops, indexed by process slot. PID 1 also uses a
-/// heap stack; the passed bootstrap stack is only a fallback.
-static STACK_TOPS: SpinLock<[u64; MAX_PROCESSES]> = SpinLock::new([0; MAX_PROCESSES]);
-static STACKS_INIT: Once = Once::new();
+/// Heap-backed kernel stacks, indexed by process slot.
+///
+/// Stacks are allocated lazily on first use and owned by the slot while it is
+/// live: allocating every slot eagerly would reserve
+/// `MAX_PROCESSES * KERNEL_STACK_SIZE` (32 MiB at 256 slots) at boot even when
+/// most slots stay empty. Reaped slots release their stack back to the heap so
+/// a burst of short-lived children does not pin one 128 KiB stack per slot
+/// used and fragment the arena. PID 1 also uses a heap stack; the passed
+/// bootstrap stack is only a fallback.
+static KERNEL_STACKS: SpinLock<[Option<alloc::boxed::Box<[u128]>>; MAX_PROCESSES]> =
+    SpinLock::new([const { None }; MAX_PROCESSES]);
 
 /// Create PID 1 and install the scheduling hooks.
 ///
@@ -311,10 +321,10 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
     }
 
     INIT.call_once(|| {
-        // Allocate every process stack before PID 1 is published. PID 1 no
-        // longer uses the 16 KiB bootstrap syscall stack: `clone_address_space`
-        // is deep enough to overflow it and clobber the GS area next to it.
-        init_kernel_stacks();
+        // PID 1 no longer uses the 16 KiB bootstrap syscall stack:
+        // `clone_address_space` is deep enough to overflow it and clobber the
+        // GS area next to it. The slot stack is allocated lazily here; the
+        // bootstrap stack remains the fallback if the allocation fails.
         let stack_top = kernel_stack_top(0).unwrap_or(bootstrap_stack);
         {
             let mut table = PROCESSES.lock();
@@ -337,6 +347,8 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
                 fs_base: 0,
                 fpu: fpu::default_state(),
                 vruntime: 0,
+                utime_ns: 0,
+                stime_ns: 0,
                 weight: NICE_0_LOAD,
                 brk,
                 mmap_base: USER_STACK_BOTTOM,
@@ -355,6 +367,7 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
             table.current = 0;
             table.next_pid = 2;
         }
+        super::vma::register_root(0, root);
 
         // PID 1 owns descriptor slot 0: stdin, stdout and stderr are the
         // serial console until a redirection replaces them.
@@ -370,6 +383,9 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
         kernel_core::arch::x86_64::timer::set_timer_hook(on_timer);
         // A ring-3 page fault is delivered as SIGSEGV, never as a kernel halt.
         kernel_core::arch::x86_64::exceptions::set_page_fault_hook(on_page_fault);
+        kernel_core::arch::x86_64::exceptions::set_user_exception_hook(
+            super::sched::on_user_exception,
+        );
         INIT_OK.store(true, Ordering::Release);
     });
 
@@ -680,8 +696,10 @@ pub(super) fn set_root(table: &mut ProcessTable, root: Frame) -> KernelResult<()
     if value == 0 || !value.is_multiple_of(PAGE_SIZE as u64) {
         return Err(KernelError::InvalidArgument);
     }
+    let index = resource_index(table).ok_or(KernelError::WouldBlock)?;
     let process = resource_process_mut(table).ok_or(KernelError::WouldBlock)?;
     process.root = root;
+    super::vma::register_root(index, root);
     Ok(())
 }
 
@@ -798,6 +816,61 @@ pub fn process_info(pid: u64) -> Option<ProcessInfo> {
         .find(|process| process.pid == pid)
 }
 
+/// Logical filesystem root (`chroot`) of `pid`, or `None` when it does not
+/// exist.
+///
+/// Used by procfs to answer `/proc/<pid>/root` for other processes.
+pub fn fs_root_of(pid: u64) -> Option<Cwd> {
+    let table = PROCESSES.lock();
+    table
+        .slots
+        .iter()
+        .flatten()
+        .find(|process| process.pid == pid)
+        .map(|process| process.fs_root)
+}
+
+/// Current working directory of `pid`, or `None` when it does not exist.
+///
+/// Used by procfs to answer `/proc/<pid>/cwd` for other processes.
+pub fn cwd_of(pid: u64) -> Option<Cwd> {
+    let table = PROCESSES.lock();
+    table
+        .slots
+        .iter()
+        .flatten()
+        .find(|process| process.pid == pid)
+        .map(|process| process.cwd)
+}
+
+/// Whether the real process table has been initialized.
+pub fn process_table_ready() -> bool {
+    INIT_OK.load(Ordering::Acquire)
+}
+
+/// User and system CPU nanoseconds accumulated by `pid`.
+pub fn cpu_time_ns(pid: u64) -> Option<(u64, u64)> {
+    let table = PROCESSES.lock();
+    table
+        .slots
+        .iter()
+        .flatten()
+        .find(|process| process.pid == pid)
+        .map(|process| (process.utime_ns, process.stime_ns))
+}
+
+/// Charge `nanos` of kernel execution time to the running process.
+pub fn account_system_nanos(nanos: u64) {
+    if nanos == 0 || !INIT_OK.load(Ordering::Acquire) {
+        return;
+    }
+    let mut table = PROCESSES.lock();
+    let current = table.current;
+    if let Some(process) = table.slots.get_mut(current).and_then(|slot| slot.as_mut()) {
+        process.stime_ns = process.stime_ns.saturating_add(nanos);
+    }
+}
+
 pub(super) fn current_process(table: &ProcessTable) -> Option<&Process> {
     table
         .slots
@@ -826,24 +899,51 @@ pub(super) fn free_slot(slots: &[Option<Process>; MAX_PROCESSES]) -> KernelResul
         .ok_or(KernelError::NoMemory)
 }
 
-fn init_kernel_stacks() {
-    STACKS_INIT.call_once(|| {
-        let mut tops = STACK_TOPS.lock();
-        for top in tops.iter_mut() {
-            // `u128` gives the 16-byte alignment the syscall frame expects.
-            let stack: alloc::boxed::Box<[u128]> =
-                alloc::vec![0u128; KERNEL_STACK_SIZE / 16].into_boxed_slice();
-            *top = stack.as_ptr() as u64 + KERNEL_STACK_SIZE as u64;
-            alloc::boxed::Box::leak(stack);
-        }
-    });
-}
-
+/// Allocate the private 128 KiB kernel stack of `slot` on first use.
+///
+/// Returns `None` when the slot is out of range or the heap cannot satisfy the
+/// request; callers translate that into `NoMemory` instead of panicking.
 pub(super) fn kernel_stack_top(slot: usize) -> Option<u64> {
-    if slot >= MAX_PROCESSES {
+    let mut stacks = KERNEL_STACKS.lock();
+    let entry = stacks.get_mut(slot)?;
+    if let Some(stack) = entry.as_ref() {
+        return Some(stack.as_ptr() as u64 + KERNEL_STACK_SIZE as u64);
+    }
+    // `u128` gives the 16-byte alignment the syscall frame expects. Reserve
+    // explicitly so an exhausted heap fails the fork rather than aborting.
+    let mut stack: alloc::vec::Vec<u128> = alloc::vec::Vec::new();
+    if stack.try_reserve_exact(KERNEL_STACK_SIZE / 16).is_err() {
         return None;
     }
-    init_kernel_stacks();
-    let top = STACK_TOPS.lock()[slot];
-    (top != 0).then_some(top)
+    stack.resize(KERNEL_STACK_SIZE / 16, 0u128);
+    let boxed = stack.into_boxed_slice();
+    let top = boxed.as_ptr() as u64 + KERNEL_STACK_SIZE as u64;
+    *entry = Some(boxed);
+    Some(top)
+}
+
+/// Return the private kernel stack of `slot` to the heap.
+///
+/// Must only be called once the slot no longer runs on that stack (a reaped
+/// child or a thread freed by another task). The currently running slot keeps
+/// its stack cached until it is reaped or reused.
+pub(super) fn release_kernel_stack(slot: usize) {
+    let stack = KERNEL_STACKS.lock().get_mut(slot).and_then(Option::take);
+    drop(stack);
+}
+
+/// Move the kernel stack allocation from one slot to another.
+///
+/// Used when an `execve` from a non-leader thread promotes the calling thread
+/// into the group-leader slot; the caller keeps executing on its own kernel
+/// stack, so that allocation must follow the slot.
+pub(super) fn move_kernel_stack(from: usize, to: usize) {
+    if from == to || from >= MAX_PROCESSES || to >= MAX_PROCESSES {
+        return;
+    }
+    let mut stacks = KERNEL_STACKS.lock();
+    let Some(stack) = stacks.get_mut(from).and_then(Option::take) else {
+        return;
+    };
+    stacks[to] = Some(stack);
 }

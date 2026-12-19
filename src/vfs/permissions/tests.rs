@@ -76,7 +76,13 @@ fn cleanup() {
     ] {
         let _ = vfs::unlink(file);
     }
-    for directory in ["/perm-open", "/perm-locked", "/perm-sticky", "/perm-ro"] {
+    for directory in [
+        "/perm-open",
+        "/perm-locked",
+        "/perm-sticky",
+        "/perm-ro",
+        "/perm-shm",
+    ] {
         let _ = vfs::umount(directory);
         let _ = vfs::rmdir(directory);
     }
@@ -289,37 +295,96 @@ fn chmod_and_chown_owner_and_capability_checks() {
 }
 
 #[test]
-fn fd_write_pwrite_truncate_and_fallocate_check_permissions() {
+fn fd_operations_use_open_mode_and_survive_chmod_zero() {
     let _lock = TEST_LOCK.lock();
     setup();
     set_creds(Credentials::root());
     make_file("/perm-fd", 0o644);
-    let fd = vfs::open("/perm-fd", OpenFlags::RDWR, Mode::new(0)).unwrap();
 
+    // DAC is enforced when opening the descriptor, not re-checked on every
+    // write/truncate/fallocate of an already-open regular file.
     set_creds(credentials(1000, 1000, &[], &[]));
     assert_eq!(
-        vfs::write(fd, b"data").unwrap_err(),
+        vfs::open("/perm-fd", OpenFlags::RDWR, Mode::new(0)).unwrap_err(),
         KernelError::Abi(Errno::EACCES)
     );
+    let ro = vfs::open("/perm-fd", OpenFlags::RDONLY, Mode::new(0)).unwrap();
     assert_eq!(
-        crate::fd::fd_pwrite(0, fd, b"data", 0).unwrap_err(),
-        KernelError::Abi(Errno::EACCES)
+        crate::fd::fd_write(0, ro, b"x").unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
     );
     assert_eq!(
-        crate::fd::fd_truncate(0, fd, 2).unwrap_err(),
-        KernelError::Abi(Errno::EACCES)
+        crate::fd::fd_pwrite(0, ro, b"x", 0).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
     );
     assert_eq!(
-        crate::fd::fd_fallocate(0, fd, 0, 0, 4).unwrap_err(),
+        crate::fd::fd_truncate(0, ro, 0).unwrap_err(),
+        KernelError::Abi(Errno::EINVAL)
+    );
+    assert_eq!(
+        crate::fd::fd_fallocate(0, ro, 0, 0, 4).unwrap_err(),
+        KernelError::Abi(Errno::EBADF)
+    );
+    vfs::close(ro).unwrap();
+
+    // A descriptor opened writable stays writable after the owner removes all
+    // mode bits: the Wayland SHM-pair pattern (fchmod(fd, 0) then ftruncate).
+    set_creds(Credentials::root());
+    let _ = vfs::unlink("/perm-fd");
+    make_file("/perm-fd", 0o600);
+    vfs::chown("/perm-fd", 1000, 1000).unwrap();
+    set_creds(credentials(1000, 1000, &[], &[]));
+    let fd = vfs::open("/perm-fd", OpenFlags::RDWR, Mode::new(0)).unwrap();
+    vfs::chmod("/perm-fd", Mode::new(0o000)).unwrap();
+    crate::fd::fd_truncate(0, fd, 4).unwrap();
+    assert_eq!(vfs::write(fd, b"data").unwrap(), 4);
+    assert_eq!(crate::fd::fd_pwrite(0, fd, b"xy", 1).unwrap(), 2);
+    crate::fd::fd_fallocate(0, fd, 0, 0, 8).unwrap();
+    assert_eq!(crate::fd::fd_stat(0, fd).unwrap().size, 8);
+    vfs::close(fd).unwrap();
+    assert_eq!(
+        vfs::open("/perm-fd", OpenFlags::RDWR, Mode::new(0)).unwrap_err(),
         KernelError::Abi(Errno::EACCES)
     );
 
-    set_creds(credentials(1000, 1000, &[CAP_DAC_OVERRIDE], &[]));
-    assert_eq!(vfs::write(fd, b"data").unwrap(), 4);
-    assert_eq!(crate::fd::fd_pwrite(0, fd, b"xy", 0).unwrap(), 2);
-    crate::fd::fd_truncate(0, fd, 3).unwrap();
-    crate::fd::fd_fallocate(0, fd, 0, 0, 5).unwrap();
+    // Opening as a privileged caller and later dropping credentials keeps
+    // the access granted at open time, as on Linux.
+    set_creds(Credentials::root());
+    let _ = vfs::unlink("/perm-fd");
+    make_file("/perm-fd", 0o600);
+    let fd = vfs::open("/perm-fd", OpenFlags::RDWR, Mode::new(0)).unwrap();
+    set_creds(credentials(1000, 1000, &[], &[]));
+    assert_eq!(vfs::write(fd, b"open-granted").unwrap(), 12);
+    crate::fd::fd_truncate(0, fd, 4).unwrap();
+    crate::fd::fd_fallocate(0, fd, 0, 0, 6).unwrap();
     vfs::close(fd).unwrap();
+    cleanup();
+}
+
+#[test]
+fn default_tmpfs_mount_allows_unprivileged_shm_pair() {
+    let _lock = TEST_LOCK.lock();
+    setup();
+    set_creds(Credentials::root());
+    make_dir("/perm-shm", 0o755);
+    vfs::mount_with_data("/perm-shm", "tmpfs", Some("tmpfs"), 0, "").unwrap();
+    set_creds(credentials(1000, 1000, &[], &[]));
+    assert_eq!(
+        vfs::stat_path("/perm-shm").unwrap().mode,
+        kernel_fs::vfs::S_IFDIR | 0o1777
+    );
+    // Wayland SHM-pair flow: create in /dev/shm as the user, chmod 0, then
+    // truncate the still-writable descriptor.
+    let fd = vfs::open(
+        "/perm-shm/shm-obj",
+        OpenFlags::CREAT | OpenFlags::RDWR | OpenFlags::TRUNC,
+        Mode::new(0o600),
+    )
+    .unwrap();
+    vfs::chmod("/perm-shm/shm-obj", Mode::new(0o000)).unwrap();
+    crate::fd::fd_truncate(0, fd, 4096).unwrap();
+    vfs::close(fd).unwrap();
+    set_creds(Credentials::root());
     cleanup();
 }
 

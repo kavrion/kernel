@@ -38,9 +38,12 @@ pub fn fd_memfd_alloc(slot: usize, cloexec: bool, allow_sealing: bool) -> Kernel
 
 /// Truncate a regular file descriptor to `size` bytes.
 ///
-/// `O_PATH` references are `EBADF`; non-file descriptors are `EINVAL`, which is
-/// what `memfd_create` callers (systemd serialization) expect from a file-only
-/// operation.
+/// `O_PATH` references are `EBADF`; non-file and non-regular descriptors are
+/// `EINVAL`, and read-only descriptors are `EINVAL` as in Linux
+/// (`do_sys_ftruncate` checks `FMODE_WRITE`, not the inode mode bits again).
+/// Permission was enforced at open time, so a descriptor opened writable keeps
+/// working after `fchmod(fd, 0)` (the shm-pair pattern used by Wayland
+/// compositors and Mesa).
 pub fn fd_truncate(slot: usize, fd: u64, size: u64) -> KernelResult<()> {
     let object = fd_object(slot, fd)?;
     let entry = object.lock();
@@ -50,7 +53,9 @@ pub fn fd_truncate(slot: usize, fd: u64, size: u64) -> KernelResult<()> {
     if file.path_only() {
         return Err(KernelError::Abi(Errno::EBADF));
     }
-    crate::vfs::permissions_check_truncate(&**file.inode())?;
+    if file.access_flags() & 0o3 == 0 || file.inode().file_type() != FileType::File {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
     let current = file.inode().size();
     if size > current && file.seals() & super::super::table::F_SEAL_GROW != 0 {
         return Err(KernelError::Abi(Errno::EPERM));
@@ -100,7 +105,6 @@ pub fn fd_fallocate(slot: usize, fd: u64, mode: u32, offset: u64, len: u64) -> K
     if file.inode().file_type() != FileType::File {
         return Err(KernelError::Abi(Errno::EBADF));
     }
-    crate::vfs::permissions_check_write(&**file.inode())?;
     if mode & FALLOC_FL_KEEP_SIZE != 0 {
         return Ok(());
     }

@@ -38,7 +38,7 @@ fn mount_tmpfs_and_map_ms_flags() {
     let _ = umount("/tmp");
 
     mount("/tmp", "tmpfs", "tmpfs", MS_NOEXEC).unwrap();
-    assert_eq!(stat_path("/tmp").unwrap().mode, S_IFDIR | 0o755);
+    assert_eq!(stat_path("/tmp").unwrap().mode, S_IFDIR | 0o1777);
     assert_eq!(
         VFS.lock()
             .mounts()

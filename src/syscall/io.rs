@@ -35,6 +35,10 @@ const TIOCGPTPEER: u64 = 0x5441;
 const O_NOCTTY: u32 = 0o400;
 /// `SIOCOUTQ` (`TIOCOUTQ`): bytes queued for transmission on a socket.
 const SIOCOUTQ: u64 = 0x5411;
+/// `FIONBIO`: set or clear `O_NONBLOCK` on any open file description.
+const FIONBIO: u64 = 0x5421;
+/// `FIONREAD` (`TIOCINQ`): bytes immediately readable from a pipe or socket.
+const FIONREAD: u64 = 0x541B;
 /// Virtual-terminal ioctls used by logind/libseat to hand a session its VT.
 const VT_OPENQRY: u64 = 0x5600;
 const VT_GETMODE: u64 = 0x5601;
@@ -50,6 +54,10 @@ const KDGKBMODE: u64 = 0x4b44;
 const KDSKBMODE: u64 = 0x4b45;
 const KDGETMODE: u64 = 0x4b3b;
 const KDSETMODE: u64 = 0x4b3a;
+/// `FICLONE`: clone the whole source file into the destination descriptor.
+const FICLONE: u64 = 0x4004_9409;
+/// `FICLONERANGE`: clone a byte range between regular files.
+const FICLONERANGE: u64 = 0x4020_940d;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -58,6 +66,24 @@ struct VtStat {
     signal: u16,
     state: u16,
 }
+
+/// Linux x86_64 `struct file_clone_range` (32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FileCloneRange {
+    src_fd: i64,
+    src_offset: u64,
+    src_length: u64,
+    dest_offset: u64,
+}
+
+const _: () = {
+    assert!(size_of::<FileCloneRange>() == 32);
+    assert!(offset_of!(FileCloneRange, src_fd) == 0);
+    assert!(offset_of!(FileCloneRange, src_offset) == 8);
+    assert!(offset_of!(FileCloneRange, src_length) == 16);
+    assert!(offset_of!(FileCloneRange, dest_offset) == 24);
+};
 
 /// `fcntl` POSIX record-lock commands.
 const F_GETLK: u64 = 5;
@@ -172,6 +198,9 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
         return match console_read(buffer) {
             Ok(read) => read as i64,
             Err(KernelError::WouldBlock) => {
+                if crate::fd::fd_is_nonblock(resource_slot, fd) == Some(true) {
+                    return Errno::EAGAIN.as_i64();
+                }
                 let Ok(len) = u64::try_from(len) else {
                     return Errno::EINVAL.as_i64();
                 };
@@ -271,6 +300,9 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
                 .or_else(crate::process::current_index)
                 .unwrap_or(0);
             if crate::fd::fd_console_readable(resource_slot, fd) {
+                if crate::fd::fd_is_nonblock(resource_slot, fd) == Some(true) {
+                    return Errno::EAGAIN.as_i64();
+                }
                 let Ok(len) = u64::try_from(len) else {
                     return Errno::EINVAL.as_i64();
                 };
@@ -844,7 +876,36 @@ fn posix_lock(fd: u64, cmd: u64, arg: u64) -> Result<(), Errno> {
 /// serial terminal state. A non-tty file returns `ENOTTY`; a closed descriptor
 /// returns `EBADF`.
 pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
+    // `FIONBIO` applies to every descriptor kind (pipes, sockets, PTYs,
+    // eventfds, character devices). Rust's std, glibc-based helpers and
+    // zbus set non-blocking mode with this ioctl instead of `fcntl`.
+    if request == FIONBIO {
+        let enabled = match read_user::<i32>(arg) {
+            Ok(value) => value != 0,
+            Err(errno) => return errno.as_i64(),
+        };
+        let flags = if enabled {
+            OpenFlags::NONBLOCK.bits()
+        } else {
+            0
+        };
+        return match crate::vfs::set_status_flags(fd, flags) {
+            Ok(()) => 0,
+            Err(error) => error.as_errno().as_i64(),
+        };
+    }
     let slot = pty_slot();
+    if request == FIONREAD {
+        if !crate::fd::fd_is_open(slot, fd) {
+            return Errno::EBADF.as_i64();
+        }
+        if let Some(end) = crate::fd::fd_pipe_read(slot, fd) {
+            return write_user(arg, end.pipe_arc().buffered() as i32);
+        }
+        if crate::fd::fd_pipe_write(slot, fd).is_some() {
+            return write_user(arg, 0i32);
+        }
+    }
     if let Some((pair, side)) = crate::fd::fd_pty(slot, fd) {
         let result = if request == TIOCGPTPEER {
             pty_open_peer(slot, &pair, side, arg)
@@ -879,6 +940,35 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         Ok(Some(result)) => return result,
         Ok(None) => {}
         Err(error) => return error.as_errno().as_i64(),
+    }
+    if request == FICLONE || request == FICLONERANGE {
+        let result = if request == FICLONE {
+            let src_fd = u64::from(arg as u32);
+            super::fs_extra::clone_file_range(slot, fd, src_fd, 0, 0, 0, true)
+        } else {
+            match read_user::<FileCloneRange>(arg) {
+                Ok(range) => {
+                    let src_fd = match u32::try_from(range.src_fd) {
+                        Ok(value) => u64::from(value),
+                        Err(_) => return Errno::EBADF.as_i64(),
+                    };
+                    super::fs_extra::clone_file_range(
+                        slot,
+                        fd,
+                        src_fd,
+                        range.src_offset,
+                        range.src_length,
+                        range.dest_offset,
+                        false,
+                    )
+                }
+                Err(errno) => return errno.as_i64(),
+            }
+        };
+        return match result {
+            Ok(()) => 0,
+            Err(error) => error.as_errno().as_i64(),
+        };
     }
     match crate::vfs::is_tty(fd) {
         Some(true) => {}
@@ -1471,6 +1561,142 @@ mod tests {
         crate::vfs::init().unwrap();
         crate::vfs::fd_init(0).unwrap();
         crate::console::reset_console_state();
+    }
+
+    /// Map one page inside the modelled low user window for pointer copies.
+    fn scratch_page() -> u64 {
+        use core::ffi::c_void;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut c_void;
+        }
+        const ADDR: usize = 0x0051_0000;
+        static PAGE: AtomicUsize = AtomicUsize::new(0);
+        let mapped = PAGE.load(Ordering::Relaxed);
+        if mapped != 0 {
+            return mapped as u64;
+        }
+        // SAFETY: test-only fixed anonymous mapping inside USER_BASE..USER_LIMIT.
+        let ptr = unsafe {
+            mmap(
+                ADDR as *mut c_void,
+                0x1000,
+                1 | 2,
+                0x02 | 0x20 | 0x10_0000,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(ptr as usize, ADDR);
+        PAGE.store(ptr as usize, Ordering::Relaxed);
+        ptr as u64
+    }
+
+    #[test]
+    fn fionbio_toggles_nonblock_on_pipes_and_validates_arguments() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup_console();
+        let page = scratch_page();
+        let (read_fd, write_fd) = crate::fd::fd_pipe(0, false, false).unwrap();
+        // SAFETY: `page` is the mapped test page.
+        unsafe { (page as *mut i32).write_unaligned(1) };
+        assert_eq!(sys_ioctl(write_fd, FIONBIO, page), 0);
+        assert_eq!(
+            crate::fd::fd_status_flags(0, write_fd).unwrap(),
+            OpenFlags::WRONLY.bits() | OpenFlags::NONBLOCK.bits()
+        );
+        // The two pipe ends are separate open file descriptions: toggling the
+        // write end does not change the read end.
+        assert_eq!(crate::fd::fd_status_flags(0, read_fd).unwrap(), 0);
+        // SAFETY: `page` is the mapped test page.
+        unsafe { (page as *mut i32).write_unaligned(0) };
+        assert_eq!(sys_ioctl(write_fd, FIONBIO, page), 0);
+        assert_eq!(
+            crate::fd::fd_status_flags(0, write_fd).unwrap(),
+            OpenFlags::WRONLY.bits()
+        );
+        assert_eq!(sys_ioctl(write_fd, FIONBIO, 0), Errno::EFAULT.as_i64());
+        assert_eq!(sys_ioctl(999, FIONBIO, page), Errno::EBADF.as_i64());
+        crate::fd::fd_close(0, read_fd).unwrap();
+        crate::fd::fd_close(0, write_fd).unwrap();
+    }
+
+    #[test]
+    fn nonblock_flags_cover_console_and_regular_files() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup_console();
+        let page = scratch_page();
+        // Console stdin (fd 0): FIONBIO and F_GETFL/F_SETFL share the flag.
+        // SAFETY: `page` is the mapped test page.
+        unsafe { (page as *mut i32).write_unaligned(1) };
+        assert_eq!(sys_ioctl(0, FIONBIO, page), 0);
+        assert_eq!(
+            crate::fd::fd_status_flags(0, 0).unwrap(),
+            OpenFlags::RDONLY.bits() | OpenFlags::NONBLOCK.bits()
+        );
+        assert_eq!(
+            sys_fcntl(0, F_GETFL, 0) as u32,
+            OpenFlags::RDONLY.bits() | OpenFlags::NONBLOCK.bits()
+        );
+        assert_eq!(sys_fcntl(0, F_SETFL, 0), 0);
+        assert_eq!(
+            crate::fd::fd_status_flags(0, 0).unwrap(),
+            OpenFlags::RDONLY.bits()
+        );
+        // Regular file descriptors store O_NONBLOCK in F_GETFL too.
+        let file = crate::fd::fd_open(
+            0,
+            "/hello.txt",
+            OpenFlags::RDONLY,
+            kernel_abi::types::Mode::new(0),
+        )
+        .unwrap();
+        // SAFETY: `page` is the mapped test page.
+        unsafe { (page as *mut i32).write_unaligned(1) };
+        assert_eq!(sys_ioctl(file, FIONBIO, page), 0);
+        assert_eq!(
+            sys_fcntl(file, F_GETFL, 0) as u32,
+            OpenFlags::RDONLY.bits() | OpenFlags::NONBLOCK.bits()
+        );
+        assert_eq!(
+            sys_fcntl(file, F_SETFL, u64::from(OpenFlags::NONBLOCK.bits())),
+            0
+        );
+        assert_eq!(sys_fcntl(file, F_SETFL, 0), 0);
+        assert_eq!(sys_fcntl(file, F_GETFL, 0) as u32, OpenFlags::RDONLY.bits());
+        crate::fd::fd_close(0, file).unwrap();
+    }
+
+    #[test]
+    fn fionread_reports_buffered_pipe_bytes_and_validates_arguments() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup_console();
+        let page = scratch_page();
+        let (read_fd, write_fd) = crate::fd::fd_pipe(0, false, false).unwrap();
+        // SAFETY: `page` is the mapped test page.
+        unsafe { (page as *mut i32).write_unaligned(-1) };
+        assert_eq!(sys_ioctl(read_fd, FIONREAD, page), 0);
+        // SAFETY: `page` is the mapped test page.
+        assert_eq!(unsafe { (page as *const i32).read_unaligned() }, 0);
+        // SAFETY: safe byte slice borrowed only for this write call.
+        assert_eq!(crate::fd::fd_write(0, write_fd, b"abcdef"), Ok(6));
+        assert_eq!(sys_ioctl(read_fd, FIONREAD, page), 0);
+        // SAFETY: `page` is the mapped test page.
+        assert_eq!(unsafe { (page as *const i32).read_unaligned() }, 6);
+        assert_eq!(sys_ioctl(write_fd, FIONREAD, page), 0);
+        // SAFETY: `page` is the mapped test page.
+        assert_eq!(unsafe { (page as *const i32).read_unaligned() }, 0);
+        assert_eq!(sys_ioctl(read_fd, FIONREAD, 0), Errno::EFAULT.as_i64());
+        assert_eq!(sys_ioctl(999, FIONREAD, page), Errno::EBADF.as_i64());
+        crate::fd::fd_close(0, read_fd).unwrap();
+        crate::fd::fd_close(0, write_fd).unwrap();
     }
 
     fn lock_request(l_type: i16, l_whence: i16) -> Flock {

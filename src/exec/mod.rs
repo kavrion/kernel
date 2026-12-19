@@ -32,13 +32,13 @@ use alloc::vec::Vec;
 
 use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
-use kernel_abi::types::Mode;
+use kernel_abi::types::{Mode, Off, seek};
 use kernel_core::arch::x86_64::syscall::{current_frame, reset_frame_for_exec};
 use kernel_core::paging::{IdentityPageMemory, PageTableBuilder};
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::vfs::{File, FileType};
 use kernel_libs::cpio::CpioArchive;
-use kernel_libs::elf::{ET_DYN, Elf64Header};
+use kernel_libs::elf::{EHDR_SIZE, ET_DYN, Elf64Header, ElfError, PHDR_SIZE, ProgramHeader};
 
 use crate::dynamic::{self, AuxvValues, InterpPlan, MainPlan};
 use crate::process::{ExecImage, FileCapability};
@@ -76,7 +76,11 @@ pub fn execve_with_meta(path: &str, argv: &[String], envp: &[String]) -> KernelR
     // mounts contain the same files, and the cpio loader is the established
     // path for every early fixture.
     let vfs_image = if fs_root.as_str() != "/" {
-        read_vfs_executable(path).ok()
+        match read_vfs_executable(path) {
+            Ok(image) => Some(image),
+            Err(KernelError::NoMemory) => return Err(KernelError::NoMemory),
+            Err(_) => None,
+        }
     } else {
         None
     };
@@ -120,7 +124,7 @@ pub fn execve_with_meta(path: &str, argv: &[String], envp: &[String]) -> KernelR
             let random = dynamic::random_bytes();
             Some(
                 dynamic::build_stack(argv, envp, path, &auxv, &random)
-                    .ok_or(KernelError::Abi(Errno::E2BIG))?,
+                    .map_err(|error| map_elf_error(error, Errno::E2BIG))?,
             )
         }
         None => None,
@@ -134,34 +138,47 @@ pub fn execve_with_meta(path: &str, argv: &[String], envp: &[String]) -> KernelR
         }
     }
 
-    let new_root = crate::init::clone_address_space(old_root)?;
+    // Serialize the address-space replacement with sibling faults and mm
+    // mutations; the fault handler and mmap/mprotect/munmap take the same
+    // lock. Release it before resetting descriptors/signals below.
+    let mem_guard = crate::process::MEM_LOCK.lock();
+    let new_root = match crate::init::clone_address_space(old_root) {
+        Ok(root) => root,
+        Err(error) => {
+            return Err(error);
+        }
+    };
 
-    let loaded = match crate::init::with_frames(|frames| -> KernelResult<Option<LoadedUser>> {
+    let loaded = match crate::init::with_frames(|frames| -> KernelResult<LoadedUser> {
         let mut frames = frames;
         kernel_core::user_space::clear_user_space(&mut IdentityPageMemory, &mut frames, new_root)?;
         let mut builder = PageTableBuilder::with_root(IdentityPageMemory, frames, new_root)?;
-        let loaded = match (&main_plan, &high_stack) {
+        match (&main_plan, &high_stack) {
             (Some(main), Some(stack)) => {
                 let interp = interpreter
                     .as_ref()
                     .map(|(image, plan)| (image.as_slice(), plan));
                 dynamic::load(&mut builder, data, main, interp, stack)
+                    .map_err(|error| map_elf_error(error, Errno::ENOEXEC))
             }
-            _ => user::load_elf(&mut builder, data, argv, envp),
-        };
-        Ok(loaded)
-    }) {
-        Ok(Some(loaded)) => loaded,
-        Ok(None) => {
-            crate::init::destroy_address_space(new_root);
-            return Err(KernelError::Abi(Errno::ENOEXEC));
+            _ => user::load_elf(&mut builder, data, argv, envp)
+                .map_err(|error| map_elf_error(error, Errno::ENOEXEC)),
         }
+    }) {
+        Ok(loaded) => loaded,
         Err(error) => {
             crate::init::destroy_address_space(new_root);
             return Err(error);
         }
     };
 
+    // Linux terminates sibling threads on exec and lets a non-leader caller
+    // take the group-leader slot and its shared resources. Do this before the
+    // old address space is detached so no slot keeps a stale root.
+    if let Err(error) = crate::process::prepare_exec_threads() {
+        crate::init::destroy_address_space(new_root);
+        return Err(error);
+    }
     // From here on the new image is committed. A failure to switch would leave
     // the process table and CR3 out of sync, so the call never returns an
     // error after this point.
@@ -186,6 +203,7 @@ pub fn execve_with_meta(path: &str, argv: &[String], envp: &[String]) -> KernelR
             dynamic::register_vmas(slot, data, main, interp);
         }
     }
+    drop(mem_guard);
     // The new image starts with the loader break, an empty anonymous mmap
     // region at the stack bottom and no TLS. None of these may leak from the
     // previous image.
@@ -350,6 +368,14 @@ fn enoexec() -> KernelError {
     KernelError::Abi(Errno::ENOEXEC)
 }
 
+/// Keep allocation failures as `ENOMEM` and collapse image errors to `fallback`.
+fn map_elf_error(error: ElfError, fallback: Errno) -> KernelError {
+    match error {
+        ElfError::NoMemory => KernelError::NoMemory,
+        _ => KernelError::Abi(fallback),
+    }
+}
+
 /// Read the interpreter through the VFS and validate its dynamic placement.
 ///
 /// `path` is the absolute path stored in `PT_INTERP` (for example
@@ -399,7 +425,107 @@ fn select_executable_image<'a>(
 /// non-regular entries are errors so [`execve`] can fall back to the cpio
 /// archive; the empty initramfs placeholders rely on that fallback.
 fn read_vfs_executable(path: &str) -> KernelResult<Vec<u8>> {
-    read_regular_file(path, MAX_EXECUTABLE_BYTES)
+    read_executable_with_limit(path, MAX_EXECUTABLE_BYTES)
+}
+
+/// Read an executable honouring `max_bytes` for the loaded ELF image.
+///
+/// Files up to `max_bytes` are read whole. Larger files (for example a binary
+/// shipped with unstripped `.debug_*` sections after the loadable segments)
+/// are read only up to the highest ELF program-header file range, as long as
+/// that loaded prefix fits the limit. The loader never reads section headers
+/// or debug data, so skipping the tail keeps userland binaries with debug
+/// information executable without inflating the kernel heap or rejecting them.
+fn read_executable_with_limit(path: &str, max_bytes: u64) -> KernelResult<Vec<u8>> {
+    let mut file = crate::vfs::open_file(path, OpenFlags::RDONLY, Mode::new(0))?;
+    if file.inode_ref().file_type() != FileType::File {
+        return Err(enoexec());
+    }
+    let full_size = file.inode_ref().size();
+    if full_size == 0 {
+        return Err(enoexec());
+    }
+    if full_size <= max_bytes {
+        let size = usize::try_from(full_size).map_err(|_| enoexec())?;
+        return read_exact_at(&mut file, 0, size);
+    }
+    read_elf_prefix(&mut file, full_size, max_bytes)
+}
+
+/// Read `len` bytes from `offset`, failing with `ENOEXEC` on a short file.
+fn read_exact_at(
+    file: &mut kernel_fs::vfs::InodeFile,
+    offset: u64,
+    len: usize,
+) -> KernelResult<Vec<u8>> {
+    let offset = i64::try_from(offset).map_err(|_| KernelError::Abi(Errno::EOVERFLOW))?;
+    file.seek(Off::new(offset), seek::SET)?;
+    let mut image: Vec<u8> = Vec::new();
+    image
+        .try_reserve_exact(len)
+        .map_err(|_| KernelError::NoMemory)?;
+    image.resize(len, 0);
+    let mut filled = 0;
+    while filled < len {
+        let count = file.read(&mut image[filled..])?;
+        if count == 0 {
+            return Err(enoexec());
+        }
+        filled += count;
+    }
+    Ok(image)
+}
+
+/// Read the ELF header, program headers and the highest segment file range.
+///
+/// Rejects truncated or malformed images with `ENOEXEC` and keeps the
+/// `max_bytes` bound on the prefix that will actually be loaded.
+fn read_elf_prefix(
+    file: &mut kernel_fs::vfs::InodeFile,
+    file_size: u64,
+    max_bytes: u64,
+) -> KernelResult<Vec<u8>> {
+    let mut raw_header = [0u8; EHDR_SIZE];
+    let offset = i64::try_from(0u64).map_err(|_| KernelError::Abi(Errno::EOVERFLOW))?;
+    file.seek(Off::new(offset), seek::SET)?;
+    let mut filled = 0;
+    while filled < EHDR_SIZE {
+        let count = file.read(&mut raw_header[filled..])?;
+        if count == 0 {
+            return Err(enoexec());
+        }
+        filled += count;
+    }
+    let header = Elf64Header::parse(&raw_header).map_err(|_| enoexec())?;
+    header.validate().map_err(|_| enoexec())?;
+    let count = usize::from(header.e_phnum);
+    let table_size = u64::from(header.e_phnum)
+        .checked_mul(PHDR_SIZE as u64)
+        .ok_or_else(enoexec)?;
+    let table_end = header.e_phoff.checked_add(table_size).ok_or_else(enoexec)?;
+    if table_end > file_size || table_end > max_bytes {
+        return Err(enoexec());
+    }
+    let table_size = usize::try_from(table_size).map_err(|_| enoexec())?;
+    let table = read_exact_at(file, header.e_phoff, table_size)?;
+    let mut needed = table_end.max(EHDR_SIZE as u64);
+    for index in 0..count {
+        let at = index.checked_mul(PHDR_SIZE).ok_or_else(enoexec)?;
+        let segment = ProgramHeader::parse_at(&table, at).map_err(|_| enoexec())?;
+        if segment.p_filesz == 0 {
+            continue;
+        }
+        let end = segment
+            .p_offset
+            .checked_add(segment.p_filesz)
+            .ok_or_else(enoexec)?;
+        if end > file_size || end > max_bytes {
+            return Err(enoexec());
+        }
+        needed = needed.max(end);
+    }
+    let needed = usize::try_from(needed).map_err(|_| enoexec())?;
+    read_exact_at(file, 0, needed)
 }
 
 /// Read a complete regular file into a heap buffer.
@@ -412,22 +538,12 @@ fn read_regular_file(path: &str, max_bytes: u64) -> KernelResult<Vec<u8>> {
     if file.inode_ref().file_type() != FileType::File {
         return Err(enoexec());
     }
-    let size = usize::try_from(file.inode_ref().size()).map_err(|_| enoexec())?;
-    let size_u64 = u64::try_from(size).map_err(|_| enoexec())?;
-    if size == 0 || size_u64 > max_bytes {
+    let size = file.inode_ref().size();
+    if size == 0 || size > max_bytes {
         return Err(enoexec());
     }
-
-    let mut image = alloc::vec![0u8; size];
-    let mut filled = 0;
-    while filled < size {
-        let count = file.read(&mut image[filled..])?;
-        if count == 0 {
-            return Err(enoexec());
-        }
-        filled += count;
-    }
-    Ok(image)
+    let size = usize::try_from(size).map_err(|_| enoexec())?;
+    read_exact_at(&mut file, 0, size)
 }
 
 /// Read a complete regular interpreter into a heap buffer.

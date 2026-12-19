@@ -163,9 +163,23 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
         )
     };
 
-    let root = crate::init::clone_address_space(parent_root)?;
+    // Cloning the page tables and duplicating the page-cache pins must be
+    // atomic with respect to sibling faults, mmap, mprotect and munmap: a
+    // concurrent private drop or unmap could free a shared cache frame while
+    // the child root still points at it. MEM_LOCK is the same lock used by
+    // those paths and by the demand-paging fault handler.
+    let root = {
+        let _mem = crate::process::MEM_LOCK.lock();
+        let root = crate::init::clone_address_space(parent_root)?;
+        if let Err(error) = super::mm::pin_forked_file_pages(parent_slot) {
+            crate::init::destroy_address_space(root);
+            return Err(error);
+        }
+        root
+    };
     let Some(stack_top) = kernel_stack_top(slot) else {
         crate::init::destroy_address_space(root);
+        super::mm::unpin_forked_file_pages(parent_slot);
         return Err(KernelError::NoMemory);
     };
     // Children inherit a private copy of the parent's descriptors sharing the
@@ -178,20 +192,15 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
             if let Err(retry) = crate::vfs::fd_copy(parent_slot, slot) {
                 crate::vfs::fd_close_all(slot);
                 crate::init::destroy_address_space(root);
+                super::mm::unpin_forked_file_pages(parent_slot);
                 return Err(retry);
             }
         } else {
             crate::vfs::fd_close_all(slot);
             crate::init::destroy_address_space(root);
+            super::mm::unpin_forked_file_pages(parent_slot);
             return Err(error);
         }
-    }
-    // The child page tables already share the parent's cache pages; duplicate
-    // one page-cache pin per shared PTE before publishing the child.
-    if let Err(error) = super::mm::pin_forked_file_pages(parent_slot) {
-        crate::vfs::fd_close_all(slot);
-        crate::init::destroy_address_space(root);
-        return Err(error);
     }
     let mut table = PROCESSES.lock();
     match table.slots.get(slot) {
@@ -225,6 +234,8 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
         fs_base: parent_fs_base,
         fpu: fpu::default_state(),
         vruntime: child_vruntime,
+        utime_ns: 0,
+        stime_ns: 0,
         weight: child_weight,
         brk: parent_brk,
         mmap_base: parent_mmap_base,
@@ -246,7 +257,20 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
     // its address space was cloned eagerly above, so the table describes the
     // same mappings.
     set_action_leader(slot, slot);
-    copy_slot(parent_slot, slot);
+    super::vma::register_root(slot, root);
+    if let Err(error) = copy_slot(parent_slot, slot) {
+        // Roll back the published slot if the child VMA table could not grow.
+        table.slots[slot] = None;
+        clear_actions_for_slot(slot);
+        super::signal::reset_action_leader(slot);
+        clear_pending(slot);
+        drop(table);
+        super::table::release_kernel_stack(slot);
+        super::mm::unpin_forked_file_pages(parent_slot);
+        crate::vfs::fd_close_all(slot);
+        crate::init::destroy_address_space(root);
+        return Err(error);
+    }
     // Signal dispositions are inherited across fork; pending signals are not.
     copy_actions_for_slot(parent_slot, slot);
     // Reused slots start free of pending syscall state.
@@ -265,6 +289,7 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
     }
     crate::process::seccomp_inherit(caller_seccomp_slot, slot);
     drop(table);
+    crate::proc_backend::inherit_command(parent_pid, pid);
     crate::syscall::inherit_priority(parent_pid, pid);
     Ok(pid)
 }
@@ -396,6 +421,8 @@ pub fn clone_thread(
         fs_base: tls.unwrap_or(parent_fs_base),
         fpu: fpu::default_state(),
         vruntime: child_vruntime,
+        utime_ns: 0,
+        stime_ns: 0,
         weight: child_weight,
         brk: leader_brk,
         mmap_base: leader_mmap_base,
@@ -421,12 +448,14 @@ pub fn clone_thread(
     super::uts::inherit(leader_index, slot);
     crate::process::seccomp_inherit(caller_seccomp_slot, slot);
     drop(table);
+    crate::proc_backend::inherit_command(parent_pid, pid);
     crate::syscall::inherit_priority(parent_pid, pid);
     Ok(pid)
 }
 
 fn writable_user_cell(root: Frame, address: u64) -> bool {
     address != 0
+        && crate::process::fault_in_user_range_try(root, address, 4, true)
         && user_space::validate_user_range(&IdentityPageMemory, root, address, 4, UserAccess::Write)
             .is_ok()
 }

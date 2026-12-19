@@ -106,10 +106,13 @@ Ningún fallo bloquea el boot.
 `kernel: e1000e mac=... link=...`/`none`/`error` cuando aplica,
 `kernel: net device=virtio|e1000e`, `kernel: net ok`, `kernel: net none` o
 `kernel: net error`. Sobre esa pila, `kernel/src/net.rs` implementa
-`UdpSocket`/`TcpSocket`/`NetSocket`/`UnixSocket`, las syscalls 41-55, los flags de
-`socket` (`SOCK_CLOEXEC`/`SOCK_NONBLOCK`) e `IPPROTO_TCP`/`IPPROTO_UDP`;
-`setsockopt`/`getsockopt` cubren timestamps OLD/NEW, `SO_PASSRIGHTS`,
-`SO_PASSPIDFD`, `SO_PEERCRED`, buffers duplicados y `*BUFFORCE`,
+`UdpSocket`/`IcmpSocket`/`TcpSocket`/`NetSocket`/`UnixSocket`, las syscalls
+41-55, los flags de `socket` (`SOCK_CLOEXEC`/`SOCK_NONBLOCK`) e
+`IPPROTO_TCP`/`IPPROTO_UDP`/`IPPROTO_ICMP`; los sockets ICMP incluyen ping
+`SOCK_DGRAM` (id/checksum del kernel), `SOCK_RAW` con `CAP_NET_RAW` y entrega
+local de loopback/IP propia; `setsockopt`/`getsockopt` cubren timestamps
+OLD/NEW, `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_PEERCRED`, `SO_PEERGROUPS`,
+buffers duplicados y `*BUFFORCE`,
 `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` y `SOL_NETLINK`; `sendmsg`/`recvmsg`
 están cableados para todas las familias, con `sendmsg` AF_UNIX a
 `sockaddr_un`/peer y `SCM_RIGHTS` en ambos sentidos; `sendto`/`recvfrom` sobre

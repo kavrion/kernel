@@ -88,6 +88,34 @@ pub(super) fn sys_sched_getscheduler(pid: u64) -> i64 {
     }
 }
 
+/// Priority range bounds of a scheduling policy on x86_64 Linux.
+///
+/// Real-time policies allow 1..=99; the non-realtime policies are fixed at 0.
+/// Unknown policies return `EINVAL`, matching the kernel ABI.
+fn priority_bounds(policy: u64) -> Result<(i32, i32), Errno> {
+    match policy {
+        0 | 3 | 5 | 6 | 7 => Ok((0, 0)),
+        1 | 2 => Ok((1, 99)),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+/// `sched_get_priority_max(policy)`.
+pub(super) fn sys_sched_get_priority_max(policy: u64) -> i64 {
+    match priority_bounds(policy) {
+        Ok((_, max)) => i64::from(max),
+        Err(errno) => errno.as_i64(),
+    }
+}
+
+/// `sched_get_priority_min(policy)`.
+pub(super) fn sys_sched_get_priority_min(policy: u64) -> i64 {
+    match priority_bounds(policy) {
+        Ok((min, _)) => i64::from(min),
+        Err(errno) => errno.as_i64(),
+    }
+}
+
 /// `sched_setparam(pid, param)`: accept only priority 0 (no-op).
 pub(super) fn sys_sched_setparam(pid: u64, param_ptr: u64) -> i64 {
     let pid = match resolve_sched_pid(pid) {
@@ -223,6 +251,27 @@ mod tests {
         assert_eq!(
             super::sys_sched_getparam(0, USER_LIMIT),
             Errno::EFAULT.as_i64()
+        );
+        // Priority-range queries cover realtime and non-realtime policies.
+        assert_eq!(dispatch(nr::SCHED_GET_PRIORITY_MAX, 0, 0, 0, 0, 0, 0), 0);
+        assert_eq!(dispatch(nr::SCHED_GET_PRIORITY_MIN, 0, 0, 0, 0, 0, 0), 0);
+        assert_eq!(dispatch(nr::SCHED_GET_PRIORITY_MAX, 1, 0, 0, 0, 0, 0), 99);
+        assert_eq!(dispatch(nr::SCHED_GET_PRIORITY_MIN, 2, 0, 0, 0, 0, 0), 1);
+        for policy in [3u64, 5, 6, 7] {
+            assert_eq!(
+                dispatch(nr::SCHED_GET_PRIORITY_MAX, policy, 0, 0, 0, 0, 0),
+                0,
+                "policy {policy} max"
+            );
+            assert_eq!(
+                dispatch(nr::SCHED_GET_PRIORITY_MIN, policy, 0, 0, 0, 0, 0),
+                0,
+                "policy {policy} min"
+            );
+        }
+        assert_eq!(
+            dispatch(nr::SCHED_GET_PRIORITY_MAX, 4, 0, 0, 0, 0, 0),
+            Errno::EINVAL.as_i64()
         );
         reset();
     }

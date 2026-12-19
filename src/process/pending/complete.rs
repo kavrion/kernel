@@ -125,6 +125,7 @@ pub(crate) fn complete_pending(
             maxevents,
             deadline,
         } => complete_epoll(table, slot, frame, &state, events_ptr, maxevents, deadline),
+        Pending::Select { state } => complete_select(table, slot, frame, &state),
         Pending::Flock {
             key,
             owner,
@@ -1115,6 +1116,54 @@ fn complete_epoll(
     } else {
         set_slot_state(table, slot, TaskState::Blocked);
         PendingOutcome::Blocked
+    }
+}
+
+/// Retry a blocked `select`/`pselect6` in the target address space.
+fn complete_select(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    state: &Arc<crate::syscall::select::SelectState>,
+) -> PendingOutcome {
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let root = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(Frame::default(), |process| process.root);
+    let fd_slot = crate::process::table::resource_slot_for(table, slot);
+    match state.scan(fd_slot) {
+        Ok((ready, read_out, write_out, except_out))
+            if ready > 0 || deadline_expired(state.deadline) =>
+        {
+            let result = if ready > 0 { ready } else { 0 };
+            match state.write_sets_for(root, &read_out, &write_out, &except_out) {
+                Ok(()) => {
+                    set_frame_result(frame, result);
+                    set_slot_state(table, slot, TaskState::Running);
+                    PendingOutcome::Ready
+                }
+                Err(errno) => {
+                    set_frame_result(frame, errno.as_i64());
+                    set_slot_state(table, slot, TaskState::Running);
+                    PendingOutcome::Ready
+                }
+            }
+        }
+        Ok(_) => {
+            set_slot_state(table, slot, TaskState::Blocked);
+            PendingOutcome::Blocked
+        }
+        Err(errno) => {
+            set_frame_result(frame, errno.as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
     }
 }
 

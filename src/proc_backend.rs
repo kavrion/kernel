@@ -26,7 +26,7 @@ use kernel_fs::MountFlags;
 use kernel_fs::mount::MountPoint;
 use kernel_fs::procfs::{ProcBackend, ProcFdInfo, ProcProcess, set_backend};
 
-use crate::process::{self, ProcessInfo};
+use crate::process::{self, CapabilitySets, ProcessInfo};
 
 /// Maximum stored argument vector, including the trailing NUL.
 const CMDLINE_MAX: usize = 256;
@@ -35,7 +35,11 @@ const EXE_MAX: usize = 256;
 /// Maximum stored boot command line, without a trailing NUL.
 const BOOT_CMDLINE_MAX: usize = 512;
 /// Command entries kept for recently executed PIDs.
-const COMMAND_SLOTS: usize = 32;
+///
+/// Matches `MAX_PROCESSES` so every live process can retain its command and
+/// dead entries are pruned before new PIDs are assigned.
+const COMMAND_SLOTS: usize = 256;
+const _: () = assert!(COMMAND_SLOTS >= 128);
 
 #[derive(Clone, Copy)]
 struct Command {
@@ -62,6 +66,10 @@ static COMMANDS: SpinLock<[Command; COMMAND_SLOTS]> =
     SpinLock::new([Command::EMPTY; COMMAND_SLOTS]);
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
 static INSTALL: Once = Once::new();
+/// Maximum tracked process-to-cgroup assignments.
+const CGROUP_SLOTS: usize = 128;
+/// Process-to-cgroup path table backing `/proc/<pid>/cgroup`.
+static PROCESS_CGROUPS: SpinLock<Vec<(u64, String)>> = SpinLock::new(Vec::new());
 
 /// Bounded copy of the command line handed over by the boot loader.
 struct BootCmdline {
@@ -132,6 +140,16 @@ pub fn install() {
     INSTALL.call_once(|| {
         update_command(1, Some(b"init\0"), Some(b"/init"));
         set_backend(&BACKEND);
+        #[cfg(not(test))]
+        {
+            let device = crate::console::klog::kmsg_device();
+            let _ = kernel_fs::devfs::register_char_device(
+                "kmsg",
+                crate::console::klog::KMSG_MAJOR,
+                crate::console::klog::KMSG_MINOR,
+                device,
+            );
+        }
     });
 }
 
@@ -150,10 +168,95 @@ pub fn set_current_exe(path: &str) {
     update_command(crate::process::current_pid(), None, Some(path.as_bytes()));
 }
 
-fn update_command(pid: u64, argv: Option<&[u8]>, exe: Option<&[u8]>) {
-    let stamp = NEXT_STAMP.fetch_add(1, Ordering::Relaxed);
-    let mut commands = COMMANDS.lock();
-    let index = commands
+/// Record that `pid` belongs to the cgroup at hierarchy-relative `path`.
+///
+/// Called from the cgroup2 driver when a PID is written to `cgroup.procs` or
+/// `cgroup.threads`. Dead entries are pruned before inserting so the table
+/// stays bounded by the process-table size; the path is normalized to begin
+/// with `/`.
+pub fn set_process_cgroup(pid: u64, path: &str) {
+    let normalized = if path.starts_with('/') {
+        String::from(path)
+    } else {
+        let mut text = String::from("/");
+        text.push_str(path);
+        text
+    };
+    let mut table = PROCESS_CGROUPS.lock();
+    table.retain(|(tracked, _)| {
+        *tracked == pid
+            || process::process_info(*tracked)
+                .is_some_and(|info| !matches!(info.state, TaskState::Zombie | TaskState::Dead))
+    });
+    if let Some(entry) = table.iter_mut().find(|(tracked, _)| *tracked == pid) {
+        entry.1 = normalized;
+        return;
+    }
+    if table.len() >= CGROUP_SLOTS {
+        table.remove(0);
+    }
+    table.push((pid, normalized));
+}
+
+/// Drop every tracked cgroup assignment (used when the hierarchy unmounts).
+pub fn clear_process_cgroups() {
+    PROCESS_CGROUPS.lock().clear();
+}
+
+/// Hierarchy-relative cgroup path of `pid`, or `/` when unknown.
+///
+/// Membership follows `fork`/`clone` in Linux, so a PID without an explicit
+/// `cgroup.procs` write inherits its parent's recorded path. That keeps
+/// `/proc/<pid>/cgroup` correct for children such as login shells spawned by
+/// a session leader.
+fn process_cgroup_path(pid: u64) -> String {
+    const MAX_DEPTH: usize = 64;
+    let mut current = pid;
+    for _ in 0..MAX_DEPTH {
+        if let Some(path) = PROCESS_CGROUPS
+            .lock()
+            .iter()
+            .find(|(tracked, _)| *tracked == current)
+            .map(|(_, path)| path.clone())
+        {
+            return path;
+        }
+        let Some(info) = process::process_info(current) else {
+            break;
+        };
+        if info.ppid == 0 || info.ppid == current {
+            break;
+        }
+        current = info.ppid;
+    }
+    String::from("/")
+}
+
+/// Clear command entries whose PID is no longer live.
+///
+/// An all-empty snapshot means the process table is not initialized yet (early
+/// boot or host tests); entries seeded in that window are kept.
+fn prune_dead(commands: &mut [Command; COMMAND_SLOTS], snapshot: &[Option<ProcessInfo>]) {
+    if snapshot.iter().all(Option::is_none) {
+        return;
+    }
+    for command in commands.iter_mut() {
+        if command.pid == 0 {
+            continue;
+        }
+        let alive = snapshot.iter().flatten().any(|info| {
+            info.pid == command.pid && !matches!(info.state, TaskState::Zombie | TaskState::Dead)
+        });
+        if !alive {
+            *command = Command::EMPTY;
+        }
+    }
+}
+
+/// Slot that should hold `pid`: its existing entry, a free entry, or the
+/// oldest entry when the table is full.
+fn command_index(commands: &mut [Command; COMMAND_SLOTS], pid: u64) -> usize {
+    commands
         .iter()
         .position(|command| command.pid == pid)
         .or_else(|| commands.iter().position(|command| command.pid == 0))
@@ -163,7 +266,15 @@ fn update_command(pid: u64, argv: Option<&[u8]>, exe: Option<&[u8]>) {
                 .enumerate()
                 .min_by_key(|(_, command)| command.stamp)
                 .map_or(0, |(index, _)| index)
-        });
+        })
+}
+
+fn update_command(pid: u64, argv: Option<&[u8]>, exe: Option<&[u8]>) {
+    let snapshot = process::process_snapshot();
+    let stamp = NEXT_STAMP.fetch_add(1, Ordering::Relaxed);
+    let mut commands = COMMANDS.lock();
+    prune_dead(&mut commands, &snapshot);
+    let index = command_index(&mut commands, pid);
     let command = &mut commands[index];
     if command.pid != pid {
         *command = Command::EMPTY;
@@ -178,6 +289,38 @@ fn update_command(pid: u64, argv: Option<&[u8]>, exe: Option<&[u8]>) {
         command.exe = [0; EXE_MAX];
         command.exe_len = copy_into(&mut command.exe, exe);
     }
+}
+
+/// Copy the parent command entry (argv and executable path) to a new child.
+///
+/// `fork` and `CLONE_THREAD` children inherit the parent's `/proc/<pid>/exe`
+/// before any `execve`; without this a freshly forked child reports `ENOENT`
+/// on `/proc/self/exe`. Dead entries are pruned first so live parents are not
+/// evicted by stale PIDs.
+pub fn inherit_command(parent_pid: u64, child_pid: u64) {
+    if parent_pid == 0 || child_pid == 0 || parent_pid == child_pid {
+        return;
+    }
+    let snapshot = process::process_snapshot();
+    let stamp = NEXT_STAMP.fetch_add(1, Ordering::Relaxed);
+    let mut commands = COMMANDS.lock();
+    prune_dead(&mut commands, &snapshot);
+    let Some(parent) = commands
+        .iter()
+        .find(|command| command.pid == parent_pid)
+        .copied()
+    else {
+        return;
+    };
+    let index = command_index(&mut commands, child_pid);
+    let mut child = Command::EMPTY;
+    child.pid = child_pid;
+    child.stamp = stamp;
+    child.argv_len = parent.argv_len;
+    child.exe_len = parent.exe_len;
+    child.argv = parent.argv;
+    child.exe = parent.exe;
+    commands[index] = child;
 }
 
 fn command_for(pid: u64) -> Option<Command> {
@@ -246,6 +389,30 @@ impl ProcBackend for KernelProcBackend {
         boot_cmdline()
     }
 
+    fn loadavg(&self) -> Vec<u8> {
+        let snapshot = process::process_snapshot();
+        let mut running = 0usize;
+        let mut total = 0usize;
+        let mut last = 0u64;
+        for info in snapshot.iter().flatten() {
+            total += 1;
+            if matches!(info.state, TaskState::Running | TaskState::Runnable) {
+                running += 1;
+            }
+            last = last.max(info.pid);
+        }
+        if total == 0 {
+            running = 1;
+            total = 1;
+            last = self.self_pid();
+        }
+        format!("0.00 0.00 0.00 {running}/{total} {last}\n").into_bytes()
+    }
+
+    fn kmsg(&self) -> Vec<u8> {
+        crate::console::klog::text_all()
+    }
+
     fn mountinfo(&self) -> Vec<u8> {
         format_mountinfo(
             &crate::vfs::mount_table(),
@@ -254,9 +421,12 @@ impl ProcBackend for KernelProcBackend {
     }
 
     fn cgroup(&self) -> Vec<u8> {
-        // Processes are not migrated between cgroups yet, so every process
-        // belongs to the unified hierarchy root.
         b"0::/\n".to_vec()
+    }
+
+    fn cgroup_for(&self, pid: u64) -> Vec<u8> {
+        let path = process_cgroup_path(pid);
+        format!("0::{path}\n").into_bytes()
     }
 
     fn devices(&self) -> Vec<u8> {
@@ -282,6 +452,16 @@ impl ProcBackend for KernelProcBackend {
     fn process(&self, pid: u64) -> Option<ProcProcess> {
         let info = info_for(pid)?;
         Some(build_process(&info))
+    }
+
+    fn process_owner(&self, pid: u64) -> Option<(u32, u32)> {
+        match process::credentials_of(pid) {
+            Ok(creds) => Some((creds.euid, creds.egid)),
+            Err(_) if pid == 1 && process::process_snapshot().iter().all(Option::is_none) => {
+                Some((0, 0))
+            }
+            Err(_) => info_for(pid).map(|_| (0, 0)),
+        }
     }
 
     fn process_fds(&self, pid: u64) -> Vec<u64> {
@@ -340,7 +520,25 @@ impl ProcBackend for KernelProcBackend {
     fn readlink(&self, pid: u64, name: &str) -> Option<Vec<u8>> {
         if name == "exe" {
             let command = command_for(pid)?;
-            return (command.exe_len != 0).then(|| command.exe[..command.exe_len].to_vec());
+            let root = crate::process::current_fs_root();
+            return (command.exe_len != 0)
+                .then(|| visible_exe_path(&command.exe[..command.exe_len], root.as_str()));
+        }
+        if name == "root" {
+            let target = process::fs_root_of(pid)?;
+            let caller = crate::process::current_fs_root();
+            return Some(visible_exe_path(
+                target.as_str().as_bytes(),
+                caller.as_str(),
+            ));
+        }
+        if name == "cwd" {
+            let target = process::cwd_of(pid)?;
+            let caller = crate::process::current_fs_root();
+            return Some(visible_exe_path(
+                target.as_str().as_bytes(),
+                caller.as_str(),
+            ));
         }
         let fd = name.strip_prefix("fd/")?.parse::<u64>().ok()?;
         let info = process::process_info(pid)?;
@@ -395,6 +593,36 @@ impl ProcBackend for KernelProcBackend {
     fn set_domainname(&self, name: &str) -> Option<kernel_core::KernelResult<()>> {
         Some(crate::process::uts::set_current_domainname(name.as_bytes()))
     }
+
+    fn ping_group_range(&self) -> Option<(u32, u32)> {
+        Some(crate::net::ping_group_range())
+    }
+
+    fn set_ping_group_range(&self, low: u32, high: u32) -> Option<kernel_core::KernelResult<()>> {
+        Some(crate::net::set_ping_group_range(low, high))
+    }
+}
+
+/// Strip the logical root prefix from a stored executable path.
+///
+/// `execve` records the global VFS path, which includes the process chroot
+/// prefix (for example `/mnt/tmp/tool`). `/proc/<pid>/exe` must report the
+/// path as the process sees it (`/tmp/tool`); otherwise following the symlink
+/// inside the chroot resolves `/mnt/mnt/tmp/tool` and fails with `ENOENT`.
+fn visible_exe_path(path: &[u8], root: &str) -> Vec<u8> {
+    if root == "/" {
+        return path.to_vec();
+    }
+    let root = root.as_bytes();
+    if path == root {
+        return b"/".to_vec();
+    }
+    if let Some(rest) = path.strip_prefix(root)
+        && rest.starts_with(b"/")
+    {
+        return rest.to_vec();
+    }
+    path.to_vec()
 }
 
 fn info_for(pid: u64) -> Option<ProcessInfo> {
@@ -420,6 +648,31 @@ fn build_process(info: &ProcessInfo) -> ProcProcess {
         None => (Vec::new(), Vec::new()),
     };
     let (maps, vm_size) = maps_for(info.slot);
+    // Missing credentials fall back to a conventional root process for the
+    // synthetic PID 1 and to empty sets for any other untracked PID, never to
+    // an all-ones mask.
+    let credentials = process::credentials_of(info.pid);
+    let caps = match &credentials {
+        Ok(credentials) => credentials.caps,
+        Err(_) if info.pid == 1 => CapabilitySets::root(),
+        Err(_) => CapabilitySets::empty(),
+    };
+    let (uid, euid, suid, fsuid, gid, egid, sgid, fsgid) = match &credentials {
+        Ok(credentials) => (
+            credentials.uid,
+            credentials.euid,
+            credentials.suid,
+            credentials.fsuid,
+            credentials.gid,
+            credentials.egid,
+            credentials.sgid,
+            credentials.fsgid,
+        ),
+        Err(_) => (0, 0, 0, 0, 0, 0, 0, 0),
+    };
+    let known = CapabilitySets::ALL_KNOWN;
+    let (user_ns, system_ns) = process::cpu_time_ns(info.pid).unwrap_or((0, 0));
+    const USER_HZ_TICK_NS: u64 = 10_000_000;
     ProcProcess {
         pid: info.pid,
         ppid: info.ppid,
@@ -432,6 +685,21 @@ fn build_process(info: &ProcessInfo) -> ProcProcess {
         vm_size,
         rss_pages: None,
         start_ticks: 0,
+        utime_ticks: user_ns / USER_HZ_TICK_NS,
+        stime_ticks: system_ns / USER_HZ_TICK_NS,
+        cap_inheritable: caps.inheritable & known,
+        cap_permitted: caps.permitted & known,
+        cap_effective: caps.effective & known,
+        cap_bounding: caps.bounding & known,
+        cap_ambient: caps.ambient & known,
+        uid,
+        euid,
+        suid,
+        fsuid,
+        gid,
+        egid,
+        sgid,
+        fsgid,
     }
 }
 

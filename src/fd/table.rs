@@ -35,10 +35,10 @@ use super::timerfd::Timerfd;
 /// The previous limit of 64 descriptors was too small for systemd services
 /// that keep unit files, journal sockets, timers and pidfds open at the same
 /// time, which surfaced as `Too many open files` during boot. 512 leaves room
-/// for those workloads while keeping the static table bounded: the whole array
-/// is `MAX_PROCESSES * FD_MAX * size_of::<Option<FdSlot>>()`, that is
-/// 32 * 512 * 16 = 256 KiB of BSS. Entries are only allocated when a descriptor
-/// is installed, so an idle slot costs nothing beyond the array.
+/// for those workloads. The descriptor tables themselves are heap-backed and
+/// allocated lazily per process slot (`FD_MAX * size_of::<Option<FdSlot>>()` =
+/// 8 KiB each), so the static footprint is only the array of nullable boxes
+/// for `MAX_PROCESSES` slots; an unused slot costs no table allocation.
 pub const FD_MAX: usize = 512;
 
 const _: () = assert!(FD_MAX > 64);
@@ -75,6 +75,8 @@ pub struct FileObject {
     pub(super) allow_sealing: bool,
     /// Applied `F_SEAL_*` mask.
     pub(super) seals: u32,
+    /// `O_NONBLOCK` status flag stored on the open file description.
+    pub(super) nonblock: bool,
     /// Last mount-table generation observed when polled (mountinfo fd).
     pub(super) mountinfo_seen: u64,
 }
@@ -118,6 +120,7 @@ impl FileObject {
             flock_key: None,
             allow_sealing: false,
             seals: 0,
+            nonblock: false,
             mountinfo_seen: crate::vfs::mount_generation(),
         }
     }
@@ -135,6 +138,16 @@ impl FileObject {
     /// Access mode bits reported by `fcntl(F_GETFL)`.
     pub fn access_flags(&self) -> u32 {
         self.access
+    }
+
+    /// Whether `O_NONBLOCK` is set on this open file description.
+    pub fn nonblock(&self) -> bool {
+        self.nonblock
+    }
+
+    /// Update the `O_NONBLOCK` status flag of this open file description.
+    pub fn set_nonblock(&mut self, nonblock: bool) {
+        self.nonblock = nonblock;
     }
 
     /// Current advisory-lock owner token, or `None` when unlocked.
@@ -224,8 +237,12 @@ pub struct CharObject {
 
 /// Object behind an open descriptor.
 pub enum FdObject {
-    /// The serial console, with the directions this descriptor may use.
-    Console { read: bool, write: bool },
+    /// The serial console, with the directions and `O_NONBLOCK` state.
+    Console {
+        read: bool,
+        write: bool,
+        nonblock: bool,
+    },
     /// An open VFS file with its own offset.
     File(FileObject),
     /// Dynamic character device with per-open driver state.
@@ -298,17 +315,26 @@ pub struct FdSlot {
     pub(super) token: u32,
 }
 
-/// Static footprint of every per-process descriptor table.
+/// Heap footprint of one per-process descriptor table.
 ///
 /// `Option<FdSlot>` has the same size as `FdSlot` (the `Arc` pointer provides
-/// the null niche), so the tables live in BSS and do not allocate on boot.
-const FD_TABLE_BYTES: usize = MAX_PROCESSES * FD_MAX * core::mem::size_of::<Option<FdSlot>>();
-const _: () = assert!(FD_TABLE_BYTES <= 256 * 1024);
+/// the null niche), so each table is `FD_MAX * 16` bytes on the heap.
+const FD_TABLE_BYTES: usize = FD_MAX * core::mem::size_of::<Option<FdSlot>>();
+const _: () = assert!(FD_TABLE_BYTES == 8 * 1024);
+
+/// Static footprint of the slot-to-table index in BSS.
+pub(crate) const FD_TABLE_STATIC_BYTES: usize =
+    MAX_PROCESSES * core::mem::size_of::<Option<Box<FdTable>>>();
+const _: () = assert!(FD_TABLE_STATIC_BYTES <= 4 * 1024);
 
 impl FdSlot {
     pub(super) fn console(read: bool, write: bool) -> Self {
         Self {
-            object: Arc::new(SpinLock::new(FdObject::Console { read, write })),
+            object: Arc::new(SpinLock::new(FdObject::Console {
+                read,
+                write,
+                nonblock: false,
+            })),
             cloexec: false,
             token: next_slot_token(),
         }
@@ -331,8 +357,10 @@ impl FdTable {
     }
 }
 
-pub(super) static FD_TABLES: SpinLock<[FdTable; MAX_PROCESSES]> =
-    SpinLock::new([const { FdTable::new() }; MAX_PROCESSES]);
+/// Heap-backed descriptor tables, one nullable box per process slot.
+pub(super) type FdTables = [Option<Box<FdTable>>; MAX_PROCESSES];
+
+pub(super) static FD_TABLES: SpinLock<FdTables> = SpinLock::new([const { None }; MAX_PROCESSES]);
 
 /// Slot used by the slot-less wrappers when no process table exists.
 ///
@@ -347,11 +375,23 @@ pub(super) fn active_slot() -> usize {
         .unwrap_or(0)
 }
 
-pub(super) fn table_mut(
-    tables: &mut [FdTable; MAX_PROCESSES],
-    slot: usize,
-) -> KernelResult<&mut FdTable> {
-    tables.get_mut(slot).ok_or(KernelError::InvalidArgument)
+/// Borrow `slot`'s descriptor table for mutation, allocating it on first use.
+///
+/// Out-of-range slots are `InvalidArgument`. A valid slot without a table yet
+/// is equivalent to an empty table, so callers that install descriptors get a
+/// fresh boxed table transparently.
+pub(super) fn table_mut(tables: &mut FdTables, slot: usize) -> KernelResult<&mut FdTable> {
+    let entry = tables.get_mut(slot).ok_or(KernelError::InvalidArgument)?;
+    Ok(entry.get_or_insert_with(|| Box::new(FdTable::new())))
+}
+
+/// Borrow `slot`'s descriptor table for reading.
+///
+/// Out-of-range slots are `InvalidArgument`; a valid slot that never allocated
+/// a table is reported as `Ok(None)`.
+pub(super) fn table_ref(tables: &FdTables, slot: usize) -> KernelResult<Option<&FdTable>> {
+    let entry = tables.get(slot).ok_or(KernelError::InvalidArgument)?;
+    Ok(entry.as_deref())
 }
 
 pub(super) fn fd_index(fd: u64) -> KernelResult<usize> {
@@ -366,10 +406,9 @@ pub(super) fn fd_index(fd: u64) -> KernelResult<usize> {
 pub(super) fn fd_object(slot: usize, fd: u64) -> KernelResult<Arc<SpinLock<FdObject>>> {
     let index = fd_index(fd)?;
     let tables = FD_TABLES.lock();
-    let table = tables.get(slot).ok_or(KernelError::InvalidArgument)?;
+    let table = table_ref(&tables, slot)?;
     table
-        .slots
-        .get(index)
+        .and_then(|table| table.slots.get(index))
         .and_then(|entry| entry.as_ref())
         .map(|entry| Arc::clone(&entry.object))
         .ok_or(KernelError::Abi(Errno::EBADF))
@@ -390,7 +429,7 @@ pub(crate) fn same_open_file(slot: usize, fd_a: u64, fd_b: u64) -> KernelResult<
 pub(super) fn fd_slot_token(slot: usize, fd: u64) -> Option<u32> {
     let index = fd_index(fd).ok()?;
     let tables = FD_TABLES.lock();
-    let table = tables.get(slot)?;
+    let table = table_ref(&tables, slot).ok()??;
     table.slots.get(index)?.as_ref().map(|entry| entry.token)
 }
 
@@ -428,6 +467,7 @@ mod tests {
                 FdObject::Console {
                     read: true,
                     write: false,
+                    nonblock: false,
                 },
                 false,
             )
@@ -441,7 +481,8 @@ mod tests {
                 SLOT,
                 FdObject::Console {
                     read: true,
-                    write: false
+                    write: false,
+                    nonblock: false,
                 },
                 false
             )

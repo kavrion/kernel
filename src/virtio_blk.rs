@@ -8,18 +8,18 @@
 //! interrupt path, no block layer and no modern (virtio 1.0) transport.
 //!
 //! The four-page ring buffer also holds the inline 4 KiB request payload. An
-//! optional second contiguous DMA buffer of up to 32 KiB lets a single request
+//! optional second contiguous DMA buffer of up to 1 MiB lets a single request
 //! carry larger block ranges (one data descriptor still describes all of it);
-//! when that allocation is unavailable the driver keeps using the inline
-//! 4 KiB payload and splits larger transfers internally. The ring layout is
-//! unchanged in both cases.
+//! when that allocation is unavailable the driver tries smaller runs down to
+//! 32 KiB and finally the inline 4 KiB payload, splitting larger transfers
+//! internally. The ring layout is unchanged in both cases.
 //!
 //! The DMA buffers are never released: `kernel-core` has no frame free path
 //! for `DmaBuffer` yet, so their frames leak for the lifetime of the kernel.
 //!
 //! Every request uses 512-byte sectors. The inline payload is at most eight
-//! sectors (4 KiB); with the bulk buffer a request carries up to 64 sectors
-//! (32 KiB).
+//! sectors (4 KiB); with the bulk buffer a request carries up to 2048 sectors
+//! (1 MiB).
 
 use alloc::format;
 use alloc::string::String;
@@ -70,14 +70,14 @@ const MIN_QUEUE_SIZE: u16 = 8;
 const MAX_QUEUE_SIZE: u16 = 256;
 /// Contiguous DMA frames backing the rings and request buffers.
 const DMA_FRAMES: usize = 4;
-/// Contiguous DMA frames for optional larger request payloads (8 pages = 32 KiB).
-const BULK_DMA_FRAMES: usize = 8;
+/// Contiguous DMA frames for optional larger request payloads (256 pages = 1 MiB).
+const BULK_DMA_FRAMES: usize = 256;
 
 /// Legacy virtio-blk sector size.
 const SECTOR_SIZE: usize = 512;
 /// Maximum payload in the inline request area (eight sectors).
 const MAX_REQUEST_BYTES: usize = 8 * SECTOR_SIZE;
-/// Maximum payload when the optional bulk DMA buffer is available (32 KiB).
+/// Maximum payload when the optional bulk DMA buffer is available (1 MiB).
 const MAX_BULK_REQUEST_BYTES: usize = BULK_DMA_FRAMES * PAGE_SIZE;
 /// Size of `virtio_blk_req` (`type`, `reserved`, `sector`).
 const REQUEST_HEADER_BYTES: u32 = 16;
@@ -489,7 +489,15 @@ fn probe() -> KernelResult<VirtioBlk> {
     // bulk payload buffer is optional: without it requests stay at 4 KiB.
     let allocated: Option<(DmaBuffer, Option<DmaBuffer>)> = crate::init::with_frames(|frames| {
         let dma = DmaBuffer::alloc(frames, DMA_FRAMES)?;
-        let bulk = DmaBuffer::alloc(frames, BULK_DMA_FRAMES);
+        // Prefer the largest bulk payload; fall back to smaller contiguous
+        // runs when memory is fragmented so the driver still beats 4 KiB.
+        let mut bulk = None;
+        for frames_count in [BULK_DMA_FRAMES, 128, 64, 32, 16, 8] {
+            if let Some(buffer) = DmaBuffer::alloc(frames, frames_count) {
+                bulk = Some(buffer);
+                break;
+            }
+        }
         Some((dma, bulk))
     });
     let (dma, bulk) = allocated.ok_or(KernelError::NoMemory)?;

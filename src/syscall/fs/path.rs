@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
-use kernel_abi::types::{Mode, at};
+use kernel_abi::types::at;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::path::{MAX_PATH_LEN, resolve_at};
 use kernel_fs::vfs::{S_IFDIR, S_IFMT};
@@ -475,11 +475,21 @@ pub(crate) fn sys_readlinkat(dirfd: u64, ptr: u64, buf: u64, bufsize: u64) -> i6
     }
 }
 
+/// `creat(path, mode)`: create or truncate a write-only file.
+///
+/// Linux implements `creat` as `open(path, O_CREAT|O_WRONLY|O_TRUNC, mode)`;
+/// routing through [`sys_openat`] applies the same validation and umask.
+pub(crate) fn sys_creat(ptr: u64, mode: u64) -> i64 {
+    let flags = OpenFlags::CREAT.bits() | OpenFlags::WRONLY.bits() | OpenFlags::TRUNC.bits();
+    sys_openat(at::FDCWD as i64, ptr, u64::from(flags), mode)
+}
+
 /// `openat(dirfd, path, flags, mode)`.
 ///
 /// Absolute paths ignore `dirfd`, `AT_FDCWD` resolves against the cwd and a
 /// real directory descriptor resolves relative names against its recorded
 /// path. Flags and the access mode are validated before the path is copied.
+/// The mode is masked by the process umask before reaching the VFS.
 pub(crate) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
     let dirfd = i64::from(dirfd as u32 as i32);
     let Ok(flags) = u32::try_from(flags) else {
@@ -488,6 +498,7 @@ pub(crate) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
     let Ok(mode) = u32::try_from(mode) else {
         return Errno::EINVAL.as_i64();
     };
+    let mode = super::masked_mode(mode);
     let flags = OpenFlags(flags);
     if flags.bits() & 0o3 == 0o3 {
         return Errno::EINVAL.as_i64();
@@ -505,7 +516,7 @@ pub(crate) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    match crate::vfs::open(&absolute, flags, Mode::new(mode & 0o7777)) {
+    match crate::vfs::open(&absolute, flags, mode) {
         Ok(fd) => i64::try_from(fd).unwrap_or(Errno::EOVERFLOW.as_i64()),
         Err(error) => error.as_errno().as_i64(),
     }

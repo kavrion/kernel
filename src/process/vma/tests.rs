@@ -30,8 +30,7 @@ fn new_and_default_are_empty() {
     assert!(table.is_empty());
     assert_eq!(table.len(), 0);
     assert_eq!(table.get(0), None);
-    assert_eq!(table.as_slice().len(), MAX_VMAS);
-    assert!(table.as_slice().iter().all(Option::is_none));
+    assert!(table.as_slice().is_empty());
 
     let table = VmaTable::default();
     assert!(table.is_empty());
@@ -51,7 +50,7 @@ fn insert_keeps_entries_sorted() {
     assert_eq!(table.get(2), Some(anon(0x5000, 0x6000, READ)));
     assert_eq!(table.get(3), None);
     assert_eq!(table.as_slice()[0], Some(anon(0x1000, 0x2000, READ)));
-    assert_eq!(table.as_slice()[3], None);
+    assert_eq!(table.as_slice().len(), 3);
 }
 
 #[test]
@@ -432,19 +431,9 @@ fn protect_requires_full_coverage() {
 }
 
 #[test]
-fn protect_rejects_wx_and_invalid_ranges() {
+fn protect_rejects_invalid_ranges() {
     let mut table = VmaTable::new();
     assert_eq!(table.insert(anon(0x1000, 0x2000, READ)), Ok(()));
-
-    assert_eq!(
-        table.protect_range(0x1000, 0x2000, WRITE | EXEC),
-        Err(KernelError::InvalidArgument)
-    );
-    assert_eq!(
-        table.protect_range(0x1000, 0x1000, WRITE | EXEC),
-        Err(KernelError::InvalidArgument)
-    );
-    assert_eq!(table.get(0), Some(anon(0x1000, 0x2000, READ)));
 
     for (start, end) in [
         (0x1000, 0x1000),
@@ -457,6 +446,7 @@ fn protect_rejects_wx_and_invalid_ranges() {
             Err(KernelError::InvalidArgument)
         );
     }
+    assert_eq!(table.get(0), Some(anon(0x1000, 0x2000, READ)));
 }
 
 #[test]
@@ -658,7 +648,7 @@ fn copy_from_is_independent() {
 
     let mut destination = VmaTable::new();
     assert_eq!(destination.insert(anon(0x9000, 0xA000, WRITE)), Ok(()));
-    destination.copy_from(&source);
+    destination.copy_from(&source).expect("copy");
     assert_eq!(destination.len(), 1);
     assert_eq!(destination.get(0), Some(anon(0x1000, 0x2000, READ)));
 
@@ -684,7 +674,7 @@ fn copy_from_copies_file_metadata() {
 
     let mut destination = VmaTable::new();
     assert_eq!(destination.insert(anon(0x9000, 0xA000, WRITE)), Ok(()));
-    destination.copy_from(&source);
+    destination.copy_from(&source).expect("copy");
 
     assert_eq!(destination.len(), 1);
     let copied = destination.get(0).expect("copied VMA");
@@ -714,7 +704,7 @@ fn slot_helpers_copy_reset_and_ignore_bad_slots() {
     );
     assert_eq!(with_table(0, |table| table.len()), Some(1));
 
-    copy_slot(0, 1);
+    copy_slot(0, 1).expect("copy slot");
     assert_eq!(with_table(1, |table| table.len()), Some(1));
     assert_eq!(
         with_table(1, |table| table.get(0)),
@@ -727,11 +717,11 @@ fn slot_helpers_copy_reset_and_ignore_bad_slots() {
 
     assert_eq!(with_table(MAX_PROCESSES, |table| table.len()), None);
     reset_slot(MAX_PROCESSES);
-    copy_slot(MAX_PROCESSES, 1);
+    copy_slot(MAX_PROCESSES, 1).expect("out of range parent");
     assert_eq!(with_table(1, |table| table.len()), Some(1));
-    copy_slot(1, MAX_PROCESSES);
+    copy_slot(1, MAX_PROCESSES).expect("out of range child");
     assert_eq!(with_table(1, |table| table.len()), Some(1));
-    copy_slot(1, 1);
+    copy_slot(1, 1).expect("same slot");
     assert_eq!(with_table(1, |table| table.len()), Some(1));
 
     reset_slot(1);
@@ -747,7 +737,7 @@ fn slot_copy_from_an_empty_parent_clears_the_child() {
         Some(Ok(()))
     );
 
-    copy_slot(0, 1);
+    copy_slot(0, 1).expect("copy slot");
     assert_eq!(with_table(1, |table| table.len()), Some(0));
 }
 
@@ -820,7 +810,7 @@ fn copy_from_replaces_the_destination_table() {
         destination.insert(file(0x8000, 0x9000, READ, 0x8000)),
         Ok(())
     );
-    destination.copy_from(&source);
+    destination.copy_from(&source).expect("copy");
 
     assert_eq!(destination.len(), 2);
     assert_eq!(destination.get(0), Some(anon(0x1000, 0x3000, READ)));
@@ -838,7 +828,7 @@ fn copy_slot_preserves_the_pin_ledger() {
         Some(Ok(()))
     );
 
-    copy_slot(0, 1);
+    copy_slot(0, 1).expect("copy slot");
     assert_eq!(
         with_table(1, |table| table.get(0)),
         Some(Some(file(0x1000, 0x3000, READ, 0).with_pinned(true)))

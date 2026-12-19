@@ -9,7 +9,7 @@
 use core::mem::size_of;
 
 use kernel_abi::Errno;
-use kernel_abi::structs::{Itimerspec, Timespec, Timeval};
+use kernel_abi::structs::{Itimerspec, Itimerval, Timespec, Timeval};
 use kernel_abi::time::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW,
     CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
@@ -21,11 +21,20 @@ use kernel_core::sync::SpinLock;
 use kernel_core::time::{realtime_epoch, realtime_seconds};
 
 use super::user::{read_user, user_slice_mut, write_user};
+mod posix;
 mod settimeofday;
+mod sleep;
+mod tick;
 
+pub(crate) use tick::{calibrate_nanos_per_tick, calibrated_nanos_per_tick, tick_deadline_for};
+
+pub(super) use posix::{
+    sys_timer_create, sys_timer_delete, sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime,
+};
 pub(super) use settimeofday::sys_settimeofday;
+pub(super) use sleep::{complete_interrupted_sleep, sys_clock_nanosleep, sys_nanosleep};
 
-use super::{CLOCK_RESOLUTION_NS, TIMER_ABSTIME, TIMER_TICKS_PER_SEC};
+use super::{CLOCK_RESOLUTION_NS, TIMER_TICKS_PER_SEC};
 
 /// Linux `ITIMER_REAL`: wall-clock timer delivered as `SIGALRM`.
 const ITIMER_REAL: u64 = 0;
@@ -123,7 +132,10 @@ fn take_expired_timers_at(now_ns: u64, out: &mut [u64]) -> usize {
 /// in the table itself, avoiding allocations in interrupt context. The
 /// calibrated monotonic clock keeps ticking while interrupts are masked.
 pub(crate) fn take_expired_timers(out: &mut [u64]) -> usize {
-    take_expired_timers_at(monotonic_nanos(), out)
+    let now_ns = monotonic_nanos();
+    let count = take_expired_timers_at(now_ns, out);
+    posix::expire_timers(now_ns);
+    count
 }
 
 /// Earliest deadline among armed real timers, if any.
@@ -132,38 +144,24 @@ pub(crate) fn take_expired_timers(out: &mut [u64]) -> usize {
 /// this value with poll/timerfd deadlines expressed in LAPIC ticks, so the
 /// boundary converts the remaining time to an absolute nominal tick deadline.
 pub(crate) fn next_alarm_deadline() -> Option<u64> {
-    let deadline_ns = {
+    let real_deadline = {
         let timers = REAL_TIMERS.lock();
         let mut earliest: Option<u64> = None;
         for entry in timers.iter().filter(|entry| entry.pid != 0) {
             earliest =
                 Some(earliest.map_or(entry.deadline_ns, |current| current.min(entry.deadline_ns)));
         }
-        earliest?
+        earliest
     };
+    let deadline_ns = match (real_deadline, posix::next_deadline_ns()) {
+        (Some(real), Some(posix)) => Some(real.min(posix)),
+        (real, posix) => real.or(posix),
+    }?;
     Some(tick_deadline_for(
         monotonic_nanos(),
         deadline_ns,
         timer::ticks(),
     ))
-}
-
-/// Translate a monotonic nanosecond deadline to an absolute nominal LAPIC tick.
-///
-/// `now_ticks` and the result use the scheduler tick counter; the remaining
-/// nanoseconds are rounded up to the nominal `TIMER_TICKS_PER_SEC` grid.
-/// Shared with the pending deadline scanner for futex/signal timeouts.
-pub(crate) fn tick_deadline_for(now_ns: u64, deadline_ns: u64, now_ticks: u64) -> u64 {
-    let remaining_ns = deadline_ns.saturating_sub(now_ns);
-    if remaining_ns == 0 {
-        return now_ticks;
-    }
-    let ticks = u128::from(remaining_ns)
-        .saturating_mul(u128::from(TIMER_TICKS_PER_SEC.max(1)))
-        .div_ceil(u128::from(NANOS_PER_SEC))
-        .max(1);
-    let ticks = u64::try_from(ticks).unwrap_or(u64::MAX);
-    now_ticks.saturating_add(ticks)
 }
 
 /// Validate a `timespec` and convert it to nanoseconds.
@@ -184,6 +182,32 @@ fn nanos_to_timespec(nanos: u64) -> Timespec {
     Timespec {
         tv_sec: i64::try_from(nanos / NANOS_PER_SEC).unwrap_or(i64::MAX),
         tv_nsec: (nanos % NANOS_PER_SEC) as i64,
+    }
+}
+
+/// Validate a `timeval` and convert it to nanoseconds.
+fn timeval_to_nanos(value: Timeval) -> Result<u64, Errno> {
+    const USEC_PER_SEC: i64 = 1_000_000;
+    if value.tv_sec < 0 || !(0..USEC_PER_SEC).contains(&value.tv_usec) {
+        return Err(Errno::EINVAL);
+    }
+    let seconds = u64::try_from(value.tv_sec).map_err(|_| Errno::EINVAL)?;
+    let micros = u64::try_from(value.tv_usec).map_err(|_| Errno::EINVAL)?;
+    seconds
+        .checked_mul(NANOS_PER_SEC)
+        .and_then(|base| {
+            micros
+                .checked_mul(1_000)
+                .and_then(|us| base.checked_add(us))
+        })
+        .ok_or(Errno::EINVAL)
+}
+
+/// Convert nanoseconds to a `timeval` (microsecond resolution).
+fn nanos_to_timeval(nanos: u64) -> Timeval {
+    Timeval {
+        tv_sec: i64::try_from(nanos / NANOS_PER_SEC).unwrap_or(i64::MAX),
+        tv_usec: ((nanos % NANOS_PER_SEC) / 1_000) as i64,
     }
 }
 
@@ -208,9 +232,9 @@ pub(super) fn sys_getitimer(which: u64, ptr: u64) -> i64 {
     let (remaining, interval) = real_timer_state(timer_pid(), now_ns).unwrap_or((0, 0));
     write_user(
         ptr,
-        Itimerspec {
-            it_interval: nanos_to_timespec(interval),
-            it_value: nanos_to_timespec(remaining),
+        Itimerval {
+            it_interval: nanos_to_timeval(interval),
+            it_value: nanos_to_timeval(remaining),
         },
     )
 }
@@ -226,20 +250,23 @@ pub(super) fn sys_setitimer(which: u64, new_ptr: u64, old_ptr: u64) -> i64 {
     if new_ptr == 0 {
         return Errno::EFAULT.as_i64();
     }
-    let request = match read_user::<Itimerspec>(new_ptr) {
+    let request = match read_user::<Itimerval>(new_ptr) {
         Ok(request) => request,
         Err(errno) => return errno.as_i64(),
     };
-    let value_ns = match timespec_to_nanos(request.it_value) {
+    let value_ns = match timeval_to_nanos(request.it_value) {
         Ok(nanos) => nanos,
         Err(errno) => return errno.as_i64(),
     };
-    let interval_ns = match timespec_to_nanos(request.it_interval) {
+    let interval_ns = match timeval_to_nanos(request.it_interval) {
         Ok(nanos) => nanos,
         Err(errno) => return errno.as_i64(),
     };
-    if old_ptr != 0 && user_slice_mut(old_ptr, size_of::<Itimerspec>()).is_none() {
+    if old_ptr != 0 && user_slice_mut(old_ptr, size_of::<Itimerval>()).is_none() {
         return Errno::EFAULT.as_i64();
+    }
+    if value_ns != 0 {
+        let _ = calibrate_nanos_per_tick();
     }
     let pid = timer_pid();
     let now_ns = monotonic_nanos();
@@ -248,9 +275,9 @@ pub(super) fn sys_setitimer(which: u64, new_ptr: u64, old_ptr: u64) -> i64 {
     if old_ptr != 0 {
         write_user(
             old_ptr,
-            Itimerspec {
-                it_interval: nanos_to_timespec(old_interval),
-                it_value: nanos_to_timespec(old_remaining),
+            Itimerval {
+                it_interval: nanos_to_timeval(old_interval),
+                it_value: nanos_to_timeval(old_remaining),
             },
         )
     } else {
@@ -269,6 +296,9 @@ pub(super) fn sys_alarm(seconds: u64) -> i64 {
     let previous = real_timer_state(pid, now_ns)
         .map(|(remaining, _)| remaining.div_ceil(NANOS_PER_SEC))
         .unwrap_or(0);
+    if seconds != 0 {
+        let _ = calibrate_nanos_per_tick();
+    }
     set_real_timer(pid, now_ns, seconds.saturating_mul(NANOS_PER_SEC), 0);
     i64::try_from(previous).unwrap_or(i64::MAX)
 }
@@ -377,11 +407,19 @@ pub(super) fn sys_gettimeofday(ptr: u64) -> i64 {
     write_user(ptr, timeval)
 }
 
-/// `getrusage(who, usage)`: returns a zeroed Linux `struct rusage`.
+/// Convert nanoseconds to a Linux `timeval` (seconds and microseconds).
+fn timeval_from_nanos(nanos: u64) -> (i64, i64) {
+    let seconds = (nanos / 1_000_000_000) as i64;
+    let micros = ((nanos % 1_000_000_000) / 1_000) as i64;
+    (seconds, micros)
+}
+
+/// `getrusage(who, usage)`: Linux `struct rusage` (144 bytes on x86_64).
 ///
-/// `RUSAGE_SELF` (0), `RUSAGE_CHILDREN` (-1) and `RUSAGE_THREAD` (1) are
-/// accepted; other selectors return `EINVAL`. Accounting is not modelled yet,
-/// so the 144-byte result is zeroed, matching an idle process.
+/// `RUSAGE_SELF` (0) and `RUSAGE_THREAD` (1) report the accumulated user and
+/// system CPU time of the calling task; `RUSAGE_CHILDREN` (-1) stays zero
+/// because child accounting is not accumulated after reaping. The remaining
+/// counters are zero and the ABI layout is preserved.
 pub(super) fn sys_getrusage(who: u64, usage: u64) -> i64 {
     let who = who as i32;
     if !(-1..=1).contains(&who) {
@@ -391,6 +429,16 @@ pub(super) fn sys_getrusage(who: u64, usage: u64) -> i64 {
         return Errno::EFAULT.as_i64();
     };
     buffer.fill(0);
+    if who >= 0 {
+        let (user_ns, system_ns) =
+            crate::process::cpu_time_ns(crate::process::current_pid()).unwrap_or((0, 0));
+        let (user_sec, user_usec) = timeval_from_nanos(user_ns);
+        let (system_sec, system_usec) = timeval_from_nanos(system_ns);
+        buffer[0..8].copy_from_slice(&user_sec.to_le_bytes());
+        buffer[8..16].copy_from_slice(&user_usec.to_le_bytes());
+        buffer[16..24].copy_from_slice(&system_sec.to_le_bytes());
+        buffer[24..32].copy_from_slice(&system_usec.to_le_bytes());
+    }
     0
 }
 
@@ -409,43 +457,18 @@ pub(super) fn sys_time(ptr: u64) -> i64 {
     timespec.tv_sec
 }
 
-/// `nanosleep(request, remain)`: validates the request but does not sleep yet.
-pub(super) fn sys_nanosleep(ptr: u64) -> i64 {
-    match read_user_timespec(ptr) {
-        Ok(timespec) if valid_timespec(timespec) => 0,
-        Ok(_) => Errno::EINVAL.as_i64(),
-        Err(errno) => errno.as_i64(),
-    }
-}
-
-/// `clock_nanosleep(clockid, flags, request, remain)`: validates the arguments
-/// but does not sleep yet.
-pub(super) fn sys_clock_nanosleep(clockid: u64, flags: u64, ptr: u64) -> i64 {
-    if clock_kind(clockid as i32).is_none() || flags & !TIMER_ABSTIME != 0 {
-        return Errno::EINVAL.as_i64();
-    }
-    match read_user_timespec(ptr) {
-        Ok(timespec) if valid_timespec(timespec) => 0,
-        Ok(_) => Errno::EINVAL.as_i64(),
-        Err(errno) => errno.as_i64(),
-    }
-}
-
-const fn valid_timespec(timespec: Timespec) -> bool {
-    timespec.tv_sec >= 0
-        && timespec.tv_nsec >= 0
-        && timespec.tv_nsec < kernel_abi::time::NSEC_PER_SEC
-}
-
-fn read_user_timespec(ptr: u64) -> Result<Timespec, Errno> {
-    read_user::<Timespec>(ptr)
-}
-
 /// Descriptor table slot of the running process (slot 0 before `process::init`).
 fn active_slot() -> usize {
     crate::process::current_resource_slot()
         .or_else(crate::process::current_index)
         .unwrap_or(0)
+}
+
+/// Validity of a Linux `timespec` stored in an `itimerspec`.
+const fn valid_timespec(timespec: Timespec) -> bool {
+    timespec.tv_sec >= 0
+        && timespec.tv_nsec >= 0
+        && timespec.tv_nsec < kernel_abi::time::NSEC_PER_SEC
 }
 
 /// `timerfd_create(clockid, flags)`: install a timerfd descriptor.

@@ -79,8 +79,26 @@ pub use kernel_net::*;
 pub use kernel_net::stack::TCP_MAX_BACKLOG;
 
 /// Remove a pathname from the `AF_UNIX` registry after a VFS `unlink`.
+///
+/// Callers pass either the raw userspace path or the canonical global VFS
+/// path; remove every spelling that can match the canonical logical registry
+/// key so a symlinked parent (`/var/run -> ../run`) or a chroot prefix does
+/// not leave a stale entry behind.
 pub(crate) fn forget_unix_path(path: &str) {
     kernel_net::unix::remove_registered_path(path);
+    let root = crate::process::current_fs_root();
+    let cwd = crate::process::current_cwd();
+    if let Ok(global) = crate::vfs::resolve_root_path(root.as_str(), cwd.as_str(), path, false)
+        && let Ok(logical) = crate::vfs::root_relative_global(root.as_str(), &global)
+        && logical != path
+    {
+        kernel_net::unix::remove_registered_path(&logical);
+    }
+    if let Ok(logical) = crate::vfs::root_relative_global(root.as_str(), path)
+        && logical != path
+    {
+        kernel_net::unix::remove_registered_path(&logical);
+    }
 }
 
 use crate::e1000e::E1000eNet;
@@ -88,6 +106,7 @@ use crate::virtio_net::VirtioNet;
 
 mod boot_dhcp;
 pub(crate) mod cmsg;
+mod icmp_socket;
 mod net_socket;
 mod netlink_socket;
 #[doc(hidden)]
@@ -97,13 +116,19 @@ mod sockopt;
 mod tcp_socket;
 mod uevent;
 mod unix_socket;
+pub use icmp_socket::IcmpSocket;
+#[cfg(test)]
+pub(crate) use icmp_socket::RANGE_TEST_LOCK;
+pub(crate) use icmp_socket::{
+    ping_dgram_allowed, ping_group_range, raw_icmp_allowed, set_ping_group_range,
+};
 pub use net_socket::{AcceptedSocket, NetSocket};
 pub use netlink_socket::NetlinkSocket;
 pub use sockopt::{
     DEFAULT_SOCKET_BUF, IP_TOS, IPPROTO_IP, SO_ACCEPTCONN, SO_ATTACH_FILTER, SO_DETACH_FILTER,
     SO_DOMAIN, SO_ERROR, SO_KEEPALIVE, SO_PASSCRED, SO_PASSPIDFD, SO_PASSRIGHTS, SO_PEERCRED,
-    SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDBUF, SO_SNDBUFFORCE,
-    SO_SNDTIMEO, SO_TIMESTAMP, SO_TIMESTAMP_NEW, SO_TIMESTAMP_OLD, SO_TIMESTAMPING,
+    SO_PEERGROUPS, SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDBUF,
+    SO_SNDBUFFORCE, SO_SNDTIMEO, SO_TIMESTAMP, SO_TIMESTAMP_NEW, SO_TIMESTAMP_OLD, SO_TIMESTAMPING,
     SO_TIMESTAMPING_NEW, SO_TIMESTAMPING_OLD, SO_TIMESTAMPNS, SO_TIMESTAMPNS_NEW,
     SO_TIMESTAMPNS_OLD, SO_TYPE, SOCKOPT_INT_LEN, SOCKOPT_TIMESTAMPING_LEN, SOCKOPT_TIMEVAL_LEN,
     SOF_TIMESTAMPING_RX_SOFTWARE, SOF_TIMESTAMPING_SOFTWARE, SOL_SOCKET, SockOptValue, SockOptions,
@@ -213,6 +238,13 @@ pub(crate) fn current_ucred() -> Ucred {
         uid: crate::process::current_uid().unwrap_or(0),
         gid: crate::process::current_gid().unwrap_or(0),
     }
+}
+
+/// Supplementary groups of the running slot (empty before process init).
+pub(crate) fn current_groups() -> alloc::vec::Vec<u32> {
+    crate::process::current_credentials_or_root()
+        .groups()
+        .to_vec()
 }
 
 /// Initialize the global stack exactly once.
@@ -456,13 +488,11 @@ fn is_subnet_broadcast(dst: Ipv4Addr, config: &NetConfig) -> bool {
 /// de reenviar la petición en cada intento, se drena el dispositivo como mucho
 /// [`ARP_POLL_LIMIT`] veces esperando a que el ARP deje de estar pendiente y se
 /// reintenta el envío una sola vez. Sin dormir y sin bloquear.
-fn send_with_arp_retry(
-    src_port: u16,
+fn send_with_arp_retry_generic<T>(
     dst: Ipv4Addr,
-    dst_port: u16,
-    data: &[u8],
-) -> KernelResult<()> {
-    match udp_send(src_port, dst, dst_port, data) {
+    mut attempt: impl FnMut() -> KernelResult<T>,
+) -> KernelResult<T> {
+    match attempt() {
         Err(KernelError::WouldBlock) => {}
         result => return result,
     }
@@ -472,7 +502,7 @@ fn send_with_arp_retry(
         poll();
         polls += 1;
         if !arp_pending(hop) {
-            return match udp_send(src_port, dst, dst_port, data) {
+            return match attempt() {
                 Err(KernelError::WouldBlock) => Err(KernelError::Abi(Errno::EAGAIN)),
                 result => result,
             };
@@ -481,11 +511,61 @@ fn send_with_arp_retry(
     Err(KernelError::Abi(Errno::EAGAIN))
 }
 
+fn send_with_arp_retry(
+    src_port: u16,
+    dst: Ipv4Addr,
+    dst_port: u16,
+    data: &[u8],
+) -> KernelResult<()> {
+    send_with_arp_retry_generic(dst, || udp_send(src_port, dst, dst_port, data))
+}
+
+/// Send an ICMP message retrying a pending ARP resolution once.
+fn send_icmp_with_arp_retry(handle: u32, dst: Ipv4Addr, data: &[u8]) -> KernelResult<usize> {
+    send_with_arp_retry_generic(dst, || icmp_send(handle, dst, data))
+}
+
+/// Open an ICMP socket on the global stack.
+fn icmp_open(kind: kernel_net::IcmpKind) -> KernelResult<u32> {
+    with_stack(|stack| stack.icmp_open(kind))
+}
+
+/// Close an ICMP socket on the global stack.
+fn icmp_close(handle: u32) {
+    if let Some(stack) = STACK.lock().as_mut() {
+        stack.icmp_close(handle);
+    }
+}
+
+/// Bind an ICMP socket on the global stack.
+fn icmp_bind(handle: u32, ip: Ipv4Addr, id: u16) -> KernelResult<u16> {
+    with_stack(|stack| stack.icmp_bind(handle, ip, id))
+}
+
+/// Send through an ICMP socket on the global stack.
+fn icmp_send(handle: u32, dst: Ipv4Addr, data: &[u8]) -> KernelResult<usize> {
+    with_stack(|stack| stack.icmp_send(handle, dst, data))
+}
+
+/// Receive from an ICMP socket on the global stack.
+fn icmp_recv(handle: u32, buf: &mut [u8]) -> KernelResult<Option<(Ipv4Addr, usize, usize)>> {
+    with_stack(|stack| stack.icmp_recv(handle, buf))
+}
+
+/// Whether an ICMP socket has queued messages.
+fn icmp_readable(handle: u32) -> bool {
+    STACK
+        .lock()
+        .as_ref()
+        .is_some_and(|stack| stack.icmp_readable(handle))
+}
+
 /// Estado mutable de un [`UdpSocket`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct UdpState {
     port: Option<u16>,
     peer: Option<(Ipv4Addr, u16)>,
+    nonblock: bool,
 }
 
 /// Socket UDP del ABI Linux sobre la pila global.
@@ -506,6 +586,7 @@ impl UdpSocket {
             state: SpinLock::new(UdpState {
                 port: None,
                 peer: None,
+                nonblock: false,
             }),
             options: SpinLock::new(SockOptions::new()),
         }
@@ -532,6 +613,16 @@ impl UdpSocket {
         };
         state.port = Some(port);
         Ok(())
+    }
+
+    /// Stored `O_NONBLOCK`/`SOCK_NONBLOCK` state shared by descriptor aliases.
+    pub fn nonblock(&self) -> bool {
+        self.state.lock().nonblock
+    }
+
+    /// Update the `O_NONBLOCK` status flag of this open socket description.
+    pub fn set_nonblock(&self, nonblock: bool) {
+        self.state.lock().nonblock = nonblock;
     }
 
     /// Fija el destino por defecto y enlaza un puerto efímero si hace falta.

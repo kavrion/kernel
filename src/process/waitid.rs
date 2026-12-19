@@ -183,6 +183,7 @@ fn waitid_exited(
                 *reaped_root = Some(process.root);
             }
             slots[index] = None;
+            super::table::release_kernel_stack(index);
             crate::vfs::namespace_forget(index);
             super::uts::forget(index);
             crate::process::seccomp_reset(index);

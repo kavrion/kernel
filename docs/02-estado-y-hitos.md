@@ -91,7 +91,7 @@ kernel>
 La aceptación F1
 (busybox/ash, señales, scheduler preemptivo, VFS/fds y virtio legacy) está
 cubierta por los smokes de `kernel-tests`; F2 cubre terminal, metadatos,
-`poll`/`ppoll`, la familia `epoll` básica, la región alta de usuario de 1 GiB
+`poll`/`ppoll`, la familia `epoll` básica, la región alta de usuario de 4 GiB
 (`USER_HIGH_SIZE`, `0x10_0000_0000`), `mmap`/`munmap`/`mprotect` con VMAs,
 validación por PTE y
 `SIGSEGV` en page faults de ring 3, page cache, `CpioFs`, `mmap` file-backed,
@@ -209,8 +209,8 @@ básicos. `clone3` (435) cubre el subconjunto de systemd: `clone_args` de
 64/80/88 bytes, fork/hilo y `CLONE_PIDFD`. Quedan `epoll` avanzado,
 `rseq` real (`EOPNOTSUPP` tras validar), `pselect` completo, robust list sin
 procesar y los namespaces restantes/
-`CLONE_INTO_CGROUP` de `clone3`. Límites de hilos: máximo 32 slots (PID 1 y 31
-hijos), exec solo desde el líder. Higher-half y SMP siguen pendientes; el heap tiene
+`CLONE_INTO_CGROUP` de `clone3`. Límites de hilos: máximo 256 slots (PID 1 y
+255 hijos), exec solo desde el líder. Higher-half y SMP siguen pendientes; el heap tiene
 `alloc`/`free` reales y el reaping/exec liberan address spaces.
 
 
@@ -230,8 +230,8 @@ que rechaza ficheros regulares con
 que acepta `chmod`/`chown`/`O_TRUNC`. La cadena de ejecución ya funciona
 (capabilities/ambient caps, credenciales, `close_range`, `clone3` con pidfd y
 `vfork` con pila): los generadores salen con 0 y `systemd-executor` executa
-`/proc/self/fd/9`. El arranque multiusuario con udevd usa 32 slots de
-proceso/hilo (PID 1 + 31 hijos), `fork`/`clone` devuelven `-ENOMEM` solo con la
+`/proc/self/fd/9`. El arranque multiusuario con udevd usaba 32 slots de
+proceso/hilo (hoy ampliados a 256), `fork`/`clone` devuelven `-ENOMEM` solo con la
 tabla llena (nunca `-EAGAIN` por falta de hueco) y `execve` acepta hasta 128
 `argv` y 256 `envp` con cadenas de hasta 4096 B.
 
@@ -282,8 +282,8 @@ Oleadas posteriores (2026-12-15): `unshare`/`setns` de montaje por proceso,
 `open_tree`/`mount_setattr`, seccomp BPF, file capabilities y permisos VFS;
 `cgroup.events` con `IN_MODIFY`, inotify real sin shim; netlink `ROUTE` con
 provider del kernel; `KmaManager` integrado en el arranque; TPM 2.0 CRB con
-PCR 16, `/dev/tpm0` y `/sys/class/tpm/tpm0`; y región alta de 1 GiB con
-`MAX_VMAS = 1024`. Mesa/Wayland y los smokes de laboratorio
+PCR 16, `/dev/tpm0` y `/sys/class/tpm/tpm0`; y región alta de 4 GiB con
+`MAX_VMAS = 8192` (tabla bajo demanda). Mesa/Wayland y los smokes de laboratorio
 `mesa-smoke.py`/`wayland-smoke.py` pasan sin shim (`F6_SYSTEMD_SHIM=0`,
 `WAYLAND_SMOKE_SHIM=0`), igual que `sandbox-smoke.py`, `tpm-smoke.py` y
 `secureboot-smoke.py`; no están cableados en `matrix-smoke.sh` (salvo `KMA=1`
@@ -316,8 +316,8 @@ opcional). La deuda detallada está en
 **Consola, login, UTS y syscalls.**
 
 - Disciplina canónica de consola (`ICANON`/`ECHO`/`ISIG` y `Pending::ConsoleRead`
-  con sondeo UART), `getrusage` (98, `struct rusage` de 144 bytes a cero para
-  `RUSAGE_SELF`/`CHILDREN`/`THREAD`), `openat2` con `RESOLVE_*` (máscara 0x3f
+  con sondeo UART), `getrusage` (98, `struct rusage` de 144 bytes con
+  `ru_utime`/`ru_stime` para `SELF`/`THREAD` y ceros para `CHILDREN`), `openat2` con `RESOLVE_*` (máscara 0x3f
   delegada, best-effort), namespaces UTS/mnt en `/proc/<pid>/ns`, resolución de
   paths mágicos y `access`, alias `/dev/tty0`, `fsopen` de `sysfs`.
 - Instalación/live: `getty@tty1`, hwdb pregenerado y
@@ -351,6 +351,19 @@ final de systemd: `Startup finished in 250ms (kernel) + 24.897s (userspace) =
 sysinit target 22.375s, basic target 22.881s, multi-user target 25.879s, login
 prompt 26.288s. El kernel pesa ~0.25 s; userspace es dominante.
 
+**Rendimiento de directorios y lectura (2026-12-19).** `Inode::readdir_cached`
+comparte el snapshot del listado en ext4 (respaldado por `DirCache` y
+`ext4_ro::Ext4::for_each_entry_in` en streaming) y tmpfs (generación +
+snapshot); `syscall/fs/io.rs` empaqueta `getdents`/`getdents64` directamente
+desde él. En la imagen `hyprland-target-w2.qcow2` con QEMU/OVMF/KVM:
+`getdents` de `/usr/lib` cacheado 386 ms -> 0-1 ms; `ls /usr/lib` en bucle
+(~37 ms por invocación, frente a ~440 ms de la medición interactiva previa);
+`read(2)` de 48 MiB en bloques de 4 KiB 1392 ms -> ~424 ms (~118 MB/s) con el
+detector secuencial de 32 páginas; `getdents+stat` de `/usr/lib` 1686 ms ->
+~124-376 ms según calentamiento; `ldconfig -X` en caliente 2.29 s -> 1.3-1.4 s.
+El coste residual dominante de los comandos externos es el arranque de proceso
+(~/15 ms por `fork+exec+wait` de `/usr/bin/true`), ajeno a VFS.
+
 **Validación local.** `cargo test --workspace --offline`, `cargo fmt --check`,
 clippy host+UEFI y tests de packaging en verde (kernel 940 tests lib, kernel-fs
 340, kernel-abi 45, ext4-ro 31). QEMU/OVMF (imagen release, KVM) llega a
@@ -359,7 +372,8 @@ falla en el perfil `core` mínimo, limitación conocida), sin crash GLib y solo
 `kernel: enosys 467` benigno; imagen `cache/live-test/install-target.qcow2` y log
 `cache/live-test/final4-serial.log` (ignorados por git).
 
-**Limitaciones vigentes.** `ping` falla por falta de sockets ICMP `SOCK_DGRAM`/
+**Limitaciones vigentes.** Los sockets ICMP funcionan; faltan errores ICMP y
+`ping_group_range` en procfs. El DNS externo no se puede verificar en el entorno.
 `SOCK_RAW`; el DNS externo no se puede verificar en el entorno; LUKS y btrfs
 quedan fuera del MVP; systemd mantiene el Warning/taint old-kernel benigno por
 la versión numérica `0.1.0` (< 5.14) aunque la identidad ya es Kavrion y

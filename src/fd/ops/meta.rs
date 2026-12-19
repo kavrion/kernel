@@ -323,10 +323,9 @@ pub fn fd_stat(slot: usize, fd: u64) -> KernelResult<Metadata> {
 pub fn fd_get_cloexec(slot: usize, fd: u64) -> KernelResult<bool> {
     let index = fd_index(fd)?;
     let tables = FD_TABLES.lock();
-    let table = tables.get(slot).ok_or(KernelError::InvalidArgument)?;
+    let table = super::super::table::table_ref(&tables, slot)?;
     table
-        .slots
-        .get(index)
+        .and_then(|table| table.slots.get(index))
         .and_then(|entry| entry.as_ref())
         .map(|entry| entry.cloexec)
         .ok_or(KernelError::Abi(Errno::EBADF))
@@ -365,14 +364,31 @@ pub fn fd_status_flags(slot: usize, fd: u64) -> KernelResult<u32> {
         FdObject::Timerfd(timerfd) => timerfd.nonblock(),
         FdObject::CharDevice(object) => object.nonblock,
         FdObject::Socket(socket) => socket.nonblock(),
+        FdObject::Console { nonblock, .. } => *nonblock,
+        FdObject::File(file) => file.nonblock(),
         _ => false,
     };
-    // Regular files report the mode they were opened with. glibc's
+    // Report the access mode of the open file description. glibc's
     // `fdopen("w")` refuses an `O_WRONLY` descriptor whose `F_GETFL` claims
-    // `O_RDONLY` with `EINVAL`.
+    // `O_RDONLY` with `EINVAL`, so pipes, PTYs and character devices must
+    // expose the direction they were created or opened with.
     let mut flags = match &*entry {
         FdObject::File(file) => file.access_flags(),
-        FdObject::PipeDual(_) => OpenFlags::RDWR.bits(),
+        FdObject::PipeRead(_) => OpenFlags::RDONLY.bits(),
+        FdObject::PipeWrite(_) => OpenFlags::WRONLY.bits(),
+        FdObject::PipeDual(_) | FdObject::PtyMaster(_) | FdObject::PtySlave(_) => {
+            OpenFlags::RDWR.bits()
+        }
+        FdObject::Console { read, write, .. } => match (*read, *write) {
+            (true, true) => OpenFlags::RDWR.bits(),
+            (false, true) => OpenFlags::WRONLY.bits(),
+            _ => OpenFlags::RDONLY.bits(),
+        },
+        FdObject::CharDevice(object) => match (object.read, object.write) {
+            (true, true) => OpenFlags::RDWR.bits(),
+            (false, true) => OpenFlags::WRONLY.bits(),
+            _ => OpenFlags::RDONLY.bits(),
+        },
         _ => 0,
     };
     if nonblock {
@@ -404,9 +420,18 @@ pub fn fd_set_status_flags(slot: usize, fd: u64, flags: u32) -> KernelResult<()>
         FdObject::Timerfd(timerfd) => timerfd.set_nonblock(nonblock),
         FdObject::CharDevice(object) => object.nonblock = nonblock,
         FdObject::Socket(socket) => socket.set_nonblock(nonblock),
+        FdObject::Console { nonblock: flag, .. } => *flag = nonblock,
+        FdObject::File(file) => file.set_nonblock(nonblock),
         _ => {}
     }
     Ok(())
+}
+
+/// True when `fd` has `O_NONBLOCK` set.
+pub fn fd_is_nonblock(slot: usize, fd: u64) -> Option<bool> {
+    fd_status_flags(slot, fd)
+        .ok()
+        .map(|flags| flags & OpenFlags::NONBLOCK.bits() != 0)
 }
 
 /// Console classification of `fd`: `Some(false)` for files and pipes, `None`
@@ -453,7 +478,7 @@ pub fn fd_access(slot: usize, fd: u64) -> Option<(bool, bool)> {
     let object = fd_object(slot, fd).ok()?;
     let entry = object.lock();
     match &*entry {
-        FdObject::Console { read, write } => Some((*read, *write)),
+        FdObject::Console { read, write, .. } => Some((*read, *write)),
         FdObject::CharDevice(object) => Some((object.read, object.write)),
         FdObject::File(file) => {
             if file.path_only() {

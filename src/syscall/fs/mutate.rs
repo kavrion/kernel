@@ -5,6 +5,7 @@ use alloc::string::String;
 use kernel_abi::Errno;
 use kernel_abi::structs::Timespec;
 use kernel_abi::types::{Mode, at};
+use kernel_core::KernelError;
 use kernel_fs::path::MAX_PATH_LEN;
 
 use super::super::user::user_cstr;
@@ -91,6 +92,53 @@ pub(crate) fn sys_renameat(olddirfd: u64, old_ptr: u64, newdirfd: u64, new_ptr: 
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
+    match crate::vfs::rename(&old_absolute, &new_absolute) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `RENAME_NOREPLACE`: fail with `EEXIST` when the destination exists.
+const RENAME_NOREPLACE: u64 = 0x1;
+
+/// `renameat2(olddirfd, oldpath, newdirfd, newpath, flags)`.
+///
+/// Only flags `0` and `RENAME_NOREPLACE` are supported through the regular
+/// VFS rename; exchange, whiteout and unknown bits are rejected with `EINVAL`
+/// so a caller cannot mistake an unsupported flag for a completed rename.
+pub(crate) fn sys_renameat2(
+    olddirfd: u64,
+    old_ptr: u64,
+    newdirfd: u64,
+    new_ptr: u64,
+    flags: u64,
+) -> i64 {
+    if flags & !RENAME_NOREPLACE != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    let old = match read_path(old_ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let new = match read_path(new_ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let old_absolute = match resolve_dirfd_nofollow(decode_dirfd(olddirfd), &old) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let new_absolute = match resolve_dirfd_nofollow(decode_dirfd(newdirfd), &new) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    if flags & RENAME_NOREPLACE != 0 {
+        match crate::vfs::lstat_path(&new_absolute) {
+            Ok(_) => return Errno::EEXIST.as_i64(),
+            Err(KernelError::NotFound) => {}
+            Err(error) => return error.as_errno().as_i64(),
+        }
+    }
     match crate::vfs::rename(&old_absolute, &new_absolute) {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
@@ -398,7 +446,7 @@ pub(crate) fn sys_mkdir(ptr: u64, mode: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    match crate::vfs::mkdir(&absolute, Mode::new((mode as u32) & 0o7777)) {
+    match crate::vfs::mkdir(&absolute, super::masked_mode(mode as u32)) {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }
@@ -414,7 +462,7 @@ pub(crate) fn sys_mkdirat(dirfd: u64, ptr: u64, mode: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    match crate::vfs::mkdir(&absolute, Mode::new((mode as u32) & 0o7777)) {
+    match crate::vfs::mkdir(&absolute, super::masked_mode(mode as u32)) {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }
@@ -435,7 +483,7 @@ pub(crate) fn sys_mknod(ptr: u64, mode: u64, dev: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    match crate::vfs::mknod(&absolute, Mode::new(mode as u32), dev) {
+    match crate::vfs::mknod(&absolute, super::masked_mknod_mode(mode as u32), dev) {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }
@@ -455,7 +503,7 @@ pub(crate) fn sys_mknodat(dirfd: u64, ptr: u64, mode: u64, dev: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    match crate::vfs::mknod(&absolute, Mode::new(mode as u32), dev) {
+    match crate::vfs::mknod(&absolute, super::masked_mknod_mode(mode as u32), dev) {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }

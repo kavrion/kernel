@@ -11,7 +11,7 @@ El módulo `vfs` mantiene el registro de mounts y delega los descriptores en
 
 ```text
 VFS: SpinLock<Vfs>                        registro de mounts (kernel-fs)
-FD_TABLES: SpinLock<[FdTable; 32]>        una tabla de 512 fds por slot
+FD_TABLES: SpinLock<[Option<Box<FdTable>>; 256]>  una tabla de 512 fds en heap por slot
 FdTable { slots: [Option<FdSlot>; 512] }
 FdSlot { object: Arc<SpinLock<FdObject>>, cloexec: bool }
 FdObject = Console { read, write } | File(FileObject) | CharDevice(CharObject)
@@ -145,14 +145,17 @@ propiedades/blobs (`props.rs`), eventos vblank (`events.rs`) y dispatcher
 Ioctls soportados: VERSION, GET_CAP (`DRM_CAP_DUMB_BUFFER=1`,
 `DRM_CAP_PRIME=IMPORT|EXPORT`, `DRM_CAP_TIMESTAMP_MONOTONIC=1`,
 `DRM_CAP_CRTC_IN_VBLANK_EVENT=1`), GET_UNIQUE, SET_UNIQUE/DROP_UNIQUE (solo
-limpiar con `unique_len = 0`; otro valor `EOPNOTSUPP`), GET_MAGIC, AUTH_MAGIC,
-SET_MASTER, DROP_MASTER, SET_CLIENT_CAP/GET_CLIENT_CAP (extensión Kavrion),
+limpiar con `unique_len = 0`; otro valor `EOPNOTSUPP`), GET_MAGIC, AUTH_MAGIC
+(solo el master puede autenticar; `magic = 0` da `EINVAL` y un fd no-master da
+`EACCES`, como espera `drmIsMaster()` de libdrm), SET_MASTER, DROP_MASTER, SET_CLIENT_CAP/GET_CLIENT_CAP (extensión Kavrion),
 SET_CLIENT_NAME, GEM_CLOSE/GEM_FLINK/GEM_OPEN,
 PRIME_HANDLE_TO_FD/PRIME_FD_TO_HANDLE (dma-buf real en la tabla de fds del
 proceso, con `mmap`, refcounts y compartición entre fds y entre card0 y
 renderD128), GETRESOURCES, GETCRTC/SETCRTC, GETENCODER, GETCONNECTOR,
-GETFB/ADDFB/ADDFB2/GETFB2/RMFB/CLOSEFB, CREATE_DUMB/MAP_DUMB/DESTROY_DUMB,
-PAGE_FLIP (con `PAGE_FLIP_EVENT`), CRTC_GET_SEQUENCE, DIRTYFB,
+GETFB/ADDFB/ADDFB2/GETFB2/RMFB/CLOSEFB (`ADDFB2` admite
+`DRM_MODE_FB_MODIFIERS` con `modifier = LINEAR (0)` y handles PRIME de GBM),
+CREATE_DUMB/MAP_DUMB/DESTROY_DUMB, PAGE_FLIP (con `PAGE_FLIP_EVENT`),
+CRTC_GET_SEQUENCE, DIRTYFB,
 GETPLANERESOURCES/GETPLANE/SETPLANE, GETPROPERTY/GETPROPBLOB/CREATEPROPBLOB/
 DESTROYPROPBLOB/OBJ_GETPROPERTIES/OBJ_SETPROPERTY/SETPROPERTY, MODE_ATOMIC
 (`TEST_ONLY`/`NONBLOCK`/`ALLOW_MODESET`/`PAGE_FLIP_EVENT`; `ASYNC` y flags
@@ -162,10 +165,14 @@ desconocidos `EINVAL`), LIST_LESSEES (lista vacía) y CREATE/GET/REVOKE_LEASE
 CRTC/connector/encoder = 1); formatos `XRGB8888` y `ARGB8888`.
 `OBJ_GETPROPERTIES` con `DRM_MODE_OBJECT_ANY` resuelve el id entre CRTC,
 connector, encoder y plano y fusiona sus propiedades si los ids legacy
-coinciden. `read`/`poll` del fd DRM entregan `drm_event_vblank` de 32 bytes
-desde una cola acotada de 32. Límites: sin cursor, plano overlay, flip
-asíncrono, modifiers, syncobj, leases operativas ni más plano que el primario
-a pantalla completa.
+coinciden; el CRTC publica además `GAMMA_LUT_SIZE`/`DEGAMMA_LUT_SIZE` a 0.
+`read`/`poll` del fd DRM entregan `drm_event_vblank` de 32 bytes desde una
+cola acotada de 32. El flip se completa síncronamente en el backend y cada
+commit con `PAGE_FLIP_EVENT` encola su `FLIP_COMPLETE` aunque haya eventos
+anteriores sin leer (sin `EBUSY`; `NONBLOCK` aceptado y `TEST_ONLY` sin
+eventos). Límites: sin cursor, plano overlay, flip asíncrono, modifiers con
+tiling, syncobj, leases operativas ni más plano que el primario a pantalla
+completa.
 
 `mmap` de un descriptor DRM usa `MAP_SHARED` y sólo acepta `PROT_READ`/
 `PROT_WRITE` (nunca `PROT_EXEC`): `MAP_DUMB` devuelve `handle << PAGE_SHIFT` y
@@ -376,14 +383,18 @@ cuando el walk devuelve `ENOENT` y crea el inodo en el filesystem (tmpfs y 9p);
 `rename` ya no compone el VFS: llama a `Inode::rename` para que el driver use una
 transacción nativa (`Trenameat` en 9p).
 
-tmpfs inicializa los timestamps a cero, no los actualiza en `write`/`truncate`
-y solo los cambia `utimensat`/`set_times`; la forma de ruta con
-`times == NULL`/`UTIME_NOW` los deja a cero en esta fase (el VFS convierte
-`UTIME_NOW` en `{0,0}` antes de llamar al driver, así que 9p también fija la
-época). La forma `futimens` (`utimensat(fd, NULL, times, 0)`) aplica los tiempos
-explícitos al inodo del descriptor sin pasar por el path walk. Overlay copia al upper el modo, owner y `atime`/`mtime`
-del lower y conserva el campo omitido por `UTIME_OMIT`; `ctime` es el que genera
-la operación en upper. El copy-up también copia los xattrs del lower y, si esa
+tmpfs inicializa `atime`/`mtime`/`ctime` con el reloj de pared de `kernel-core`
+(`realtime_epoch` + `monotonic_nanos`) al crear cada nodo y actualiza
+`mtime`/`ctime` en `write`/`truncate`, `ctime` en `set_mode`/`set_owner`/
+`add_link`/`drop_link`, y `mtime`/`ctime` del padre en altas, bajas y rename;
+`set_times` guarda los `Some` y actualiza `ctime` con la hora actual si se pasó
+alguno. La forma de ruta con `times == NULL`/`UTIME_NOW` sigue dejando
+`{0,0}` porque el VFS convierte `UTIME_NOW` en `{0,0}` antes de llamar al
+driver (9p también fija la época); queda como deuda del glue de syscalls. La
+forma `futimens` (`utimensat(fd, NULL, times, 0)`) aplica los tiempos explícitos
+al inodo del descriptor sin pasar por el path walk. Overlay copia al upper el
+modo, owner y `atime`/`mtime` del lower y conserva el campo omitido por
+`UTIME_OMIT`; `ctime` es el que genera la operación en upper. El copy-up también copia los xattrs del lower y, si esa
 copia falla, retira la entrada superior para no dejar metadatos a medias. El
 path walk sí resuelve symlinks (`MAX_SYMLINKS = 40`): `open`/`stat` siguen el
 enlace final y `lstat`/`readlink`/`O_NOFOLLOW` no. Los locks POSIX de `fcntl`
@@ -594,9 +605,11 @@ del walk, sigue viendo la tabla viva y reporta el id real.
 
 La tabla creció de 64 a 512 entradas porque servicios de systemd agotan 64
 descriptores al mantener abiertos unit files, sockets de journal, timers y
-pidfds. El coste estático es `MAX_PROCESSES * FD_MAX * size_of<Option<FdSlot>>`
-= `32 * 512 * 16` = 256 KiB de BSS; no hay asignación por entrada hasta que se
-instala un descriptor. `RLIMIT_NOFILE` informa el mismo valor. Cada `FdSlot`
+pidfds. Las tablas son dinámicas: `FD_TABLES` guarda en BSS un array de
+`MAX_PROCESSES` punteros opcionales (256 × 8 B = 2 KiB) y `table_mut` asigna
+en el heap la tabla de `FD_MAX * 16` = 8 KiB la primera vez que el slot
+instala o clona descriptores; los slots sin usar no cuestan tabla. Cada
+`FdSlot`
 ocupa 16 bytes: `Arc`, flags CLOEXEC y un token `u32` de vida del slot
 (`next_slot_token`); `fd_slot_token` lo consulta y `fd_copy` copia el token de
 cada slot heredado para que los intereses de `epoll` sigan siendo válidos.
@@ -645,14 +658,16 @@ descriptor.
 
 ## Sockets de red como descriptores
 
-`fd_socket_alloc`, `fd_tcp_socket_alloc` y `fd_unix_socket_alloc` instalan un
-`FdObject::Socket(Arc<NetSocket>)` en el menor fd libre del líder del grupo;
-`NetSocket` envuelve UDP, TCP, UNIX o netlink. Un descriptor recibido por
+`fd_socket_alloc`, `fd_tcp_socket_alloc`, `fd_icmp_socket_alloc` y
+`fd_unix_socket_alloc` instalan un `FdObject::Socket(Arc<NetSocket>)` en el
+menor fd libre del líder del grupo; `NetSocket` envuelve UDP, ICMP ping/raw,
+TCP, UNIX o netlink. Un descriptor recibido por
 `SCM_RIGHTS` comparte exactamente el mismo `FdObject` que el emisor (también
 cross-slot), de modo que `SO_DOMAIN`/`SO_TYPE`/`SO_PROTOCOL`/`SO_ACCEPTCONN`/
 `SO_PEERCRED`, `accept`/`accept4`, `listen`, `getsockname`/`getpeername`,
 `shutdown`, `read`/`write` y `poll` operan sobre el socket real. `socket`
-(41) crea `AF_INET` + `SOCK_DGRAM` (UDP) o `SOCK_STREAM` (TCP), `AF_UNIX` +
+(41) crea `AF_INET` + `SOCK_DGRAM` (UDP o `IPPROTO_ICMP` ping), `SOCK_RAW`
+(`IPPROTO_ICMP`, con `CAP_NET_RAW`) o `SOCK_STREAM` (TCP), `AF_UNIX` +
 `SOCK_STREAM`/`SOCK_DGRAM`/`SOCK_SEQPACKET` (local) y `AF_NETLINK` con
 `SOCK_RAW`/`SOCK_DGRAM`. Acepta `SOCK_CLOEXEC` y `SOCK_NONBLOCK` en `type`;
 el no-bloqueo se guarda en los sockets UNIX/netlink (UDP/TCP conservan su
@@ -675,13 +690,13 @@ Operaciones sobre el descriptor:
 | `read`/`write` | `fd_read`/`fd_write` delegan en `NetSocket::read`/`write`; `read` sin datos duerme con `Pending::NetRead`, TCP devuelve 0 tras FIN/RST y `write` TCP acepta un MSS; UDP `write` usa el peer conectado |
 | `recvfrom`/`sendto` | UDP: el primero devuelve el origen y el segundo exige `sockaddr`; TCP: dirección nula usa el stream conectado y `sendto` no nula da `-EISCONN`; AF_UNIX soporta pathname/abstract/`socketpair` y `SOCK_SEQPACKET` (conexión con límites de mensaje, `sendto` con dirección en seqpacket da `-EISCONN`), netlink usa `sockaddr_nl`; `flags` acepta `MSG_DONTWAIT`/`MSG_NOSIGNAL`/`MSG_CMSG_CLOEXEC`; en netlink `MSG_PEEK`/`MSG_PEEK|MSG_TRUNC` no consumen y devuelven `datagram_len` |
 | `recvmsg`/`sendmsg` | iovecs y control en todas las familias; `sendmsg` AF_UNIX datagram/stream/seqpacket con `sockaddr_un` o peer y `SCM_RIGHTS` (seqpacket adjunta metadatos a cada mensaje); `recvmsg` entrega `SCM_CREDENTIALS` (netlink/AF_UNIX con `SO_PASSCRED`; en streams son las credenciales del primer byte), `SCM_RIGHTS` (instala el mismo `FdObject` compartido, también cross-slot, `MSG_CMSG_CLOEXEC`, cierra no entregados y marca `MSG_CTRUNC`), cmsgs de timestamp OLD/NEW y `NETLINK_PKTINFO` en netlink; `MSG_PEEK`/`MSG_TRUNC` netlink no consumen y reportan `datagram_len`; `MSG_TRUNC`/`MSG_CTRUNC` (seqpacket consume el mensaje y marca `MSG_TRUNC` si no cabe) |
-| `setsockopt`/`getsockopt` | `SOL_SOCKET` (timestamps OLD/NEW, `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` estructurales, `SO_RCVBUF`/`SO_SNDBUF` duplicados con topes y mínimos Linux, `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` con `CAP_NET_ADMIN`, `SO_PEERCRED` en `AF_UNIX`), `IPPROTO_IP`/`TCP_NODELAY` y `SOL_NETLINK` ADD/DROP/LIST más booleanas `PKTINFO`/`BROADCAST_ERROR`/`NO_ENOBUFS`/`LISTEN_ALL_NSID`/`CAP_ACK`/`EXT_ACK`/`GET_STRICT_CHK`; `SO_TYPE` devuelve `SOCK_SEQPACKET` en UNIX seqpacket, `SO_ACCEPTCONN` refleja `listen`; tamaños/punteros inválidos `-EINVAL`/`-EFAULT`, opción desconocida `-ENOPROTOOPT` |
+| `setsockopt`/`getsockopt` | `SOL_SOCKET` (timestamps OLD/NEW, `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` estructurales, `SO_RCVBUF`/`SO_SNDBUF` duplicados con topes y mínimos Linux, `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` con `CAP_NET_ADMIN`, `SO_PEERCRED` y `SO_PEERGROUPS` en `AF_UNIX`, con `ERANGE`/`EFAULT`/`ENOTCONN` como Linux), `IPPROTO_IP`/`TCP_NODELAY` y `SOL_NETLINK` ADD/DROP/LIST más booleanas `PKTINFO`/`BROADCAST_ERROR`/`NO_ENOBUFS`/`LISTEN_ALL_NSID`/`CAP_ACK`/`EXT_ACK`/`GET_STRICT_CHK`; `SO_TYPE` devuelve `SOCK_SEQPACKET` en UNIX seqpacket, `SO_ACCEPTCONN` refleja `listen`; tamaños/punteros inválidos `-EINVAL`/`-EFAULT`, opción desconocida `-ENOPROTOOPT` |
 | `lseek` | `-ESPIPE` (no hay cursor) |
 | `ioctl` | `-ENOTTY` (no es tty) |
 | `getdents` | `-ENOTDIR` |
 | `fstat` | `S_IFSOCK \| 0o600`, tamaño 0, metadata sintética |
-| `poll`/`epoll` | `NetSocket::readable`/`writable`: UDP con datagramas/pila, TCP con datos/EOF y `Established`, UNIX con cola/EOF/listener pendiente (stream y seqpacket) y netlink con cola |
-| `fcntl`/`flock` | `F_GETFD`/`F_SETFD` y `F_DUPFD*` funcionan; `F_GETFL` devuelve 0 y `F_SETFL` es no-op (no hay `O_NONBLOCK`); `flock` devuelve `-EINVAL` porque no es `File` |
+| `poll`/`epoll` | `NetSocket::readable`/`writable`: UDP e ICMP con datagramas/mensajes/pila, TCP con datos/EOF y `Established`, UNIX con cola/EOF/listener pendiente (stream y seqpacket) y netlink con cola |
+| `fcntl`/`flock` | `F_GETFD`/`F_SETFD`, `F_DUPFD*` y `F_GETFL`/`F_SETFL` funcionan; `O_NONBLOCK` se guarda en el socket compartido (UDP/TCP/UNIX/ICMP/netlink); `flock` devuelve `-EINVAL` porque no es `File` |
 
 `setsockopt` (54) y `getsockopt` (55) resuelven el socket y la opción antes de
 tocar memoria de usuario para las opciones conocidas; `getsockopt` exige un
@@ -736,12 +751,17 @@ abierta devuelven FIFO `S_IFIFO | 0o600`; un socket devuelve
 overlay; un fd cerrado o fuera de rango devuelve `-EBADF`. La resolución de
 rutas, `Metadata` y `statx` se detallan en `01-arranque-y-abi.md`.
 
-`GETDENTS64` usa el offset del `File` como índice de `readdir`: cada llamada
+`GETDENTS64` usa el offset del `File` como índice del listado: cada llamada
 empaqueta los registros que caben, actualiza el offset con `seek` y devuelve
 los bytes escritos, o 0 cuando ya no quedan entradas. Si el buffer no admite ni
 el primer registro devuelve `-EINVAL`. `GETDENTS` (78) usa el mismo cursor y
-las mismas reglas con la cabecera clásica de 18 bytes. El registro de
-`getdents64` es el de Linux x86_64:
+las mismas reglas con la cabecera clásica de 18 bytes. El camino de syscall
+(`syscall/fs/io.rs`) lee el snapshot compartido de `Inode::readdir_cached()`
+(ext4 mantiene el `Arc<Vec<DirEntry>>` en su `DirCache` y lo invalida en cada
+mutación; tmpfs usa generación + snapshot; el default envuelve `readdir`) y
+empaqueta directamente desde el índice actual sin reconstruir ni clonar el
+directorio. Para `/usr/lib` (3598 entradas) el `getdents` cacheado baja de
+~386 ms a 0-1 ms en la VM. El registro de `getdents64` es el de Linux x86_64:
 
 | Offset | Campo | Tipo |
 |---|---|---|
@@ -759,22 +779,25 @@ socket 12, desconocido 0. El registro clásico omite `d_type`: `d_ino @0`,
 
 Límites actuales: 512 descriptores por proceso, sin fds >= 512; los hilos usan
 la tabla del líder. `fcntl` modela `FD_CLOEXEC`, `F_DUPFD*` y `O_NONBLOCK` de
-pipes, PTY y eventfd, y valida `F_GETLK`/`F_SETLK`/`F_SETLKW` como no-op sin
-conflictos POSIX; `flock` cubre `SH`/`EX`/`UN`/`NB` con bloqueo real, pero no
+pipes, PTY, eventfd y sockets de red, y valida `F_GETLK`/`F_SETLK`/`F_SETLKW`
+como no-op sin conflictos POSIX; `flock` cubre `SH`/`EX`/`UN`/`NB` con bloqueo real, pero no
 hay leases ni flags avanzados.
 Los sockets son descriptores sin cursor: una sola interfaz virtio-net, `recv`
 bloquea con `Pending::NetRead`, `send` no bloquea y TCP acepta un MSS. Existen
 `listen`/`accept`/`accept4`, `socketpair`, `sendmsg`/`recvmsg`, `setsockopt`/
 `getsockopt` con timestamps, `SCM_CREDENTIALS`, `SCM_RIGHTS`, `SO_PEERCRED`,
-`SO_PASSPIDFD`, buffers duplicados `SO_RCVBUF`/`SO_SNDBUF`, `*BUFFORCE` con
+`SO_PEERGROUPS`, `SO_PASSPIDFD`, buffers duplicados `SO_RCVBUF`/`SO_SNDBUF`, `*BUFFORCE` con
 `CAP_NET_ADMIN`, filtros estructurales y `SOL_NETLINK`; el no-bloqueo general
-(`O_NONBLOCK`/`MSG_DONTWAIT`) sigue pendiente en UDP/TCP aunque UNIX y
-`accept4` lo modelan. `SCM_RIGHTS` conserva el mismo open-file-description
+(`O_NONBLOCK`/`MSG_DONTWAIT`) se modela en UDP/TCP, UNIX, ICMP, netlink y
+`accept4`; `sendmsg`/`recvmsg` cubren IPv4 y UNIX/netlink (TCP puede devolver
+escritura parcial y UDP datagrama). `SCM_RIGHTS` conserva el mismo open-file-description
 también cross-slot: sockets, pipes y ficheros mantienen opciones, `accept`/
 `listen`, cursor, `fstat`/`lseek` y flags; `SCM_PIDFD` sigue pendiente. Un eventfd transfiere
 8 bytes y comparte contador/flags entre duplicados. Los permisos POSIX DAC se
 aplican con las credenciales del proceso (puente en `kernel/src/vfs/permissions.rs`),
-aunque el `umask` sigue sin aplicarse; y el
+en `open(2)` y en mutaciones por ruta; los descriptores regulares ya abiertos
+conservan su modo de acceso tras un `fchmod(0)` (patrón SHM de Wayland:
+`fchmod(fd,0)` + `ftruncate`), aunque el `umask` sigue sin aplicarse; y el
 page cache se usa en mappings file-backed y en `fd_read`/`fd_pread` de ficheros
 regulares con `cache_id` (tmpfs, ext4, CpioFs) por debajo de 128 KiB; las
 lecturas de `>= LARGE_READ_BYPASS` (128 KiB) van directas a `Inode::read` sin
@@ -799,12 +822,13 @@ wrappers creados antes de un rename queda obsoleta. `faccessat2` y
 `RESOLVE_*` best-effort (sin dentry cache). Los límites
 de pipes, terminal e IPC están en `04-ipc-terminal-proc.md`.
 
-El heap es una arena estática de 128 MiB gestionada por el crate
+El heap es una arena estática de 512 MiB gestionada por el crate
 `libs/free-list-alloc`: lista libre ordenada por dirección, first-fit, split del
 sobrante y coalescing con los vecinos; `dealloc` devuelve los bloques a la
 lista. Está dimensionado para leer el initramfs completo con el fixture opcional
-de busybox (~1.2 MB), las 32 pilas de kernel de 128 KiB (4 MiB) y las
-estructuras del VFS.
+de busybox (~1.2 MB), las pilas de kernel asignadas perezosamente y liberadas
+al cosechar (128 KiB por slot vivo, hasta 32 MiB con 256 slots), las tablas de
+descriptores (8 KiB por slot con tabla) y las estructuras del VFS.
 `getdents` (78) empaqueta el mismo listado con la cabecera clásica de 18 bytes
 (`d_ino`, `d_off`, `d_reclen`, nombre desde 18, sin `d_type`).
 
@@ -898,7 +922,8 @@ submódulos por responsabilidad.
   (pipe/eventfd con `POLLIN`) o decrece (con `POLLOUT`) cuenta como actividad
   nueva. `EPOLLONESHOT` desarma el interés tras entregar (aunque la readiness
   siga) y solo se rearma con `EPOLL_CTL_MOD`; el rearme por `MOD` borra el edge
-  previo y reporta la readiness actual una vez. `epoll_create` (213),
+  previo y reporta la readiness actual una vez. `epoll_create` (213) está
+  implementado como `epoll_create1(0)` tras validar `size > 0`;
   `EPOLLEXCLUSIVE` y el anidamiento siguen sin implementar.
 - `fchdir` (81) resuelve un `dirfd` real con `fd_dir_path`, exige directorio
   (`ENOTDIR`), rechaza fds cerrados (`EBADF`) o internos sin ruta (`EINVAL`),

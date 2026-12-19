@@ -71,17 +71,6 @@ pub(crate) fn check_create(parent: &dyn Inode) -> KernelResult<()> {
     InodeMeta::from_inode(parent).check_create(&creds)
 }
 
-/// Check writing to an inode with explicit credentials.
-pub(crate) fn check_write_with(inode: &dyn Inode, creds: &FsCredentials) -> KernelResult<()> {
-    InodeMeta::from_inode(inode).check_write(creds)
-}
-
-/// Check writing to an inode using the running process credentials.
-pub(crate) fn check_write(inode: &dyn Inode) -> KernelResult<()> {
-    let creds = current_fs_credentials();
-    check_write_with(inode, &creds)
-}
-
 /// Check truncating an inode using the running process credentials.
 pub(crate) fn check_truncate(inode: &dyn Inode) -> KernelResult<()> {
     let creds = current_fs_credentials();

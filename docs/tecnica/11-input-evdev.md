@@ -72,3 +72,13 @@ simulada en `tests_ioctl.rs`).
 - `evdev.rs` y `ioctl.rs` están por debajo del límite blando; el módulo se
   mantiene dividido por responsabilidad (`evdev`, `ioctl`, `probe`, `queue`,
   `xhci`, `tests`).
+
+## Publicación sysfs
+
+El driver registra `sysfs_input_devices` con
+`kernel_fs::sysfs::set_input_devices_hook` al inicializar: sysfs consulta el
+hook en cada `lookup`/`readdir` de la clase `input` y publica
+`/sys/class/input/event0..event7` con `dev`, `uevent`, `name`, `phys`, `uniq`,
+`properties`, `capabilities/{ev,key,rel,abs,msc,sw,led,snd}` e
+`id/{bustype,vendor,product,version}` reales. Sin hook (tests host) queda el
+fallback de laboratorio `event0`/`event1`.

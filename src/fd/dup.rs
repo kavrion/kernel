@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use kernel_abi::Errno;
 use kernel_core::{KernelError, KernelResult};
 
-use super::table::{FD_MAX, FD_TABLES, FdSlot, fd_index, table_mut};
+use super::table::{FD_MAX, FD_TABLES, FdSlot, fd_index, table_mut, table_ref};
 
 /// Duplicate `old` into the lowest free descriptor at or above `min`.
 ///
@@ -64,12 +64,9 @@ pub fn fd_dup_from(
     let source_index = fd_index(source_fd)?;
     let mut tables = FD_TABLES.lock();
     let object = {
-        let source = tables
-            .get(source_slot)
-            .ok_or(KernelError::InvalidArgument)?;
+        let source = table_ref(&tables, source_slot)?;
         source
-            .slots
-            .get(source_index)
+            .and_then(|table| table.slots.get(source_index))
             .and_then(|entry| entry.as_ref())
             .map(|entry| Arc::clone(&entry.object))
             .ok_or(KernelError::Abi(Errno::EBADF))?

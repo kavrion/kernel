@@ -8,9 +8,11 @@ use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::Mode;
 use kernel_core::KernelError;
+use kernel_drivers::virtio_input;
 use kernel_drivers::virtio_input::VirtioInputDevIds;
-use kernel_gfx::input::InputEvent;
+use kernel_gfx::input::{InputEvent, PushOutcome};
 
+use super::evdev::observe_event;
 use super::*;
 
 use crate::fd::{
@@ -41,6 +43,7 @@ fn install() {
     guard.push(Input {
         backend: None,
         queue: EventQueue::with_who(INPUT_WHO),
+        clients: Vec::new(),
         info,
         state: EvdevState::new(),
         grab: None,
@@ -55,6 +58,23 @@ fn push(event: InputEvent, sec: i64, usec: i64) {
     let mut guard = INPUTS.lock();
     let input = guard.first_mut().expect("input installed");
     assert_eq!(input.queue.push_at(sec, usec, event), PushOutcome::Queued);
+}
+
+fn broadcast_to_clients(input: &mut Input, event: InputEvent, sec: i64, usec: i64) {
+    let Input {
+        queue,
+        clients,
+        grab,
+        ..
+    } = input;
+    let mut broadcast = EventBroadcast {
+        legacy: queue,
+        clients,
+        grab: *grab,
+        sec,
+        usec,
+    };
+    assert_eq!(broadcast.push(event), PushOutcome::Queued);
 }
 
 #[test]
@@ -394,6 +414,7 @@ fn independent_devices_keep_separate_queues_and_grabs() {
         guard.push(Input {
             backend: None,
             queue: EventQueue::with_who(INPUT_WHO),
+            clients: Vec::new(),
             info: keyboard_info(),
             state: EvdevState::new(),
             grab: None,
@@ -401,6 +422,7 @@ fn independent_devices_keep_separate_queues_and_grabs() {
         guard.push(Input {
             backend: None,
             queue: EventQueue::with_who(INPUT_WHO),
+            clients: Vec::new(),
             info: pointer_info(),
             state: EvdevState::new(),
             grab: None,
@@ -463,6 +485,7 @@ fn registered_event0_and_event1_nodes_bind_files_to_their_devices() {
             guard.push(Input {
                 backend: None,
                 queue: EventQueue::with_who(INPUT_WHO),
+                clients: Vec::new(),
                 info,
                 state: EvdevState::new(),
                 grab: None,
@@ -490,14 +513,8 @@ fn registered_event0_and_event1_nodes_bind_files_to_their_devices() {
     let file1 = node1.open().unwrap().unwrap();
     {
         let mut guard = INPUTS.lock();
-        assert_eq!(
-            guard[0].queue.push_at(1, 1, InputEvent::raw(1, 30, 1)),
-            PushOutcome::Queued
-        );
-        assert_eq!(
-            guard[1].queue.push_at(1, 2, InputEvent::raw(2, 0, 7)),
-            PushOutcome::Queued
-        );
+        broadcast_to_clients(&mut guard[0], InputEvent::raw(1, 30, 1), 1, 1);
+        broadcast_to_clients(&mut guard[1], InputEvent::raw(2, 0, 7), 1, 2);
     }
     let mut keyboard = [0u8; INPUT_EVENT_BYTES];
     let mut pointer = [0u8; INPUT_EVENT_BYTES];
@@ -515,6 +532,58 @@ fn registered_event0_and_event1_nodes_bind_files_to_their_devices() {
         kernel_fs::devfs::char_device("input/event0").err(),
         Some(KernelError::NotFound)
     );
+    kernel_fs::devfs::reset_char_devices();
+    clear();
+}
+
+#[test]
+fn multiple_open_files_receive_independent_event_copies() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    clear();
+    {
+        let mut guard = INPUTS.lock();
+        guard.push(Input {
+            backend: None,
+            queue: EventQueue::with_who(INPUT_WHO),
+            clients: Vec::new(),
+            info: keyboard_info(),
+            state: EvdevState::new(),
+            grab: None,
+        });
+    }
+    kernel_fs::devfs::reset_char_devices();
+    kernel_fs::devfs::register_char_device(
+        "input/event0",
+        INPUT_MAJOR,
+        INPUT_MINOR,
+        Arc::new(InputNode { device: 0 }),
+    )
+    .unwrap();
+    let node = kernel_fs::devfs::char_device("input/event0").unwrap();
+    let first = node.open().unwrap().unwrap();
+    let second = node.open().unwrap().unwrap();
+
+    broadcast_to_clients(&mut INPUTS.lock()[0], InputEvent::raw(1, 30, 1), 4, 5);
+
+    let mut one = [0u8; INPUT_EVENT_BYTES];
+    let mut two = [0u8; INPUT_EVENT_BYTES];
+    assert_eq!(first.read(0, &mut one).unwrap(), INPUT_EVENT_BYTES);
+    // Reading one open file must not remove the event from another client.
+    assert_eq!(second.poll(POLLIN), POLLIN);
+    assert_eq!(second.read(0, &mut two).unwrap(), INPUT_EVENT_BYTES);
+    assert_eq!(one, two);
+    assert_eq!(u16::from_le_bytes([one[16], one[17]]), 1);
+    assert_eq!(u16::from_le_bytes([one[18], one[19]]), 30);
+    assert_eq!(i32::from_le_bytes(one[20..24].try_into().unwrap()), 1);
+
+    // Closing one client keeps the other registered and receiving events.
+    drop(first);
+    broadcast_to_clients(&mut INPUTS.lock()[0], InputEvent::raw(1, 31, 0), 4, 6);
+    assert_eq!(second.read(0, &mut two).unwrap(), INPUT_EVENT_BYTES);
+    assert_eq!(u16::from_le_bytes([two[18], two[19]]), 31);
+
+    drop(second);
+    kernel_fs::devfs::unregister_char_device("input/event0").unwrap();
     kernel_fs::devfs::reset_char_devices();
     clear();
 }

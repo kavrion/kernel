@@ -5,6 +5,8 @@
 //! Job control only needs the foreground process group, which `TIOCSPGRP` and
 //! `TIOCGPGRP` update and read.
 
+pub mod klog;
+
 use kernel_abi::structs::{Termios, WinSize};
 use kernel_core::console::Console;
 use kernel_core::sync::SpinLock;
@@ -251,6 +253,7 @@ impl Console for KernelConsole {
     fn write(&self, bytes: &[u8]) {
         SerialConsole.write(bytes);
         crate::gfx::fbcon::write(bytes);
+        klog::capture(bytes);
     }
 }
 

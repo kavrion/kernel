@@ -470,7 +470,7 @@ fn fifo_opens_share_one_pipe_and_close_produces_eof() {
     .unwrap();
     assert_eq!(
         fd_status_flags(PARENT, write_fd).unwrap(),
-        OpenFlags::NONBLOCK.bits()
+        OpenFlags::WRONLY.bits() | OpenFlags::NONBLOCK.bits()
     );
     let read_end = pipe_read_end(read_fd).unwrap();
     let write_end = pipe_write_end(write_fd).unwrap();

@@ -139,7 +139,7 @@ fn slice_vma(vma: Vma, start: u64, end: u64) -> Vma {
 
 fn snapshot_table(index: usize) -> KernelResult<VmaTable> {
     let mut table = VmaTable::new();
-    with_table(index, |vmas| table.copy_from(vmas)).ok_or(KernelError::WouldBlock)?;
+    with_table(index, |vmas| table.copy_from(vmas)).ok_or(KernelError::WouldBlock)??;
     Ok(table)
 }
 

@@ -153,7 +153,6 @@ impl Pipe {
     }
 
     /// Bytes currently buffered.
-    #[cfg(test)]
     pub(crate) fn buffered(&self) -> usize {
         self.state.lock().buffer.len()
     }

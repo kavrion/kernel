@@ -89,6 +89,11 @@ pub fn tcp_recv(port: u16, buf: &mut [u8]) -> KernelResult<Option<usize>> {
     with_stack(|stack| stack.tcp_recv(port, buf))
 }
 
+/// Copia datos TCP encolados sin consumirlos (`MSG_PEEK`).
+pub fn tcp_peek(port: u16, buf: &mut [u8]) -> KernelResult<Option<usize>> {
+    with_stack(|stack| stack.tcp_peek(port, buf))
+}
+
 /// Indica si la conexión ya vio FIN o RST.
 pub fn tcp_eof(port: u16) -> bool {
     STACK
@@ -378,18 +383,22 @@ impl TcpSocket {
 
     /// Envía datos por una conexión establecida.
     ///
-    /// Devuelve los bytes aceptados (como mucho un MSS) o `EAGAIN` si el ARP
-    /// del peer volvió a fallar.
+    /// Devuelve los bytes aceptados (como mucho un MSS). Un ARP caducado se
+    /// resuelve de forma acotada antes de reintentar, igual que en UDP; si el
+    /// peer no responde devuelve `EAGAIN`.
     pub fn send(&self, data: &[u8]) -> KernelResult<usize> {
         if !is_up() {
             return Err(KernelError::Abi(Errno::ENETDOWN));
         }
         let port = self.connected_port()?;
-        poll();
-        match tcp_send(port, data) {
-            Err(KernelError::WouldBlock) => Err(KernelError::Abi(Errno::EAGAIN)),
-            result => result,
-        }
+        let peer = self.peer_addr().ok_or(KernelError::Abi(Errno::ENOTCONN))?.0;
+        super::send_with_arp_retry_generic(peer, || {
+            poll();
+            match tcp_send(port, data) {
+                Err(KernelError::WouldBlock) => Err(KernelError::WouldBlock),
+                result => result,
+            }
+        })
     }
 
     /// Lee datos de la cola RX; `WouldBlock` si aún no hay nada y el peer
@@ -408,6 +417,25 @@ impl TcpSocket {
             poll();
         }
         match tcp_recv(port, buf)? {
+            Some(len) => Ok(len),
+            None if tcp_eof(port) => Ok(0),
+            None => Err(KernelError::WouldBlock),
+        }
+    }
+
+    /// Copia datos de la cola RX sin consumirlos (`MSG_PEEK`).
+    ///
+    /// No modifica la cola ni marca actualización de ventana. Con EOF y cola
+    /// vacía devuelve 0; si no hay datos ni EOF devuelve `WouldBlock`.
+    pub fn peek(&self, buf: &mut [u8]) -> KernelResult<usize> {
+        if !is_up() {
+            return Err(KernelError::Abi(Errno::ENETDOWN));
+        }
+        let port = self.connected_port()?;
+        if !crate::process::completion_active() {
+            poll();
+        }
+        match tcp_peek(port, buf)? {
             Some(len) => Ok(len),
             None if tcp_eof(port) => Ok(0),
             None => Err(KernelError::WouldBlock),
@@ -462,6 +490,16 @@ impl TcpSocket {
     /// Whether `listen` put the socket in passive mode.
     pub fn is_listening(&self) -> bool {
         self.state.lock().listening
+    }
+
+    /// Stored `O_NONBLOCK`/`SOCK_NONBLOCK` state shared by descriptor aliases.
+    pub fn nonblock(&self) -> bool {
+        self.state.lock().nonblock
+    }
+
+    /// Update the `O_NONBLOCK` status flag of this open socket description.
+    pub fn set_nonblock(&self, nonblock: bool) {
+        self.state.lock().nonblock = nonblock;
     }
 
     /// Store one `setsockopt` value on this TCP socket.

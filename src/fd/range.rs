@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use super::table::FD_TABLES;
+use super::table::{FD_TABLES, table_mut};
 
 /// Descriptor window `first..=last`, clamped to the table length.
 fn bounds(len: usize, first: u64, last: u64) -> (usize, usize) {
@@ -21,7 +21,7 @@ fn bounds(len: usize, first: u64, last: u64) -> (usize, usize) {
 pub fn close_range(slot: usize, first: u64, last: u64) {
     let removed = {
         let mut tables = FD_TABLES.lock();
-        let Some(table) = tables.get_mut(slot) else {
+        let Ok(table) = table_mut(&mut tables, slot) else {
             return;
         };
         let (start, end) = bounds(table.slots.len(), first, last);
@@ -39,7 +39,7 @@ pub fn close_range(slot: usize, first: u64, last: u64) {
 /// Mark every open descriptor in `first..=last` close-on-exec.
 pub fn set_cloexec_range(slot: usize, first: u64, last: u64) {
     let mut tables = FD_TABLES.lock();
-    let Some(table) = tables.get_mut(slot) else {
+    let Ok(table) = table_mut(&mut tables, slot) else {
         return;
     };
     let (start, end) = bounds(table.slots.len(), first, last);

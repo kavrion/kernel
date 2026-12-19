@@ -115,3 +115,26 @@ fn epoll_et_socket_cycles_and_drains_without_spurious_edges() {
     fd_close(SLOT, epfd).unwrap();
     cleanup();
 }
+
+#[test]
+fn epoll_create_legacy_syscall_validates_size_and_installs_a_descriptor() {
+    use crate::syscall::dispatch;
+    use kernel_abi::Errno;
+    use kernel_abi::syscall::nr;
+
+    let _vfs = crate::vfs::TEST_LOCK.lock();
+    setup();
+    assert_eq!(
+        dispatch(nr::EPOLL_CREATE, 0, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::EPOLL_CREATE, (-1i64) as u64, 0, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    let epfd = dispatch(nr::EPOLL_CREATE, 8, 0, 0, 0, 0, 0);
+    assert!(epfd >= 0);
+    assert!(fd_epoll_state(SLOT, epfd as u64).is_ok());
+    fd_close(SLOT, epfd as u64).unwrap();
+    cleanup();
+}

@@ -3,7 +3,7 @@ use crate::process::Credentials;
 use crate::process::DEFAULT_UMASK;
 use crate::process::RobustList;
 use crate::process::pending::{PENDING_TEST_LOCK, has_pending, take_pending};
-use crate::process::table::{AltStack, Cwd, INIT, Process, ProcessTable, process_ids};
+use crate::process::table::{AltStack, Cwd, INIT, PROCESSES, Process, ProcessTable, process_ids};
 use crate::sched::NICE_0_LOAD;
 use crate::signals::{SIGKILL, SIGTERM, signal_bit};
 use crate::user::USER_STACK_BOTTOM;
@@ -33,6 +33,8 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: i32) -> Proc
         fs_base: 0x1000 * pid,
         fpu: fpu::default_state(),
         vruntime: 0,
+        utime_ns: 0,
+        stime_ns: 0,
         weight: NICE_0_LOAD,
         brk: 0x0060_0000,
         mmap_base: USER_STACK_BOTTOM,
@@ -210,6 +212,36 @@ fn child_exit_wakes_a_waiting_parent_only_on_match() {
         Some(TaskState::Runnable)
     );
     assert!(has_pending(0));
+    clean_pending();
+}
+
+#[test]
+fn child_exit_updates_signalfd_readiness_with_process_table_held() {
+    let _vfs_guard = crate::vfs::TEST_LOCK.lock();
+    let _table_guard = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    let _pending_guard = PENDING_TEST_LOCK.lock();
+    clean_pending();
+    crate::process::test_support::clear();
+    crate::process::test_support::install(0, 1, TaskState::Blocked);
+    crate::process::test_support::install_child(1, 2, 1, TaskState::Zombie);
+    crate::process::test_support::set_current(0);
+    crate::fd::fd_init(0).unwrap();
+    let fd = crate::fd::fd_signalfd(0, crate::signals::SIGCHLD_BIT, 0).unwrap();
+    let signalfd = crate::fd::fd_signalfd_object(0, fd).unwrap();
+    assert_eq!(crate::fd::fd_poll(0, fd, crate::fd::POLLIN), 0);
+
+    {
+        let mut table = PROCESSES.lock();
+        note_child_exit(&mut table, 1, 2, 2);
+        // Pending completion polls the signalfd with PROCESSES already held,
+        // so it depends on this cached readiness instead of locking again.
+        assert_eq!(signalfd.poll(0), (true, false));
+        let parent = table.slots[0].as_ref().expect("parent");
+        assert_ne!(parent.sig_pending & SIGCHLD_BIT, 0);
+    }
+
+    crate::fd::fd_close_all(0);
+    crate::process::test_support::clear();
     clean_pending();
 }
 

@@ -63,6 +63,9 @@ pub const SO_TIMESTAMPING_NEW: u64 = 65;
 /// `SO_PASSPIDFD`: accept `SCM_PIDFD` delivery on `AF_UNIX` (stored as a
 /// flag; pidfd cmsg delivery is not emitted yet).
 pub const SO_PASSPIDFD: u64 = 76;
+/// `SO_PEERGROUPS`: `getsockopt` query returning the supplementary gids of the
+/// connected `AF_UNIX` peer as an array of `gid_t`.
+pub const SO_PEERGROUPS: u64 = 59;
 /// `SO_PASSRIGHTS`: Unix `SCM_RIGHTS` capability switch (stored as a flag).
 pub const SO_PASSRIGHTS: u64 = 83;
 /// `SO_TIMESTAMP` alias on x86_64 (64-bit `time_t`/`long`).

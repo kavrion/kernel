@@ -5,8 +5,8 @@ use kernel_core::KernelError;
 use kernel_gfx::drm::*;
 
 use crate::drm::props::{
-    PRIMARY_PLANE_ID, PROP_ACTIVE, PROP_CRTC_ID, PROP_CRTC_X, PROP_DPMS, PROP_FB_ID, PROP_MODE_ID,
-    PROP_TYPE,
+    PRIMARY_PLANE_ID, PROP_ACTIVE, PROP_CRTC_ID, PROP_CRTC_X, PROP_DEGAMMA_LUT_SIZE, PROP_DPMS,
+    PROP_FB_ID, PROP_GAMMA_LUT_SIZE, PROP_MODE_ID, PROP_TYPE,
 };
 
 use super::super::dispatch_with;
@@ -317,9 +317,17 @@ fn resources_connector_planes_and_properties_are_exposed() {
 
     // OBJ_GETPROPERTIES initial values.
     let (ids, values, count) = object_properties(&file, MOCK_CRTC_ID, DRM_MODE_OBJECT_CRTC);
-    assert_eq!(count, 2);
-    assert_eq!(ids, vec![PROP_ACTIVE, PROP_MODE_ID]);
-    assert_eq!(values, vec![0, 0]);
+    assert_eq!(count, 4);
+    assert_eq!(
+        ids,
+        vec![
+            PROP_ACTIVE,
+            PROP_MODE_ID,
+            PROP_GAMMA_LUT_SIZE,
+            PROP_DEGAMMA_LUT_SIZE
+        ]
+    );
+    assert_eq!(values, vec![0, 0, 0, 0]);
     let (ids, values, _) = object_properties(&file, MOCK_CONNECTOR_ID, DRM_MODE_OBJECT_CONNECTOR);
     assert_eq!(ids, vec![PROP_DPMS, PROP_CRTC_ID]);
     assert_eq!(values, vec![0, 0]);
@@ -331,12 +339,14 @@ fn resources_connector_planes_and_properties_are_exposed() {
     // object id across CRTC, connector, encoder and plane. The legacy ids
     // collide on 1, so CRTC and connector properties are merged.
     let (ids, values, count) = object_properties(&file, MOCK_CRTC_ID, DRM_MODE_OBJECT_ANY);
-    assert_eq!(count, 4);
+    assert_eq!(count, 6);
     assert!(ids.contains(&PROP_ACTIVE));
     assert!(ids.contains(&PROP_MODE_ID));
     assert!(ids.contains(&PROP_DPMS));
     assert!(ids.contains(&PROP_CRTC_ID));
-    assert_eq!(values, vec![0, 0, 0, 0]);
+    assert!(ids.contains(&PROP_GAMMA_LUT_SIZE));
+    assert!(ids.contains(&PROP_DEGAMMA_LUT_SIZE));
+    assert_eq!(values, vec![0, 0, 0, 0, 0, 0]);
     let (ids, values_plane, _) = object_properties(&file, PRIMARY_PLANE_ID, DRM_MODE_OBJECT_ANY);
     let type_index = ids.iter().position(|id| *id == PROP_TYPE).unwrap();
     assert_eq!(values_plane[type_index], 1);

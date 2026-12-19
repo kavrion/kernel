@@ -23,8 +23,9 @@ registrada en `02-estado-y-hitos.md` y `10-build-y-testing.md`. Quedan
 virtio-fs, journal replay/consistencia de ext4 RW, el AUR real/builds en chroot,
 la deuda de red (renovación DHCP, DNS runtime, varias interfaces,
 retransmisión/ventana TCP), hardware físico, scheduler SMP real, aislamiento DMA
-estricto y CI. Límites vigentes: `ping` falla por falta de sockets ICMP
-`SOCK_DGRAM`/`SOCK_RAW`, el DNS externo no se puede verificar en el entorno,
+estricto y CI. Límites vigentes: los sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` ya funcionan (ping
+validado en QEMU; faltan errores ICMP y `ping_group_range` en procfs), el DNS
+externo no se puede verificar en el entorno,
 LUKS/btrfs quedan fuera del MVP, systemd mantiene el Warning/taint old-kernel
 benigno por la versión numérica `0.1.0` (< 5.14) aunque la identidad sea Kavrion
 y `sysname` siga `Linux` por compatibilidad, y polkit/ACL de journal tienen
@@ -105,21 +106,23 @@ limitaciones. Los límites por dominio están en los archivos 01 a 07 y en
 
 ## Red (deuda de F3.2)
 
-- TCP completo: retransmisión con RTO/backoff, temporizadores, ventana
-  dinámica y reensamblado de segmentos fuera de orden. Hoy un segmento futuro
-  solo provoca un ACK con `rcv_nxt` y no se reensambla.
+- TCP completo: retransmisión con RTO/backoff, temporizadores, window scaling
+  y reensamblado de segmentos fuera de orden. La ventana de recepción ya es
+  dinámica (hueco de la cola RX, ACK de actualización al drenar); hoy un
+  segmento futuro solo provoca un ACK con `rcv_nxt` y no se reensambla.
 - Servidor TCP: `listen`/`accept` con backlog y sockets pasivos ya existen;
-  faltan retransmisión/RTO, temporizadores y ventana dinámica.
-- `O_NONBLOCK` y `MSG_DONTWAIT` generales por descriptor de socket en UDP/TCP;
-  `socketpair`, `sendmsg` AF_UNIX/netlink y `recvmsg` con `SCM_CREDENTIALS`,
-  `SCM_RIGHTS` (incluida la entrega cross-slot con el mismo `FdObject`
-  compartido) y timestamps ya están cableados. Quedan `SCM_PIDFD` (solo
+  faltan retransmisión/RTO, temporizadores y window scaling.
+- `O_NONBLOCK`/`SOCK_NONBLOCK` y `MSG_DONTWAIT` ya se modelan en sockets
+  UDP/TCP; `socketpair`, `sendmsg` IPv4/AF_UNIX/netlink y `recvmsg` con
+  `SCM_CREDENTIALS`, `SCM_RIGHTS` (incluida la entrega cross-slot con el mismo
+  `FdObject` compartido) y timestamps están cableados. Quedan `SCM_PIDFD` (solo
   `SO_PASSPIDFD` almacenado) y los filtros BPF reales.
-- Checksum UDP de salida, reensamblado de fragmentos IPv4 y errores ICMP.
+- Checksum UDP de salida, reensamblado de fragmentos IPv4 y errores ICMP
+  (los sockets ping/raw y el loopback local ya están implementados).
 - IPv6, renovación DHCP, resolución DNS en kernel, rutas múltiples y varias
   interfaces. `setsockopt`/`getsockopt` ya cubren `SOL_SOCKET` (timestamps,
-  `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_PEERCRED`, buffers duplicados y
-  `*BUFFORCE`, filtros estructurales) y `SOL_NETLINK`; la pila actual tiene una
+  `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_PEERCRED`, `SO_PEERGROUPS`, buffers
+  duplicados y `*BUFFORCE`, filtros estructurales) y `SOL_NETLINK`; la pila actual tiene una
   sola interfaz (virtio-net o e1000e) y configuración de arranque.
 - netlink `KOBJECT_UEVENT` (cola, grupos 1/2/3, envío usuario-usuario
   unicast/multicast, snapshot de inventario con `IFINDEX`, membresía
@@ -134,20 +137,26 @@ limitaciones. Los límites por dominio están en los archivos 01 a 07 y en
   iproute2 y Ethernet físico sin `IFLA_INFO_KIND=ether`; `IFINDEX` en
   `/sys/class/net/*/uevent`; `GENERIC` cubre el controlador mínimo para
   NetworkManager. Faltan FIB mutable/rutas multipath, TLVs de ACK extendido,
-  rings RX/TX, uevent escribible general, sockets ICMP `SOCK_DGRAM`/`SOCK_RAW`
-  y el fuzzing de los parsers ARP/IPv4/TCP/pila.
+  rings RX/TX, uevent escribible general, errores ICMP completos y el
+  fuzzing de los parsers ARP/IPv4/TCP/pila; `ping_group_range` ya está
+  expuesto por procfs.
 
 ## Memoria y page cache
 
-- Región alta de 1 GiB (`USER_HIGH_SIZE`): 8 MiB de intérprete, 16 MiB de
-  main `ET_DYN` grande,
-  `mmap` desde `USER_HIGH_MMAP_FLOOR` (el límite del main) hasta
-  `USER_HIGH_MMAP_TOP` (~984 MiB menos una guard page) y 8 MiB de pila
-  dinámica; la tabla es de 1024 VMAs (`MAX_VMAS`). Un main alto conserva
+- Ventana baja de 128 MiB (`0x0040_0000..0x0800_0000`) para `ET_EXEC` fijos
+  grandes y `brk`; región alta de 4 GiB (`USER_HIGH_SIZE`) con 8 MiB de
+  intérprete, 256 MiB de main `ET_DYN` grande, `mmap` desde
+  `USER_HIGH_MMAP_FLOOR` (el límite del main) hasta `USER_HIGH_MMAP_TOP`
+  (~3816 MiB menos una guard page) y 8 MiB de pila dinámica; la tabla es de
+  hasta 8192 VMAs (`MAX_VMAS`, crece bajo demanda). Un main alto conserva
   `brk = USER_BASE`; la colocación y la inserción de la VMA comparten lock para
   que dos `mmap` concurrentes no reserven el mismo hueco.
-- Contabilidad del heap: arena fija de 128 MiB (`HEAP_SIZE` del stub) con
-  free-list (sin crecimiento ni compactación de fragmentos).
+- Contabilidad del heap: arena fija de 512 MiB (`HEAP_SIZE` del stub) con
+  free-list (sin crecimiento ni compactación de fragmentos); las cargas ELF y
+  las tablas de usuario usan reservas fallibles (`ENOMEM`), el page cache está
+  acotado a 160 MiB en slabs con pool de ranuras libres y reclaim desde el
+  allocator, sus páginas pinned pueden superar ese presupuesto y tmpfs mantiene
+  ficheros dispersos (`ftruncate` no materializa heap hasta escribir).
 - Page cache: writeback básico para `MAP_SHARED` escribible de tmpfs
   (`shared_writable`) al desmapear/`exit`/`msync`; faltan páginas sucias por
   página y coherencia fuerte con `write(2)`/`truncate(2)` concurrentes; la

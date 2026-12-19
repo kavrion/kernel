@@ -375,6 +375,9 @@ pub(crate) fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResul
                 with_vfs(|vfs| vfs.create_as(&absolute, Mode::new(mode.get() & 0o7777), &creds))?;
             permissions::assign_new_owner(inode.as_ref())?;
             let file = InodeFile::open(inode, flags)?;
+            // A freshly created file is already empty; calling `truncate(0)`
+            // here would emit an extra metadata mutation and barrier for the
+            // common `O_CREAT|O_TRUNC` open.
             crate::fd::notify_create(&absolute, false);
             Ok(file)
         }

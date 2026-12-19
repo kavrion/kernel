@@ -7,6 +7,8 @@ use kernel_core::KernelError;
 use kernel_core::KernelResult;
 use kernel_core::arch::x86_64::syscall::USER_BASE;
 use kernel_core::mem::PAGE_SIZE;
+use kernel_core::paging::IdentityPageMemory;
+use kernel_core::user_space::user_page_present;
 use kernel_core::user_space::{USER_HIGH_BASE, USER_HIGH_LIMIT};
 
 use crate::process::Vma;
@@ -29,8 +31,10 @@ pub(super) fn sys_brk(address: u64) -> i64 {
 /// accept `MAP_SHARED` writable when the inode opts into shared writable
 /// mappings; other writable shared file mappings return `EINVAL`. `addr` is a
 /// hint unless `MAP_FIXED` is present. Zero length, unknown protection bits,
-/// writable plus executable, a non-anonymous mapping without sharing or an
-/// unaligned file offset return `EINVAL`; exhausted memory returns `ENOMEM`.
+/// writable plus executable on a non-anonymous mapping, a non-anonymous
+/// mapping without sharing or an unaligned file offset return `EINVAL`;
+/// exhausted memory returns `ENOMEM`. Anonymous private mappings accept
+/// `PROT_WRITE | PROT_EXEC` for Linux ABI compatibility (libffi/ctypes/JITs).
 pub(super) fn sys_mmap(
     address: u64,
     length: u64,
@@ -106,28 +110,68 @@ const MADV_SOFT_OFFLINE: u64 = 101;
 const MADV_GUARD_INSTALL: u64 = 102;
 const MADV_GUARD_REMOVE: u64 = 103;
 
-/// `madvise(addr, length, advice)`: success no-op for every known advice.
+/// `madvise(addr, length, advice)`: reclaim private pages for DONTNEED/FREE.
 ///
-/// The kernel does not implement VMA advice yet, so the call validates the
-/// advice value and returns 0 without reading or changing the range. Linux
-/// also accepts `length == 0`; the address and length are deliberately not
-/// inspected in this phase, and unknown advice is `EINVAL`.
-pub(super) fn sys_madvise(_address: u64, _length: u64, advice: u64) -> i64 {
+/// `MADV_DONTNEED` and `MADV_FREE` drop present private high pages while
+/// keeping their VMAs, so the next access faults in zeroed anonymous pages or
+/// reloads private file pages from the page cache. Low-window advice keeps the
+/// previous no-op behavior; every other known advice is still accepted as a
+/// no-op and unknown advice is `EINVAL`.
+pub(super) fn sys_madvise(address: u64, length: u64, advice: u64) -> i64 {
     match advice {
-        MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_DONTNEED | MADV_FREE
-        | MADV_REMOVE | MADV_DONTFORK | MADV_DOFORK | MADV_MERGEABLE | MADV_UNMERGEABLE
-        | MADV_HUGEPAGE | MADV_NOHUGEPAGE | MADV_DONTDUMP | MADV_DODUMP | MADV_WIPEONFORK
-        | MADV_KEEPONFORK | MADV_COLD | MADV_PAGEOUT | MADV_POPULATE_READ | MADV_POPULATE_WRITE
-        | MADV_HWPOISON | MADV_SOFT_OFFLINE | MADV_GUARD_INSTALL | MADV_GUARD_REMOVE => 0,
+        MADV_DONTNEED | MADV_FREE => match crate::process::madvise_drop(address, length) {
+            Ok(()) => 0,
+            Err(KernelError::NotFound) => Errno::ENOMEM.as_i64(),
+            Err(error) => error.as_errno().as_i64(),
+        },
+        MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_REMOVE
+        | MADV_DONTFORK | MADV_DOFORK | MADV_MERGEABLE | MADV_UNMERGEABLE | MADV_HUGEPAGE
+        | MADV_NOHUGEPAGE | MADV_DONTDUMP | MADV_DODUMP | MADV_WIPEONFORK | MADV_KEEPONFORK
+        | MADV_COLD | MADV_PAGEOUT | MADV_POPULATE_READ | MADV_POPULATE_WRITE | MADV_HWPOISON
+        | MADV_SOFT_OFFLINE | MADV_GUARD_INSTALL | MADV_GUARD_REMOVE => 0,
         _ => Errno::EINVAL.as_i64(),
     }
+}
+
+/// `mincore(addr, length, vec)`: report whether each page is resident.
+///
+/// The vector receives one byte per page (`1` when a present leaf exists in
+/// the current address space, `0` otherwise). `addr` must be page-aligned and
+/// `length` nonzero; the vector must be writable user memory.
+pub(super) fn sys_mincore(address: u64, length: u64, vec: u64) -> i64 {
+    if !address.is_multiple_of(PAGE_SIZE as u64) || length == 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    let Some(end) = address
+        .checked_add(length)
+        .and_then(crate::user::page_align_up)
+    else {
+        return Errno::EINVAL.as_i64();
+    };
+    let Some(pages) = usize::try_from((end - address) / PAGE_SIZE as u64).ok() else {
+        return Errno::ENOMEM.as_i64();
+    };
+    let Some(root) = crate::process::current_root() else {
+        return Errno::EFAULT.as_i64();
+    };
+    let Some(buffer) = super::user::user_slice_mut(vec, pages) else {
+        return Errno::EFAULT.as_i64();
+    };
+    let mut page = address;
+    for slot in buffer.iter_mut() {
+        *slot = u8::from(user_page_present(&IdentityPageMemory, root, page));
+        page = page.saturating_add(PAGE_SIZE as u64);
+    }
+    0
 }
 
 /// `mprotect(addr, length, prot)`: update high mapping permissions.
 ///
 /// Shared writable mappings keep their page-cache pins when write permission
 /// is enabled; other shared file mappings reject the transition with `EINVAL`.
-/// An uncovered range is reported as `ENOMEM`, matching Linux.
+/// Writable plus executable is accepted only over anonymous private VMAs;
+/// file and device VMAs reject it with `EINVAL`. An uncovered range is
+/// reported as `ENOMEM`, matching Linux.
 pub(super) fn sys_mprotect(address: u64, length: u64, protection: u64) -> i64 {
     match crate::process::mprotect(address, length, protection) {
         Ok(()) => 0,

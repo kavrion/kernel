@@ -90,8 +90,7 @@ pub(crate) use path::{
 };
 pub(crate) use permissions::{
     assign_new_owner as assign_new_inode_owner, check_chmod as check_chmod_inode,
-    check_chown as check_chown_inode, check_truncate as permissions_check_truncate,
-    check_write as permissions_check_write,
+    check_chown as check_chown_inode,
 };
 pub(crate) use security::{
     NamespaceTarget, SECURITY_CAPABILITY, extend_xattr_list, namespace_magic_link,
