@@ -161,6 +161,52 @@ pub fn set_current_sig_blocked(mask: u64) -> KernelResult<()> {
     set_sig_blocked(&mut table, signals::sanitize_blocked(mask))
 }
 
+/// Signal masks exposed by `/proc/<pid>/status` (`SigBlk`/`SigPnd`/`SigIgn`/`SigCgt`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SignalStatus {
+    pub blocked: u64,
+    pub pending: u64,
+    pub ignored: u64,
+    pub caught: u64,
+}
+
+/// Build the Linux signal masks for `pid` from the live process and action tables.
+///
+/// `SigIgn` records explicit `SIG_IGN` dispositions and `SigCgt` records user
+/// handlers > `SIG_IGN`; systemd's `Type=notify-reload` units check `SigCgt`
+/// for `SIGHUP` before accepting READY=1.
+pub fn signal_status_for_pid(pid: u64) -> Option<SignalStatus> {
+    if !INIT_OK.load(Ordering::Acquire) {
+        return None;
+    }
+    let table = PROCESSES.lock();
+    let index = table
+        .slots
+        .iter()
+        .position(|slot| slot.as_ref().is_some_and(|process| process.pid == pid))?;
+    let process = table.slots.get(index).and_then(|slot| slot.as_ref())?;
+    let mut status = SignalStatus {
+        blocked: process.sig_blocked,
+        pending: process.sig_pending,
+        ignored: 0,
+        caught: 0,
+    };
+    let leader = action_leader(index);
+    let actions = SIG_ACTIONS.lock();
+    if let Some(actions) = actions.get(leader) {
+        for signal in 1..=SIGNAL_COUNT as u64 {
+            let action = actions[(signal - 1) as usize];
+            let bit = signals::signal_bit(signal);
+            if action.handler == SIG_IGN {
+                status.ignored |= bit;
+            } else if action.handler > SIG_IGN {
+                status.caught |= bit;
+            }
+        }
+    }
+    Some(status)
+}
+
 /// Action of `signal` for the running process, or the default before init.
 pub fn signal_action(signal: u64) -> SigAction {
     if !INIT_OK.load(Ordering::Acquire) {

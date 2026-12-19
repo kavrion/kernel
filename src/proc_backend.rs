@@ -681,6 +681,7 @@ fn build_process(info: &ProcessInfo) -> ProcProcess {
     };
     let known = CapabilitySets::ALL_KNOWN;
     let (user_ns, system_ns) = process::cpu_time_ns(info.pid).unwrap_or((0, 0));
+    let signal_status = process::signal_status_for_pid(info.pid).unwrap_or_default();
     const USER_HZ_TICK_NS: u64 = 10_000_000;
     ProcProcess {
         pid: info.pid,
@@ -709,6 +710,10 @@ fn build_process(info: &ProcessInfo) -> ProcProcess {
         egid,
         sgid,
         fsgid,
+        signal_blocked: signal_status.blocked,
+        signal_pending: signal_status.pending,
+        signal_ignored: signal_status.ignored,
+        signal_caught: signal_status.caught,
     }
 }
 

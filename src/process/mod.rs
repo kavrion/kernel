@@ -96,11 +96,11 @@ pub(crate) use seccomp::{
 };
 pub use session::{current_pgid, current_sid, pgid_of, setpgid, setsid, sid_of};
 pub use signal::{
-    SigTimedWaitOutcome, begin_sigsuspend, begin_sigtimedwait, current_sig_blocked,
+    SigTimedWaitOutcome, SignalStatus, begin_sigsuspend, begin_sigtimedwait, current_sig_blocked,
     current_sig_pending, pending_signal_for_slot, pid_exists, reset_signals_for_exec,
     send_console_signal, send_signal, set_current_sig_blocked, set_signal_action, signal_action,
-    signal_blocked_or_ignored, signal_mask_after, take_pending_signal_for_slot, tgkill,
-    try_pending_signal_for_slot,
+    signal_blocked_or_ignored, signal_mask_after, signal_status_for_pid,
+    take_pending_signal_for_slot, tgkill, try_pending_signal_for_slot,
 };
 pub use signal::{current_altstack, set_current_altstack};
 pub(crate) use table::rlimit_cur_for_slot;
