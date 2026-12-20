@@ -69,7 +69,7 @@ estado verificado, en [docs/README.md](README.md).
   acepta como mucho un MSS. La pila descarta fragmentos IPv4 y no implementa checksum UDP de salida;
   `SCM_PIDFD`, filtros BPF reales y timestamps de hardware siguen pendientes.
 - El cierre masivo de descriptores (`fd_close_all`/`fd_close_cloexec` en
-  `repos/kernel/src/fd/ops.rs`) ya llama a `wake_net_waiters` si había algún
+  `repos/kernel/src/fd/ops/mod.rs`) ya llama a `wake_net_waiters` si había algún
   `FdObject::Socket` y emite `IN_CLOSE_WRITE` para ficheros escribibles;
   `close_range` y `dup2`/`dup3` sobre un destino abierto siguen sin emitir
   `IN_CLOSE_WRITE` y `close_range` no despierta waiters de red por sí mismo.
@@ -405,7 +405,7 @@ Cubierto en este cambio (archivos permitidos):
 
 Seguimiento (2026-12-14): cubierto en host
 
-1. **devtmpfs `set_mode`/`set_owner`** (`kernel-fs/src/devfs.rs`): `DeviceMeta`
+1. **devtmpfs `set_mode`/`set_owner`** (`kernel-fs/src/devfs/mod.rs`): `DeviceMeta`
    con `AtomicU32` para `mode`/`uid`/`gid`; `set_mode` conserva los bits de tipo
    (`S_IFCHR`/`S_IFBLK`/`S_IFDIR`) y aplica `0o7777`, `set_owner` guarda
    `uid`/`gid`, y `mode()`/`uid()`/`gid()` los leen. Aplica a `DevInode`,

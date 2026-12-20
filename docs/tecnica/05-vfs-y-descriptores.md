@@ -33,7 +33,7 @@ recogida), `eventfd.rs` (contador y wake), `timerfd.rs` (expiraciones
 monótonas), `flock.rs` (tabla global de advisory locks) y `tests.rs` (host).
 `mod.rs` solo declara, re-exporta y documenta el orden de locks. Las syscalls
 de xattrs y `flock` viven en `syscall/xattr.rs` y `syscall/flock.rs`; la
-resolución `*at` en `syscall/fs.rs`.
+resolución `*at` en `syscall/fs/mod.rs`.
 
 `vfs::init()` es idempotente (`kernel_core::sync::Once`): monta un `Tmpfs` en
 `/`, crea `/etc`, `/tmp`, `/bin`, `/overlay`, `/persist` y `/host`, monta el
@@ -125,7 +125,7 @@ El contrato `kernel_fs::char::CharDevice` es object-safe: `read(offset, buf)`,
 argumento crudo y la implementación del kernel lo valida con
 `read_user`/`write_user`/`user_slice*` antes de tocar memoria. `open()` permite
 crear estado por descriptor; si devuelve `None` se comparte el nodo registrado.
-`Inode::char_device()` conecta el inodo de devtmpfs con `fd/ops.rs`: al abrir un
+`Inode::char_device()` conecta el inodo de devtmpfs con `fd/ops/mod.rs`: al abrir un
 nodo dinámico, el descriptor pasa a ser `FdObject::CharDevice(CharObject)` y
 `read`, `write`, `ioctl`, `poll` y `mmap` se enrutan al driver con el objeto
 por fichero. `fstat` conserva el inodo y el modo capturados al abrir.
@@ -316,7 +316,7 @@ apunta al target final. `fd_fs_class` clasifica `Mount` como `Mount` y
 root tmpfs para `fchmod`/`fchown`/`futimens`, y ninguno de los dos tiene
 readiness de `poll` (el epoll los rechaza con `-EPERM`).
 
-El `mount(2)` clásico y `umount2(2)` de `syscall/fs.rs` resuelven ahora sus
+El `mount(2)` clásico y `umount2(2)` de `syscall/fs/mod.rs` resuelven ahora sus
 rutas en el root lógico del proceso (`chroot` + cwd), igual que `openat`; solo
 las fuentes de `MS_BIND`/`MS_MOVE` se traducen, mientras que etiquetas y
 dispositivos (`tmpfs`, `/dev/vda1`) se dejan intactos. `umount2` acepta
@@ -410,7 +410,7 @@ si el descriptor es un fichero y su inodo es un directorio; un fd cerrado da
 `-EBADF`, un objeto que no es fichero o no es directorio `-ENOTDIR` y un
 `FileObject` interno sin ruta se traduce a `-EINVAL`.
 
-`syscall/fs.rs` centraliza la resolución en `resolve_dirfd`:
+`syscall/fs/mod.rs` centraliza la resolución en `resolve_dirfd`:
 
 1. una ruta vacía es `-ENOENT` (los llamadores de `AT_EMPTY_PATH` la tratan
    antes);
@@ -858,15 +858,14 @@ la entrada en `input/{evdev,ioctl,tests_ioctl}.rs` y `syscall/f6*_tests.rs`.
 (`namespace.rs` implementa namespaces de montaje por proceso y `security.rs`
 almacena `security.capability` y magics de namespace); `kernel-fs` separa VFS/mount/tmpfs
 en carpetas. Siguen por encima `syscall/io.rs` (~884),
-`syscall/fs.rs` (~918), `fd/tests.rs` (~1.1k) y `syscall/tests.rs`; `fd/ops.rs`
-(~1.4k) suma el read-through y el bypass de lecturas grandes; los cortes
-naturales siguen siendo un `syscall/fs/{path,stat,meta}.rs` para el
-dispatcher.
+`syscall/fs/` (~918), `fd/tests.rs` (~1.1k) y `syscall/tests.rs`; `fd/ops/`
+(~1.4k) suma el read-through y el bypass de lecturas grandes; el dispatcher ya
+está dividido en `syscall/fs/{mod,path,meta,mutate,io,tests}.rs`.
 `syscall/xattr.rs` (~306) y `syscall/flock.rs` (~42) ya están separados por
 dominio. `process/pending.rs` separó `pending/complete.rs`,
 `pending/deadline.rs`, `pending/accept.rs`, `pending/signal_wait.rs` y
 `pending/tests.rs`. Siguen por encima del límite duro `syscall/tests.rs`
-(~1.9k), `process/tests.rs` (~1.36k), `fd/ops.rs` (~1.4k), `signals.rs`
+(~1.9k), `process/tests.rs` (~1.36k), `fd/ops/` (~1.4k), `signals.rs`
 (~894), `syscall/io.rs` (~884) y `process/vma/tests.rs` (~803); se dividirán al
 tocarlos en `process/tests/{table,wait,sched,signal}.rs`,
 `syscall/tests/{io,fs,poll,process,signal}.rs` y
@@ -890,7 +889,7 @@ submódulos por responsabilidad.
   padding a 4 y bloquea con `Pending::InotifyRead`; `poll` solo reporta
   `POLLIN`; un buffer menor que la cabecera (16 B) o que el primer registro da
   `EINVAL`.
-- Los hooks de `vfs/`/`fd/ops.rs` emiten `CREATE` (con `IN_ISDIR`),
+- Los hooks de `vfs/`/`fd/ops/mod.rs` emiten `CREATE` (con `IN_ISDIR`),
   `DELETE`/`DELETE_SELF`, `MOVED_FROM`/`MOVED_TO` con cookie, `MOVE_SELF`,
   `MODIFY` (incluido `ftruncate`), `ATTRIB` y `CLOSE_WRITE` al cerrar el último
   descriptor escribible (también en `fd_close_all`/`fd_close_cloexec` y al

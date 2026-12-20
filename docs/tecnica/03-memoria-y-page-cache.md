@@ -113,7 +113,7 @@ ABI de seis argumentos:
   se sueltan los pins tomados y se retira la VMA. Al terminar se ejecuta
   `flush_tlb_range`.
 - Las lecturas normales de ficheros regulares (`fd_read`/`fd_pread`/`preadv` en
-  `kernel/src/fd/ops.rs`) usan el mismo page cache para inodos con `cache_id` y
+  `kernel/src/fd/ops/mod.rs`) usan el mismo page cache para inodos con `cache_id` y
   `file_type == File` (tmpfs, ext4 y CpioFs) mientras la longitud solicitada sea
   menor que `LARGE_READ_BYPASS = 128 * 1024`: se leen páginas de 4 KiB con
   `page_cache::read_page_limited`, cuyo read-ahead se limita a las páginas que

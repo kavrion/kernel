@@ -48,7 +48,9 @@ arranque reducido de ~41 s a ~28 s de pared (~25 s de usuarios, ~0.25 s de
 kernel) con la caché de directorios ext4; (3) `xinstall` completo con
 validación post-instalación y autoinstalación `cidata` (E2E `core` superada).
 Siguen pendientes hardware físico, scheduler SMP por CPU, aislamiento DMA
-estricto, ISO real y CI local/remota.
+estricto, ISO9660/SquashFS/dispositivos loop para una live Kavrion completa (la
+ISO live actual usa el kernel de compatibilidad Arch enmascarado con `quiet`;
+el sistema instalado arranca con Kavrion) y CI local/remota.
 
 ## Documentación
 

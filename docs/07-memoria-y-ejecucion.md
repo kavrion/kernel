@@ -147,7 +147,7 @@ página por lotes. Los fallos privados de fichero usan búsqueda binaria de VMA,
 ventana adaptativa de hasta 32 páginas, `user::map_pages_bytes` y flush local
 de TLB. Sirve tanto las copias privadas de
 mappings como las lecturas normales de ficheros regulares con `cache_id` menores
-de 128 KiB (`fd_read`/`fd_pread` en `fd/ops.rs`,
+de 128 KiB (`fd_read`/`fd_pread` en `fd/ops/mod.rs`,
 respetando EOF y el cursor); las lecturas de al menos `LARGE_READ_BYPASS`
 (128 KiB) leen directamente del inodo sin insertar en el page cache.
 `pin_page` rellena y fija, `pin_existing` fija una página ya residente (fork),

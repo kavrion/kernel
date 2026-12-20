@@ -19,18 +19,23 @@ mutaciones, tabla de inodos con `Weak<InodeSlot>`, `readdir_inode`), que baja el
 arranque QEMU/OVMF/KVM de ~41 s a ~28 s de pared (kernel ~0.25 s, userspace
 dominante) y mejora `os.stat /usr/bin/ls` de 1.004 ms a 0.068 ms. La validación
 local (tests/formato/clippy/packaging y QEMU/OVMF ~28 s hasta Multi-User) está
-registrada en `02-estado-y-hitos.md` y `10-build-y-testing.md`. Quedan
-virtio-fs, journal replay/consistencia de ext4 RW, el AUR real/builds en chroot,
-la deuda de red (renovación DHCP, DNS runtime, varias interfaces,
-retransmisión/ventana TCP), hardware físico, scheduler SMP real, aislamiento DMA
-estricto y CI. Límites vigentes: los sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` ya funcionan (ping
-validado en QEMU; faltan errores ICMP y `ping_group_range` en procfs), el DNS
-externo no se puede verificar en el entorno,
-LUKS/btrfs quedan fuera del MVP, systemd mantiene el Warning/taint old-kernel
-benigno por la versión numérica `0.1.0` (< 5.14) aunque la identidad sea Kavrion
-y `sysname` siga `Linux` por compatibilidad, y polkit/ACL de journal tienen
-limitaciones. Los límites por dominio están en los archivos 01 a 07 y en
-`11-deuda-y-limites.md`.
+registrada en `02-estado-y-hitos.md` y `10-build-y-testing.md`. El flujo
+instalado de `xinstall` quedó cerrado el 2026-12-17 con validación
+post-instalación y autoinstalación `cidata`, confirmado en la ISO online final
+del 2026-12-20. Quedan virtio-fs, journal replay/consistencia de ext4 RW, el AUR
+real/builds en chroot, la deuda de red (checksum UDP de salida, reensamblado de
+fragmentos IPv4, FIB mutable, TLVs de ACK extendido, DNS/TLS/HTTP en userland,
+IPv6 y varias interfaces), hardware físico, scheduler SMP real, aislamiento DMA
+estricto, ISO9660/SquashFS/loop para la live Kavrion completa (la ISO live actual
+usa el kernel de compatibilidad Arch enmascarado con `quiet`; el sistema
+instalado arranca con Kavrion) y CI local/remota. Límites vigentes: los sockets
+ICMP `SOCK_DGRAM`/`SOCK_RAW` funcionan y `ping_group_range` se expone en
+`/proc/sys/net/ipv4/ping_group_range`; faltan los errores ICMP completos, el DNS
+externo no se puede verificar en el entorno, LUKS/btrfs quedan fuera del MVP,
+systemd mantiene el Warning/taint old-kernel benigno por la versión numérica
+`0.1.0` (< 5.14) aunque la identidad sea Kavrion y `sysname` siga `Linux` por
+compatibilidad, y polkit/ACL de journal tienen limitaciones. Los límites por
+dominio están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
 
 ## Syscalls y userland
 
@@ -106,24 +111,25 @@ limitaciones. Los límites por dominio están en los archivos 01 a 07 y en
 
 ## Red (deuda de F3.2)
 
-- TCP completo: retransmisión con RTO/backoff, temporizadores, window scaling
-  y reensamblado de segmentos fuera de orden. La ventana de recepción ya es
-  dinámica (hueco de la cola RX, ACK de actualización al drenar); hoy un
-  segmento futuro solo provoca un ACK con `rcv_nxt` y no se reensambla.
-- Servidor TCP: `listen`/`accept` con backlog y sockets pasivos ya existen;
-  faltan retransmisión/RTO, temporizadores y window scaling.
+- TCP fiable ya cubre retransmisión/RTO con backoff, temporizadores, ventana
+  del peer y `window scale`, reensamblado OOO, congestión mínima, keepalive,
+  `TIME_WAIT`, servidor `listen`/`accept`/`accept4` y DHCP con renovación y
+  rebinding en runtime. Quedan SACK selectivo, SYN cookies, PMTU y el envío de
+  más de un MSS por llamada.
 - `O_NONBLOCK`/`SOCK_NONBLOCK` y `MSG_DONTWAIT` ya se modelan en sockets
-  UDP/TCP; `socketpair`, `sendmsg` IPv4/AF_UNIX/netlink y `recvmsg` con
+  UDP/TCP e ICMP; `socketpair`, `sendmsg` IPv4/AF_UNIX/netlink y `recvmsg` con
   `SCM_CREDENTIALS`, `SCM_RIGHTS` (incluida la entrega cross-slot con el mismo
   `FdObject` compartido) y timestamps están cableados. Quedan `SCM_PIDFD` (solo
   `SO_PASSPIDFD` almacenado) y los filtros BPF reales.
 - Checksum UDP de salida, reensamblado de fragmentos IPv4 y errores ICMP
-  (los sockets ping/raw y el loopback local ya están implementados).
-- IPv6, renovación DHCP, resolución DNS en kernel, rutas múltiples y varias
-  interfaces. `setsockopt`/`getsockopt` ya cubren `SOL_SOCKET` (timestamps,
-  `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_PEERCRED`, `SO_PEERGROUPS`, buffers
-  duplicados y `*BUFFORCE`, filtros estructurales) y `SOL_NETLINK`; la pila actual tiene una
-  sola interfaz (virtio-net o e1000e) y configuración de arranque.
+  completos (los sockets ping/raw, `ping_group_range` y el loopback local ya
+  están implementados).
+- IPv6, resolución DNS en kernel, rutas múltiples y varias interfaces; el DNS,
+  TLS y HTTP quedan en userland fuera del v1. `setsockopt`/`getsockopt` ya
+  cubren `SOL_SOCKET` (timestamps, `SO_PASSRIGHTS`, `SO_PASSPIDFD`,
+  `SO_PEERCRED`, `SO_PEERGROUPS`, buffers duplicados y `*BUFFORCE`, filtros
+  estructurales) y `SOL_NETLINK`; la pila actual tiene una sola interfaz
+  (virtio-net o e1000e).
 - netlink `KOBJECT_UEVENT` (cola, grupos 1/2/3, envío usuario-usuario
   unicast/multicast, snapshot de inventario con `IFINDEX`, membresía
   ADD/DROP/LIST y hook de `/sys/.../uevent`) y `recvmsg` con
@@ -233,8 +239,8 @@ resuelve `\_S5`/`_CRS`/`_PRT`/`_DSM`. Límites y siguiente trabajo:
    de `xpm` está cerrado con el main `ET_DYN` alto, `fsync`/`futimens`,
    `getrandom` y el lock de VMAs; también la sincronización/búsqueda HTTP, la
    descarga/instalación de paquetes por HTTP, TLS/GPG y `xpm-aur` tier 0. Quedan
-   el AUR real/builds en chroot, virtio-fs, IPv6 y la deuda de red
-   (retransmisión y ventana TCP).
+   el AUR real/builds en chroot, virtio-fs, IPv6 y la deuda de red pendiente
+   (checksum UDP de salida, fragmentos IPv4, FIB mutable, TLVs de ACK extendido).
 3. El overlay actual soporta whiteouts, copy-up de datos/metadatos/xattrs,
    symlink, hard links, rename de ficheros y `chmod`/`chown`/`utimensat`; no
    tiene ACLs, opaque dirs, redirect, rename de directorios ni workdir
@@ -320,7 +326,7 @@ Estado posterior (2026-12-15):
 1. Identidad del kernel: **cerrada** el 2026-12-17 con
    `repos/kernel-abi/src/identity.rs` (`SYSNAME="Linux"`,
    `PRODUCT="Kavrion"`, `PRODUCT_VERSION="0.1.0"`, `RELEASE="0.1.0-kavrion"`,
-   `VERSION="#1 Kavrion 0.1.0"`, `MACHINE="x86_64"`, `VERSION_LINE="Linux
+   `VERSION="#1 Kavrion 0.1.0"`, `MACHINE="x86_64"`, `VERSION_LINE="Kavrion
    version 0.1.0-kavrion (Kavrion) #1 Kavrion 0.1.0"`, `OS_RELEASE=RELEASE`,
    `VERSION_SYSCTL=VERSION`). Verificado en VM: `uname -a` ->
    `Linux kavrion 0.1.0-kavrion #1 Kavrion 0.1.0 x86_64 GNU/Linux`;
@@ -335,8 +341,11 @@ Estado posterior (2026-12-15):
    (userspace) = 25.148s` (kernel ~0.25 s, userspace dominante). Evidencia:
    `cache/live-test/install-target.qcow2` y `cache/live-test/final4-serial.log`
    (ignorados por git).
-3. Instalación completa de `xinstall`: pendiente obligatorio restante; se está
-   gestionando en `kernel-packaging` (E2E core+autoinstalación con validación
-   post-instalación superada). Debe cubrir paquetes, servicios, bootloader,
-   usuario, NetworkManager y perfiles/autoinstall sin fallos silenciosos y con
-   validación post-instalación.
+3. Instalación completa de `xinstall`: **cerrada** el 2026-12-17 con
+   validación post-instalación, fallos fatales, NetworkManager por defecto y
+   E2E `core` + autoinstalación `cidata` superadas, confirmada en la ISO online
+   final del 2026-12-20. Próximo hito: live Kavrion completa con
+   ISO9660/SquashFS/dispositivos loop (la ISO live actual usa el kernel de
+   compatibilidad Arch enmascarado con `quiet`; el sistema instalado arranca con
+   Kavrion). Siguen abiertos hardware físico, scheduler SMP por CPU,
+   aislamiento DMA estricto y CI local/remota.

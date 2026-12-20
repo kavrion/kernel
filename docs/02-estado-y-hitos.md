@@ -320,15 +320,20 @@ opcional). La deuda detallada está en
   `ru_utime`/`ru_stime` para `SELF`/`THREAD` y ceros para `CHILDREN`), `openat2` con `RESOLVE_*` (máscara 0x3f
   delegada, best-effort), namespaces UTS/mnt en `/proc/<pid>/ns`, resolución de
   paths mágicos y `access`, alias `/dev/tty0`, `fsopen` de `sysfs`.
-- Instalación/live: `getty@tty1`, hwdb pregenerado y
+- Instalación/live: `xinstall` quedó cerrado el 2026-12-17 con validación
+  post-instalación y autoinstalación `cidata`, confirmado en la ISO online final
+  del 2026-12-20; deja `getty@tty1`, hwdb pregenerado y
   `systemd-hwdb-update.service` enmascarado, branding Kavrion en
-  `os-release`/`issue`/systemd y login x/kavrion con `zsh`.
+  `os-release`/`issue`/systemd y login x/kavrion con `zsh`. La ISO live sigue
+  usando el kernel de compatibilidad Arch enmascarado con `quiet` (Kavrion aún
+  no tiene ISO9660, SquashFS ni dispositivos loop); el sistema instalado arranca
+  con Kavrion sobre ext4.
 
 **Identidad del kernel (2026-12-17).** `repos/kernel-abi/src/identity.rs`
 define `SYSNAME="Linux"` (compatibilidad glibc/systemd/userland),
 `PRODUCT="Kavrion"`, `PRODUCT_VERSION="0.1.0"`, `RELEASE="0.1.0-kavrion"`,
-`VERSION="#1 Kavrion 0.1.0"`, `MACHINE="x86_64"`, `VERSION_LINE="Linux version
-0.1.0-kavrion (Kavrion) #1 Kavrion 0.1.0"`, `OS_RELEASE=RELEASE` y
+`VERSION="#1 Kavrion 0.1.0"`, `MACHINE="x86_64"`, `VERSION_LINE="Kavrion
+version 0.1.0-kavrion (Kavrion) #1 Kavrion 0.1.0"`, `OS_RELEASE=RELEASE` y
 `VERSION_SYSCTL=VERSION`. `uname` en `syscall/misc.rs`, `KERNEL_NAME`/
 `KERNEL_RELEASE` en `lib.rs` y procfs (`/proc/version` y
 `/proc/sys/kernel/{ostype,osrelease,version}`) usan esas constantes. Verificado
@@ -365,20 +370,21 @@ El coste residual dominante de los comandos externos es el arranque de proceso
 (~/15 ms por `fork+exec+wait` de `/usr/bin/true`), ajeno a VFS.
 
 **Validación local.** `cargo test --workspace --offline`, `cargo fmt --check`,
-clippy host+UEFI y tests de packaging en verde (kernel 940 tests lib, kernel-fs
-340, kernel-abi 45, ext4-ro 31). QEMU/OVMF (imagen release, KVM) llega a
+clippy host+UEFI y tests de packaging en verde (kernel 1009 tests lib, kernel-fs
+370, kernel-abi 47, ext4-ro 112). QEMU/OVMF (imagen release, KVM) llega a
 Multi-User en ~28 s, con validación post-instalación superada (`polkit.service`
 falla en el perfil `core` mínimo, limitación conocida), sin crash GLib y solo
 `kernel: enosys 467` benigno; imagen `cache/live-test/install-target.qcow2` y log
 `cache/live-test/final4-serial.log` (ignorados por git).
 
-**Limitaciones vigentes.** Los sockets ICMP funcionan; faltan errores ICMP y
-`ping_group_range` en procfs. El DNS externo no se puede verificar en el entorno.
-`SOCK_RAW`; el DNS externo no se puede verificar en el entorno; LUKS y btrfs
-quedan fuera del MVP; systemd mantiene el Warning/taint old-kernel benigno por
-la versión numérica `0.1.0` (< 5.14) aunque la identidad ya es Kavrion y
-`sysname` sigue `Linux` por compatibilidad; polkit y las ACL de journal tienen
-limitaciones.
+**Limitaciones vigentes.** Los sockets ICMP `SOCK_DGRAM` y `SOCK_RAW` funcionan
+y `ping_group_range` se expone en `/proc/sys/net/ipv4/ping_group_range`; faltan
+los errores ICMP completos. El DNS externo no se puede verificar en el entorno;
+LUKS y btrfs quedan fuera del MVP; systemd mantiene el Warning/taint old-kernel
+benigno por la versión numérica `0.1.0` (< 5.14) aunque la identidad ya es
+Kavrion y `sysname` sigue `Linux` por compatibilidad; polkit y las ACL de
+journal tienen limitaciones. La ISO live usa el kernel de compatibilidad Arch
+con `quiet`; Kavrion no tiene aún ISO9660, SquashFS ni loop devices.
 
 **Pendientes obligatorios del propietario.**
 
@@ -386,8 +392,9 @@ limitaciones.
    (`SYSNAME="Linux"`, `PRODUCT="Kavrion"`, release `0.1.0-kavrion`).
 2. Tiempo de arranque: cerrado el 2026-12-17 con la caché de directorios de
    ext4 (~28 s de pared, kernel ~0.25 s, userspace dominante).
-3. `xinstall`: pendiente obligatorio restante; garantizar la instalación completa
-   (paquetes, servicios, bootloader, usuario, NetworkManager, perfiles/
-   autoinstall) sin fallos silenciosos y con validación post-instalación. En
-   curso en `kernel-packaging` (E2E core+autoinstalación con validación
-   post-instalación superada).
+3. `xinstall`: cerrado el 2026-12-17 con validación post-instalación y
+   autoinstalación `cidata`, confirmado en la ISO online final del 2026-12-20
+   (paquetes, servicios, bootloader, usuario, NetworkManager y perfiles sin
+   fallos silenciosos). Próximo hito: live Kavrion completa con
+   ISO9660/SquashFS/dispositivos loop; siguen abiertos hardware físico,
+   scheduler SMP por CPU, aislamiento DMA estricto y CI local/remota.
