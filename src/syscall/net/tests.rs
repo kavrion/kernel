@@ -195,11 +195,11 @@ fn sendto_and_recvfrom_accept_benign_flags_and_reject_peek() {
     // UDP accepts the same send flags and keeps its ABI errors.
     assert_eq!(
         dispatch(nr::SENDTO, udp, 0, 0, MSG_NOSIGNAL, 0, 16),
-        Errno::ENOTCONN.as_i64()
+        Errno::EDESTADDRREQ.as_i64()
     );
     assert_eq!(
         dispatch(nr::SENDTO, udp, 0, 0, MSG_DONTWAIT, 0, 16),
-        Errno::ENOTCONN.as_i64()
+        Errno::EDESTADDRREQ.as_i64()
     );
     assert_eq!(
         dispatch(nr::RECVFROM, udp, 0, 0, MSG_NOSIGNAL, 0, 0),
@@ -1338,7 +1338,7 @@ mod netlink {
         }
         assert_eq!(
             dispatch(nr::SENDTO, udp, 0, 0, 0, 0, 16),
-            Errno::ENOTCONN.as_i64()
+            Errno::EDESTADDRREQ.as_i64()
         );
         assert_eq!(
             dispatch(nr::LISTEN, udp, 8, 0, 0, 0, 0),

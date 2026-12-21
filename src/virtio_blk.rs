@@ -806,7 +806,13 @@ pub fn init_all() -> KernelResult<Vec<(u16, u16, u64)>> {
     if !slot.is_empty() {
         return Ok(slot
             .iter()
-            .map(|device| (u16::from(device.bus), u16::from(device.device), device.capacity))
+            .map(|device| {
+                (
+                    u16::from(device.bus),
+                    u16::from(device.device),
+                    device.capacity,
+                )
+            })
             .collect());
     }
     let targets = find_devices()?;
@@ -830,7 +836,13 @@ pub fn init_all() -> KernelResult<Vec<(u16, u16, u64)>> {
     *slot = probed;
     Ok(slot
         .iter()
-        .map(|device| (u16::from(device.bus), u16::from(device.device), device.capacity))
+        .map(|device| {
+            (
+                u16::from(device.bus),
+                u16::from(device.device),
+                device.capacity,
+            )
+        })
         .collect())
 }
 

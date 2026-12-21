@@ -436,20 +436,15 @@ pub(super) fn sys_mount_setattr(dfd: u64, path_ptr: u64, flags: u64, uattr: u64,
     // systemd passes a negative sentinel in `userns_fd` when IDMAP is not
     // requested; Linux only consumes the field together with
     // MOUNT_ATTR_IDMAP, which this kernel rejects as unsupported.
-    const MS_PROPAGATION_MASK: u64 =
-        (1 << 14) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+    const MS_PROPAGATION_MASK: u64 = (1 << 14) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
     if attr.propagation != 0
         && (attr.propagation & !MS_PROPAGATION_MASK != 0
-            || (attr.propagation
-                & ((1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)))
-                .count_ones()
+            || (attr.propagation & ((1 << 17) | (1 << 18) | (1 << 19) | (1 << 20))).count_ones()
                 != 1)
     {
         return Errno::EINVAL.as_i64();
     }
-    if attr.userns_fd != 0
-        && attr.attr_set & u64::from(kernel_abi::mount::MOUNT_ATTR_IDMAP) != 0
-    {
+    if attr.userns_fd != 0 && attr.attr_set & u64::from(kernel_abi::mount::MOUNT_ATTR_IDMAP) != 0 {
         return Errno::EINVAL.as_i64();
     }
     let Ok(attr_set) = u32::try_from(attr.attr_set) else {

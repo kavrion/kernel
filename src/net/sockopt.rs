@@ -279,7 +279,9 @@ impl SockOptions {
                 IPPROTO_TCP,
                 TCP_NODELAY | TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT | TCP_USER_TIMEOUT,
             ) if is_tcp => Ok(SOCKOPT_INT_LEN),
-            (IPPROTO_IP, IP_TOS | IP_RECVERR | IP_RECVTTL | IP_RETOPTS | IP_PKTINFO) => Ok(SOCKOPT_INT_LEN),
+            (IPPROTO_IP, IP_TOS | IP_RECVERR | IP_RECVTTL | IP_RETOPTS | IP_PKTINFO) => {
+                Ok(SOCKOPT_INT_LEN)
+            }
             _ => Err(Errno::ENOPROTOOPT),
         }
     }

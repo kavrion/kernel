@@ -2665,7 +2665,7 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
     );
     assert_eq!(
         dispatch(nr::SENDTO, udp, 0, 0, 0, 0, 16),
-        Errno::ENOTCONN.as_i64()
+        Errno::EDESTADDRREQ.as_i64()
     );
     assert_eq!(
         dispatch(nr::RECVFROM, udp, 0, 0, 1, 0, 0),
@@ -2742,16 +2742,17 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
         Errno::ENOTSOCK.as_i64()
     );
 
-    // Sin pila de red, leer/escribir los sockets es ENETDOWN y no bloquea.
+    // Sin pila de red, leer es ENETDOWN y no bloquea; escribir un UDP sin
+    // peer es EDESTADDRREQ y un TCP sin pila es ENETDOWN.
     let mut buffer = [0u8; 4];
-    for fd in [udp, tcp] {
+    for (fd, write_errno) in [(udp, Errno::EDESTADDRREQ), (tcp, Errno::ENETDOWN)] {
         assert_eq!(
             crate::fd::fd_read(0, fd, &mut buffer).unwrap_err(),
             KernelError::Abi(Errno::ENETDOWN)
         );
         assert_eq!(
             crate::fd::fd_write(0, fd, b"x").unwrap_err(),
-            KernelError::Abi(Errno::ENETDOWN)
+            KernelError::Abi(write_errno)
         );
         dispatch(nr::CLOSE, fd, 0, 0, 0, 0, 0);
     }

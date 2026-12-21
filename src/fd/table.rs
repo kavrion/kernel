@@ -194,6 +194,9 @@ impl Drop for FileObject {
     fn drop(&mut self) {
         if let Some(owner) = self.flock_owner {
             super::flock::release_owner(owner);
+            // Open-file-description record locks share the same owner token
+            // and must disappear when the last descriptor reference closes.
+            super::flock::record_release_owner(owner);
         }
     }
 }
@@ -289,6 +292,7 @@ impl Drop for FdObject {
         };
         if let Some(owner) = owner {
             super::flock::release_owner(owner);
+            super::flock::record_release_owner(owner);
         }
     }
 }

@@ -19,8 +19,8 @@ pub use meta::{
     fd_getdents_classic, fd_inode, fd_is_console, fd_is_nonblock, fd_is_tty, fd_pipe_read,
     fd_pipe_write, fd_pty_nonblock, fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags,
 };
-pub use open::{fd_dir_path, fd_flock_target, fd_flock_unlock, fd_open, fd_recorded_path};
 pub(crate) use open::parse_proc_fd_path;
+pub use open::{fd_dir_path, fd_flock_target, fd_flock_unlock, fd_open, fd_recorded_path};
 
 use alloc::boxed::Box;
 use alloc::string::String;

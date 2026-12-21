@@ -133,8 +133,14 @@ fn frame_lengths_are_bounded_by_the_mtu() {
     assert!(!valid_frame_len(DATA_BUFFER_BYTES));
 
     assert_eq!(tx_descriptor_len(0, net::VIRTIO_NET_HDR_SIZE), None);
-    assert_eq!(tx_descriptor_len(net::MAX_FRAME_SIZE + 1, net::VIRTIO_NET_HDR_SIZE), None);
-    assert_eq!(tx_descriptor_len(net::MAX_FRAME_SIZE, net::VIRTIO_NET_HDR_SIZE), Some(1524));
+    assert_eq!(
+        tx_descriptor_len(net::MAX_FRAME_SIZE + 1, net::VIRTIO_NET_HDR_SIZE),
+        None
+    );
+    assert_eq!(
+        tx_descriptor_len(net::MAX_FRAME_SIZE, net::VIRTIO_NET_HDR_SIZE),
+        Some(1524)
+    );
     assert_eq!(
         tx_descriptor_len(net::MAX_FRAME_SIZE, net::VIRTIO_NET_HDR_SIZE),
         Some((net::VIRTIO_NET_HDR_SIZE + net::MAX_FRAME_SIZE) as u32)
@@ -146,10 +152,19 @@ fn used_lengths_are_validated_before_copying_the_frame() {
     assert_eq!(frame_len_from_used(0, net::VIRTIO_NET_HDR_SIZE), None);
     assert_eq!(frame_len_from_used(9, net::VIRTIO_NET_HDR_SIZE), None);
     assert_eq!(frame_len_from_used(10, net::VIRTIO_NET_HDR_SIZE), Some(0));
-    assert_eq!(frame_len_from_used(1524, net::VIRTIO_NET_HDR_SIZE), Some(1514));
-    assert_eq!(frame_len_from_used(2048, net::VIRTIO_NET_HDR_SIZE), Some(2038));
+    assert_eq!(
+        frame_len_from_used(1524, net::VIRTIO_NET_HDR_SIZE),
+        Some(1514)
+    );
+    assert_eq!(
+        frame_len_from_used(2048, net::VIRTIO_NET_HDR_SIZE),
+        Some(2038)
+    );
     assert_eq!(frame_len_from_used(2049, net::VIRTIO_NET_HDR_SIZE), None);
-    assert_eq!(frame_len_from_used(u32::MAX, net::VIRTIO_NET_HDR_SIZE), None);
+    assert_eq!(
+        frame_len_from_used(u32::MAX, net::VIRTIO_NET_HDR_SIZE),
+        None
+    );
 }
 
 #[test]

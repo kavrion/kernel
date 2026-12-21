@@ -18,7 +18,9 @@ use kernel_fs::partition::read_partitions_with_capacity;
 use kernel_fs::path;
 use kernel_fs::tmpfs::Tmpfs;
 use kernel_fs::vfs::InodeRef;
-use kernel_fs::{Cgroup2Fs, DevFs, DevPtsFs, Iso9660Fs, OverlayFs, ProcFs, SquashFs, SysFs, VFatFs};
+use kernel_fs::{
+    Cgroup2Fs, DevFs, DevPtsFs, Iso9660Fs, OverlayFs, ProcFs, SquashFs, SysFs, VFatFs,
+};
 
 use crate::vfs::backing::OverlayBackingInode;
 use crate::vfs::mutate::mkdir;

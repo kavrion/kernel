@@ -232,8 +232,8 @@ pub fn fd_fsopen(slot: usize, fs_name: &str, cloexec: bool) -> KernelResult<u64>
         // Supported by the classic mount path. Returning ENOSYS lets
         // libmount fall back to mount(2) instead of treating the filesystem
         // as unknown.
-        "ext4" | "ext3" | "ext2" | "vfat" | "fat" | "msdos" | "iso9660" | "iso"
-        | "squashfs" | "overlay" | "devtmpfs" | "devpts" | "cgroup2" => {
+        "ext4" | "ext3" | "ext2" | "vfat" | "fat" | "msdos" | "iso9660" | "iso" | "squashfs"
+        | "overlay" | "devtmpfs" | "devpts" | "cgroup2" => {
             return Err(KernelError::NotSupported);
         }
         _ => return Err(KernelError::Abi(Errno::ENODEV)),

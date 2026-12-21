@@ -39,8 +39,6 @@ const PCI_COMMAND: u16 = 0x04;
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 /// PCI command: become a bus master (needed for DMA).
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
-/// `0xffff` is the "no device" vendor id.
-
 /// Virtio feature bits requested by this driver: modern transport only.
 const INPUT_DRIVER_FEATURES: u64 = virtio_feature::VERSION_1;
 

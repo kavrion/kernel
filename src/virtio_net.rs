@@ -336,8 +336,8 @@ impl Queue {
 
     /// Escribe cabecera y trama en el buffer TX y publica el descriptor 0.
     fn submit_tx(&mut self, frame: &[u8]) -> KernelResult<()> {
-        let len = tx_descriptor_len(frame.len(), self.header_size)
-            .ok_or(KernelError::InvalidArgument)?;
+        let len =
+            tx_descriptor_len(frame.len(), self.header_size).ok_or(KernelError::InvalidArgument)?;
         let legacy = NetHeader::ZERO.to_bytes();
         let modern = [0u8; MODERN_HEADER_SIZE];
         let header: &[u8] = if self.header_size == net::VIRTIO_NET_HDR_SIZE {
@@ -349,10 +349,7 @@ impl Queue {
             self.dma
                 .copy_in(self.layout.data, &header[..self.header_size]),
         )?;
-        checked(
-            self.dma
-                .copy_in(self.layout.data + self.header_size, frame),
-        )?;
+        checked(self.dma.copy_in(self.layout.data + self.header_size, frame))?;
         let base = self.dma.phys().get();
         let addr = base + self.layout.data as u64;
         self.write_descriptor(0, VirtqDesc::new(addr, len, TX_DESC_FLAGS, 0))?;
@@ -654,10 +651,8 @@ fn probe_modern(address: PciAddress) -> KernelResult<VirtioNet> {
     let mut modern = crate::virtio_modern::open(address)?;
     modern.reset()?;
     modern.set_status(status::ACKNOWLEDGE | status::DRIVER)?;
-    let _negotiated = modern.negotiate_features(
-        feature::VERSION_1 | u64::from(net::F_MAC),
-        true,
-    )?;
+    let _negotiated =
+        modern.negotiate_features(feature::VERSION_1 | u64::from(net::F_MAC), true)?;
     if modern.num_queues()? < 2 {
         let _ = modern.reset();
         return Err(KernelError::NotSupported);

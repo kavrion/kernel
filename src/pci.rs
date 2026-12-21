@@ -12,9 +12,7 @@ use kernel_core::{KernelError, KernelResult};
 use kernel_drivers::pci::{PciConfig, PciDevice, PciEnumerator, PciScanConfig};
 
 /// Locate every function matching `predicate` in the full PCI hierarchy.
-pub(crate) fn find_all(
-    predicate: impl Fn(&PciDevice) -> bool,
-) -> KernelResult<Vec<PciDevice>> {
+pub(crate) fn find_all(predicate: impl Fn(&PciDevice) -> bool) -> KernelResult<Vec<PciDevice>> {
     crate::acpi::with_pci_config(|config| {
         let inventory = scan_with(config)?;
         let matches: Vec<PciDevice> = inventory
@@ -31,9 +29,7 @@ pub(crate) fn find_all(
 }
 
 /// Locate the first function matching `predicate` in the full PCI hierarchy.
-pub(crate) fn find_first(
-    predicate: impl Fn(&PciDevice) -> bool,
-) -> KernelResult<PciDevice> {
+pub(crate) fn find_first(predicate: impl Fn(&PciDevice) -> bool) -> KernelResult<PciDevice> {
     crate::acpi::with_pci_config(|config| {
         let inventory = scan_with(config)?;
         inventory
@@ -48,7 +44,9 @@ pub(crate) fn find_first(
 ///
 /// Kept crate-visible so host tests can exercise the bridge walk without the
 /// architecture port-I/O transport.
-pub(crate) fn scan_with<C: PciConfig>(config: &mut C) -> KernelResult<kernel_drivers::pci::PciInventory> {
+pub(crate) fn scan_with<C: PciConfig>(
+    config: &mut C,
+) -> KernelResult<kernel_drivers::pci::PciInventory> {
     let mut enumerator = PciEnumerator::new(PciScanConfig::full());
     enumerator.scan(config)
 }
@@ -107,7 +105,10 @@ mod tests {
         fn read8(&self, address: PciAddress, offset: u16) -> KernelResult<u8> {
             check(offset, 1)?;
             let key = (address.bus(), address.device(), address.function());
-            Ok(self.functions.get(&key).map_or(0xff, |space| space[offset as usize]))
+            Ok(self
+                .functions
+                .get(&key)
+                .map_or(0xff, |space| space[offset as usize]))
         }
 
         fn read16(&self, address: PciAddress, offset: u16) -> KernelResult<u16> {

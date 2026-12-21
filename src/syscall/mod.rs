@@ -78,14 +78,14 @@ use fchdir::sys_fchdir;
 use flock::sys_flock;
 use fs::{
     sys_access, sys_chdir, sys_chmod, sys_chown, sys_chroot, sys_close, sys_creat, sys_dup,
-    sys_lchown,
     sys_dup2, sys_dup3, sys_faccessat, sys_faccessat2, sys_fallocate, sys_fchmod, sys_fchmodat,
     sys_fchmodat2, sys_fchown, sys_fchownat, sys_fcntl, sys_fstat, sys_fstatfs, sys_fsync,
-    sys_ftruncate, sys_getcwd, sys_getdents, sys_getdents64, sys_linkat, sys_lstat, sys_mkdir,
-    sys_mkdirat, sys_mknod, sys_mknodat, sys_mount, sys_newfstatat, sys_openat, sys_pivot_root,
-    sys_preadv, sys_pwrite64, sys_pwritev, sys_readlink, sys_readlinkat, sys_rename, sys_renameat,
-    sys_renameat2, sys_rmdir, sys_stat, sys_statfs, sys_statx, sys_symlinkat, sys_sync, sys_syncfs,
-    sys_truncate, sys_umount2, sys_unlink, sys_unlinkat, sys_utimensat,
+    sys_ftruncate, sys_getcwd, sys_getdents, sys_getdents64, sys_lchown, sys_linkat, sys_lstat,
+    sys_mkdir, sys_mkdirat, sys_mknod, sys_mknodat, sys_mount, sys_newfstatat, sys_openat,
+    sys_pivot_root, sys_preadv, sys_pwrite64, sys_pwritev, sys_readlink, sys_readlinkat,
+    sys_rename, sys_renameat, sys_renameat2, sys_rmdir, sys_stat, sys_statfs, sys_statx,
+    sys_symlinkat, sys_sync, sys_syncfs, sys_truncate, sys_umount2, sys_unlink, sys_unlinkat,
+    sys_utimensat,
 };
 use fs_extra::{sys_copy_file_range, sys_fadvise64, sys_openat2, sys_setxattrat};
 use futex::{sys_futex, sys_get_robust_list, sys_set_robust_list};

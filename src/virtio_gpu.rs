@@ -55,8 +55,6 @@ const PCI_COMMAND: u16 = 0x04;
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 /// PCI command: become a bus master (needed for DMA).
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
-/// `0xffff` is the "no device" vendor ID.
-
 /// Used-ring polls before a command is declared timed out.
 const GPU_POLL_LIMIT: u32 = 10_000_000;
 /// Virtio feature bits the driver supports: modern transport only.
@@ -72,8 +70,7 @@ const DEFAULT_HEIGHT: u32 = 768;
 /// Locate `1af4:1050` anywhere in the PCI hierarchy.
 fn find_modern_gpu() -> KernelResult<PciAddress> {
     let device = crate::pci::find_first(|device| {
-        device.vendor == protocol::PCI_VENDOR_ID
-            && device.device == protocol::PCI_DEVICE_ID_MODERN
+        device.vendor == protocol::PCI_VENDOR_ID && device.device == protocol::PCI_DEVICE_ID_MODERN
     })?;
     Ok(device.address)
 }

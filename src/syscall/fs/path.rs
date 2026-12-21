@@ -133,9 +133,7 @@ fn magic_proc_fd_path(root: &str, cwd: &str, path: &str) -> Option<String> {
 fn resolve_path_with(path: &str, follow_final: bool) -> KernelResult<String> {
     let cwd = crate::process::current_cwd();
     let root = crate::process::current_fs_root();
-    if follow_final
-        && let Some(magic) = magic_proc_fd_path(root.as_str(), cwd.as_str(), path)
-    {
+    if follow_final && let Some(magic) = magic_proc_fd_path(root.as_str(), cwd.as_str(), path) {
         return Ok(magic);
     }
     if violates_nosymfollow(path, cwd.as_str(), root.as_str()) {
@@ -209,9 +207,7 @@ fn resolve_dirfd_with(dirfd: i64, path: &str, follow_final: bool) -> Result<Stri
         if violates_nosymfollow(path, root.as_str(), root.as_str()) {
             return Err(Errno::ELOOP);
         }
-        if follow_final
-            && let Some(magic) = magic_proc_fd_path(root.as_str(), cwd.as_str(), path)
-        {
+        if follow_final && let Some(magic) = magic_proc_fd_path(root.as_str(), cwd.as_str(), path) {
             return Ok(magic);
         }
         if root.as_str() == "/" {
@@ -554,6 +550,20 @@ pub(crate) fn sys_unlinkat(dirfd: u64, ptr: u64, flags: u64) -> i64 {
 /// descriptor resolves relative names against its recorded path.
 pub(crate) fn readlink_at(dirfd: i64, path: &str) -> KernelResult<Vec<u8>> {
     let dirfd = i64::from(dirfd as u32 as i32);
+    // Linux allows readlinkat(fd, "", ...) to read the target of an O_PATH
+    // descriptor referring to a symlink; systemd-tmpfiles relies on it after
+    // opening a link with O_PATH|O_NOFOLLOW.
+    if path.is_empty() {
+        if dirfd == i64::from(at::FDCWD) || dirfd < 0 {
+            return Err(KernelError::Abi(Errno::ENOENT));
+        }
+        let fd = u64::try_from(dirfd).map_err(|_| KernelError::Abi(Errno::EBADF))?;
+        let slot = crate::process::current_resource_slot()
+            .or_else(crate::process::current_index)
+            .unwrap_or(0);
+        let inode = crate::vfs::fd_inode(slot, fd)?;
+        return crate::vfs::readlink_inode(inode.as_ref());
+    }
     let absolute = resolve_dirfd_nofollow(dirfd, path).map_err(KernelError::Abi)?;
     crate::vfs::readlink(&absolute)
 }

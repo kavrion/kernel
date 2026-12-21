@@ -21,6 +21,7 @@ use core::sync::atomic::{Ordering, fence};
 use kernel_core::console::Console;
 use kernel_core::dma::DmaBuffer;
 use kernel_core::mem::PAGE_SIZE;
+use kernel_core::mmio::MmioRegion;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_drivers::driver::X86PortIo;
@@ -30,7 +31,6 @@ use kernel_drivers::virtio::{
 };
 use kernel_drivers::virtio_pci::LegacyVirtioPci;
 use kernel_drivers::virtio_pci_modern::{ModernVirtioPci, SplitQueue};
-use kernel_core::mmio::MmioRegion;
 
 /// PCI command register offset.
 const PCI_COMMAND: u16 = 0x04;
@@ -329,8 +329,7 @@ enum RngDeviceKind {
 fn find_device() -> KernelResult<(PciAddress, RngDeviceKind)> {
     let device = crate::pci::find_first(|device| {
         device.vendor == PCI_VENDOR_ID
-            && (device.device == PCI_DEVICE_ID_LEGACY
-                || device.device == PCI_DEVICE_ID_MODERN)
+            && (device.device == PCI_DEVICE_ID_LEGACY || device.device == PCI_DEVICE_ID_MODERN)
     })?;
     let kind = if device.device == PCI_DEVICE_ID_MODERN {
         RngDeviceKind::Modern

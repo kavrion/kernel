@@ -181,7 +181,6 @@ const NETLINK_EXT_ACK: u64 = 11;
 /// `NETLINK_GET_STRICT_CHK`.
 const NETLINK_GET_STRICT_CHK: u64 = 12;
 
-
 /// Resuelve el slot de descriptores del proceso actual.
 ///
 /// Los hilos comparten la tabla de su líder de grupo; los tests de host y el

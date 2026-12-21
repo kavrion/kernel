@@ -710,3 +710,71 @@ fn copy_file_range_and_clone_move_multi_chunk_files() {
     vfs::close(dst).unwrap();
     cleanup();
 }
+
+#[test]
+fn readlinkat_empty_path_reads_o_path_symlink_descriptor() {
+    let _lock = TEST_LOCK.lock();
+    let _table = TABLE_TEST_LOCK.lock();
+    setup();
+    let page = scratch_page();
+    write_bytes(page, 0x700, b"/extra-link\0");
+    write_bytes(page, 0x720, b"\0");
+    write_bytes(page, 0x300, &[0u8; 64]);
+    vfs::symlink("/target", "/extra-link").unwrap();
+
+    let path_flags = u64::from((OpenFlags::PATH | OpenFlags::NOFOLLOW).bits());
+    let link_fd = dispatch(nr::OPENAT, AT_FDCWD, page + 0x700, path_flags, 0, 0, 0);
+    assert!(link_fd >= 0, "O_PATH symlink open failed: {link_fd}");
+    let read = dispatch(
+        nr::READLINKAT,
+        link_fd as u64,
+        page + 0x720,
+        page + 0x300,
+        64,
+        0,
+        0,
+    );
+    assert_eq!(read, 7);
+    assert_eq!(read_bytes(page, 0x300, 7), b"/target");
+
+    // AT_FDCWD with an empty path is ENOENT, and a non-symlink O_PATH
+    // descriptor reports EINVAL.
+    assert_eq!(
+        dispatch(
+            nr::READLINKAT,
+            AT_FDCWD,
+            page + 0x720,
+            page + 0x300,
+            64,
+            0,
+            0
+        ),
+        Errno::ENOENT.as_i64()
+    );
+    let regular = vfs::open(
+        "/extra-src",
+        OpenFlags::CREAT | OpenFlags::RDWR,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    vfs::close(regular).unwrap();
+    write_bytes(page, 0x740, b"/extra-src\0");
+    let file_fd = dispatch(nr::OPENAT, AT_FDCWD, page + 0x740, path_flags, 0, 0, 0);
+    assert!(file_fd >= 0);
+    assert_eq!(
+        dispatch(
+            nr::READLINKAT,
+            file_fd as u64,
+            page + 0x720,
+            page + 0x300,
+            64,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
+    vfs::close(link_fd as u64).unwrap();
+    vfs::close(file_fd as u64).unwrap();
+    vfs::unlink("/extra-link").unwrap();
+    cleanup();
+}

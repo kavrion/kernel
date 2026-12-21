@@ -17,12 +17,7 @@ use super::table::{FdObject, fd_object};
 ///
 /// Returns `Ok(None)` for non-block descriptors so the caller can continue
 /// with the terminal paths.
-pub fn fd_block_ioctl(
-    slot: usize,
-    fd: u64,
-    request: u32,
-    arg: u64,
-) -> KernelResult<Option<i64>> {
+pub fn fd_block_ioctl(slot: usize, fd: u64, request: u32, arg: u64) -> KernelResult<Option<i64>> {
     const BLKROSET: u32 = 0x125d;
     const BLKROGET: u32 = 0x125e;
     const BLKRRPART: u32 = 0x125f;

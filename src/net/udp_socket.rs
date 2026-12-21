@@ -118,16 +118,14 @@ impl UdpSocket {
 
     /// Envía al peer fijado por [`connect`](Self::connect).
     ///
-    /// Sin peer devuelve `EADDRNOTAVAIL`; sin pila, `ENETDOWN`.
+    /// Un socket UDP sin peer devuelve `EDESTADDRREQ`, como Linux, antes de
+    /// consultar la pila; con peer pero sin pila devuelve `ENETDOWN`.
     pub fn send(&self, data: &[u8]) -> KernelResult<()> {
-        if !is_up() {
-            return Err(KernelError::Abi(Errno::ENETDOWN));
-        }
         let peer = self
             .state
             .lock()
             .peer
-            .ok_or(KernelError::Abi(Errno::EADDRNOTAVAIL))?;
+            .ok_or(KernelError::Abi(Errno::EDESTADDRREQ))?;
         self.send_to(peer, data)
     }
 

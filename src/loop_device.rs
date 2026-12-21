@@ -13,11 +13,9 @@ use kernel_abi::Errno;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::block::{BlockDevice, SECTOR_SIZE};
-use kernel_fs::char::{CharDevice, CHAR_POLLIN, CHAR_POLLOUT};
+use kernel_fs::char::{CHAR_POLLIN, CHAR_POLLOUT, CharDevice};
 use kernel_fs::devfs;
 use kernel_fs::vfs::{FileType, InodeRef};
-
-
 
 const LOOP_CONTROL_MAJOR: u32 = 10;
 const LOOP_CONTROL_MINOR: u32 = 237;
@@ -197,7 +195,7 @@ impl BlockDevice for LoopBlockDevice {
                 Ok(0)
             }
             LOOP_SET_BLOCK_SIZE => {
-                if arg == 0 || arg == u64::from(SECTOR_SIZE) {
+                if arg == 0 || arg == SECTOR_SIZE {
                     Ok(0)
                 } else {
                     Err(KernelError::Abi(Errno::EINVAL))
@@ -220,7 +218,10 @@ struct LoopControl;
 
 static LOOPS: SpinLock<BTreeMap<u32, Arc<LoopState>>> = SpinLock::new(BTreeMap::new());
 
-fn ensure_loop_locked(loops: &mut BTreeMap<u32, Arc<LoopState>>, index: u32) -> (Arc<LoopState>, bool) {
+fn ensure_loop_locked(
+    loops: &mut BTreeMap<u32, Arc<LoopState>>,
+    index: u32,
+) -> (Arc<LoopState>, bool) {
     if let Some(state) = loops.get(&index) {
         return (Arc::clone(state), false);
     }
@@ -324,7 +325,12 @@ impl CharDevice for LoopControl {
 /// Register `/dev/loop-control` and pre-create `/dev/loop0..7`.
 pub fn init() -> KernelResult<()> {
     let control: Arc<dyn CharDevice> = Arc::new(LoopControl);
-    match devfs::register_char_device("loop-control", LOOP_CONTROL_MAJOR, LOOP_CONTROL_MINOR, control) {
+    match devfs::register_char_device(
+        "loop-control",
+        LOOP_CONTROL_MAJOR,
+        LOOP_CONTROL_MINOR,
+        control,
+    ) {
         Ok(()) | Err(KernelError::AlreadyExists) => {}
         Err(error) => return Err(error),
     }
@@ -366,4 +372,3 @@ pub fn attach_file(index: u32, fd: u64) -> KernelResult<()> {
     });
     Ok(())
 }
-

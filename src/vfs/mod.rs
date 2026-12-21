@@ -51,6 +51,7 @@ pub use mutate::{
     access_path, access_path_mode, chmod, chown, create_socket_node, lchown, link, mkdir, mknod,
     rename, rmdir, set_times, set_times_nofollow, symlink, truncate_path, unlink,
 };
+pub(crate) use path::readlink_inode;
 pub use path::{inode_at, lstat_path, readlink, stat_path};
 pub use state::{Metadata, init, is_detached_mount_path, mount_generation};
 

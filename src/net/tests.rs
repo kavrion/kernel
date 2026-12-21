@@ -29,7 +29,7 @@ fn socket_without_stack_addresses_and_readiness() {
     assert!(!socket.writable());
     assert_eq!(
         socket.send(b"x").unwrap_err(),
-        KernelError::Abi(Errno::ENETDOWN)
+        KernelError::Abi(Errno::EDESTADDRREQ)
     );
     assert_eq!(
         socket.recv(&mut [0u8; 1]).unwrap_err(),

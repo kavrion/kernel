@@ -410,6 +410,14 @@ pub fn readlink(path: &str) -> KernelResult<Vec<u8>> {
     let (mount, normalized) = mount_snapshot_current(&absolute)?;
     let creds = current_fs_credentials();
     let inode = walk_mount_nofollow_as(&mount, &normalized, &creds)?;
+    readlink_inode(inode.as_ref())
+}
+
+/// Read the target of an inode that must be a symbolic link.
+///
+/// Shared by path-based `readlink(2)` and `readlinkat(fd, "", ...)` on an
+/// `O_PATH|O_NOFOLLOW` descriptor.
+pub(crate) fn readlink_inode(inode: &dyn Inode) -> KernelResult<Vec<u8>> {
     if inode.file_type() != FileType::Symlink {
         return Err(KernelError::Abi(Errno::EINVAL));
     }

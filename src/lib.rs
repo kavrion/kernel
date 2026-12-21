@@ -40,9 +40,9 @@ pub mod vfs;
 pub mod virtio_9p;
 pub mod virtio_blk;
 pub(crate) mod virtio_gpu;
+mod virtio_modern;
 pub mod virtio_net;
 pub mod virtio_rng;
-mod virtio_modern;
 
 #[cfg(target_os = "none")]
 mod panic;
