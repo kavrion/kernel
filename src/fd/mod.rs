@@ -64,7 +64,7 @@ mod wrappers;
 #[cfg(test)]
 mod tests;
 
-pub use char::{fd_char_ioctl, fd_char_mmap};
+pub use char::{fd_block_ioctl, fd_char_ioctl, fd_char_mmap};
 #[cfg(test)]
 pub(crate) use dirent::{DIRENT_ALIGN, DIRENT_HEADER, DIRENT64_ALIGN, DIRENT64_HEADER};
 pub(crate) use dma_buf::{DmaBufObject, fd_dma_buf_get_active, fd_dma_buf_install_active};
@@ -93,6 +93,7 @@ pub use mount::{
     fd_open_tree_reference,
 };
 pub use namespace::{CLONE_NEWNS, CLONE_NEWUTS, NamespaceFd, fd_setns};
+pub(crate) use ops::parse_proc_fd_path;
 pub use ops::{
     FdFsClass, LARGE_READ_BYPASS, fd_access, fd_add_seals, fd_close, fd_close_all,
     fd_close_cloexec, fd_console_readable, fd_copy, fd_dir_path, fd_fallocate, fd_flock_target,

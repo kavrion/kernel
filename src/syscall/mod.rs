@@ -78,6 +78,7 @@ use fchdir::sys_fchdir;
 use flock::sys_flock;
 use fs::{
     sys_access, sys_chdir, sys_chmod, sys_chown, sys_chroot, sys_close, sys_creat, sys_dup,
+    sys_lchown,
     sys_dup2, sys_dup3, sys_faccessat, sys_faccessat2, sys_fallocate, sys_fchmod, sys_fchmodat,
     sys_fchmodat2, sys_fchown, sys_fchownat, sys_fcntl, sys_fstat, sys_fstatfs, sys_fsync,
     sys_ftruncate, sys_getcwd, sys_getdents, sys_getdents64, sys_linkat, sys_lstat, sys_mkdir,
@@ -461,7 +462,8 @@ fn dispatch_inner(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: 
         nr::FCHMOD => sys_fchmod(a1, a2),
         nr::FCHMODAT => sys_fchmodat(a1, a2, a3),
         nr::FCHMODAT2 => sys_fchmodat2(a1, a2, a3, a4),
-        nr::CHOWN | nr::LCHOWN => sys_chown(a1, a2, a3),
+        nr::CHOWN => sys_chown(a1, a2, a3),
+        nr::LCHOWN => sys_lchown(a1, a2, a3),
         nr::FCHOWN => sys_fchown(a1, a2, a3),
         nr::FCHOWNAT => sys_fchownat(a1, a2, a3, a4, a5),
         nr::FSYNC | nr::FDATASYNC => sys_fsync(a1),

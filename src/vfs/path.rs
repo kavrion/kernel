@@ -444,6 +444,18 @@ pub(crate) fn target_for_mutation(path: &str) -> KernelResult<InodeRef> {
     walk_mount_as(&mount, &normalized, &creds)
 }
 
+/// Resolve the final component of `path` without following a symlink and
+/// require it to be on a writable mount.
+pub(crate) fn target_for_mutation_nofollow(path: &str) -> KernelResult<InodeRef> {
+    let absolute = path::resolve_at("/", path)?;
+    let (mount, normalized) = mount_snapshot_current(&absolute)?;
+    if mount.flags().contains(MountFlags::RDONLY) {
+        return Err(KernelError::Abi(Errno::EROFS));
+    }
+    let creds = current_fs_credentials();
+    walk_mount_nofollow_as(&mount, &normalized, &creds)
+}
+
 /// Resolve the parent directory of `path` and require it to be writable.
 pub(crate) fn mutable_parent_with(
     path: &str,

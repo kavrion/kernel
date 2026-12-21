@@ -276,12 +276,21 @@ pub(super) fn drain_deferred_reap() {
     if !DEFERRED_REAP_PENDING.swap(false, Ordering::AcqRel) {
         return;
     }
-    let mut pending = [None; MAX_PROCESSES];
-    {
-        let mut queue = DEFERRED_REAP.lock();
-        core::mem::swap(&mut *queue, &mut pending);
-    }
-    for root in pending.into_iter().flatten() {
+    loop {
+        let root = {
+            let mut queue = DEFERRED_REAP.lock();
+            let mut found = None;
+            for slot in queue.iter_mut() {
+                if let Some(root) = slot.take() {
+                    found = Some(root);
+                    break;
+                }
+            }
+            found
+        };
+        let Some(root) = root else {
+            break;
+        };
         release_reaped(Some(root));
     }
 }

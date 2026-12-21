@@ -52,6 +52,8 @@ struct Interest {
     last_revents: i16,
     /// Descriptor counter (pipe bytes/eventfd count) observed last.
     last_counter: Option<u64>,
+    /// Socket activity generation observed last.
+    last_activity: Option<u64>,
     /// Disarmed by an `EPOLLONESHOT` delivery until `EPOLL_CTL_MOD`.
     oneshot_disabled: bool,
 }
@@ -154,6 +156,7 @@ fn epoll_target_is_pollable(slot: usize, fd: u64) -> bool {
                 is_mountinfo_path(&path)
                     || is_hostname_sysctl_path(&path)
                     || is_console_active_path(&path)
+                    || crate::fd::fd_is_tty(slot, fd) == Some(true)
             }
         },
         Ok(crate::fd::FdFsClass::Mount | crate::fd::FdFsClass::FsContext) => false,
@@ -214,6 +217,7 @@ pub fn fd_epoll_ctl(
                 edge_seen: false,
                 last_revents: 0,
                 last_counter: None,
+                last_activity: None,
                 oneshot_disabled: false,
             });
             Ok(())
@@ -235,6 +239,7 @@ pub fn fd_epoll_ctl(
                     edge_seen: false,
                     last_revents: 0,
                     last_counter: None,
+                    last_activity: None,
                     oneshot_disabled: false,
                 };
                 Ok(())
@@ -371,6 +376,7 @@ pub(crate) fn epoll_collect(slot: usize, state: &EpollState, maxevents: usize) -
             }
             interests[index].last_revents = 0;
             interests[index].last_counter = polled.counter;
+            interests[index].last_activity = polled.edge_activity;
             index += 1;
             continue;
         }
@@ -388,12 +394,17 @@ pub(crate) fn epoll_collect(slot: usize, state: &EpollState, maxevents: usize) -
                 }
                 _ => false,
             };
-            let fresh = !entry.edge_seen || revents_changed || counter_fresh;
+            let activity_fresh = match (entry.last_activity, polled.edge_activity) {
+                (Some(previous), Some(current)) => current != previous,
+                _ => false,
+            };
+            let fresh = !entry.edge_seen || revents_changed || counter_fresh || activity_fresh;
             // Always record what this registration observed so a counter that
             // only decreased (for example a pipe read that left bytes behind)
             // does not look like new data later.
             interests[index].last_revents = revents;
             interests[index].last_counter = polled.counter;
+            interests[index].last_activity = polled.edge_activity;
             if !fresh {
                 index += 1;
                 continue;

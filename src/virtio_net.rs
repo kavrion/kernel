@@ -21,20 +21,23 @@
 //! el dispositivo no usa buffers RX fusionables: cada recepción entrega una
 //! trama completa precedida por esa cabecera.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{Ordering, fence};
 
 use kernel_core::console::Console;
 use kernel_core::dma::DmaBuffer;
 use kernel_core::mem::PAGE_SIZE;
+use kernel_core::mmio::MmioRegion;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_drivers::driver::X86PortIo;
-use kernel_drivers::pci::{LegacyPciConfig, MAX_DEVICE, PciAddress, PciConfig};
+use kernel_drivers::pci::{LegacyPciConfig, PciAddress, PciConfig};
 use kernel_drivers::virtio::{
-    VIRTQ_AVAIL_ALIGN, VIRTQ_DESC_ALIGN, VIRTQ_DESC_F_WRITE, VirtqDesc, net, status,
+    VIRTQ_AVAIL_ALIGN, VIRTQ_DESC_ALIGN, VIRTQ_DESC_F_WRITE, VirtqDesc, feature, net, status,
 };
 use kernel_drivers::virtio_pci::LegacyVirtioPci;
+use kernel_drivers::virtio_pci_modern::{ModernVirtioPci, SplitQueue};
 use kernel_net::{MacAddr, NetDevice, NetdevFlags};
 
 /// Desplazamiento del registro de comandos PCI.
@@ -46,9 +49,7 @@ const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
 /// Desplazamiento de la configuración de BAR0.
 const PCI_BAR0: u16 = 0x10;
 /// `0xFFFF` es el vendor ID de "sin dispositivo".
-const PCI_NO_VENDOR: u16 = 0xffff;
 /// El driver solo escanea el bus 0 (bus raíz de q35).
-const PCI_BUS: u8 = 0;
 /// El último byte del registro legacy es `DEVICE_CONFIG + 8 - 1` (`0x1B`).
 const LEGACY_WINDOW_BYTES: u32 = 0x1c;
 
@@ -69,6 +70,8 @@ const MAX_QUEUE_SIZE: u16 = 256;
 const DMA_FRAMES: usize = 4;
 /// Tamaño de un buffer de datos RX o TX.
 const DATA_BUFFER_BYTES: usize = 2048;
+/// Cabecera `virtio_net_hdr_v1` (con `num_buffers`) que exige virtio 1.0.
+const MODERN_HEADER_SIZE: usize = 12;
 /// Presupuesto de polling para una transmisión.
 const MAX_POLL_ITERATIONS: u32 = 10_000_000;
 
@@ -206,11 +209,11 @@ const fn valid_frame_len(len: usize) -> bool {
 }
 
 /// Longitud del descriptor para una trama TX, o `None` si no cabe.
-fn tx_descriptor_len(frame_len: usize) -> Option<u32> {
+fn tx_descriptor_len(frame_len: usize, header_size: usize) -> Option<u32> {
     if !valid_frame_len(frame_len) {
         return None;
     }
-    let total = net::VIRTIO_NET_HDR_SIZE.checked_add(frame_len)?;
+    let total = header_size.checked_add(frame_len)?;
     if total > DATA_BUFFER_BYTES {
         return None;
     }
@@ -218,12 +221,12 @@ fn tx_descriptor_len(frame_len: usize) -> Option<u32> {
 }
 
 /// Longitud de trama de un completion del used ring, sin la cabecera.
-fn frame_len_from_used(used_len: u32) -> Option<usize> {
+fn frame_len_from_used(used_len: u32, header_size: usize) -> Option<usize> {
     let used_len = usize::try_from(used_len).ok()?;
-    if !(net::VIRTIO_NET_HDR_SIZE..=DATA_BUFFER_BYTES).contains(&used_len) {
+    if !(header_size..=DATA_BUFFER_BYTES).contains(&used_len) {
         return None;
     }
-    Some(used_len - net::VIRTIO_NET_HDR_SIZE)
+    Some(used_len - header_size)
 }
 
 /// Ensambla la MAC desde los dos dwords de configuración en el offset 0.
@@ -280,15 +283,17 @@ struct UsedElement {
 struct Queue {
     dma: DmaBuffer,
     layout: RingLayout,
+    header_size: usize,
     avail_idx: u16,
     last_used: u16,
 }
 
 impl Queue {
-    fn new(dma: DmaBuffer, layout: RingLayout) -> Self {
+    fn new(dma: DmaBuffer, layout: RingLayout, header_size: usize) -> Self {
         Self {
             dma,
             layout,
+            header_size,
             avail_idx: 0,
             last_used: 0,
         }
@@ -331,14 +336,22 @@ impl Queue {
 
     /// Escribe cabecera y trama en el buffer TX y publica el descriptor 0.
     fn submit_tx(&mut self, frame: &[u8]) -> KernelResult<()> {
-        let len = tx_descriptor_len(frame.len()).ok_or(KernelError::InvalidArgument)?;
+        let len = tx_descriptor_len(frame.len(), self.header_size)
+            .ok_or(KernelError::InvalidArgument)?;
+        let legacy = NetHeader::ZERO.to_bytes();
+        let modern = [0u8; MODERN_HEADER_SIZE];
+        let header: &[u8] = if self.header_size == net::VIRTIO_NET_HDR_SIZE {
+            &legacy
+        } else {
+            &modern
+        };
         checked(
             self.dma
-                .copy_in(self.layout.data, &NetHeader::ZERO.to_bytes()),
+                .copy_in(self.layout.data, &header[..self.header_size]),
         )?;
         checked(
             self.dma
-                .copy_in(self.layout.data + net::VIRTIO_NET_HDR_SIZE, frame),
+                .copy_in(self.layout.data + self.header_size, frame),
         )?;
         let base = self.dma.phys().get();
         let addr = base + self.layout.data as u64;
@@ -396,9 +409,61 @@ impl Queue {
     }
 }
 
+enum NetTransport {
+    Legacy(LegacyVirtioPci<X86PortIo>),
+    Modern {
+        transport: Box<ModernVirtioPci<MmioRegion>>,
+        rx: Box<SplitQueue>,
+        tx: Box<SplitQueue>,
+    },
+}
+
+impl NetTransport {
+    fn notify_rx(&mut self) -> KernelResult<()> {
+        match self {
+            Self::Legacy(transport) => {
+                transport.notify(RX_QUEUE);
+                Ok(())
+            }
+            Self::Modern { transport, rx, .. } => transport.notify(rx),
+        }
+    }
+
+    fn notify_tx(&mut self) -> KernelResult<()> {
+        match self {
+            Self::Legacy(transport) => {
+                transport.notify(TX_QUEUE);
+                Ok(())
+            }
+            Self::Modern { transport, tx, .. } => transport.notify(tx),
+        }
+    }
+
+    fn read_isr(&mut self) {
+        match self {
+            Self::Legacy(transport) => {
+                let _ = transport.read_isr();
+            }
+            Self::Modern { transport, .. } => {
+                let _ = transport.read_isr();
+            }
+        }
+    }
+
+    fn fail(&mut self) {
+        let value = status::ACKNOWLEDGE | status::DRIVER | status::FAILED;
+        match self {
+            Self::Legacy(transport) => transport.set_status(value),
+            Self::Modern { transport, .. } => {
+                let _ = transport.set_status(value);
+            }
+        }
+    }
+}
+
 /// Estado mutable del dispositivo serializado por el lock del driver.
 struct DeviceState {
-    transport: LegacyVirtioPci<X86PortIo>,
+    transport: NetTransport,
     rx: Queue,
     tx: Queue,
 }
@@ -407,12 +472,11 @@ impl DeviceState {
     fn send(&mut self, frame: &[u8]) -> KernelResult<()> {
         self.tx.submit_tx(frame)?;
         fence(Ordering::SeqCst);
-        self.transport.notify(TX_QUEUE);
+        self.transport.notify_tx()?;
         let result = self.tx.wait_tx();
-        let _ = self.transport.read_isr();
+        self.transport.read_isr();
         if result == Err(KernelError::Timeout) {
-            self.transport
-                .set_status(status::ACKNOWLEDGE | status::DRIVER | status::FAILED);
+            self.transport.fail();
         }
         result
     }
@@ -421,11 +485,10 @@ impl DeviceState {
         let Some(used) = self.rx.take_rx()? else {
             return Ok(None);
         };
-        let _ = self.transport.read_isr();
-
-        let result = match frame_len_from_used(used.len) {
+        self.transport.read_isr();
+        let result = match frame_len_from_used(used.len, self.rx.header_size) {
             Some(frame_len) if used.id == 0 && frame_len <= buf.len() => {
-                let offset = self.rx.layout.data + net::VIRTIO_NET_HDR_SIZE;
+                let offset = self.rx.layout.data + self.rx.header_size;
                 checked(self.rx.dma.copy_out(offset, &mut buf[..frame_len]))
                     .map(|()| Some(frame_len))
             }
@@ -437,7 +500,7 @@ impl DeviceState {
         // completion malformado nunca detengan la cola de recepción.
         self.rx.submit_rx()?;
         fence(Ordering::SeqCst);
-        self.transport.notify(RX_QUEUE);
+        self.transport.notify_rx()?;
         result
     }
 }
@@ -475,42 +538,28 @@ impl NetDevice for VirtioNet {
     }
 }
 
-/// Localiza la función legacy virtio-net en el bus 0.
-fn find_legacy_device(config: &LegacyPciConfig) -> KernelResult<PciAddress> {
-    for device in 0..=MAX_DEVICE {
-        let first = PciAddress::new(PCI_BUS, device, 0)?;
-        let vendor = config.vendor_id(first)?;
-        if vendor == PCI_NO_VENDOR {
-            continue;
-        }
-        let functions = if config.header_type(first)? & 0x80 != 0 {
-            8
-        } else {
-            1
-        };
-        for function in 0..functions {
-            let address = PciAddress::new(PCI_BUS, device, function)?;
-            if config.vendor_id(address)? != net::PCI_VENDOR_ID {
-                continue;
-            }
-            match config.device_id(address)? {
-                net::PCI_DEVICE_ID_LEGACY => return Ok(address),
-                net::PCI_DEVICE_ID_MODERN => {
-                    log("kernel: virtio-net modern not supported\n");
-                    return Err(KernelError::NotSupported);
-                }
-                _ => {}
-            }
-        }
-    }
-    Err(KernelError::NotFound)
+enum NetDeviceKind {
+    Legacy,
+    Modern,
 }
 
-/// Prueba e inicializa un dispositivo legacy virtio-net.
-fn probe() -> KernelResult<VirtioNet> {
-    let mut config = LegacyPciConfig;
-    let address = find_legacy_device(&config)?;
+/// Localiza la primera función virtio-net en la jerarquía PCI.
+fn find_device() -> KernelResult<(PciAddress, NetDeviceKind)> {
+    let device = crate::pci::find_first(|device| {
+        device.vendor == net::PCI_VENDOR_ID
+            && (device.device == net::PCI_DEVICE_ID_LEGACY
+                || device.device == net::PCI_DEVICE_ID_MODERN)
+    })?;
+    let kind = if device.device == net::PCI_DEVICE_ID_MODERN {
+        NetDeviceKind::Modern
+    } else {
+        NetDeviceKind::Legacy
+    };
+    Ok((device.address, kind))
+}
 
+fn probe_legacy(address: PciAddress) -> KernelResult<VirtioNet> {
+    let mut config = LegacyPciConfig;
     let bar = config.read32(address, PCI_BAR0)?;
     if bar & 1 == 0 {
         log("kernel: virtio-net io bar required\n");
@@ -529,8 +578,6 @@ fn probe() -> KernelResult<VirtioNet> {
         command | PCI_COMMAND_IO | PCI_COMMAND_BUS_MASTER,
     )?;
 
-    // Reserva ambas colas antes de tocar el dispositivo para que un fallo lo
-    // deje reseteado en vez de a medio configurar.
     let rx_dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DMA_FRAMES))
         .ok_or(KernelError::NoMemory)?;
     let tx_dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DMA_FRAMES))
@@ -540,9 +587,6 @@ fn probe() -> KernelResult<VirtioNet> {
     transport.set_status(0);
     transport.set_status(status::ACKNOWLEDGE | status::DRIVER);
 
-    // El transporte legacy tiene una sola página de features de 32 bits.
-    // Negocia solo la feature de MAC: no añade semántica de colas y hace válida
-    // la MAC de configuración.
     let offered = transport.device_features();
     transport.set_driver_features(offered & net::F_MAC);
 
@@ -579,18 +623,15 @@ fn probe() -> KernelResult<VirtioNet> {
     transport.set_queue_pfn(RX_QUEUE, (rx_dma.phys().get() >> 12) as u32);
     transport.set_queue_pfn(TX_QUEUE, (tx_dma.phys().get() >> 12) as u32);
 
-    // La MAC son los seis primeros bytes de la configuración del dispositivo;
-    // lee dos dwords y conserva los seis bytes bajos.
     let low = transport.read_device_config_u32(net::MAC_OFFSET);
     let high = transport.read_device_config_u32(net::MAC_OFFSET + 4);
     let mac = mac_from_config(low, high);
 
     transport.set_status(status::ACKNOWLEDGE | status::DRIVER | status::DRIVER_OK);
 
-    let mut rx = Queue::new(rx_dma, rx_layout);
-    let tx = Queue::new(tx_dma, tx_layout);
-    // Publica el primer buffer RX antes de volver: el dispositivo puede
-    // entregar una trama en cuanto DRIVER_OK queda escrito.
+    let header_size = net::VIRTIO_NET_HDR_SIZE;
+    let mut rx = Queue::new(rx_dma, rx_layout, header_size);
+    let tx = Queue::new(tx_dma, tx_layout, header_size);
     if let Err(error) = rx.submit_rx() {
         transport.set_status(0);
         return Err(error);
@@ -601,8 +642,98 @@ fn probe() -> KernelResult<VirtioNet> {
     Ok(VirtioNet {
         name: "eth0",
         mac,
+        state: SpinLock::new(DeviceState {
+            transport: NetTransport::Legacy(transport),
+            rx,
+            tx,
+        }),
+    })
+}
+
+fn probe_modern(address: PciAddress) -> KernelResult<VirtioNet> {
+    let mut modern = crate::virtio_modern::open(address)?;
+    modern.reset()?;
+    modern.set_status(status::ACKNOWLEDGE | status::DRIVER)?;
+    let _negotiated = modern.negotiate_features(
+        feature::VERSION_1 | u64::from(net::F_MAC),
+        true,
+    )?;
+    if modern.num_queues()? < 2 {
+        let _ = modern.reset();
+        return Err(KernelError::NotSupported);
+    }
+    let rx_max = modern.queue_max_size(RX_QUEUE)?;
+    let tx_max = modern.queue_max_size(TX_QUEUE)?;
+    let rx_size = crate::virtio_modern::pick_queue_size(rx_max, MAX_QUEUE_SIZE)
+        .ok_or(KernelError::NotSupported)?;
+    let tx_size = crate::virtio_modern::pick_queue_size(tx_max, MAX_QUEUE_SIZE)
+        .ok_or(KernelError::NotSupported)?;
+    let rx_layout = RingLayout::for_size(rx_size).ok_or(KernelError::NoMemory)?;
+    let tx_layout = RingLayout::for_size(tx_size).ok_or(KernelError::NoMemory)?;
+    let rx_dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DMA_FRAMES))
+        .ok_or(KernelError::NoMemory)?;
+    let tx_dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DMA_FRAMES))
+        .ok_or(KernelError::NoMemory)?;
+    if rx_layout.end > rx_dma.len() || tx_layout.end > tx_dma.len() {
+        let _ = modern.reset();
+        return Err(KernelError::NoMemory);
+    }
+    let rx_base = rx_dma.phys().get();
+    let tx_base = tx_dma.phys().get();
+    let rx_queue = crate::virtio_modern::build_queue(
+        RX_QUEUE,
+        rx_size,
+        rx_base,
+        rx_layout.descriptors,
+        rx_layout.available,
+        rx_layout.used,
+    )?;
+    let tx_queue = crate::virtio_modern::build_queue(
+        TX_QUEUE,
+        tx_size,
+        tx_base,
+        tx_layout.descriptors,
+        tx_layout.available,
+        tx_layout.used,
+    )?;
+    let rx_split = modern.setup_queue(&rx_queue)?;
+    let tx_split = modern.setup_queue(&tx_queue)?;
+    modern.set_status(
+        status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK,
+    )?;
+    let mut mac_bytes = [0u8; net::MAC_SIZE];
+    modern.read_device_config_slice(usize::from(net::MAC_OFFSET), &mut mac_bytes)?;
+    let mac = MacAddr::new(mac_bytes);
+
+    let header_size = MODERN_HEADER_SIZE;
+    let mut rx = Queue::new(rx_dma, rx_layout, header_size);
+    let tx = Queue::new(tx_dma, tx_layout, header_size);
+    let mut transport = NetTransport::Modern {
+        transport: Box::new(modern),
+        rx: Box::new(rx_split),
+        tx: Box::new(tx_split),
+    };
+    if let Err(error) = rx.submit_rx() {
+        transport.fail();
+        return Err(error);
+    }
+    fence(Ordering::SeqCst);
+    transport.notify_rx()?;
+
+    Ok(VirtioNet {
+        name: "eth0",
+        mac,
         state: SpinLock::new(DeviceState { transport, rx, tx }),
     })
+}
+
+/// Prueba e inicializa un dispositivo virtio-net legacy o moderno.
+fn probe() -> KernelResult<VirtioNet> {
+    let (address, kind) = find_device()?;
+    match kind {
+        NetDeviceKind::Legacy => probe_legacy(address),
+        NetDeviceKind::Modern => probe_modern(address),
+    }
 }
 
 /// Inicializa una sola vez el driver legacy virtio-net.

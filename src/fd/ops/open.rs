@@ -14,6 +14,22 @@ use super::super::fifo;
 use super::super::table::{CharObject, FdObject, FileObject, fd_insert, fd_object};
 use super::install_pty;
 
+/// Parse a logical path naming an open descriptor (`/proc/self/fd/N`,
+/// `/dev/fd/N`, `/dev/stdin|stdout|stderr` or `/proc/<current-pid>/fd/N`).
+pub(crate) fn parse_proc_fd_path(logical: &str, _current_pid: u64) -> Option<u64> {
+    match logical {
+        "/dev/stdin" => return Some(0),
+        "/dev/stdout" => return Some(1),
+        "/dev/stderr" => return Some(2),
+        _ => {}
+    }
+    let rest = logical.strip_prefix("/dev/fd/")?;
+    if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u64>().ok()
+}
+
 /// Open `path` with `flags` and install it in the first free descriptor.
 ///
 /// Linux numbers open files from the lowest free slot, including 0..=2 when
@@ -95,6 +111,19 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
         return fd_insert(
             slot,
             FdObject::Namespace(crate::fd::NamespaceFd::new(reference)),
+            flags.contains(OpenFlags::CLOEXEC),
+        );
+    }
+    let logical = crate::vfs::root_relative_global(fs_root.as_str(), &absolute)
+        .unwrap_or_else(|_| absolute.clone());
+    if let Some(target_fd) = parse_proc_fd_path(&logical, crate::process::current_pid()) {
+        if !crate::fd::fd_is_open(slot, target_fd) {
+            return Err(KernelError::Abi(Errno::ENOENT));
+        }
+        return super::super::dup::fd_dup_min(
+            slot,
+            target_fd,
+            0,
             flags.contains(OpenFlags::CLOEXEC),
         );
     }

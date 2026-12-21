@@ -16,7 +16,7 @@ use kernel_core::dma::DmaBuffer;
 use kernel_core::mem::PhysAddr;
 use kernel_core::mmio::MmioRegion;
 use kernel_core::{KernelError, KernelResult};
-use kernel_drivers::pci::{Bar, LegacyPciConfig, MAX_DEVICE, PciAddress, PciConfig};
+use kernel_drivers::pci::{Bar, LegacyPciConfig, PciAddress, PciConfig};
 use kernel_drivers::virtio::feature as virtio_feature;
 use kernel_drivers::virtio::{VirtioQueue, status};
 use kernel_drivers::virtio_input::{
@@ -33,7 +33,6 @@ use super::{InputDevice, InputInfo, MAX_NAME_BYTES};
 use crate::mmio_mapper::ActivePageTablesMapper;
 
 /// PCI bus scanned for the modern virtio-input function (q35 root bus).
-const PCI_BUS: u8 = 0;
 /// PCI command register offset.
 const PCI_COMMAND: u16 = 0x04;
 /// PCI command: respond to memory-space accesses.
@@ -41,39 +40,17 @@ const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 /// PCI command: become a bus master (needed for DMA).
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
 /// `0xffff` is the "no device" vendor id.
-const PCI_NO_VENDOR: u16 = 0xffff;
 
 /// Virtio feature bits requested by this driver: modern transport only.
 const INPUT_DRIVER_FEATURES: u64 = virtio_feature::VERSION_1;
 
-/// Locate every `1af4:1052` function on bus 0.
-fn find_modern_inputs(config: &LegacyPciConfig) -> KernelResult<Vec<PciAddress>> {
-    let mut addresses = Vec::new();
-    for device in 0..=MAX_DEVICE {
-        let first = PciAddress::new(PCI_BUS, device, 0)?;
-        if config.vendor_id(first)? == PCI_NO_VENDOR {
-            continue;
-        }
-        let functions = if config.header_type(first)? & 0x80 != 0 {
-            8
-        } else {
-            1
-        };
-        for function in 0..functions {
-            let address = PciAddress::new(PCI_BUS, device, function)?;
-            if config.vendor_id(address)? != virtio_input::PCI_VENDOR_ID {
-                continue;
-            }
-            if config.device_id(address)? == virtio_input::PCI_DEVICE_ID_MODERN {
-                addresses.push(address);
-            }
-        }
-    }
-    if addresses.is_empty() {
-        Err(KernelError::NotFound)
-    } else {
-        Ok(addresses)
-    }
+/// Locate every `1af4:1052` function in the PCI hierarchy.
+fn find_modern_inputs() -> KernelResult<Vec<PciAddress>> {
+    let devices = crate::pci::find_all(|device| {
+        device.vendor == virtio_input::PCI_VENDOR_ID
+            && device.device == virtio_input::PCI_DEVICE_ID_MODERN
+    })?;
+    Ok(devices.into_iter().map(|device| device.address).collect())
 }
 
 /// Enable memory-space decoding and bus mastering.
@@ -335,8 +312,7 @@ fn probe_at(address: PciAddress) -> KernelResult<(InputDevice, InputInfo)> {
 /// A single broken function does not hide the others; the first probe error
 /// is returned only when no device could be initialized.
 pub(super) fn probe_all() -> KernelResult<Vec<(InputDevice, InputInfo)>> {
-    let config = LegacyPciConfig;
-    let addresses = find_modern_inputs(&config)?;
+    let addresses = find_modern_inputs()?;
     let mut devices = Vec::new();
     let mut first_error = None;
     for address in addresses {

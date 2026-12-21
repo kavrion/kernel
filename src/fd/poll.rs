@@ -66,6 +66,9 @@ pub(crate) struct PollState {
     /// Pipe buffered bytes or eventfd counter. Other descriptors use `None`
     /// and rely on readiness transitions.
     pub counter: Option<u64>,
+    /// Monotonic socket activity generation for edge-triggered epoll. Unlike
+    /// `counter`, any change means a fresh edge for the reported direction.
+    pub edge_activity: Option<u64>,
 }
 
 /// Compute the readiness of `fd` for the requested `events`.
@@ -89,6 +92,7 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
         return PollState {
             revents: POLLNVAL,
             counter: None,
+            edge_activity: None,
         };
     };
     let mut entry = object.lock();
@@ -108,9 +112,11 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
                 0
             },
             counter: None,
+            edge_activity: None,
         };
     }
     let mut counter = None;
+    let mut edge_activity = None;
     let revents = match &mut *entry {
         FdObject::Console { read, write, .. } => {
             let mut revents = 0;
@@ -230,6 +236,7 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
         }
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => pty_revents(end.ready(), events),
         FdObject::Socket(socket) => {
+            edge_activity = socket.edge_activity();
             let readable = socket.readable();
             let writable = socket.writable();
             let mut revents = 0;
@@ -248,7 +255,11 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
         // readiness.
         FdObject::FsContext(_) | FdObject::Mount(_) | FdObject::DmaBuf(_) => 0,
     };
-    PollState { revents, counter }
+    PollState {
+        revents,
+        counter,
+        edge_activity,
+    }
 }
 
 /// Parser for a `name: <integer>` field in a `Debug` representation.

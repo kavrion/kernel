@@ -181,6 +181,7 @@ const NETLINK_EXT_ACK: u64 = 11;
 /// `NETLINK_GET_STRICT_CHK`.
 const NETLINK_GET_STRICT_CHK: u64 = 12;
 
+
 /// Resuelve el slot de descriptores del proceso actual.
 ///
 /// Los hilos comparten la tabla de su líder de grupo; los tests de host y el
@@ -999,14 +1000,16 @@ pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, add
     };
     match &*socket {
         NetSocket::Udp(socket) => {
-            if addr == 0 {
-                return Errno::ENOTCONN.as_i64();
-            }
-            let (ip, port) = match parse_sockaddr(addr, addrlen) {
-                Ok(value) => value,
-                Err(errno) => return errno.as_i64(),
+            let result = if addr == 0 {
+                socket.send(data)
+            } else {
+                let (ip, port) = match parse_sockaddr(addr, addrlen) {
+                    Ok(value) => value,
+                    Err(errno) => return errno.as_i64(),
+                };
+                socket.send_to((ip, port), data)
             };
-            match socket.send_to((ip, port), data) {
+            match result {
                 Ok(()) => len as i64,
                 Err(error) => error.as_errno().as_i64(),
             }

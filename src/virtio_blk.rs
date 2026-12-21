@@ -35,7 +35,7 @@ use kernel_core::mmio::MmioRegion;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_drivers::driver::X86PortIo;
-use kernel_drivers::pci::{Bar, LegacyPciConfig, MAX_DEVICE, PciAddress, PciConfig};
+use kernel_drivers::pci::{Bar, LegacyPciConfig, PciAddress, PciConfig};
 use kernel_drivers::virtio::feature as virtio_feature;
 use kernel_drivers::virtio::{
     VIRTQ_AVAIL_ALIGN, VIRTQ_DESC_ALIGN, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtioQueue,
@@ -62,9 +62,7 @@ const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
 /// BAR0 configuration offset.
 const PCI_BAR0: u16 = 0x10;
 /// `0xFFFF` is the "no device" vendor ID.
-const PCI_NO_VENDOR: u16 = 0xFFFF;
 /// The driver only scans bus 0 (q35 root bus).
-const PCI_BUS: u8 = 0;
 /// Highest legacy register byte is `DEVICE_CONFIG + 8 - 1` (`0x1B`).
 const LEGACY_WINDOW_BYTES: u32 = 0x1C;
 
@@ -110,7 +108,7 @@ const DESC_HEADER_FLAGS: u16 = VIRTQ_DESC_F_NEXT;
 /// Descriptor 2 (status byte) is device-writable and ends the chain.
 const DESC_STATUS_FLAGS: u16 = VIRTQ_DESC_F_WRITE;
 
-static VIRTIO_BLK: SpinLock<Option<VirtioBlk>> = SpinLock::new(None);
+static VIRTIO_BLKS: SpinLock<Vec<VirtioBlk>> = SpinLock::new(Vec::new());
 
 /// Virtio-blk transport bound to the device.
 enum BlkTransport {
@@ -542,32 +540,24 @@ enum BlkDeviceKind {
     Modern,
 }
 
-/// Locate the first virtio-blk function on bus 0.
-fn find_device(config: &LegacyPciConfig) -> KernelResult<(PciAddress, BlkDeviceKind)> {
-    for device in 0..=MAX_DEVICE {
-        let first = PciAddress::new(PCI_BUS, device, 0)?;
-        let vendor = config.vendor_id(first)?;
-        if vendor == PCI_NO_VENDOR {
-            continue;
-        }
-        let functions = if config.header_type(first)? & 0x80 != 0 {
-            8
-        } else {
-            1
-        };
-        for function in 0..functions {
-            let address = PciAddress::new(PCI_BUS, device, function)?;
-            if config.vendor_id(address)? != blk::PCI_VENDOR_ID {
-                continue;
-            }
-            match config.device_id(address)? {
-                blk::PCI_DEVICE_ID_LEGACY => return Ok((address, BlkDeviceKind::Legacy)),
-                blk::PCI_DEVICE_ID_MODERN => return Ok((address, BlkDeviceKind::Modern)),
-                _ => {}
-            }
-        }
-    }
-    Err(KernelError::NotFound)
+/// Locate every virtio-blk function anywhere in the PCI hierarchy.
+fn find_devices() -> KernelResult<Vec<(PciAddress, BlkDeviceKind)>> {
+    let devices = crate::pci::find_all(|device| {
+        device.vendor == blk::PCI_VENDOR_ID
+            && (device.device == blk::PCI_DEVICE_ID_LEGACY
+                || device.device == blk::PCI_DEVICE_ID_MODERN)
+    })?;
+    Ok(devices
+        .into_iter()
+        .map(|device| {
+            let kind = if device.device == blk::PCI_DEVICE_ID_LEGACY {
+                BlkDeviceKind::Legacy
+            } else {
+                BlkDeviceKind::Modern
+            };
+            (device.address, kind)
+        })
+        .collect())
 }
 
 /// Allocate the ring DMA window and the optional bulk payload buffer.
@@ -642,10 +632,9 @@ fn map_capability(
     MmioRegion::map(mapper, phys, u64::from(capability.length()))
 }
 
-/// Probe, initialize and self-test a legacy or modern virtio-blk device.
-fn probe() -> KernelResult<VirtioBlk> {
+/// Probe and initialize one legacy or modern virtio-blk device.
+fn probe_at(address: PciAddress, kind: BlkDeviceKind) -> KernelResult<VirtioBlk> {
     let mut config = LegacyPciConfig;
-    let (address, kind) = find_device(&config)?;
 
     let (dma, bulk) = allocate_dma()?;
     let (transport, layout, capacity, flush_supported) = match kind {
@@ -806,94 +795,95 @@ fn self_test(device: &mut VirtioBlk) {
     }
 }
 
-/// Initialize the legacy virtio-blk driver once.
+/// Initialize every virtio-blk device found in the PCI hierarchy.
 ///
-/// Returns `(bus, device, capacity_sectors)`. Repeated calls return the
-/// already initialized device without rescanning PCI or re-running the
-/// self-test. `NotFound` means no legacy device is present; `NotSupported`
-/// means a modern device was found or the legacy BAR is unusable.
-pub fn init() -> KernelResult<(u16, u16, u64)> {
-    let mut slot = VIRTIO_BLK.lock();
-    if let Some(device) = slot.as_ref() {
-        return Ok((
-            u16::from(device.bus),
-            u16::from(device.device),
-            device.capacity,
-        ));
+/// Returns `(bus, device, capacity_sectors)` for each bound disk in PCI scan
+/// order (`vda`, `vdb`, ...). Repeated calls return the already initialized
+/// devices without rescanning PCI or re-running the self-test. `NotFound`
+/// means no usable virtio-blk device is present.
+pub fn init_all() -> KernelResult<Vec<(u16, u16, u64)>> {
+    let mut slot = VIRTIO_BLKS.lock();
+    if !slot.is_empty() {
+        return Ok(slot
+            .iter()
+            .map(|device| (u16::from(device.bus), u16::from(device.device), device.capacity))
+            .collect());
     }
-
-    let mut device = probe()?;
-    self_test(&mut device);
-    let result = (
-        u16::from(device.bus),
-        u16::from(device.device),
-        device.capacity,
-    );
-    *slot = Some(device);
-    Ok(result)
-}
-
-/// Read `out.len()` bytes starting at `sector`.
-pub fn read_sectors(sector: u64, out: &mut [u8]) -> KernelResult<()> {
-    let mut slot = VIRTIO_BLK.lock();
-    match slot.as_mut() {
-        Some(device) => device.read_sectors(sector, out),
-        None => Err(KernelError::NotFound),
-    }
-}
-
-/// Write `data` starting at `sector`.
-pub fn write_sectors(sector: u64, data: &[u8]) -> KernelResult<()> {
-    let mut slot = VIRTIO_BLK.lock();
-    match slot.as_mut() {
-        Some(device) => device.write_sectors(sector, data),
-        None => Err(KernelError::NotFound),
-    }
-}
-
-/// Flush the device write cache to stable storage.
-pub fn flush() -> KernelResult<()> {
-    let mut slot = VIRTIO_BLK.lock();
-    match slot.as_mut() {
-        Some(device) => device.flush(),
-        None => Err(KernelError::NotFound),
-    }
-}
-
-/// Device capacity in 512-byte sectors.
-pub fn capacity_sectors() -> KernelResult<u64> {
-    let slot = VIRTIO_BLK.lock();
-    match slot.as_ref() {
-        Some(device) => Ok(device.capacity),
-        None => Err(KernelError::NotFound),
-    }
-}
-
-/// Registra `vda` y sus particiones primarias (`vda1`, `vda3`, ...) en devfs.
-///
-/// El disco completo se registra primero, de modo que un disco sin tabla de
-/// particiones sigue exponiendo `/dev/vda`. Los errores al parsear la tabla se
-/// registran y dejan el nodo del disco completo; no hacen fallar el arranque.
-/// Devuelve los nombres en orden de registro, listos para el log de boot.
-pub fn register_block_devices(capacity: u64) -> KernelResult<Vec<String>> {
-    if capacity == 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    let whole_size = capacity
-        .checked_mul(BLOCK_SECTOR_SIZE)
-        .ok_or(KernelError::InvalidArgument)?;
-    let whole: Arc<dyn BlockDevice> = Arc::new(VirtioBlockDevice);
-    devfs::register_block_device("vda", Arc::clone(&whole), whole_size, false)?;
-
-    let mut names = Vec::new();
-    names.push(String::from("vda"));
-    let partitions = match read_partitions_with_capacity(whole.as_ref(), Some(capacity)) {
-        Ok(partitions) => partitions,
-        Err(_) => {
-            log("kernel: block partition table error\n");
-            return Ok(names);
+    let targets = find_devices()?;
+    let mut probed = Vec::new();
+    let mut last_error = KernelError::NotFound;
+    for (address, kind) in targets {
+        match probe_at(address, kind) {
+            Ok(mut device) => {
+                self_test(&mut device);
+                probed.push(device);
+            }
+            Err(error) => {
+                last_error = error;
+                log("kernel: virtio-blk error\n");
+            }
         }
+    }
+    if probed.is_empty() {
+        return Err(last_error);
+    }
+    *slot = probed;
+    Ok(slot
+        .iter()
+        .map(|device| (u16::from(device.bus), u16::from(device.device), device.capacity))
+        .collect())
+}
+
+/// Read `out.len()` bytes starting at `sector` on disk `index`.
+pub fn read_sectors(index: usize, sector: u64, out: &mut [u8]) -> KernelResult<()> {
+    let mut slot = VIRTIO_BLKS.lock();
+    let device = slot.get_mut(index).ok_or(KernelError::NotFound)?;
+    device.read_sectors(sector, out)
+}
+
+/// Write `data` starting at `sector` on disk `index`.
+pub fn write_sectors(index: usize, sector: u64, data: &[u8]) -> KernelResult<()> {
+    let mut slot = VIRTIO_BLKS.lock();
+    let device = slot.get_mut(index).ok_or(KernelError::NotFound)?;
+    device.write_sectors(sector, data)
+}
+
+/// Flush the write cache of disk `index`.
+pub fn flush(index: usize) -> KernelResult<()> {
+    let mut slot = VIRTIO_BLKS.lock();
+    let device = slot.get_mut(index).ok_or(KernelError::NotFound)?;
+    device.flush()
+}
+
+/// Device capacity in 512-byte sectors for disk `index`.
+pub fn capacity_sectors(index: usize) -> KernelResult<u64> {
+    let slot = VIRTIO_BLKS.lock();
+    slot.get(index)
+        .map(|device| device.capacity)
+        .ok_or(KernelError::NotFound)
+}
+
+fn is_partition_of(name: &str, disk: &str) -> bool {
+    name.strip_prefix(disk)
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Re-read the partition table of disk `index`, replacing its `/dev/<disk>N`
+/// nodes. Called from `BLKRRPART` (`partprobe`/`blockdev --rereadpt`).
+pub fn reread_partitions(index: usize) -> KernelResult<()> {
+    let capacity = capacity_sectors(index)?;
+    let Some(disk) = disk_name(index) else {
+        return Err(KernelError::InvalidArgument);
     };
+    let stale: Vec<String> = devfs::block_device_names()
+        .into_iter()
+        .filter(|name| is_partition_of(name, &disk))
+        .collect();
+    for name in stale {
+        let _ = devfs::unregister_block_device(&name);
+    }
+    let whole: Arc<dyn BlockDevice> = Arc::new(VirtioBlockDevice::new(index));
+    let partitions = read_partitions_with_capacity(whole.as_ref(), Some(capacity))?;
     for partition in partitions {
         let Ok(device) =
             PartitionDevice::new(Arc::clone(&whole), partition.start_lba, partition.sectors)
@@ -903,11 +893,73 @@ pub fn register_block_devices(capacity: u64) -> KernelResult<Vec<String>> {
         let Some(size) = partition.sectors.checked_mul(BLOCK_SECTOR_SIZE) else {
             continue;
         };
-        let name = format!("vda{}", partition.index);
+        let name = format!("{}{}", disk, partition.index);
         let block_device: Arc<dyn BlockDevice> = Arc::new(device);
-        if devfs::register_block_device(&name, block_device, size, false).is_ok() {
-            names.push(name);
+        let _ = devfs::register_block_device(&name, block_device, size, false);
+    }
+    Ok(())
+}
+
+/// Linux-style virtio-blk disk name for `index` (`vda`, `vdb`, ...).
+fn disk_name(index: usize) -> Option<String> {
+    let letter = u8::try_from(index).ok()?.checked_add(b'a')?;
+    if letter > b'z' {
+        return None;
+    }
+    Some(format!("vd{}", letter as char))
+}
+
+/// Register every initialized virtio-blk disk and its primary partitions in
+/// devfs as `vda`, `vda1`, ..., `vdb`, ... in PCI scan order.
+pub fn register_block_devices() -> KernelResult<Vec<String>> {
+    let capacities: Vec<u64> = {
+        let slot = VIRTIO_BLKS.lock();
+        slot.iter().map(|device| device.capacity).collect()
+    };
+    if capacities.is_empty() {
+        return Err(KernelError::NotFound);
+    }
+    let mut names = Vec::new();
+    for (index, &capacity) in capacities.iter().enumerate() {
+        let Some(name) = disk_name(index) else {
+            continue;
+        };
+        if capacity == 0 {
+            continue;
         }
+        let whole_size = capacity
+            .checked_mul(BLOCK_SECTOR_SIZE)
+            .ok_or(KernelError::InvalidArgument)?;
+        let whole: Arc<dyn BlockDevice> = Arc::new(VirtioBlockDevice::new(index));
+        if devfs::register_block_device(&name, Arc::clone(&whole), whole_size, false).is_err() {
+            continue;
+        }
+        names.push(name.clone());
+        let partitions = match read_partitions_with_capacity(whole.as_ref(), Some(capacity)) {
+            Ok(partitions) => partitions,
+            Err(_) => {
+                log("kernel: block partition table error\n");
+                continue;
+            }
+        };
+        for partition in partitions {
+            let Ok(device) =
+                PartitionDevice::new(Arc::clone(&whole), partition.start_lba, partition.sectors)
+            else {
+                continue;
+            };
+            let Some(size) = partition.sectors.checked_mul(BLOCK_SECTOR_SIZE) else {
+                continue;
+            };
+            let partition_name = format!("{}{}", name, partition.index);
+            let block_device: Arc<dyn BlockDevice> = Arc::new(device);
+            if devfs::register_block_device(&partition_name, block_device, size, false).is_ok() {
+                names.push(partition_name);
+            }
+        }
+    }
+    if names.is_empty() {
+        return Err(KernelError::NotFound);
     }
     Ok(names)
 }

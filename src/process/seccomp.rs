@@ -386,15 +386,18 @@ pub(crate) fn set_no_new_privs() -> KernelResult<()> {
 /// Install a verified filter program, optionally across the thread group.
 pub(crate) fn install_filter(filter: Vec<SockFilter>, tsync: bool) -> KernelResult<()> {
     let program: Arc<[SockFilter]> = Arc::from(filter);
-    let (slots, count) = if tsync {
-        crate::process::current_tgid_slots()
+    let slots = if tsync {
+        crate::process::current_tgid_slots()?
     } else {
-        let mut slots = [0usize; MAX_PROCESSES];
-        slots[0] = current_slot();
-        (slots, 1)
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(1)
+            .map_err(|_| KernelError::NoMemory)?;
+        slots.push(current_slot());
+        slots
     };
     let mut guard = SECCOMP.lock();
-    for slot in &slots[..count] {
+    for slot in &slots {
         let entry = guard.get_mut(*slot).ok_or(KernelError::InvalidArgument)?;
         let state = entry.get_or_insert_with(|| SeccompSlot::new(false));
         state.filters.push(Arc::clone(&program));

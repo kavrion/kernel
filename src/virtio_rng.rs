@@ -15,6 +15,7 @@
 //! Every request is serialized by the global spin lock, so only one descriptor
 //! chain is in flight at a time.
 
+use alloc::boxed::Box;
 use core::sync::atomic::{Ordering, fence};
 
 use kernel_core::console::Console;
@@ -23,11 +24,13 @@ use kernel_core::mem::PAGE_SIZE;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_drivers::driver::X86PortIo;
-use kernel_drivers::pci::{LegacyPciConfig, MAX_DEVICE, PciAddress, PciConfig};
+use kernel_drivers::pci::{LegacyPciConfig, PciAddress, PciConfig};
 use kernel_drivers::virtio::{
-    VIRTQ_AVAIL_ALIGN, VIRTQ_DESC_ALIGN, VIRTQ_DESC_F_WRITE, VirtqDesc, status,
+    VIRTQ_AVAIL_ALIGN, VIRTQ_DESC_ALIGN, VIRTQ_DESC_F_WRITE, VirtqDesc, feature, status,
 };
 use kernel_drivers::virtio_pci::LegacyVirtioPci;
+use kernel_drivers::virtio_pci_modern::{ModernVirtioPci, SplitQueue};
+use kernel_core::mmio::MmioRegion;
 
 /// PCI command register offset.
 const PCI_COMMAND: u16 = 0x04;
@@ -38,7 +41,6 @@ const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
 /// BAR0 configuration offset.
 const PCI_BAR0: u16 = 0x10;
 /// `0xFFFF` is the "no device" vendor ID.
-const PCI_NO_VENDOR: u16 = 0xffff;
 /// PCI vendor ID for virtio devices.
 const PCI_VENDOR_ID: u16 = 0x1af4;
 /// Legacy PCI device ID for virtio-rng (`0x1000 + type - 1`).
@@ -46,7 +48,6 @@ const PCI_DEVICE_ID_LEGACY: u16 = 0x1005;
 /// Modern PCI device ID for virtio-rng (`0x1040 + type`).
 const PCI_DEVICE_ID_MODERN: u16 = 0x1044;
 /// The driver only scans bus 0 (q35 root bus).
-const PCI_BUS: u8 = 0;
 /// The legacy window ends after `DEVICE_CONFIG + 8 - 1` (`0x1B`).
 const LEGACY_WINDOW_BYTES: u32 = 0x1c;
 
@@ -83,9 +84,50 @@ const DESC_DATA_FLAGS: u16 = VIRTQ_DESC_F_WRITE;
 
 static VIRTIO_RNG: SpinLock<Option<VirtioRng>> = SpinLock::new(None);
 
-/// A bound legacy virtio-rng device.
+enum RngTransport {
+    Legacy(LegacyVirtioPci<X86PortIo>),
+    Modern {
+        transport: Box<ModernVirtioPci<MmioRegion>>,
+        split: Box<SplitQueue>,
+    },
+}
+
+impl RngTransport {
+    fn notify(&mut self, queue: u16) -> KernelResult<()> {
+        match self {
+            Self::Legacy(transport) => {
+                transport.notify(queue);
+                Ok(())
+            }
+            Self::Modern { transport, split } => transport.notify(split),
+        }
+    }
+
+    fn read_isr(&mut self) {
+        match self {
+            Self::Legacy(transport) => {
+                let _ = transport.read_isr();
+            }
+            Self::Modern { transport, .. } => {
+                let _ = transport.read_isr();
+            }
+        }
+    }
+
+    fn fail(&mut self) {
+        let value = status::ACKNOWLEDGE | status::DRIVER | status::FAILED;
+        match self {
+            Self::Legacy(transport) => transport.set_status(value),
+            Self::Modern { transport, .. } => {
+                let _ = transport.set_status(value);
+            }
+        }
+    }
+}
+
+/// A bound virtio-rng device.
 struct VirtioRng {
-    transport: LegacyVirtioPci<X86PortIo>,
+    transport: RngTransport,
     dma: DmaBuffer,
     layout: RingLayout,
     avail_idx: u16,
@@ -224,8 +266,7 @@ impl VirtioRng {
                 .write_u16(self.layout.available + AVAIL_IDX, self.avail_idx),
         )?;
         fence(Ordering::SeqCst);
-        self.transport.notify(QUEUE_INDEX);
-        Ok(())
+        self.transport.notify(QUEUE_INDEX)
     }
 
     /// Poll the used ring until the device completes the request and copy the
@@ -241,8 +282,7 @@ impl VirtioRng {
         while used == self.last_used {
             spins += 1;
             if spins >= MAX_POLL_ITERATIONS {
-                self.transport
-                    .set_status(status::ACKNOWLEDGE | status::DRIVER | status::FAILED);
+                self.transport.fail();
                 return Err(KernelError::Timeout);
             }
             core::hint::spin_loop();
@@ -261,9 +301,9 @@ impl VirtioRng {
         let len = checked(self.dma.read_u32(element + 4))?;
         self.last_used = used;
 
-        // The legacy ISR is read-to-clear; no IRQ is routed, but clearing it
-        // keeps the PCI interrupt line deasserted.
-        let _ = self.transport.read_isr();
+        // The ISR is read-to-clear; no IRQ is routed, but clearing it keeps
+        // the PCI interrupt line deasserted.
+        self.transport.read_isr();
 
         if id != 0 || len != out.len() as u32 {
             return Err(KernelError::Corrupted);
@@ -280,42 +320,28 @@ impl VirtioRng {
     }
 }
 
-/// Locate the legacy virtio-rng function on bus 0.
-fn find_legacy_device(config: &LegacyPciConfig) -> KernelResult<PciAddress> {
-    for device in 0..=MAX_DEVICE {
-        let first = PciAddress::new(PCI_BUS, device, 0)?;
-        let vendor = config.vendor_id(first)?;
-        if vendor == PCI_NO_VENDOR {
-            continue;
-        }
-        let functions = if config.header_type(first)? & 0x80 != 0 {
-            8
-        } else {
-            1
-        };
-        for function in 0..functions {
-            let address = PciAddress::new(PCI_BUS, device, function)?;
-            if config.vendor_id(address)? != PCI_VENDOR_ID {
-                continue;
-            }
-            match config.device_id(address)? {
-                PCI_DEVICE_ID_LEGACY => return Ok(address),
-                PCI_DEVICE_ID_MODERN => {
-                    log("kernel: virtio-rng modern not supported\n");
-                    return Err(KernelError::NotSupported);
-                }
-                _ => {}
-            }
-        }
-    }
-    Err(KernelError::NotFound)
+enum RngDeviceKind {
+    Legacy,
+    Modern,
 }
 
-/// Probe, initialize and publish a legacy virtio-rng device.
-fn probe() -> KernelResult<VirtioRng> {
-    let mut config = LegacyPciConfig;
-    let address = find_legacy_device(&config)?;
+/// Locate the first virtio-rng function anywhere in the PCI hierarchy.
+fn find_device() -> KernelResult<(PciAddress, RngDeviceKind)> {
+    let device = crate::pci::find_first(|device| {
+        device.vendor == PCI_VENDOR_ID
+            && (device.device == PCI_DEVICE_ID_LEGACY
+                || device.device == PCI_DEVICE_ID_MODERN)
+    })?;
+    let kind = if device.device == PCI_DEVICE_ID_MODERN {
+        RngDeviceKind::Modern
+    } else {
+        RngDeviceKind::Legacy
+    };
+    Ok((device.address, kind))
+}
 
+fn probe_legacy(address: PciAddress) -> KernelResult<VirtioRng> {
+    let mut config = LegacyPciConfig;
     let bar = config.read32(address, PCI_BAR0)?;
     if bar & 1 == 0 {
         log("kernel: virtio-rng io bar required\n");
@@ -334,7 +360,6 @@ fn probe() -> KernelResult<VirtioRng> {
         command | PCI_COMMAND_IO | PCI_COMMAND_BUS_MASTER,
     )?;
 
-    // Allocate before touching the device so a failure leaves it reset.
     let dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DMA_FRAMES))
         .ok_or(KernelError::NoMemory)?;
 
@@ -342,7 +367,6 @@ fn probe() -> KernelResult<VirtioRng> {
     transport.set_status(0);
     transport.set_status(status::ACKNOWLEDGE | status::DRIVER);
 
-    // Legacy devices expose a single 32-bit feature page; negotiate none.
     let _device_features = transport.device_features();
     transport.set_driver_features(0);
 
@@ -366,12 +390,61 @@ fn probe() -> KernelResult<VirtioRng> {
     transport.set_status(status::ACKNOWLEDGE | status::DRIVER | status::DRIVER_OK);
 
     Ok(VirtioRng {
-        transport,
+        transport: RngTransport::Legacy(transport),
         dma,
         layout,
         avail_idx: 0,
         last_used: 0,
     })
+}
+
+fn probe_modern(address: PciAddress) -> KernelResult<VirtioRng> {
+    let mut modern = crate::virtio_modern::open(address)?;
+    modern.reset()?;
+    modern.set_status(status::ACKNOWLEDGE | status::DRIVER)?;
+    let _ = modern.negotiate_features(feature::VERSION_1, true)?;
+    let max_size = modern.queue_max_size(QUEUE_INDEX)?;
+    let size = crate::virtio_modern::pick_queue_size(max_size, MAX_QUEUE_SIZE)
+        .ok_or(KernelError::NotSupported)?;
+    let layout = RingLayout::for_size(size).ok_or(KernelError::NoMemory)?;
+    let dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DMA_FRAMES))
+        .ok_or(KernelError::NoMemory)?;
+    if layout.end > dma.len() {
+        let _ = modern.reset();
+        return Err(KernelError::NoMemory);
+    }
+    let base = dma.phys().get();
+    let queue = crate::virtio_modern::build_queue(
+        QUEUE_INDEX,
+        size,
+        base,
+        layout.descriptors,
+        layout.available,
+        layout.used,
+    )?;
+    let split = modern.setup_queue(&queue)?;
+    modern.set_status(
+        status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK,
+    )?;
+    Ok(VirtioRng {
+        transport: RngTransport::Modern {
+            transport: Box::new(modern),
+            split: Box::new(split),
+        },
+        dma,
+        layout,
+        avail_idx: 0,
+        last_used: 0,
+    })
+}
+
+/// Probe, initialize and publish a legacy or modern virtio-rng device.
+fn probe() -> KernelResult<VirtioRng> {
+    let (address, kind) = find_device()?;
+    match kind {
+        RngDeviceKind::Legacy => probe_legacy(address),
+        RngDeviceKind::Modern => probe_modern(address),
+    }
 }
 
 /// Initialize the legacy virtio-rng driver once.

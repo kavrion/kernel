@@ -61,6 +61,10 @@ impl Inode for OverlayBackingInode {
         atime() -> Timespec;
         mtime() -> Timespec;
         ctime() -> Timespec;
+        rdev() -> u64;
+        cache_id() -> Option<kernel_fs::vfs::CacheId>;
+        cache_sharable() -> bool;
+        shared_writable() -> bool;
     }
     delegate_child! {
         lookup(name: &str) -> KernelResult<InodeRef>;
@@ -81,6 +85,9 @@ impl Inode for OverlayBackingInode {
         truncate(size: u64) -> KernelResult<()>;
         sync() -> KernelResult<()>;
         statfs() -> KernelResult<kernel_fs::vfs::StatFs>;
+        get_xattr(name: &str) -> KernelResult<Arc<[u8]>>;
+        set_xattr(name: &str, value: &[u8], flags: u32) -> KernelResult<()>;
+        remove_xattr(name: &str) -> KernelResult<()>;
     }
 
     fn list_xattrs(&self) -> KernelResult<Vec<String>> {

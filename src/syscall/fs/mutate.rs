@@ -312,6 +312,22 @@ pub(crate) fn sys_chown(ptr: u64, uid: u64, gid: u64) -> i64 {
     }
 }
 
+/// `lchown(path, uid, gid)`: change ownership without following a final symlink.
+pub(crate) fn sys_lchown(ptr: u64, uid: u64, gid: u64) -> i64 {
+    let path = match read_path(ptr) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = match resolve_user_path_nofollow(&path) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::vfs::target_for_mutation_nofollow(&absolute) {
+        Ok(inode) => apply_owner(&*inode, uid, gid),
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
 /// `fchown(fd, uid, gid)`.
 pub(crate) fn sys_fchown(fd: u64, uid: u64, gid: u64) -> i64 {
     let slot = crate::process::current_index().unwrap_or(0);
@@ -348,12 +364,17 @@ pub(crate) fn sys_fchownat(dirfd: u64, ptr: u64, uid: u64, gid: u64, flags: u64)
             Err(error) => error.as_errno().as_i64(),
         };
     }
-    let absolute = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-        resolve_dirfd_nofollow(decode_dirfd(dirfd), &path)
-    } else {
-        resolve_dirfd(decode_dirfd(dirfd), &path)
-    };
-    let absolute = match absolute {
+    if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        let absolute = match resolve_dirfd_nofollow(decode_dirfd(dirfd), &path) {
+            Ok(path) => path,
+            Err(errno) => return errno.as_i64(),
+        };
+        return match crate::vfs::target_for_mutation_nofollow(&absolute) {
+            Ok(inode) => apply_owner(&*inode, uid, gid),
+            Err(error) => error.as_errno().as_i64(),
+        };
+    }
+    let absolute = match resolve_dirfd(decode_dirfd(dirfd), &path) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
@@ -443,7 +464,12 @@ pub(crate) fn sys_utimensat(dirfd: u64, ptr: u64, times_ptr: u64, flags: u64) ->
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    match crate::vfs::set_times(&absolute, atime, mtime) {
+    let result = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        crate::vfs::set_times_nofollow(&absolute, atime, mtime)
+    } else {
+        crate::vfs::set_times(&absolute, atime, mtime)
+    };
+    match result {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }

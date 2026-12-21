@@ -18,7 +18,7 @@ use kernel_fs::partition::read_partitions_with_capacity;
 use kernel_fs::path;
 use kernel_fs::tmpfs::Tmpfs;
 use kernel_fs::vfs::InodeRef;
-use kernel_fs::{Cgroup2Fs, DevFs, DevPtsFs, OverlayFs, ProcFs, SysFs, VFatFs};
+use kernel_fs::{Cgroup2Fs, DevFs, DevPtsFs, Iso9660Fs, OverlayFs, ProcFs, SquashFs, SysFs, VFatFs};
 
 use crate::vfs::backing::OverlayBackingInode;
 use crate::vfs::mutate::mkdir;
@@ -332,8 +332,44 @@ pub fn mount_with_data(
         }
         "ext4" => {
             let device = block_device_from_source(source)?;
-            let filesystem = Ext4Fs::new(device)?;
+            let filesystem = Ext4Fs::new_deferred(device)?;
             with_vfs(|vfs| vfs.mount_fs(&target, &filesystem, source, mount_flags))
+        }
+        "iso9660" | "iso" => {
+            let device = block_device_from_source(source)?;
+            let filesystem = Iso9660Fs::new(device)?;
+            with_vfs(|vfs| {
+                vfs.mount_fs(
+                    &target,
+                    &filesystem,
+                    source,
+                    mount_flags | MountFlags::RDONLY,
+                )
+            })
+        }
+        "squashfs" => {
+            let device = block_device_from_source(source)?;
+            let filesystem = SquashFs::new(device)?;
+            with_vfs(|vfs| {
+                vfs.mount_fs(
+                    &target,
+                    &filesystem,
+                    source,
+                    mount_flags | MountFlags::RDONLY,
+                )
+            })
+        }
+        "overlay" => {
+            let options = parse_overlay_options(data)?;
+            let lower = inode_at(&options.lower)?;
+            let upper = inode_at(&options.upper)?;
+            let work = inode_at(&options.work)?;
+            let overlay = OverlayFs::new(
+                OverlayBackingInode::wrap(lower),
+                OverlayBackingInode::wrap(upper),
+                OverlayBackingInode::wrap(work),
+            )?;
+            with_vfs(|vfs| vfs.mount_fs(&target, &overlay, source, mount_flags))
         }
         "vfat" | "msdos" | "fat" => {
             let device = block_device_from_source(source)?;
@@ -341,6 +377,43 @@ pub fn mount_with_data(
             with_vfs(|vfs| vfs.mount_fs(&target, &filesystem, source, mount_flags))
         }
         _ => Err(KernelError::Abi(Errno::ENODEV)),
+    })
+}
+
+struct OverlayOptions {
+    lower: String,
+    upper: String,
+    work: String,
+}
+
+fn parse_overlay_options(data: &str) -> KernelResult<OverlayOptions> {
+    let mut lower = None;
+    let mut upper = None;
+    let mut work = None;
+    for item in data.split(',') {
+        if item.is_empty() {
+            continue;
+        }
+        let (key, value) = item.split_once('=').ok_or(KernelError::InvalidArgument)?;
+        if value.is_empty() {
+            return Err(KernelError::InvalidArgument);
+        }
+        match key {
+            "lowerdir" => {
+                if value.contains(':') {
+                    return Err(KernelError::NotSupported);
+                }
+                lower = Some(String::from(value));
+            }
+            "upperdir" => upper = Some(String::from(value)),
+            "workdir" => work = Some(String::from(value)),
+            _ => return Err(KernelError::NotSupported),
+        }
+    }
+    Ok(OverlayOptions {
+        lower: lower.ok_or(KernelError::InvalidArgument)?,
+        upper: upper.ok_or(KernelError::InvalidArgument)?,
+        work: work.ok_or(KernelError::InvalidArgument)?,
     })
 }
 

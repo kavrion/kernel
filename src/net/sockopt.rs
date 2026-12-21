@@ -106,6 +106,9 @@ pub const IP_TOS: u64 = 1;
 pub const IP_RETOPTS: u64 = 7;
 /// `IP_PKTINFO` (stored; ancillary data is not delivered yet).
 pub const IP_PKTINFO: u64 = 8;
+/// `IP_RECVERR` (accepted so glibc/NetworkManager DNS sockets open; queued
+/// asynchronous errors are not delivered yet).
+pub const IP_RECVERR: u64 = 11;
 /// `IP_RECVTTL` (stored; TTL ancillary data is not delivered yet).
 pub const IP_RECVTTL: u64 = 12;
 /// `IPPROTO_TCP` option level.
@@ -118,6 +121,8 @@ pub const TCP_KEEPIDLE: u64 = 4;
 pub const TCP_KEEPINTVL: u64 = 5;
 /// `TCP_KEEPCNT`.
 pub const TCP_KEEPCNT: u64 = 6;
+/// `TCP_USER_TIMEOUT` (milliseconds; stored as a compatibility hint).
+pub const TCP_USER_TIMEOUT: u64 = 18;
 /// Largest device name stored by `SO_BINDTODEVICE` (`IFNAMSIZ`).
 pub const IFNAMSIZ: usize = 16;
 
@@ -206,9 +211,11 @@ pub struct SockOptions {
     keepidle: i32,
     keepintvl: i32,
     keepcnt: i32,
+    user_timeout: i32,
     bind_device: [u8; IFNAMSIZ],
     bind_device_len: u8,
     recvttl: bool,
+    recverr: bool,
     retopts: bool,
     pktinfo: bool,
 }
@@ -243,9 +250,11 @@ impl SockOptions {
             keepidle: 7200,
             keepintvl: 75,
             keepcnt: 9,
+            user_timeout: 0,
             bind_device: [0; IFNAMSIZ],
             bind_device_len: 0,
             recvttl: false,
+            recverr: false,
             retopts: false,
             pktinfo: false,
         }
@@ -266,10 +275,11 @@ impl SockOptions {
                 | SO_TIMESTAMPING_NEW | SO_PRIORITY,
             ) => Ok(SOCKOPT_INT_LEN),
             (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => Ok(SOCKOPT_TIMEVAL_LEN),
-            (IPPROTO_TCP, TCP_NODELAY | TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT) if is_tcp => {
-                Ok(SOCKOPT_INT_LEN)
-            }
-            (IPPROTO_IP, IP_TOS | IP_RECVTTL | IP_RETOPTS | IP_PKTINFO) => Ok(SOCKOPT_INT_LEN),
+            (
+                IPPROTO_TCP,
+                TCP_NODELAY | TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT | TCP_USER_TIMEOUT,
+            ) if is_tcp => Ok(SOCKOPT_INT_LEN),
+            (IPPROTO_IP, IP_TOS | IP_RECVERR | IP_RECVTTL | IP_RETOPTS | IP_PKTINFO) => Ok(SOCKOPT_INT_LEN),
             _ => Err(Errno::ENOPROTOOPT),
         }
     }
@@ -349,8 +359,16 @@ impl SockOptions {
                     _ => self.keepcnt = value,
                 }
             }
+            (IPPROTO_TCP, TCP_USER_TIMEOUT) if is_tcp => {
+                let value = integer(value)?;
+                if value < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                self.user_timeout = value;
+            }
             (IPPROTO_IP, IP_TOS) => self.tos = integer(value)?,
             (IPPROTO_IP, IP_RECVTTL) => self.recvttl = flag(value)?,
+            (IPPROTO_IP, IP_RECVERR) => self.recverr = flag(value)?,
             (IPPROTO_IP, IP_RETOPTS) => self.retopts = flag(value)?,
             (IPPROTO_IP, IP_PKTINFO) => self.pktinfo = flag(value)?,
             _ => return Err(Errno::ENOPROTOOPT),
@@ -409,7 +427,9 @@ impl SockOptions {
             (IPPROTO_TCP, TCP_KEEPIDLE) if is_tcp => Ok(SockOptValue::Int(self.keepidle)),
             (IPPROTO_TCP, TCP_KEEPINTVL) if is_tcp => Ok(SockOptValue::Int(self.keepintvl)),
             (IPPROTO_TCP, TCP_KEEPCNT) if is_tcp => Ok(SockOptValue::Int(self.keepcnt)),
+            (IPPROTO_TCP, TCP_USER_TIMEOUT) if is_tcp => Ok(SockOptValue::Int(self.user_timeout)),
             (IPPROTO_IP, IP_TOS) => Ok(SockOptValue::Int(self.tos)),
+            (IPPROTO_IP, IP_RECVERR) => Ok(SockOptValue::Int(i32::from(self.recverr))),
             (IPPROTO_IP, IP_RECVTTL) => Ok(SockOptValue::Int(i32::from(self.recvttl))),
             (IPPROTO_IP, IP_RETOPTS) => Ok(SockOptValue::Int(i32::from(self.retopts))),
             (IPPROTO_IP, IP_PKTINFO) => Ok(SockOptValue::Int(i32::from(self.pktinfo))),

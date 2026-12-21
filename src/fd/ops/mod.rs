@@ -20,6 +20,7 @@ pub use meta::{
     fd_pipe_write, fd_pty_nonblock, fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags,
 };
 pub use open::{fd_dir_path, fd_flock_target, fd_flock_unlock, fd_open, fd_recorded_path};
+pub(crate) use open::parse_proc_fd_path;
 
 use alloc::boxed::Box;
 use alloc::string::String;

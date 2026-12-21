@@ -17,6 +17,7 @@ use crate::vfs::{self, TEST_LOCK};
 const PAGE_BASE: usize = 0x005E_0000;
 const CLONE_NEWNS: u64 = 0x0002_0000;
 const CLONE_NEWUTS: u64 = 0x0400_0000;
+const CLONE_NEWPID: u64 = 0x2000_0000;
 const CLONE_NEWUSER: u64 = 0x1000_0000;
 
 fn scratch_page() -> u64 {
@@ -211,6 +212,7 @@ fn unshare_newuts_isolates_and_ns_uts_descriptor_supports_setns() {
         Errno::EINVAL.as_i64()
     );
     assert_eq!(dispatch(nr::UNSHARE, 0, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::UNSHARE, CLONE_NEWPID, 0, 0, 0, 0, 0), 0);
     assert_eq!(set_name(page, nr::SETHOSTNAME, b"base"), 0);
 
     test_support::install(1, 101, TaskState::Running);

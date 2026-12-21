@@ -135,6 +135,11 @@ const BUILTIN_FILESYSTEMS: &[(&str, bool)] = &[
     ("initramfs", true),
     ("9p", true),
     ("ext4", false),
+    ("ext2", false),
+    ("ext3", false),
+    ("vfat", false),
+    ("iso9660", false),
+    ("squashfs", false),
 ];
 
 struct KernelProcBackend;
@@ -185,7 +190,10 @@ impl ProcBackend for KernelProcBackend {
     }
 
     fn mounts(&self) -> Vec<u8> {
-        format_mounts(&crate::vfs::mount_table())
+        format_mounts(
+            &crate::vfs::mount_table(),
+            crate::process::current_fs_root().as_str(),
+        )
     }
 
     fn filesystems(&self) -> Vec<u8> {

@@ -54,6 +54,7 @@ pub(super) use meta::{
 };
 pub(super) use mutate::{
     sys_chmod, sys_chown, sys_fallocate, sys_fchmod, sys_fchmodat, sys_fchmodat2, sys_fchown,
+    sys_lchown,
     sys_fchownat, sys_ftruncate, sys_linkat, sys_mkdir, sys_mkdirat, sys_mknod, sys_mknodat,
     sys_rename, sys_renameat, sys_renameat2, sys_rmdir, sys_symlinkat, sys_sync, sys_truncate,
     sys_utimensat,

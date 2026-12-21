@@ -217,12 +217,14 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
         crate::kma::run_demo(console, setup.root);
         // Legacy virtio-blk: read-only probe and sector-0 self-test. A missing
         // or unsupported device never blocks the boot path.
-        match crate::virtio_blk::init() {
-            Ok((_bus, _device, capacity)) => {
-                console.write_str("kernel: virtio-blk capacity=");
-                console.write_u64(capacity);
-                console.write_str("\n");
-                match crate::virtio_blk::register_block_devices(capacity) {
+        match crate::virtio_blk::init_all() {
+            Ok(devices) => {
+                for (_bus, _device, capacity) in &devices {
+                    console.write_str("kernel: virtio-blk capacity=");
+                    console.write_u64(*capacity);
+                    console.write_str("\n");
+                }
+                match crate::virtio_blk::register_block_devices() {
                     Ok(names) => {
                         console.write_str("kernel: block devices");
                         for name in &names {
@@ -288,6 +290,36 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
                 console.write_str("kernel: ahci none\n");
             }
             Err(_) => console.write_str("kernel: ahci error\n"),
+        }
+        // Loop devices and /dev/loop-control for the live medium.
+        match crate::loop_device::init() {
+            Ok(()) => console.write_str("kernel: loop ok\n"),
+            Err(_) => console.write_str("kernel: loop error\n"),
+        }
+        // AHCI ATAPI CD-ROM/DVD: publish /dev/sr0 for live media.
+        match crate::ahci::init_cd() {
+            Ok((blocks, block_size)) => {
+                console.write_str("kernel: ahci cd blocks=");
+                console.write_u64(blocks);
+                console.write_str(" block=");
+                console.write_u64(u64::from(block_size));
+                console.write_str("\n");
+                match crate::ahci::register_cd_device(blocks, block_size) {
+                    Ok(names) => {
+                        console.write_str("kernel: ahci cd devices");
+                        for name in &names {
+                            console.write_str(" ");
+                            console.write_str(name.as_str());
+                        }
+                        console.write_str("\n");
+                    }
+                    Err(_) => console.write_str("kernel: ahci cd devices error\n"),
+                }
+            }
+            Err(kernel_core::KernelError::NotFound) => {
+                console.write_str("kernel: ahci cd none\n");
+            }
+            Err(_) => console.write_str("kernel: ahci cd error\n"),
         }
         // Read-only ext4 on the virtio-blk disk, mounted at /mnt. A missing
         // disk or a non-ext4 image is logged and never blocks the boot path.
@@ -693,12 +725,12 @@ fn page_flags(
 /// valid ext4 superblock. I/O, timeout and memory failures are reported as
 /// `kernel: ext4 error`; none of them stop the boot.
 fn mount_ext4(console: &impl Console) {
-    let Ok(capacity) = crate::virtio_blk::capacity_sectors() else {
+    let Ok(capacity) = crate::virtio_blk::capacity_sectors(0) else {
         console.write_str("kernel: ext4 none\n");
         return;
     };
     let device: alloc::sync::Arc<dyn kernel_fs::block::BlockDevice> =
-        alloc::sync::Arc::new(crate::virtio_blk::VirtioBlockDevice);
+        alloc::sync::Arc::new(crate::virtio_blk::VirtioBlockDevice::new(0));
     match crate::vfs::mount_ext4_disk(device, capacity) {
         Ok(()) => {}
         Err(

@@ -280,7 +280,7 @@ fn mounts_use_the_mounted_driver_names_and_flags() {
         MountPoint::new("/", root, MountFlags::empty(), "tmpfs").expect("root mount"),
         MountPoint::new("/mnt", tmpfs.root(), MountFlags::RDONLY, "ext4").expect("ext4 mount"),
     ];
-    let text = String::from_utf8(format_mounts(&mounts)).expect("utf8");
+    let text = String::from_utf8(format_mounts(&mounts, "/")).expect("utf8");
     assert!(text.contains("tmpfs / tmpfs rw 0 0\n"));
     assert!(text.contains("ext4 /mnt ext4 ro 0 0\n"));
 }

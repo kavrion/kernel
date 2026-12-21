@@ -238,6 +238,14 @@ impl NetSocket {
         }
     }
 
+    /// Monotonic activity generation for edge-triggered `epoll`.
+    pub fn edge_activity(&self) -> Option<u64> {
+        match self {
+            Self::Tcp(socket) => socket.edge_activity(),
+            Self::Udp(_) | Self::Icmp(_) | Self::Unix(_) | Self::Netlink(_) => None,
+        }
+    }
+
     /// `POLLHUP` readiness; only local streams report a peer close.
     pub fn hangup(&self) -> bool {
         match self {

@@ -1042,6 +1042,11 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         Ok(None) => {}
         Err(error) => return error.as_errno().as_i64(),
     }
+    match crate::fd::fd_block_ioctl(slot, fd, request32, arg) {
+        Ok(Some(result)) => return result,
+        Ok(None) => {}
+        Err(error) => return error.as_errno().as_i64(),
+    }
     if request == FICLONE || request == FICLONERANGE {
         let result = if request == FICLONE {
             let src_fd = u64::from(arg as u32);

@@ -21,10 +21,12 @@ pub mod init;
 pub(crate) mod input;
 pub(crate) mod iommu;
 mod kma;
+pub mod loop_device;
 pub(crate) mod mmio_mapper;
 pub mod net;
 pub mod nvme;
 pub mod page_cache;
+mod pci;
 pub mod proc_backend;
 pub mod process;
 pub mod pty;
@@ -40,6 +42,7 @@ pub mod virtio_blk;
 pub(crate) mod virtio_gpu;
 pub mod virtio_net;
 pub mod virtio_rng;
+mod virtio_modern;
 
 #[cfg(target_os = "none")]
 mod panic;

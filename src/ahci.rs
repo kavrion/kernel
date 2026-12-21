@@ -10,6 +10,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use kernel_core::dma::DmaBuffer;
@@ -47,6 +48,11 @@ struct AhciState {
 }
 
 static AHCI: SpinLock<Option<AhciState>> = SpinLock::new(None);
+static AHCI_CD: SpinLock<Option<AhciCdState>> = SpinLock::new(None);
+
+struct AhciCdState {
+    controller: AhciController<MmioRegion, DmaBuffer>,
+}
 
 /// Block device backed by the first AHCI SATA port.
 pub struct AhciBlockDevice {
@@ -111,14 +117,8 @@ impl BlockDevice for AhciBlockDevice {
     }
 }
 
-/// Probe and initialize the first AHCI controller.
-///
-/// Returns the device capacity in 512-byte sectors. The controller is bound
-/// permanently; a second call returns `AlreadyExists`.
-pub fn init() -> KernelResult<u64> {
-    if AHCI.lock().is_some() {
-        return Err(KernelError::AlreadyExists);
-    }
+/// Locate the first AHCI controller function and enable its ABAR window.
+fn probe_abar() -> KernelResult<(PhysAddr, u64)> {
     let bar = crate::acpi::with_pci_config(|config| -> KernelResult<Bar> {
         let inventory = PciEnumerator::new(PciScanConfig::full()).scan(config)?;
         let device = inventory
@@ -147,8 +147,20 @@ pub fn init() -> KernelResult<u64> {
     {
         return Err(KernelError::Corrupted);
     }
+    Ok((PhysAddr::new(start), size))
+}
+
+/// Probe and initialize the first AHCI controller.
+///
+/// Returns the device capacity in 512-byte sectors. The controller is bound
+/// permanently; a second call returns `AlreadyExists`.
+pub fn init() -> KernelResult<u64> {
+    if AHCI.lock().is_some() {
+        return Err(KernelError::AlreadyExists);
+    }
+    let (base, size) = probe_abar()?;
     let mut mapper = ActivePageTablesMapper::new()?;
-    let region = MmioRegion::map(&mut mapper, PhysAddr::new(start), size)?;
+    let region = MmioRegion::map(&mut mapper, base, size)?;
     let dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, AHCI_DMA_FRAMES))
         .ok_or(KernelError::NoMemory)?;
     let mut controller = AhciController::start(region, dma).map_err(KernelError::from)?;
@@ -159,6 +171,82 @@ pub fn init() -> KernelResult<u64> {
     }
     *AHCI.lock() = Some(AhciState { controller });
     Ok(capacity)
+}
+
+/// Probe and initialize the first ATAPI (CD-ROM/DVD) device on the HBA.
+///
+/// Returns `(blocks, block_size)` in the media's native logical block size
+/// (2048 bytes for data CDs). A host without an optical drive returns
+/// `NotFound` and boot continues.
+pub fn init_cd() -> KernelResult<(u64, u32)> {
+    if AHCI_CD.lock().is_some() {
+        return Err(KernelError::AlreadyExists);
+    }
+    let (base, size) = probe_abar()?;
+    let mut mapper = ActivePageTablesMapper::new()?;
+    let region = MmioRegion::map(&mut mapper, base, size)?;
+    let dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, AHCI_DMA_FRAMES))
+        .ok_or(KernelError::NoMemory)?;
+    let mut controller = AhciController::start_atapi(region, dma).map_err(KernelError::from)?;
+    let _ = controller.mask_interrupts();
+    let blocks = controller.info().sectors;
+    let block_size = controller.info().sector_size;
+    if blocks == 0 || block_size == 0 {
+        return Err(KernelError::NotSupported);
+    }
+    *AHCI_CD.lock() = Some(AhciCdState { controller });
+    Ok((blocks, block_size))
+}
+
+/// Block device backed by the ATAPI CD-ROM/DVD media.
+pub struct AhciCdBlockDevice {
+    block_size: u32,
+    blocks: u64,
+}
+
+impl BlockDevice for AhciCdBlockDevice {
+    fn block_size(&self) -> u32 {
+        self.block_size
+    }
+
+    fn read_blocks(&self, first: u64, buf: &mut [u8]) -> KernelResult<()> {
+        if buf.is_empty() || !buf.len().is_multiple_of(self.block_size as usize) {
+            return Err(KernelError::InvalidArgument);
+        }
+        let count = (buf.len() / self.block_size as usize) as u64;
+        let end = first
+            .checked_add(count)
+            .ok_or(KernelError::InvalidArgument)?;
+        if end > self.blocks {
+            return Err(KernelError::InvalidArgument);
+        }
+        let offset = first
+            .checked_mul(u64::from(self.block_size))
+            .ok_or(KernelError::InvalidArgument)?;
+        let mut guard = AHCI_CD.lock();
+        let state = guard.as_mut().ok_or(KernelError::NotFound)?;
+        state
+            .controller
+            .read(offset, buf)
+            .map_err(KernelError::from)
+    }
+
+    fn is_writable(&self) -> bool {
+        false
+    }
+}
+
+/// Register `/dev/sr0` for the ATAPI optical drive.
+pub fn register_cd_device(blocks: u64, block_size: u32) -> KernelResult<Vec<String>> {
+    if blocks == 0 || block_size == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let size_bytes = blocks
+        .checked_mul(u64::from(block_size))
+        .ok_or(KernelError::InvalidArgument)?;
+    let device: Arc<dyn BlockDevice> = Arc::new(AhciCdBlockDevice { block_size, blocks });
+    devfs::register_block_device("sr0", device, size_bytes, true)?;
+    Ok(vec![String::from("sr0")])
 }
 
 /// Register `/dev/sda` and its primary partitions in devtmpfs.

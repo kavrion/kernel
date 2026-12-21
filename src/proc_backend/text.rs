@@ -84,15 +84,18 @@ PageCacheRefs:   {refs}\n"
     .into_bytes()
 }
 
-pub(super) fn format_mounts(mounts: &[MountPoint]) -> Vec<u8> {
+pub(super) fn format_mounts(mounts: &[MountPoint], root: &str) -> Vec<u8> {
     let mut text = String::new();
     for mount in mounts {
+        let Some(target) = mount_target_in_root(mount.target(), root) else {
+            continue;
+        };
         let filesystem = mount.fs_name();
         let _ = writeln!(
             text,
             "{} {} {} {} 0 0",
             filesystem,
-            mount.target(),
+            target,
             filesystem,
             mount_flags(mount.flags()),
         );

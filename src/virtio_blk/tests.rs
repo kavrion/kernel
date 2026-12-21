@@ -214,7 +214,7 @@ fn driver_requests_flush_and_modern_version() {
 
 #[test]
 fn flush_without_a_device_is_not_found() {
-    assert_eq!(flush(), Err(KernelError::NotFound));
+    assert_eq!(flush(0), Err(KernelError::NotFound));
 }
 
 #[test]

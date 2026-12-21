@@ -107,6 +107,14 @@ pub fn tcp_readable(port: u16) -> bool {
         .is_some_and(|stack| stack.tcp_readable(port))
 }
 
+/// Generación monótona de actividad RX para `EPOLLET`.
+pub fn tcp_activity(port: u16) -> Option<u64> {
+    STACK
+        .lock()
+        .as_ref()
+        .and_then(|stack| stack.tcp_poll_activity(port))
+}
+
 /// Indica si la conexión está establecida y admite escritura.
 pub fn tcp_writable(port: u16) -> bool {
     STACK
@@ -546,6 +554,12 @@ impl TcpSocket {
                 }
             }
         }
+    }
+
+    /// Generación de actividad RX de la conexión para `EPOLLET`.
+    pub fn edge_activity(&self) -> Option<u64> {
+        let port = self.state.lock().port?;
+        tcp_activity(port)
     }
 
     /// Readiness de lectura (`POLLIN`), incluido el EOF tras FIN/RST.

@@ -157,15 +157,23 @@ pub(super) fn drain_deferred_fd_close() {
     if !DEFERRED_FD_CLOSE_PENDING.swap(false, Ordering::AcqRel) {
         return;
     }
-    let mut slots = [false; MAX_PROCESSES];
-    {
-        let mut queue = DEFERRED_FD_CLOSE.lock();
-        core::mem::swap(&mut *queue, &mut slots);
-    }
-    for (slot, queued) in slots.iter().enumerate() {
-        if *queued {
-            crate::vfs::fd_close_all(slot);
-        }
+    loop {
+        let slot = {
+            let mut queue = DEFERRED_FD_CLOSE.lock();
+            let mut found = None;
+            for (slot, queued) in queue.iter_mut().enumerate() {
+                if *queued {
+                    *queued = false;
+                    found = Some(slot);
+                    break;
+                }
+            }
+            found
+        };
+        let Some(slot) = slot else {
+            break;
+        };
+        crate::vfs::fd_close_all(slot);
     }
 }
 
@@ -350,7 +358,7 @@ pub fn exit_group(status: i32) -> i32 {
         .get(leader_index)
         .and_then(|slot| slot.as_ref())
         .map_or(Frame::default(), |process| process.root);
-    let mut cleared = [0u64; MAX_PROCESSES];
+    let mut cleared = alloc::vec::Vec::new();
 
     for (slot_index, slot) in table.slots.iter_mut().enumerate() {
         let Some(group_member) = slot.as_mut() else {
@@ -359,8 +367,8 @@ pub fn exit_group(status: i32) -> i32 {
         if group_member.tgid != tgid {
             continue;
         }
-        if group_member.clear_child_tid != 0 {
-            cleared[slot_index] = group_member.clear_child_tid;
+        if group_member.clear_child_tid != 0 && cleared.try_reserve(1).is_ok() {
+            cleared.push(group_member.clear_child_tid);
         }
         if slot_index == leader_index {
             group_member.is_thread = false;
@@ -634,12 +642,21 @@ fn defer_active_reaped(root: Frame) {
 /// Must only run after `activate_target` switched away from the exiting
 /// address space; the scheduler calls it just before returning to ring 3.
 pub(super) fn drain_deferred_active_reap() {
-    let mut pending = [None; MAX_PROCESSES];
-    {
-        let mut queue = DEFERRED_ACTIVE_REAP.lock();
-        core::mem::swap(&mut *queue, &mut pending);
-    }
-    for root in pending.into_iter().flatten() {
+    loop {
+        let root = {
+            let mut queue = DEFERRED_ACTIVE_REAP.lock();
+            let mut found = None;
+            for slot in queue.iter_mut() {
+                if let Some(root) = slot.take() {
+                    found = Some(root);
+                    break;
+                }
+            }
+            found
+        };
+        let Some(root) = root else {
+            break;
+        };
         super::mm::destroy_address_space_cow(root);
     }
 }

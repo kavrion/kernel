@@ -160,30 +160,33 @@ pub(crate) fn current_slot_lenient() -> usize {
 ///
 /// Used by `seccomp(SECCOMP_FILTER_FLAG_TSYNC)` without holding `PROCESSES`
 /// while the seccomp state table is updated.
-pub(crate) fn current_tgid_slots() -> ([usize; MAX_PROCESSES], usize) {
+pub(crate) fn current_tgid_slots() -> kernel_core::KernelResult<alloc::vec::Vec<usize>> {
     let table = table::PROCESSES.lock();
-    let mut slots = [0usize; MAX_PROCESSES];
-    let mut count = 0usize;
+    let mut slots = alloc::vec::Vec::new();
+    slots
+        .try_reserve_exact(1)
+        .map_err(|_| kernel_core::KernelError::NoMemory)?;
     let Some(tgid) = table
         .slots
         .get(table.current)
         .and_then(|slot| slot.as_ref())
         .map(|process| process.tgid)
     else {
-        slots[0] = table.current;
-        return (slots, 1);
+        slots.push(table.current);
+        return Ok(slots);
     };
     for (index, slot) in table.slots.iter().enumerate() {
-        if slot.as_ref().is_some_and(|process| process.tgid == tgid) && count < MAX_PROCESSES {
-            slots[count] = index;
-            count += 1;
+        if slot.as_ref().is_some_and(|process| process.tgid == tgid) {
+            slots
+                .try_reserve(1)
+                .map_err(|_| kernel_core::KernelError::NoMemory)?;
+            slots.push(index);
         }
     }
-    if count == 0 {
-        slots[0] = table.current;
-        count = 1;
+    if slots.is_empty() {
+        slots.push(table.current);
     }
-    (slots, count)
+    Ok(slots)
 }
 
 /// Size of each process kernel stack.

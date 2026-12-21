@@ -102,9 +102,42 @@ pub(crate) fn decode_dirfd(value: u64) -> i64 {
 /// `chroot` the path is anchored at the process root with
 /// [`crate::vfs::resolve_root_path`] and the canonical global path is
 /// returned.
+/// Return the global magic path for `/proc/self/fd/N`-style opens.
+///
+/// The procfs `fd` entries are ordinary symlinks whose target text is a
+/// display string such as `pipe:[3]`; opening them must duplicate the live
+/// descriptor instead of following that text. `resolve_root_path` therefore
+/// preserves a synthetic magic path and `fd_open` performs the duplication.
+fn magic_proc_fd_path(root: &str, cwd: &str, path: &str) -> Option<String> {
+    let logical_cwd = if root == "/" {
+        String::from(cwd)
+    } else {
+        crate::vfs::root_relative_global(root, cwd).ok()?
+    };
+    let logical = if path.starts_with('/') {
+        kernel_fs::path::normalize(path).ok()?
+    } else {
+        kernel_fs::path::resolve_at(&logical_cwd, path).ok()?
+    };
+    let fd = crate::fd::parse_proc_fd_path(&logical, crate::process::current_pid())?;
+    let slot = crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0);
+    if !crate::fd::fd_is_open(slot, fd) {
+        return None;
+    }
+    let prefix = if root == "/" { "" } else { root };
+    Some(format!("{prefix}{logical}"))
+}
+
 fn resolve_path_with(path: &str, follow_final: bool) -> KernelResult<String> {
     let cwd = crate::process::current_cwd();
     let root = crate::process::current_fs_root();
+    if follow_final
+        && let Some(magic) = magic_proc_fd_path(root.as_str(), cwd.as_str(), path)
+    {
+        return Ok(magic);
+    }
     if violates_nosymfollow(path, cwd.as_str(), root.as_str()) {
         return Err(KernelError::Abi(Errno::ELOOP));
     }
@@ -175,6 +208,11 @@ fn resolve_dirfd_with(dirfd: i64, path: &str, follow_final: bool) -> Result<Stri
     if path.starts_with('/') {
         if violates_nosymfollow(path, root.as_str(), root.as_str()) {
             return Err(Errno::ELOOP);
+        }
+        if follow_final
+            && let Some(magic) = magic_proc_fd_path(root.as_str(), cwd.as_str(), path)
+        {
+            return Ok(magic);
         }
         if root.as_str() == "/" {
             return kernel_fs::path::normalize(path).map_err(KernelError::as_errno);
