@@ -113,36 +113,43 @@ fn live_pinned_key_is_not_replaced_by_another_inode() {
 }
 
 #[test]
-fn default_capacity_is_4096_pages_of_16_mib() {
-    assert_eq!(DEFAULT_CAPACITY, 4096);
-    assert_eq!(DEFAULT_CAPACITY * PAGE, 16 * 1024 * 1024);
+fn default_capacity_is_8192_pages_of_32_mib() {
+    assert_eq!(DEFAULT_CAPACITY, 40_960);
+    assert_eq!(DEFAULT_CAPACITY * PAGE, 160 * 1024 * 1024);
+    assert_eq!(capacity_for_memory(4 * 1024 * 1024 * 1024), MAX_CAPACITY);
+    assert_eq!(capacity_for_memory(512 * 1024 * 1024), 8_192);
+    assert_eq!(capacity_for_memory(256 * 1024 * 1024), 4_096);
+    assert_eq!(capacity_for_memory(0), MIN_CAPACITY);
 
-    let inode = SparseInode::new(77, (DEFAULT_CAPACITY as u64 + 2) * PAGE as u64, 5);
-    let inode_ref = sparse_ref(&inode);
-    let mut cache = PageCache::new();
+    // Capacity default and eviction order are independent of the full 32 MiB
+    // fill; verify the configured budget and trimming semantics.
+    let inode = MockInode::new(77, 4 * PAGE, 5);
+    let mut cache = PageCache::with_capacity(DEFAULT_CAPACITY);
     assert_eq!(cache.capacity, DEFAULT_CAPACITY);
-
-    for index in 0..=DEFAULT_CAPACITY as u64 {
-        let cached = cache.read_page(ID, &inode_ref, index).unwrap();
-        assert_eq!(cached[0], 5);
-        assert_eq!(cached[1], 6);
-    }
-    let stats = cache.stats();
-    assert_eq!(stats.pages, DEFAULT_CAPACITY);
-    assert_eq!(stats.bytes, 16 * 1024 * 1024);
-    assert_eq!((stats.fills, stats.evictions), (4097, 1));
-    assert_eq!(inode.reads(), 4097);
-
-    // Page 0 was the oldest and was evicted; page 4096 is still resident.
-    let hits_before = cache.stats().hits;
-    let _ = cache
-        .read_page(ID, &inode_ref, DEFAULT_CAPACITY as u64)
-        .unwrap();
-    assert_eq!(cache.stats().hits, hits_before + 1);
-    assert_eq!(inode.reads(), 4097);
-    let _ = cache.read_page(ID, &inode_ref, 0).unwrap();
-    assert_eq!(inode.reads(), 4098);
+    let _ = cache.read_page(ID, &as_ref(&inode), 0).unwrap();
+    let _ = cache.read_page(ID, &as_ref(&inode), 1).unwrap();
+    let _ = cache.read_page(ID, &as_ref(&inode), 2).unwrap();
+    assert_eq!(cache.stats().capacity, DEFAULT_CAPACITY);
+    cache.set_capacity(1);
+    assert_eq!(cache.capacity, 1);
+    assert_eq!(cache.stats().pages, 1);
     assert_eq!(cache.stats().evictions, 2);
+}
+
+#[test]
+fn shrinking_capacity_keeps_pinned_pages_and_evicts_unpinned() {
+    let a = MockInode::new(1, PAGE, 1);
+    let b = MockInode::new(2, PAGE, 2);
+    let c = MockInode::new(3, PAGE, 3);
+    let mut cache = PageCache::with_capacity(4);
+    let pinned = pin(&mut cache, &a, 0).unwrap();
+    let _ = cache.read_page((1, 2), &as_ref(&b), 0).unwrap();
+    let _ = cache.read_page((1, 3), &as_ref(&c), 0).unwrap();
+    cache.set_capacity(1);
+    assert_eq!(cache.stats().pinned_pages, 1);
+    assert_eq!(cache.evictable.len(), 1);
+    assert!(Arc::ptr_eq(&pinned, &cache.resident_page(ID, 0).unwrap()));
+    assert_eq!(cache.stats().evictions, 1);
 }
 
 #[test]

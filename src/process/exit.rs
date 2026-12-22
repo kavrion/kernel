@@ -5,6 +5,8 @@
 //! slot of the group, leaves the leader as a zombie and releases the shared
 //! root only after the scheduler switched away from it.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use kernel_core::console::Console;
 use kernel_core::mem::Frame;
 use kernel_core::sync::SpinLock;
@@ -16,7 +18,110 @@ use super::MAX_PROCESSES;
 use super::pending::clear_pending;
 use super::signal::{clear_actions_for_slot, reset_action_leader, set_action_leader};
 use super::table::{PROCESSES, ProcessTable};
-use super::wait::note_child_exit;
+use super::wait::{note_child_exit, parent_auto_reaps};
+
+/// Reparent surviving children of `from_tgid` to PID 1.
+///
+/// Linux reparents orphans to init when their parent exits so PID 1 can reap
+/// them. Already-dead children are reported to PID 1 through the regular
+/// `SIGCHLD` path so its wait loop (or signalfd) sees the zombie.
+fn reparent_children(table: &mut ProcessTable, from_tgid: u64) {
+    if from_tgid == 0 || from_tgid == 1 {
+        return;
+    }
+    let init_alive = table
+        .slots
+        .first()
+        .and_then(|slot| slot.as_ref())
+        .is_some_and(|process| process.pid == 1 && process.state != TaskState::Zombie);
+    if !init_alive {
+        return;
+    }
+    // Walk the parent chain to the nearest living subreaper, falling back to
+    // PID 1. Self-reparenting loops are bounded by the chain depth check.
+    let mut new_parent = 1u64;
+    let mut ancestor = table
+        .slots
+        .iter()
+        .flatten()
+        .find(|process| process.pid == from_tgid)
+        .map_or(1, |process| process.ppid);
+    for _ in 0..64 {
+        if ancestor == 0 || ancestor == 1 {
+            break;
+        }
+        let Some(process) = table
+            .slots
+            .iter()
+            .flatten()
+            .find(|process| process.pid == ancestor)
+        else {
+            break;
+        };
+        if process.state != TaskState::Zombie && crate::syscall::is_subreaper_pid(ancestor) {
+            new_parent = ancestor;
+            break;
+        }
+        let next = process.ppid;
+        if next == ancestor {
+            break;
+        }
+        ancestor = next;
+    }
+    for index in 0..MAX_PROCESSES {
+        let (is_zombie, child_pid, child_pgid, pdeathsig) = {
+            let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) else {
+                continue;
+            };
+            if process.ppid != from_tgid {
+                continue;
+            }
+            let pdeathsig = crate::syscall::pdeathsig_for_pid(process.pid);
+            process.ppid = new_parent;
+            (
+                process.state == TaskState::Zombie,
+                process.pid,
+                process.pgid,
+                pdeathsig,
+            )
+        };
+        if pdeathsig != 0
+            && !is_zombie
+            && let Ok(target) = i64::try_from(child_pid)
+        {
+            let _ = super::signal::send_signal_in(table, target, pdeathsig);
+        }
+        if is_zombie {
+            note_child_exit(table, new_parent, child_pid, child_pgid);
+        }
+    }
+}
+
+/// Drop a dead group leader's slot when its parent ignores `SIGCHLD`.
+///
+/// The caller has already captured the root page-table frame and any user
+/// cleanup pointers; queuing the root for destruction is left to the caller
+/// because the exiting task may still be running on that address space.
+fn discard_slot(table: &mut ProcessTable, index: usize, release_stack: bool) {
+    let Some(process) = table.slots.get(index).and_then(|slot| slot.as_ref()) else {
+        return;
+    };
+    let session_leader = process.pid == process.sid;
+    table.slots[index] = None;
+    if release_stack {
+        super::table::release_kernel_stack(index);
+    }
+    crate::vfs::namespace_forget(index);
+    super::uts::forget(index);
+    crate::process::seccomp_reset(index);
+    if session_leader {
+        super::tty::clear_slot(index);
+    }
+    clear_pending(index);
+    clear_actions_for_slot(index);
+    super::signal::reset_action_leader(index);
+    super::vma::reset_slot(index);
+}
 
 /// Roots queued by `exit_group` while the caller is still using them.
 ///
@@ -26,6 +131,51 @@ use super::wait::note_child_exit;
 /// switched away. Overflow leaks instead of freeing an active root.
 static DEFERRED_ACTIVE_REAP: SpinLock<[Option<Frame>; MAX_PROCESSES]> =
     SpinLock::new([None; MAX_PROCESSES]);
+
+/// Descriptor tables of auto-reaped slots queued for closing after the lock.
+///
+/// `terminate_slot` runs with `PROCESSES` held; dropping descriptors there
+/// could re-enter `PROCESSES` when a pipe's last reference wakes waiters. The
+/// scheduler hook drains this set once the process lock is released.
+static DEFERRED_FD_CLOSE: SpinLock<[bool; MAX_PROCESSES]> = SpinLock::new([false; MAX_PROCESSES]);
+
+/// Set whenever [`DEFERRED_FD_CLOSE`] has a queued slot, so the scheduling
+/// hooks skip the queue copy when nothing was terminated.
+static DEFERRED_FD_CLOSE_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn defer_fd_close(slot: usize) {
+    if slot < MAX_PROCESSES {
+        DEFERRED_FD_CLOSE.lock()[slot] = true;
+        DEFERRED_FD_CLOSE_PENDING.store(true, Ordering::Release);
+    }
+}
+
+/// Close descriptor tables queued by auto-reaped signal terminations.
+///
+/// Must run without holding `PROCESSES`; the scheduling hooks do this at entry.
+pub(super) fn drain_deferred_fd_close() {
+    if !DEFERRED_FD_CLOSE_PENDING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    loop {
+        let slot = {
+            let mut queue = DEFERRED_FD_CLOSE.lock();
+            let mut found = None;
+            for (slot, queued) in queue.iter_mut().enumerate() {
+                if *queued {
+                    *queued = false;
+                    found = Some(slot);
+                    break;
+                }
+            }
+            found
+        };
+        let Some(slot) = slot else {
+            break;
+        };
+        crate::vfs::fd_close_all(slot);
+    }
+}
 
 /// Notification produced when the last thread of a group finalises the leader.
 struct GroupExit {
@@ -56,8 +206,11 @@ pub fn exit(status: i32) -> i32 {
         return 0;
     }
     let tgid = process.tgid;
+    let pid = process.pid;
+    let ppid = process.ppid;
+    let pgid = process.pgid;
     let is_thread = process.is_thread;
-    let session_leader = process.pid == process.sid;
+    let session_leader = pid == process.sid;
     let clear_tid = process.clear_child_tid;
     let root = process.root;
     let leader_index = if table
@@ -80,6 +233,7 @@ pub fn exit(status: i32) -> i32 {
     let mut report = false;
     let mut child = None;
     let mut close_slot = None;
+    let mut defer_root = false;
 
     if is_thread || live_others {
         if is_thread {
@@ -110,25 +264,38 @@ pub fn exit(status: i32) -> i32 {
             if let Some(group) = finalize_group(&mut table, leader_index, status) {
                 child = group.parent;
                 report = group.report;
+                if let Some((parent_ppid, _, _)) = child
+                    && parent_auto_reaps(&table, parent_ppid)
+                {
+                    discard_slot(&mut table, leader_index, leader_index != index);
+                    defer_root = true;
+                }
             }
             close_slot = Some(leader_index);
         }
     } else {
         // Last (or only) slot of the group: the ordinary process exit path.
-        if let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) {
-            report = process.pid == 1;
-            process.state = TaskState::Zombie;
-            process.exit_status = signals::exit_status_from_code(status);
-            process.sig_pending = 0;
-            process.sig_blocked = 0;
-            process.in_sigsuspend = false;
-            if process.ppid != 0 {
-                child = Some((process.ppid, process.pid, process.pgid));
+        let auto_reap = ppid != 0 && parent_auto_reaps(&table, ppid);
+        if auto_reap {
+            child = Some((ppid, pid, pgid));
+            discard_slot(&mut table, index, false);
+            defer_root = true;
+        } else {
+            if let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) {
+                report = process.pid == 1;
+                process.state = TaskState::Zombie;
+                process.exit_status = signals::exit_status_from_code(status);
+                process.sig_pending = 0;
+                process.sig_blocked = 0;
+                process.in_sigsuspend = false;
+                if process.ppid != 0 {
+                    child = Some((process.ppid, process.pid, process.pgid));
+                }
             }
+            clear_pending(index);
+            clear_actions_for_slot(index);
+            super::signal::reset_action_leader(index);
         }
-        clear_pending(index);
-        clear_actions_for_slot(index);
-        super::signal::reset_action_leader(index);
         close_slot = Some(index);
     }
 
@@ -138,6 +305,9 @@ pub fn exit(status: i32) -> i32 {
     if let Some((parent, child_pid, child_pgid)) = child {
         note_child_exit(&mut table, parent, child_pid, child_pgid);
     }
+    if !live_others {
+        reparent_children(&mut table, tgid);
+    }
     drop(table);
 
     // Threads never own descriptors; the last slot of a group closes them once.
@@ -145,6 +315,9 @@ pub fn exit(status: i32) -> i32 {
         crate::vfs::fd_close_all(slot);
     }
     clear_child_tid(root, tgid, clear_tid);
+    if defer_root && root.start().get() != 0 {
+        defer_active_reaped(root);
+    }
     if report {
         write_exit_status(status);
     }
@@ -185,7 +358,7 @@ pub fn exit_group(status: i32) -> i32 {
         .get(leader_index)
         .and_then(|slot| slot.as_ref())
         .map_or(Frame::default(), |process| process.root);
-    let mut cleared = [0u64; MAX_PROCESSES];
+    let mut cleared = alloc::vec::Vec::new();
 
     for (slot_index, slot) in table.slots.iter_mut().enumerate() {
         let Some(group_member) = slot.as_mut() else {
@@ -194,8 +367,8 @@ pub fn exit_group(status: i32) -> i32 {
         if group_member.tgid != tgid {
             continue;
         }
-        if group_member.clear_child_tid != 0 {
-            cleared[slot_index] = group_member.clear_child_tid;
+        if group_member.clear_child_tid != 0 && cleared.try_reserve(1).is_ok() {
+            cleared.push(group_member.clear_child_tid);
         }
         if slot_index == leader_index {
             group_member.is_thread = false;
@@ -210,6 +383,9 @@ pub fn exit_group(status: i32) -> i32 {
             group_member.in_sigsuspend = false;
         } else {
             *slot = None;
+            if slot_index != index {
+                super::table::release_kernel_stack(slot_index);
+            }
             crate::vfs::namespace_forget(slot_index);
             super::uts::forget(slot_index);
             crate::process::seccomp_reset(slot_index);
@@ -234,9 +410,15 @@ pub fn exit_group(status: i32) -> i32 {
     if session_leader {
         super::tty::clear_slot(leader_index);
     }
+    let mut auto_reap = false;
     if let Some((parent, child_pid, child_pgid)) = child {
+        auto_reap = parent_auto_reaps(&table, parent);
         note_child_exit(&mut table, parent, child_pid, child_pgid);
     }
+    if auto_reap {
+        discard_slot(&mut table, leader_index, leader_index != index);
+    }
+    reparent_children(&mut table, tgid);
     drop(table);
 
     for address in cleared.into_iter().filter(|address| *address != 0) {
@@ -246,6 +428,7 @@ pub fn exit_group(status: i32) -> i32 {
         defer_active_reaped(root);
     }
     crate::vfs::fd_close_all(leader_index);
+    crate::fd::record_release_process(tgid);
     if report {
         write_exit_status(status);
     }
@@ -289,13 +472,14 @@ fn clear_child_tid(root: Frame, tgid: u64, address: u64) {
         return;
     }
     let zero = 0u32.to_le_bytes();
-    if kernel_core::user_space::write_user_bytes(
-        &kernel_core::paging::IdentityPageMemory,
-        root,
-        address,
-        &zero,
-    )
-    .is_ok()
+    if crate::process::fault_in_user_range_try(root, address, 4, true)
+        && kernel_core::user_space::write_user_bytes(
+            &kernel_core::paging::IdentityPageMemory,
+            root,
+            address,
+            &zero,
+        )
+        .is_ok()
     {
         super::futex::wake_futex_in_tgid(tgid, address, 1);
     }
@@ -331,6 +515,7 @@ pub(super) fn terminate_slot(table: &mut ProcessTable, index: usize, signal: u64
     let is_thread = process.is_thread;
     let tgid = process.tgid;
     let session_leader = process.pid == process.sid;
+    let root = process.root;
     let leader_index = if table
         .slots
         .get(process.group_leader)
@@ -350,6 +535,7 @@ pub(super) fn terminate_slot(table: &mut ProcessTable, index: usize, signal: u64
 
     let mut free_thread = false;
     let mut keep_shared = false;
+    let mut zombie_slot = None;
     if is_thread {
         // A thread never owns the shared descriptors or address space: free
         // only its slot and leave the leader untouched.
@@ -380,6 +566,7 @@ pub(super) fn terminate_slot(table: &mut ProcessTable, index: usize, signal: u64
             parent = Some(process.ppid);
             child = Some((process.pid, process.pgid));
         }
+        zombie_slot = Some(index);
     }
 
     if free_thread && !live_others {
@@ -408,6 +595,7 @@ pub(super) fn terminate_slot(table: &mut ProcessTable, index: usize, signal: u64
         clear_pending(leader_index);
         clear_actions_for_slot(leader_index);
         reset_action_leader(leader_index);
+        zombie_slot = Some(leader_index);
     }
 
     if free_thread {
@@ -426,6 +614,18 @@ pub(super) fn terminate_slot(table: &mut ProcessTable, index: usize, signal: u64
     {
         note_child_exit(table, parent, child_pid, child_pgid);
     }
+    if !live_others {
+        reparent_children(table, tgid);
+    }
+    if let Some(slot) = zombie_slot
+        && parent.is_some_and(|ppid| parent_auto_reaps(table, ppid))
+    {
+        discard_slot(table, slot, slot != index);
+        if root.start().get() != 0 {
+            defer_active_reaped(root);
+        }
+        defer_fd_close(slot);
+    }
 }
 
 /// Queue a root whose page tables are still active until the next switch.
@@ -442,12 +642,21 @@ fn defer_active_reaped(root: Frame) {
 /// Must only run after `activate_target` switched away from the exiting
 /// address space; the scheduler calls it just before returning to ring 3.
 pub(super) fn drain_deferred_active_reap() {
-    let mut pending = [None; MAX_PROCESSES];
-    {
-        let mut queue = DEFERRED_ACTIVE_REAP.lock();
-        core::mem::swap(&mut *queue, &mut pending);
-    }
-    for root in pending.into_iter().flatten() {
-        crate::init::destroy_address_space(root);
+    loop {
+        let root = {
+            let mut queue = DEFERRED_ACTIVE_REAP.lock();
+            let mut found = None;
+            for slot in queue.iter_mut() {
+                if let Some(root) = slot.take() {
+                    found = Some(root);
+                    break;
+                }
+            }
+            found
+        };
+        let Some(root) = root else {
+            break;
+        };
+        super::mm::destroy_address_space_cow(root);
     }
 }

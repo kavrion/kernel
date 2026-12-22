@@ -9,6 +9,7 @@
 
 use kernel_core::arch::monotonic_nanos;
 use kernel_core::arch::x86_64::timer;
+use kernel_core::irq;
 use kernel_core::task::TaskState;
 
 use crate::syscall::tick_deadline_for;
@@ -58,6 +59,7 @@ pub(crate) fn next_io_deadline(table: &ProcessTable) -> Option<u64> {
                 ),
             ),
             Some(Pending::TimerfdRead { timerfd, .. }) => timerfd.next_tick_deadline(),
+            Some(Pending::Select { state }) => state.deadline,
             Some(Pending::Futex {
                 deadline_ns: Some(deadline_ns),
                 ..
@@ -141,6 +143,9 @@ pub(crate) fn wake_expired_io(table: &mut ProcessTable) {
             Some(Pending::TimerfdRead { timerfd, .. }) => timerfd
                 .next_tick_deadline()
                 .is_some_and(|deadline| deadline <= now_ticks),
+            Some(Pending::Select { state }) => {
+                state.deadline.is_some_and(|deadline| deadline <= now_ticks)
+            }
             Some(Pending::Futex {
                 deadline_ns: Some(deadline_ns),
                 ..
@@ -159,5 +164,112 @@ pub(crate) fn wake_expired_io(table: &mut ProcessTable) {
         {
             process.state = TaskState::Runnable;
         }
+    }
+}
+
+/// Action chosen by the scheduler idle loop when no task is runnable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdleAction {
+    /// Re-check waiters immediately without sleeping.
+    Continue,
+    /// Sleep with interrupts enabled until the absolute tick deadline.
+    Wait(u64),
+}
+
+/// Choose how long the idle loop may sleep before re-checking waiters.
+///
+/// A console input that is already pending must wake its waiter before any
+/// scheduling pass instead of falling through to the IO deadline: the idle
+/// wait runs in ring 0, where timer IRQs only advance the tick counter and do
+/// not run the process hook. Waiters that the polled console or NIC can wake
+/// cap the sleep at the next tick, while pure deadline waiters may sleep until
+/// their deadline.
+pub(crate) fn idle_action(
+    console_ready: bool,
+    console: bool,
+    network: bool,
+    network_active: bool,
+    deadline: Option<u64>,
+    now_ticks: u64,
+) -> IdleAction {
+    if console_ready || network_active {
+        return IdleAction::Continue;
+    }
+    let next_tick = now_ticks.saturating_add(1);
+    if network || console {
+        let limit = deadline.map_or(next_tick, |deadline| deadline.min(next_tick));
+        return IdleAction::Wait(limit);
+    }
+    match deadline {
+        Some(deadline) => IdleAction::Wait(deadline),
+        None => IdleAction::Continue,
+    }
+}
+
+/// Idle with interrupts enabled until `deadline` ticks, then mask them again.
+///
+/// Only called with no runnable task and no process lock held. Timer IRQs see a
+/// ring-0 frame and return through the hook without scheduling, but they still
+/// advance the tick counter used by the deadline.
+pub(crate) fn wait_until(deadline: u64) {
+    let now = timer::ticks();
+    if now >= deadline {
+        return;
+    }
+    let state = irq::disable();
+    kernel_core::arch::wait_ticks(deadline - now);
+    irq::restore(state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_console_input_never_sleeps_until_an_io_deadline() {
+        assert_eq!(
+            idle_action(true, true, false, false, Some(10_000), 100),
+            IdleAction::Continue
+        );
+        assert_eq!(
+            idle_action(true, true, true, false, Some(10_000), 100),
+            IdleAction::Continue
+        );
+    }
+
+    #[test]
+    fn console_waiters_cap_the_sleep_at_the_next_tick() {
+        assert_eq!(
+            idle_action(false, true, false, false, Some(10_000), 100),
+            IdleAction::Wait(101)
+        );
+        assert_eq!(
+            idle_action(false, true, false, false, Some(100), 100),
+            IdleAction::Wait(100)
+        );
+    }
+
+    #[test]
+    fn network_waiters_poll_and_cap_the_sleep_at_the_next_tick() {
+        assert_eq!(
+            idle_action(false, false, true, false, Some(10_000), 100),
+            IdleAction::Wait(101)
+        );
+        assert_eq!(
+            idle_action(false, false, true, true, Some(10_000), 100),
+            IdleAction::Continue
+        );
+    }
+
+    #[test]
+    fn pure_deadline_waiters_sleep_until_their_deadline() {
+        assert_eq!(
+            idle_action(false, false, false, false, Some(10_000), 100),
+            IdleAction::Wait(10_000)
+        );
+        assert_eq!(
+            idle_action(false, false, false, false, None, 100),
+            IdleAction::Continue
+        );
     }
 }

@@ -62,24 +62,20 @@ pub(crate) fn assign_new_owner(inode: &dyn Inode) -> KernelResult<()> {
     if inode.uid() == uid && inode.gid() == gid {
         return Ok(());
     }
-    inode.set_owner(uid, gid)
+    match inode.set_owner(uid, gid) {
+        Ok(()) => Ok(()),
+        // Filesystems without ownership semantics (9p with security_model=none,
+        // FAT mounts, etc.) may reject chown; creation still succeeds with the
+        // ownership reported by the server, matching Linux VFS behaviour.
+        Err(KernelError::Abi(Errno::EPERM | Errno::EOPNOTSUPP | Errno::ENOSYS)) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Check creating an entry inside `parent` (`W | X`).
 pub(crate) fn check_create(parent: &dyn Inode) -> KernelResult<()> {
     let creds = current_fs_credentials();
     InodeMeta::from_inode(parent).check_create(&creds)
-}
-
-/// Check writing to an inode with explicit credentials.
-pub(crate) fn check_write_with(inode: &dyn Inode, creds: &FsCredentials) -> KernelResult<()> {
-    InodeMeta::from_inode(inode).check_write(creds)
-}
-
-/// Check writing to an inode using the running process credentials.
-pub(crate) fn check_write(inode: &dyn Inode) -> KernelResult<()> {
-    let creds = current_fs_credentials();
-    check_write_with(inode, &creds)
 }
 
 /// Check truncating an inode using the running process credentials.

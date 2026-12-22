@@ -14,6 +14,22 @@ use super::super::fifo;
 use super::super::table::{CharObject, FdObject, FileObject, fd_insert, fd_object};
 use super::install_pty;
 
+/// Parse a logical path naming an open descriptor (`/proc/self/fd/N`,
+/// `/dev/fd/N`, `/dev/stdin|stdout|stderr` or `/proc/<current-pid>/fd/N`).
+pub(crate) fn parse_proc_fd_path(logical: &str, _current_pid: u64) -> Option<u64> {
+    match logical {
+        "/dev/stdin" => return Some(0),
+        "/dev/stdout" => return Some(1),
+        "/dev/stderr" => return Some(2),
+        _ => {}
+    }
+    let rest = logical.strip_prefix("/dev/fd/")?;
+    if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u64>().ok()
+}
+
 /// Open `path` with `flags` and install it in the first free descriptor.
 ///
 /// Linux numbers open files from the lowest free slot, including 0..=2 when
@@ -60,10 +76,16 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
             flags.contains(OpenFlags::CLOEXEC),
         );
     }
+    // Systemd runs after the initramfs chroot, so syscalls arrive with
+    // canonical global paths such as `/mnt/dev/ptmx`. Match PTY nodes relative
+    // to the process's logical root as well as the root `/` used by early boot
+    // and host tests.
+    let fs_root = crate::process::current_fs_root();
+    let dev_path = pty::dev_path_in_root(fs_root.as_str(), path);
     // /dev/tty resolves to the controlling terminal of the current session
     // when one is installed; without a controlling PTY it keeps falling back
     // to the serial console node provided by devtmpfs.
-    if path == "/dev/tty"
+    if dev_path == Some("/dev/tty")
         && let Some(pair) = crate::process::current_tty()
     {
         return fd_insert(
@@ -76,7 +98,7 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
     // /dev/ptmx must allocate a fresh pair and /dev/pts/N needs the slave of an
     // existing unlocked pair. Character-device I/O through InodeFile cannot
     // express either operation.
-    if let Some(node) = pty::classify_path(path) {
+    if let Some(node) = dev_path.and_then(pty::classify_path) {
         return install_pty(slot, node, flags);
     }
     let cwd = crate::process::current_cwd();
@@ -92,6 +114,19 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
             flags.contains(OpenFlags::CLOEXEC),
         );
     }
+    let logical = crate::vfs::root_relative_global(fs_root.as_str(), &absolute)
+        .unwrap_or_else(|_| absolute.clone());
+    if let Some(target_fd) = parse_proc_fd_path(&logical, crate::process::current_pid()) {
+        if !crate::fd::fd_is_open(slot, target_fd) {
+            return Err(KernelError::Abi(Errno::ENOENT));
+        }
+        return super::super::dup::fd_dup_min(
+            slot,
+            target_fd,
+            0,
+            flags.contains(OpenFlags::CLOEXEC),
+        );
+    }
     let file = crate::vfs::open_file(&absolute, flags, mode)?;
     // Un nodo de caracteres dinámico se abre a través del driver: el objeto
     // por descriptor conserva el estado por fichero (por ejemplo la tabla de
@@ -101,13 +136,15 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
             Some(device) => device,
             None => node,
         };
-        let metadata = crate::vfs::metadata_for(&**file.inode_ref());
+        let mut metadata = crate::vfs::metadata_for(&**file.inode_ref());
+        crate::vfs::apply_devfs_rdev(&mut metadata, &absolute);
         let access = flags.bits() & 0o3;
         let key = super::super::flock::key_for_inode(&**file.inode_ref(), Some(&absolute));
         FdObject::CharDevice(CharObject {
             device,
             ino: metadata.ino,
             mode: metadata.mode,
+            rdev: metadata.rdev,
             read: access != 0o1,
             write: access != 0,
             nonblock: flags.contains(OpenFlags::NONBLOCK),

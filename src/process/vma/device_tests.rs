@@ -64,7 +64,7 @@ fn device_vmas_retain_fork_copies_and_release_on_teardown() {
         Some(Ok(()))
     );
 
-    copy_slot(0, 1);
+    copy_slot(0, 1).expect("copy slot");
     assert_eq!(mock.retained.load(core::sync::atomic::Ordering::Relaxed), 4);
     assert!(kernel_fs::char::device_mapping(token).is_some());
 

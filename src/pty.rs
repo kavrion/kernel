@@ -46,7 +46,7 @@ use crate::console::{
 /// Capacity of each PTY queue and of the canonical edit buffer.
 pub const PTY_CAPACITY: usize = 4096;
 /// Maximum number of live PTY pairs.
-pub const PTY_MAX: usize = 16;
+pub const PTY_MAX: usize = 256;
 
 /// `OPOST` output newline mapping to CRLF.
 const ONLCR: u32 = 0x4;
@@ -74,7 +74,7 @@ pub enum PtyPath {
 /// match, while directories, relative paths, extra components and non-digit
 /// suffixes do not. Existence and the lock flag are checked by [`open_slave`].
 pub fn classify_path(path: &str) -> Option<PtyPath> {
-    if path == "/dev/ptmx" {
+    if path == "/dev/ptmx" || path == "/dev/pts/ptmx" {
         return Some(PtyPath::Master);
     }
     let number = path.strip_prefix("/dev/pts/")?;
@@ -82,6 +82,26 @@ pub fn classify_path(path: &str) -> Option<PtyPath> {
         return None;
     }
     number.parse::<u32>().ok().map(PtyPath::Slave)
+}
+
+/// Express a canonical global path relative to the process's logical root.
+///
+/// Systemd and its children run after the initramfs `chroot("/mnt")`, so their
+/// descriptor-layer paths are canonical global names such as
+/// `/mnt/dev/ptmx` and `/mnt/dev/pts/3`. The logical root `/` keeps paths
+/// unchanged; paths outside the root return `None`.
+pub fn dev_path_in_root<'a>(root: &str, path: &'a str) -> Option<&'a str> {
+    if root == "/" {
+        return Some(path);
+    }
+    let rest = path.strip_prefix(root)?;
+    rest.starts_with('/').then_some(rest)
+}
+
+/// Classify a canonical global path as a PTY node for a process rooted at
+/// `root`.
+pub fn classify_path_in_root(root: &str, path: &str) -> Option<PtyPath> {
+    classify_path(dev_path_in_root(root, path)?)
 }
 
 /// Endpoint of a PTY pair.
@@ -630,15 +650,20 @@ pub fn open_slave(number: u32) -> KernelResult<Arc<PtyPair>> {
 }
 
 fn release_pair(pair: &Arc<PtyPair>) {
+    let number = pair.number();
     let removed = {
         let mut table = PTYS.lock();
-        let number = pair.number();
         let matches = table
             .get(number)
             .and_then(Option::as_ref)
             .is_some_and(|entry| Arc::ptr_eq(entry, pair));
         if matches { table[number].take() } else { None }
     };
+    if removed.is_some()
+        && let Ok(slave) = u32::try_from(number)
+    {
+        kernel_fs::devpts::reset_slave_metadata(slave);
+    }
     drop(removed);
 }
 
@@ -784,6 +809,45 @@ pub(crate) fn reset_for_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_relative_paths_are_classified_for_chrooted_processes() {
+        assert_eq!(
+            classify_path_in_root("/", "/dev/ptmx"),
+            Some(PtyPath::Master)
+        );
+        assert_eq!(
+            classify_path_in_root("/", "/dev/pts/ptmx"),
+            Some(PtyPath::Master)
+        );
+        assert_eq!(
+            classify_path_in_root("/mnt", "/mnt/dev/ptmx"),
+            Some(PtyPath::Master)
+        );
+        assert_eq!(
+            classify_path_in_root("/mnt", "/mnt/dev/pts/ptmx"),
+            Some(PtyPath::Master)
+        );
+        assert_eq!(
+            classify_path_in_root("/mnt", "/mnt/dev/pts/0"),
+            Some(PtyPath::Slave(0))
+        );
+        assert_eq!(
+            classify_path_in_root("/mnt", "/mnt/dev/pts/12"),
+            Some(PtyPath::Slave(12))
+        );
+        assert_eq!(dev_path_in_root("/mnt", "/mnt/dev/tty"), Some("/dev/tty"));
+        assert_eq!(
+            dev_path_in_root("/mnt", "/mnt/dev/ttyS0"),
+            Some("/dev/ttyS0")
+        );
+
+        assert_eq!(classify_path_in_root("/mnt", "/mntx/dev/ptmx"), None);
+        assert_eq!(classify_path_in_root("/mnt", "/mnt"), None);
+        assert_eq!(classify_path_in_root("/mnt", "/dev/ptmx"), None);
+        assert_eq!(classify_path_in_root("/mnt", "/mnt/dev/pts/x"), None);
+        assert_eq!(dev_path_in_root("/mnt", "/dev/tty"), None);
+    }
 
     #[test]
     fn flush_input_drops_queued_bytes_and_pending_edit() {

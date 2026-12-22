@@ -94,6 +94,28 @@ pub(crate) const fn vblank_event(
     }
 }
 
+/// Build a `CRTC_SEQUENCE` event using the 32-byte vblank slot layout.
+///
+/// On the wire the tail fields are a 64-bit `time_ns` followed by a 64-bit
+/// `sequence`; writing them as little-endian 32-bit halves through the vblank
+/// layout produces exactly the `drm_event_crtc_sequence` byte order.
+pub(crate) const fn crtc_sequence_event(
+    user_data: u64,
+    time_ns: i64,
+    sequence: u64,
+) -> DrmEventVblank {
+    let time = time_ns as u64;
+    DrmEventVblank {
+        type_: kernel_gfx::drm::DRM_EVENT_CRTC_SEQUENCE,
+        length: DRM_EVENT_VBLANK_BYTES as u32,
+        user_data,
+        tv_sec: (time & 0xffff_ffff) as u32,
+        tv_usec: (time >> 32) as u32,
+        sequence: (sequence & 0xffff_ffff) as u32,
+        crtc_id: (sequence >> 32) as u32,
+    }
+}
+
 /// Encode one event into the 32-byte x86_64 `struct drm_event_vblank` layout.
 pub(crate) fn encode_event(event: &DrmEventVblank, out: &mut [u8]) -> bool {
     if out.len() < DRM_EVENT_VBLANK_BYTES {
@@ -192,6 +214,24 @@ mod tests {
         let mut full = [0u8; 64];
         assert_eq!(read_events(&mut queue, &mut full), 32);
         assert_eq!(read_events(&mut queue, &mut full), 0);
+    }
+
+    #[test]
+    fn crtc_sequence_event_encodes_two_64_bit_fields() {
+        let event = crtc_sequence_event(0x55, 0x0000_0001_0000_0002, 0x0000_0003_0000_0004);
+        let mut bytes = [0u8; DRM_EVENT_VBLANK_BYTES];
+        assert!(encode_event(&event, &mut bytes));
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 32);
+        assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), 0x55);
+        assert_eq!(
+            u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            0x0000_0001_0000_0002
+        );
+        assert_eq!(
+            u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+            0x0000_0003_0000_0004
+        );
     }
 
     #[test]

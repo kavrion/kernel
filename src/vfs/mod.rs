@@ -48,9 +48,10 @@ pub use crate::fd::{
 };
 
 pub use mutate::{
-    access_path, access_path_mode, chmod, chown, create_socket_node, link, mkdir, mknod, rename,
-    rmdir, set_times, symlink, truncate_path, unlink,
+    access_path, access_path_mode, chmod, chown, create_socket_node, lchown, link, mkdir, mknod,
+    rename, rmdir, set_times, set_times_nofollow, symlink, truncate_path, unlink,
 };
+pub(crate) use path::readlink_inode;
 pub use path::{inode_at, lstat_path, readlink, stat_path};
 pub use state::{Metadata, init, is_detached_mount_path, mount_generation};
 
@@ -87,11 +88,11 @@ pub(crate) use mutate::{access_fd_mode, access_path_mode_nofollow};
 pub(crate) use path::{
     InodeIdentity, InodeKey, apply_devfs_rdev, identity_at, identity_for_inode, metadata_for,
     parent_identity, resolve_root_path, root_relative_global, target_for_mutation,
+    target_for_mutation_nofollow,
 };
 pub(crate) use permissions::{
     assign_new_owner as assign_new_inode_owner, check_chmod as check_chmod_inode,
-    check_chown as check_chown_inode, check_truncate as permissions_check_truncate,
-    check_write as permissions_check_write,
+    check_chown as check_chown_inode,
 };
 pub(crate) use security::{
     NamespaceTarget, SECURITY_CAPABILITY, extend_xattr_list, namespace_magic_link,

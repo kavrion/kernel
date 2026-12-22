@@ -10,6 +10,8 @@
 //! `send_to`, `connect`, `shutdown`) and never from `Drop`, so a descriptor
 //! close cannot take `PROCESSES` while the completion path already holds it.
 
+use alloc::string::String;
+
 use kernel_abi::Errno;
 use kernel_abi::structs::Ucred;
 use kernel_core::sync::SpinLock;
@@ -19,7 +21,32 @@ use kernel_net::unix::{
     UnixAddr, UnixReceived, UnixRights, UnixSocket as CoreUnixSocket, UnixSocketType,
 };
 
-use super::{SockOptValue, SockOptions, current_ucred};
+use super::{SockOptValue, SockOptions, current_groups, current_ucred};
+
+/// Canonical logical path used as the registry key for an `AF_UNIX` pathname.
+///
+/// The kernel VFS walker resolves intermediate symlinks (`/var/run -> ../run`)
+/// and the global chroot prefix; `root_relative_global` strips that prefix so
+/// userspace still observes paths as seen inside its root. If the walk fails
+/// (for example a missing parent or a non-existent path), the original string
+/// is kept so the core layer reports its usual `ECONNREFUSED`/`ENOENT`.
+fn canonical_unix_path(path: &str) -> Option<String> {
+    let root = crate::process::current_fs_root();
+    let cwd = crate::process::current_cwd();
+    let global = crate::vfs::resolve_root_path(root.as_str(), cwd.as_str(), path, false).ok()?;
+    crate::vfs::root_relative_global(root.as_str(), &global).ok()
+}
+
+/// Resolve the filesystem pathname of `addr` when it has one.
+fn canonical_unix_addr(addr: &UnixAddr) -> UnixAddr {
+    match addr {
+        UnixAddr::Path(path) => match canonical_unix_path(path) {
+            Some(resolved) => UnixAddr::Path(resolved),
+            None => addr.clone(),
+        },
+        UnixAddr::Abstract(_) => addr.clone(),
+    }
+}
 
 /// One end of an `AF_UNIX` socket pair or named socket.
 pub struct UnixSocket {
@@ -32,6 +59,7 @@ impl UnixSocket {
     pub fn new(kind: UnixSocketType) -> Self {
         let socket = CoreUnixSocket::new(kind);
         socket.set_owner_creds(current_ucred());
+        socket.set_owner_groups(&current_groups());
         Self {
             socket,
             options: SpinLock::new(SockOptions::new()),
@@ -42,10 +70,13 @@ impl UnixSocket {
     pub fn pair(kind: UnixSocketType) -> (Self, Self) {
         let (first, second) = CoreUnixSocket::pair(kind);
         let creds = current_ucred();
+        let groups = current_groups();
         first.set_owner_creds(creds);
         second.set_owner_creds(creds);
-        first.set_peer_creds(creds);
-        second.set_peer_creds(creds);
+        first.set_owner_groups(&groups);
+        second.set_owner_groups(&groups);
+        first.set_peer_identity(creds, &groups);
+        second.set_peer_identity(creds, &groups);
         (
             Self {
                 socket: first,
@@ -75,9 +106,11 @@ impl UnixSocket {
 
     /// Bind a pathname or abstract address.
     pub fn bind(&self, addr: UnixAddr) -> KernelResult<()> {
+        let addr = canonical_unix_addr(&addr);
         let result = self.socket.bind(addr);
         if result.is_ok() {
             self.socket.set_owner_creds(current_ucred());
+            self.socket.set_owner_groups(&current_groups());
         }
         result
     }
@@ -90,6 +123,7 @@ impl UnixSocket {
     /// leaves no stale pathname. An already bound/connected socket surfaces
     /// the core `EINVAL` without touching the filesystem.
     pub(crate) fn bind_path(&self, addr: UnixAddr, node_path: &str) -> KernelResult<()> {
+        let addr = canonical_unix_addr(&addr);
         if self.local_addr().is_some() || self.is_connected() || self.is_listening() {
             return self.bind(addr);
         }
@@ -110,7 +144,10 @@ impl UnixSocket {
 
     /// Connect to a bound address and wake waiting acceptors.
     pub fn connect(&self, addr: &UnixAddr) -> KernelResult<()> {
-        let result = self.socket.connect_with_creds(addr, current_ucred());
+        let target = canonical_unix_addr(addr);
+        let result =
+            self.socket
+                .connect_with_creds_and_groups(&target, current_ucred(), &current_groups());
         if result.is_ok() {
             crate::process::wake_net_waiters();
         }
@@ -228,9 +265,10 @@ impl UnixSocket {
         creds: Ucred,
         rights: alloc::vec::Vec<UnixRights>,
     ) -> KernelResult<usize> {
+        let target = canonical_unix_addr(addr);
         let result = self
             .socket
-            .send_to_with_creds_rights(addr, data, creds, rights);
+            .send_to_with_creds_rights(&target, data, creds, rights);
         if result.is_ok() {
             crate::process::wake_net_waiters();
         }
@@ -272,6 +310,16 @@ impl UnixSocket {
     /// `SO_PEERCRED` credentials of the connected peer (zero when unknown).
     pub fn peer_cred(&self) -> Ucred {
         self.socket.peer_creds()
+    }
+
+    /// `SO_PEERGROUPS` supplementary groups of the known peer.
+    pub fn peer_groups(&self) -> Option<alloc::vec::Vec<u32>> {
+        self.socket.peer_groups()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_peer_identity_for_test(&self, creds: Ucred, groups: &[u32]) {
+        self.socket.set_peer_identity(creds, groups);
     }
 
     /// `shutdown(2)`; wakes blocked peers and local readiness waiters.
@@ -394,6 +442,41 @@ mod tests {
         vfs::unlink(path).unwrap();
         drop(socket);
         drop(rebound);
+    }
+
+    #[test]
+    fn pathname_symlink_parent_resolves_to_the_registry_key() {
+        let _vfs = crate::vfs::TEST_LOCK.lock();
+        vfs::init().unwrap();
+        let _ = vfs::unlink("/run/unix-symlink-test.sock");
+        vfs::mkdir("/var", kernel_abi::types::Mode::new(0o755)).unwrap();
+        let _ = vfs::unlink("/var/run");
+        vfs::symlink("../run", "/var/run").unwrap();
+
+        let server = UnixSocket::new(UnixSocketType::Stream);
+        server
+            .bind_path(
+                UnixAddr::Path(String::from("/run/unix-symlink-test.sock")),
+                "/run/unix-symlink-test.sock",
+            )
+            .unwrap();
+        server.listen(4).unwrap();
+
+        // A client reaching the socket through /var/run resolves the same
+        // canonical key instead of returning ECONNREFUSED.
+        let client = UnixSocket::new(UnixSocketType::Stream);
+        client
+            .connect(&UnixAddr::Path(String::from(
+                "/var/run/unix-symlink-test.sock",
+            )))
+            .unwrap();
+        assert!(client.peer_addr().is_some());
+        assert!(server.accept(false).unwrap().is_some());
+
+        vfs::unlink("/run/unix-symlink-test.sock").unwrap();
+        let _ = vfs::unlink("/var/run");
+        drop(client);
+        drop(server);
     }
 
     #[test]

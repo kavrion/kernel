@@ -1,16 +1,19 @@
 //! Per-file handles, GEM names, client caps/name and property blobs.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use kernel_gfx::drm::{
     DRM_CLIENT_CAP_ASPECT_RATIO, DRM_CLIENT_CAP_ATOMIC, DRM_CLIENT_CAP_UNIVERSAL_PLANES,
-    DRM_CLIENT_NAME_MAX_LEN, DRM_MODE_OBJECT_PLANE, DrmError, DrmModeFbCmd, DrmModeFbCmd2,
-    DumbBuffer,
+    DRM_CLIENT_NAME_MAX_LEN, DRM_MODE_OBJECT_PLANE, DrmClipRect, DrmError, DrmModeFbCmd,
+    DrmModeFbCmd2, DumbBuffer,
 };
 
-use crate::drm::props::{PRIMARY_PLANE_ID, PROP_FB_ID};
+use crate::drm::props::{CURSOR_PLANE_ID, PRIMARY_PLANE_ID, PROP_FB_ID};
+use crate::fd::DmaBufObject;
 
 use super::super::backend::{AtomicProp, PlaneInfo};
+use super::super::dma_buf::DrmDmaBuf;
 use super::DrmFile;
 
 impl DrmFile {
@@ -183,6 +186,76 @@ impl DrmFile {
         Ok(())
     }
 
+    /// `MODE_CLOSEFB`: drop this file's framebuffer reference without
+    /// disabling scanout. A framebuffer still in use is removed as soon as a
+    /// later modeset operation stops referencing it.
+    pub(crate) fn close_fb(&self, fb_id: u32) -> Result<(), DrmError> {
+        let mut owned = self.owned.lock();
+        if !owned.fbs.contains(&fb_id) {
+            return Err(DrmError::NotFound);
+        }
+        match self.backend.remove_fb(fb_id) {
+            Ok(()) => {
+                owned.fbs.remove(&fb_id);
+                Ok(())
+            }
+            Err(DrmError::Busy) => {
+                owned.fbs.remove(&fb_id);
+                owned.closing_fbs.insert(fb_id);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Retry removal of framebuffers closed while still used by scanout.
+    pub(crate) fn flush_closing_fbs(&self) {
+        let mut owned = self.owned.lock();
+        if owned.closing_fbs.is_empty() {
+            return;
+        }
+        let pending = core::mem::take(&mut owned.closing_fbs);
+        for fb_id in pending {
+            match self.backend.remove_fb(fb_id) {
+                Ok(()) => {}
+                Err(DrmError::Busy) => {
+                    owned.closing_fbs.insert(fb_id);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Export a GEM handle as a dma-buf descriptor object.
+    ///
+    /// Takes one extra GEM reference; the returned object releases it when
+    /// the descriptor is closed.
+    pub(crate) fn export_dmabuf(&self, handle: u32) -> Result<Arc<dyn DmaBufObject>, DrmError> {
+        let owned = self.owned.lock();
+        if !owned.dumbs.contains(&handle) {
+            return Err(DrmError::NotFound);
+        }
+        drop(owned);
+        let size = self.backend.gem_retain(handle)?;
+        let object = DrmDmaBuf::new(Arc::clone(&self.backend), self.backend_key(), handle, size);
+        Ok(Arc::new(object))
+    }
+
+    /// `PRIME_FD_TO_HANDLE`: import a dma-buf descriptor into this file.
+    pub(crate) fn import_dmabuf(&self, object: &dyn DmaBufObject) -> Result<(u32, u64), DrmError> {
+        if object.backend_key() != self.backend_key() {
+            return Err(DrmError::InvalidArgument);
+        }
+        let handle = object.handle();
+        let mut owned = self.owned.lock();
+        if owned.dumbs.contains(&handle) {
+            return Ok((handle, object.size()));
+        }
+        let size = self.backend.gem_retain(handle)?;
+        owned.dumbs.insert(handle);
+        Ok((handle, size))
+    }
+
     /// Live `(prop_id, value)` pairs of a mode object.
     pub(crate) fn object_properties(
         &self,
@@ -237,7 +310,7 @@ impl DrmFile {
         value: u64,
     ) -> Result<(), DrmError> {
         if obj_type == DRM_MODE_OBJECT_PLANE
-            && obj_id == PRIMARY_PLANE_ID
+            && (obj_id == PRIMARY_PLANE_ID || obj_id == CURSOR_PLANE_ID)
             && prop_id == PROP_FB_ID
             && value != 0
         {
@@ -252,7 +325,7 @@ impl DrmFile {
     pub(crate) fn check_atomic_ownership(&self, props: &[AtomicProp]) -> Result<(), DrmError> {
         for prop in props {
             if prop.obj_type == DRM_MODE_OBJECT_PLANE
-                && prop.obj_id == PRIMARY_PLANE_ID
+                && (prop.obj_id == PRIMARY_PLANE_ID || prop.obj_id == CURSOR_PLANE_ID)
                 && prop.prop_id == PROP_FB_ID
                 && prop.value != 0
             {
@@ -264,10 +337,15 @@ impl DrmFile {
     }
 
     /// `MODE_DIRTYFB`.
-    pub(crate) fn dirty_fb(&self, fb_id: u32, flags: u32, num_clips: u32) -> Result<(), DrmError> {
+    pub(crate) fn dirty_fb(
+        &self,
+        fb_id: u32,
+        flags: u32,
+        clips: &[DrmClipRect],
+    ) -> Result<(), DrmError> {
         if !self.owned.lock().fbs.contains(&fb_id) {
             return Err(DrmError::NotFound);
         }
-        self.backend.dirty_fb(fb_id, flags, num_clips)
+        self.backend.dirty_fb(fb_id, flags, clips)
     }
 }

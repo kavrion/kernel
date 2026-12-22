@@ -616,3 +616,57 @@ fn net_read_completion_reports_a_missing_stack() {
     clear_all();
     test_support::clear();
 }
+
+#[test]
+fn lockfree_summary_tracks_occupancy_and_wait_classes() {
+    let _guard = PENDING_TEST_LOCK.lock();
+    clear_all();
+    assert_eq!(pending_total(), 0);
+    assert!(!any_poll_waiters());
+    assert!(!any_net_waiters());
+    assert!(!any_console_waiters());
+
+    assert!(set_pending(5, wait(0, 1)));
+    assert_eq!(pending_total(), 1);
+    assert!(has_pending_fast(5));
+    assert!(!any_poll_waiters());
+
+    // A poll waiter belongs to every readiness class.
+    assert!(set_pending(
+        6,
+        Pending::Poll {
+            fds_ptr: 0x0040_1000,
+            nfds: 2,
+            deadline: None,
+        }
+    ));
+    assert_eq!(pending_total(), 2);
+    assert!(any_poll_waiters());
+    assert!(any_net_waiters());
+    assert!(any_console_waiters());
+
+    // Replacing it with a console read clears poll/net but keeps console.
+    assert!(set_pending(
+        6,
+        Pending::ConsoleRead {
+            ptr: 0x0040_2000,
+            len: 8,
+        }
+    ));
+    assert_eq!(pending_total(), 2);
+    assert!(!any_poll_waiters());
+    assert!(!any_net_waiters());
+    assert!(any_console_waiters());
+    assert!(has_pending_fast(6));
+
+    assert_eq!(take_pending(5), Some(wait(0, 1)));
+    assert!(!has_pending_fast(5));
+    assert_eq!(pending_total(), 1);
+    clear_pending(6);
+    assert_eq!(pending_total(), 0);
+    assert!(!any_console_waiters());
+
+    resync_summary();
+    assert_eq!(pending_total(), 0);
+    clear_all();
+}

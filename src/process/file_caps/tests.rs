@@ -190,7 +190,7 @@ fn exec_applies_permitted_effective_inheritable_and_bounding() {
 }
 
 #[test]
-fn exec_without_effective_flag_leaves_effective_unchanged() {
+fn exec_without_effective_flag_drops_effective_to_ambient() {
     let mut old = unprivileged(1000, 1000);
     old.caps.permitted = bit(CAP_CHOWN);
     old.caps.effective = bit(CAP_CHOWN);
@@ -198,7 +198,26 @@ fn exec_without_effective_flag_leaves_effective_unchanged() {
     let mut creds = old;
     apply_exec_credentials(&mut creds, &image(Some(caps), false, false, 0), false);
     assert_eq!(creds.caps.permitted, bit(CAP_SYS_ADMIN));
-    assert_eq!(creds.caps.effective, bit(CAP_CHOWN));
+    assert_eq!(creds.caps.effective, 0);
+    assert_eq!(creds.caps.ambient, 0);
+}
+
+#[test]
+fn root_exec_ignores_file_caps_but_honours_effective_flag() {
+    let old = Credentials::root();
+    let caps = file_cap(bit(CAP_SYS_ADMIN), 0, false);
+    let mut creds = old;
+    apply_exec_credentials(&mut creds, &image(Some(caps), false, false, 0), false);
+    assert_eq!(creds.caps.permitted, CapabilitySets::ALL_KNOWN);
+    assert_eq!(creds.caps.effective, CapabilitySets::ALL_KNOWN);
+
+    let mut creds = old;
+    creds.euid = 1000;
+    creds.uid = 1000;
+    creds.fsuid = 1000;
+    apply_exec_credentials(&mut creds, &image(Some(caps), false, false, 0), false);
+    assert_eq!(creds.caps.permitted, bit(CAP_SYS_ADMIN));
+    assert_eq!(creds.caps.effective, 0);
 }
 
 #[test]

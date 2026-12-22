@@ -15,13 +15,18 @@
 
 use kernel_core::arch::x86_64::port::{outb, outw};
 use kernel_core::console::Console;
+use kernel_core::mem::PhysAddr;
+use kernel_core::mmio::MmioRegion;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_drivers::acpi::aml::AmlMachine;
 use kernel_drivers::acpi::{
-    self as driver, AcpiTables, DmarUnit, Fadt, GenericAddress, Madt, MadtEntry, Mcfg, Rsdp,
-    TableHeader, Tpm2,
+    self as driver, AcpiTables, DmarUnit, Fadt, GenericAddress, Madt, MadtEntry, Mcfg, McfgEntry,
+    Rsdp, TableHeader, Tpm2,
 };
+use kernel_drivers::pci::{EcamConfig, EcamRegion, LegacyPciConfig, PciAddress, PciConfig};
+
+use crate::mmio_mapper::ActivePageTablesMapper;
 
 use crate::console::KernelConsole;
 use crate::smp::AcpiInfo;
@@ -30,6 +35,13 @@ use crate::smp::AcpiInfo;
 pub(crate) const MAX_DMAR_UNITS: usize = 4;
 /// Maximum SSDTs scanned by the AML namespace builder.
 const MAX_AML_SSDT: usize = 8;
+/// Maximum MCFG allocation entries retained for ECAM bring-up.
+const MAX_MCFG_ENTRIES: usize = 4;
+/// Maximum number of consecutive buses mapped from one ECAM region.
+///
+/// The kernel MMIO virtual window is 64 MiB; mapping 16 buses (16 MiB) leaves
+/// room for BAR windows while covering the buses firmware usually populates.
+const MAX_ECAM_BUSES: u8 = 16;
 
 /// Platform data extracted from the ACPI tables during [`probe`].
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +57,18 @@ pub(crate) struct PlatformInfo {
 }
 
 static PLATFORM: SpinLock<Option<PlatformInfo>> = SpinLock::new(None);
+
+/// MCFG allocation entries captured during the root table scan.
+#[derive(Clone, Copy)]
+struct McfgState {
+    entries: [Option<McfgEntry>; MAX_MCFG_ENTRIES],
+    count: usize,
+}
+
+static MCFG_STATE: SpinLock<McfgState> = SpinLock::new(McfgState {
+    entries: [None; MAX_MCFG_ENTRIES],
+    count: 0,
+});
 
 /// Return the platform data captured during ACPI discovery.
 pub(crate) fn platform() -> Option<PlatformInfo> {
@@ -218,6 +242,13 @@ fn scan_tables(rsdp: &Rsdp, console: &KernelConsole) -> (Option<AcpiInfo>, bool)
                     console.write_str("kernel: acpi mcfg entries=");
                     console.write_u64(mcfg.entry_count() as u64);
                     console.write_str("\n");
+                    let mut state = MCFG_STATE.lock();
+                    state.count = 0;
+                    for entry in mcfg.entries().take(MAX_MCFG_ENTRIES) {
+                        let index = state.count;
+                        state.entries[index] = Some(entry);
+                        state.count = index + 1;
+                    }
                 }
                 Err(_) => console.write_str("kernel: acpi mcfg error\n"),
             },
@@ -369,6 +400,132 @@ pub(crate) const fn error_tag(error: KernelError) -> &'static str {
         KernelError::Timeout => "timeout",
         KernelError::Abi(_) => "abi",
     }
+}
+
+/// Lazy PCI configuration-space transport: ECAM when MCFG is usable, legacy
+/// `0xCF8/0xCFC` otherwise. Extended offsets are only reached through ECAM.
+pub(crate) enum PciAccess {
+    Legacy(LegacyPciConfig),
+    Ecam(EcamConfig<MmioRegion>),
+}
+
+impl PciConfig for PciAccess {
+    fn read8(&self, address: PciAddress, offset: u16) -> KernelResult<u8> {
+        match self {
+            Self::Legacy(config) => config.read8(address, offset),
+            Self::Ecam(config) if config.region().contains(0, address.bus()) => {
+                config.read8(address, offset)
+            }
+            Self::Ecam(_) => LegacyPciConfig.read8(address, offset),
+        }
+    }
+
+    fn read16(&self, address: PciAddress, offset: u16) -> KernelResult<u16> {
+        match self {
+            Self::Legacy(config) => config.read16(address, offset),
+            Self::Ecam(config) if config.region().contains(0, address.bus()) => {
+                config.read16(address, offset)
+            }
+            Self::Ecam(_) => LegacyPciConfig.read16(address, offset),
+        }
+    }
+
+    fn read32(&self, address: PciAddress, offset: u16) -> KernelResult<u32> {
+        match self {
+            Self::Legacy(config) => config.read32(address, offset),
+            Self::Ecam(config) if config.region().contains(0, address.bus()) => {
+                config.read32(address, offset)
+            }
+            Self::Ecam(_) => LegacyPciConfig.read32(address, offset),
+        }
+    }
+
+    fn write8(&mut self, address: PciAddress, offset: u16, value: u8) -> KernelResult<()> {
+        match self {
+            Self::Legacy(config) => config.write8(address, offset, value),
+            Self::Ecam(config) if config.region().contains(0, address.bus()) => {
+                config.write8(address, offset, value)
+            }
+            Self::Ecam(_) => LegacyPciConfig.write8(address, offset, value),
+        }
+    }
+
+    fn write16(&mut self, address: PciAddress, offset: u16, value: u16) -> KernelResult<()> {
+        match self {
+            Self::Legacy(config) => config.write16(address, offset, value),
+            Self::Ecam(config) if config.region().contains(0, address.bus()) => {
+                config.write16(address, offset, value)
+            }
+            Self::Ecam(_) => LegacyPciConfig.write16(address, offset, value),
+        }
+    }
+
+    fn write32(&mut self, address: PciAddress, offset: u16, value: u32) -> KernelResult<()> {
+        match self {
+            Self::Legacy(config) => config.write32(address, offset, value),
+            Self::Ecam(config) if config.region().contains(0, address.bus()) => {
+                config.write32(address, offset, value)
+            }
+            Self::Ecam(_) => LegacyPciConfig.write32(address, offset, value),
+        }
+    }
+}
+
+static PCI_ACCESS: SpinLock<Option<PciAccess>> = SpinLock::new(None);
+
+/// Borrow the process-wide PCI configuration transport, mapping ECAM on first
+/// use (after the final page tables are active). Driver probes run
+/// sequentially during boot, so the lock serializes access without contention.
+pub(crate) fn with_pci_config<R>(f: impl FnOnce(&mut PciAccess) -> R) -> R {
+    let mut slot = PCI_ACCESS.lock();
+    if slot.is_none() {
+        *slot = Some(open_pci_access());
+    }
+    match slot.as_mut() {
+        Some(access) => f(access),
+        None => {
+            let mut legacy = PciAccess::Legacy(LegacyPciConfig);
+            f(&mut legacy)
+        }
+    }
+}
+
+fn open_pci_access() -> PciAccess {
+    let state = *MCFG_STATE.lock();
+    for entry in state.entries.iter().take(state.count).flatten() {
+        if entry.segment != 0 || entry.base_address == 0 {
+            continue;
+        }
+        let bus_end = entry
+            .bus_start
+            .saturating_add(MAX_ECAM_BUSES - 1)
+            .min(entry.bus_end);
+        let Ok(region) = EcamRegion::new(
+            PhysAddr::new(entry.base_address),
+            entry.segment,
+            entry.bus_start,
+            bus_end,
+        ) else {
+            continue;
+        };
+        let Ok(mut mapper) = ActivePageTablesMapper::new() else {
+            continue;
+        };
+        let Ok(window) = MmioRegion::map(&mut mapper, region.base, region.len()) else {
+            continue;
+        };
+        let Ok(config) = EcamConfig::new(region, window) else {
+            continue;
+        };
+        let console = &crate::console::EARLY_CONSOLE;
+        console.write_str("kernel: pci ecam base=");
+        console.write_hex(region.base.get());
+        console.write_str(" buses=");
+        console.write_u64(region.bus_count());
+        console.write_str("\n");
+        return PciAccess::Ecam(config);
+    }
+    PciAccess::Legacy(LegacyPciConfig)
 }
 
 /// Read and checksum-validate the ACPI table at `addr`.

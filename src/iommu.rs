@@ -29,7 +29,7 @@ use kernel_core::mmio::MmioRegion;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult, PhysRange};
 use kernel_drivers::e1000e::pci_ids;
-use kernel_drivers::pci::{LegacyPciConfig, MAX_DEVICE, PciAddress, PciClass, PciConfig};
+use kernel_drivers::pci::{PciClass, PciEnumerator, PciScanConfig};
 use kernel_drivers::vtd::{self, HandleTable, IrtEntry, VtdMemory};
 
 use crate::console::KernelConsole;
@@ -45,10 +45,6 @@ const E1000E_MSI_VECTOR: u8 = kernel_core::arch::x86_64::msi::MSI_VECTOR_BASE;
 const IRT_ENTRIES: usize = 32;
 /// Upper bound of interrupt handles the kernel can allocate.
 const MAX_INTERRUPT_HANDLES: usize = 64;
-/// `0xffff` is the PCI "no device" vendor ID.
-const PCI_NO_VENDOR: u16 = 0xffff;
-/// Only the q35 root bus is enumerated.
-const PCI_BUS: u8 = 0;
 /// PCI class base: mass storage.
 const PCI_CLASS_STORAGE: u8 = 0x01;
 /// PCI subclass: NVM express.
@@ -196,7 +192,7 @@ pub(crate) fn init(regions: &[MemoryRegion], console: &KernelConsole) {
             return;
         }
     };
-    let targets = find_target_devices(&LegacyPciConfig);
+    let targets = crate::acpi::with_pci_config(find_target_devices);
     let e1000e_sid = targets
         .iter()
         .find(|(_, kind)| *kind == DeviceKind::E1000e)
@@ -453,43 +449,17 @@ fn log_error(console: &KernelConsole, tag: &str, index: usize) {
     console.write_str("\n");
 }
 
-/// Enumerate PCI bus 0 for the devices that receive private domains.
-fn find_target_devices(config: &LegacyPciConfig) -> Vec<(u16, DeviceKind)> {
+/// Enumerate the PCI hierarchy for devices that receive private domains.
+fn find_target_devices(config: &mut crate::acpi::PciAccess) -> Vec<(u16, DeviceKind)> {
     let mut targets = Vec::new();
-    for device in 0..=MAX_DEVICE {
-        let Ok(first) = PciAddress::new(PCI_BUS, device, 0) else {
-            continue;
-        };
-        let Ok(vendor) = config.vendor_id(first) else {
-            continue;
-        };
-        if vendor == PCI_NO_VENDOR {
-            continue;
-        }
-        let functions: u8 = match config.header_type(first) {
-            Ok(header) if header & 0x80 != 0 => 8,
-            Ok(_) => 1,
-            Err(_) => continue,
-        };
-        for function in 0..functions {
-            let Ok(address) = PciAddress::new(PCI_BUS, device, function) else {
-                continue;
-            };
-            let Ok(vendor) = config.vendor_id(address) else {
-                continue;
-            };
-            if vendor == PCI_NO_VENDOR {
-                continue;
-            }
-            let device_id = config.device_id(address).unwrap_or(0);
-            let class = config
-                .class(address)
-                .unwrap_or(PciClass::new(0xff, 0xff, 0xff));
-            for kind in DeviceKind::ALL {
-                if kind.matches(vendor, device_id, class) {
-                    targets.push((address.bdf(), kind));
-                    break;
-                }
+    let Ok(inventory) = PciEnumerator::new(PciScanConfig::full()).scan(config) else {
+        return targets;
+    };
+    for device in inventory.iter() {
+        for kind in DeviceKind::ALL {
+            if kind.matches(device.vendor, device.device, device.class) {
+                targets.push((device.address.bdf(), kind));
+                break;
             }
         }
     }

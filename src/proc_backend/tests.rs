@@ -33,6 +33,27 @@ fn cgroup_reports_the_unified_root() {
 }
 
 #[test]
+fn cgroup_for_reports_the_recorded_membership_path() {
+    clear_process_cgroups();
+    set_process_cgroup(
+        4242,
+        "/user.slice/user-1000.slice/user@1000.service/init.scope",
+    );
+    assert_eq!(
+        BACKEND.cgroup_for(4242),
+        b"0::/user.slice/user-1000.slice/user@1000.service/init.scope\n"
+    );
+    assert_eq!(BACKEND.cgroup_for(9999), b"0::/\n");
+    // Moving the PID updates the path in place.
+    set_process_cgroup(4242, "/user.slice/user-1000.slice/session-c1.scope");
+    assert_eq!(
+        BACKEND.cgroup_for(4242),
+        b"0::/user.slice/user-1000.slice/session-c1.scope\n"
+    );
+    clear_process_cgroups();
+}
+
+#[test]
 fn mountinfo_reports_a_cgroup2_mount() {
     let tmpfs = kernel_fs::Tmpfs::new();
     let root = tmpfs.root();
@@ -259,7 +280,7 @@ fn mounts_use_the_mounted_driver_names_and_flags() {
         MountPoint::new("/", root, MountFlags::empty(), "tmpfs").expect("root mount"),
         MountPoint::new("/mnt", tmpfs.root(), MountFlags::RDONLY, "ext4").expect("ext4 mount"),
     ];
-    let text = String::from_utf8(format_mounts(&mounts)).expect("utf8");
+    let text = String::from_utf8(format_mounts(&mounts, "/")).expect("utf8");
     assert!(text.contains("tmpfs / tmpfs rw 0 0\n"));
     assert!(text.contains("ext4 /mnt ext4 ro 0 0\n"));
 }
@@ -318,9 +339,132 @@ fn readlink_reports_the_real_file_path() {
         BACKEND.readlink(7, &format!("fd/{fd}")),
         Some(b"/hello.txt".to_vec())
     );
+    assert_eq!(BACKEND.readlink(7, "root"), Some(b"/".to_vec()));
+    assert_eq!(BACKEND.readlink(7, "cwd"), Some(b"/".to_vec()));
     crate::fd::fd_close(0, fd).expect("close");
     assert_eq!(BACKEND.readlink(7, &format!("fd/{fd}")), None);
     crate::process::test_support::clear();
+}
+
+#[test]
+fn exe_readlink_strips_the_logical_root_prefix() {
+    assert_eq!(
+        visible_exe_path(b"/mnt/tmp/tool", "/mnt"),
+        b"/tmp/tool".to_vec()
+    );
+    assert_eq!(visible_exe_path(b"/mnt", "/mnt"), b"/".to_vec());
+    assert_eq!(
+        visible_exe_path(b"/usr/bin/sh", "/mnt"),
+        b"/usr/bin/sh".to_vec()
+    );
+    assert_eq!(visible_exe_path(b"/mnt/tool", "/"), b"/mnt/tool".to_vec());
+    assert_eq!(
+        visible_exe_path(b"/mntx/tool", "/mnt"),
+        b"/mntx/tool".to_vec()
+    );
+}
+
+#[test]
+fn inherit_command_copies_parent_command_to_child() {
+    let _table = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    crate::process::test_support::clear();
+    crate::process::test_support::install(0, 8000, TaskState::Running);
+    crate::process::test_support::install_child(1, 8001, 8000, TaskState::Runnable);
+    update_command(
+        8000,
+        Some(b"/bin/parent\0--flag\0"),
+        Some(b"/usr/bin/parent"),
+    );
+    assert!(command_for(8001).is_none());
+
+    inherit_command(8000, 8001);
+    let child = command_for(8001).expect("child command");
+    assert_eq!(child.pid, 8001);
+    assert_eq!(&child.argv[..child.argv_len], b"/bin/parent\0--flag\0");
+    assert_eq!(&child.exe[..child.exe_len], b"/usr/bin/parent");
+    assert_eq!(
+        BACKEND.readlink(8001, "exe"),
+        Some(b"/usr/bin/parent".to_vec())
+    );
+
+    let parent = command_for(8000).expect("parent command");
+    assert_eq!(&parent.argv[..parent.argv_len], b"/bin/parent\0--flag\0");
+    assert_eq!(&parent.exe[..parent.exe_len], b"/usr/bin/parent");
+    crate::process::test_support::clear();
+}
+
+#[test]
+fn update_command_prunes_dead_pids_before_assigning() {
+    let _table = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    crate::process::test_support::clear();
+    crate::process::test_support::install(0, 8100, TaskState::Running);
+    crate::process::test_support::install(1, 8101, TaskState::Running);
+    update_command(8100, Some(b"live\0"), Some(b"/bin/live"));
+    update_command(8101, Some(b"dead\0"), Some(b"/bin/dead"));
+    assert!(command_for(8101).is_some());
+
+    // Drop PID 8101 from the process table and assign the next command; the
+    // stale entry must be pruned and the live one retained.
+    crate::process::test_support::clear();
+    crate::process::test_support::install(0, 8100, TaskState::Running);
+    update_command(8100, Some(b"live\0"), None);
+    assert!(command_for(8101).is_none());
+    let live = command_for(8100).expect("live command");
+    assert_eq!(&live.exe[..live.exe_len], b"/bin/live");
+    assert_eq!(&live.argv[..live.argv_len], b"live\0");
+    crate::process::test_support::clear();
+}
+
+#[test]
+fn process_capabilities_fall_back_to_root_only_for_pid_one() {
+    let _table = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    crate::process::test_support::clear();
+
+    // Synthetic PID 1 without a process table entry gets conventional root
+    // capability sets, never an all-ones mask.
+    let synthetic = BACKEND.process(1).expect("synthetic pid 1");
+    assert_eq!(synthetic.cap_effective, CapabilitySets::ALL_KNOWN);
+    assert_eq!(synthetic.cap_permitted, CapabilitySets::ALL_KNOWN);
+    assert_eq!(synthetic.cap_bounding, CapabilitySets::ALL_KNOWN);
+    assert_eq!(synthetic.cap_inheritable, 0);
+    assert_eq!(synthetic.cap_ambient, 0);
+    assert_ne!(synthetic.cap_effective, u64::MAX);
+
+    let info = ProcessInfo {
+        slot: 0,
+        pid: 999,
+        ppid: 0,
+        pgid: 999,
+        sid: 999,
+        state: TaskState::Running,
+    };
+    let untracked = build_process(&info);
+    assert_eq!(untracked.cap_inheritable, 0);
+    assert_eq!(untracked.cap_permitted, 0);
+    assert_eq!(untracked.cap_effective, 0);
+    assert_eq!(untracked.cap_bounding, 0);
+    assert_eq!(untracked.cap_ambient, 0);
+    assert_ne!(untracked.cap_effective, u64::MAX);
+}
+
+#[test]
+fn proc_backend_ping_group_range_roundtrips_through_net() {
+    let _lock = crate::net::RANGE_TEST_LOCK.lock();
+    let backend: &dyn kernel_fs::procfs::ProcBackend = &BACKEND;
+    let previous = backend.ping_group_range().expect("kernel range");
+    assert_eq!(backend.set_ping_group_range(1000, 2000), Some(Ok(())));
+    assert_eq!(backend.ping_group_range(), Some((1000, 2000)));
+    assert_eq!(crate::net::ping_group_range(), (1000, 2000));
+    assert_eq!(
+        backend.set_ping_group_range(0, 0x7fff_ffff + 1),
+        Some(Err(kernel_core::KernelError::Abi(
+            kernel_abi::Errno::EINVAL
+        )))
+    );
+    assert_eq!(
+        backend.set_ping_group_range(previous.0, previous.1),
+        Some(Ok(()))
+    );
 }
 
 #[test]
@@ -368,4 +512,27 @@ fn proc_backend_hostname_follows_current_uts_namespace() {
 
     test_support::clear();
     crate::process::uts::reset_namespaces();
+}
+
+#[test]
+fn loadavg_reports_running_total_and_last_pid() {
+    let _table = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    crate::process::test_support::clear();
+    crate::process::test_support::install(0, 1, TaskState::Running);
+    crate::process::test_support::install(1, 42, TaskState::Blocked);
+    let text = String::from_utf8(BACKEND.loadavg()).expect("utf8");
+    assert_eq!(text, "0.00 0.00 0.00 1/2 42\n");
+    crate::process::test_support::clear();
+}
+
+#[test]
+fn process_stat_exposes_accumulated_cpu_ticks() {
+    let _table = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    crate::process::test_support::clear();
+    crate::process::test_support::install(0, 7, TaskState::Running);
+    crate::process::test_support::set_cpu_time_ns(0, 25_000_000, 15_000_000);
+    let process = BACKEND.process(7).expect("fake process");
+    assert_eq!(process.utime_ticks, 2);
+    assert_eq!(process.stime_ticks, 1);
+    crate::process::test_support::clear();
 }

@@ -233,32 +233,49 @@ fn validate(ptr: u64, len: usize, access: UserAccess) -> Result<(), Errno> {
     #[cfg(not(test))]
     {
         let root = crate::process::current_root().ok_or(Errno::EFAULT)?;
-        validate_for(root, ptr, len, access)
+        let write = access == UserAccess::Write;
+        if !crate::process::fault_in_user_range(root, ptr, len, write) {
+            return Err(Errno::EFAULT);
+        }
+        validate_against(root, ptr, len, access)
     }
 }
 
 /// Validate a user range against an explicit address-space root.
+///
+/// Completion paths call this while holding `PROCESSES`, so the demand-paging
+/// step only tries `MEM_LOCK` and never blocks; already-present ranges keep
+/// working even while another thread mutates the address space.
 fn validate_for(root: Frame, ptr: u64, len: usize, access: UserAccess) -> Result<(), Errno> {
-    let len = u64::try_from(len).map_err(|_| Errno::EFAULT)?;
-
     // Host unit tests have no real page tables; they still enforce the
     // canonical window and overflow rules.
     #[cfg(test)]
     {
         let _ = (root, access);
+        let len = u64::try_from(len).map_err(|_| Errno::EFAULT)?;
         legacy_range(ptr, len).ok_or(Errno::EFAULT)
     }
     #[cfg(not(test))]
     {
-        kernel_core::user_space::validate_user_range(
-            &kernel_core::paging::IdentityPageMemory,
-            root,
-            ptr,
-            len,
-            access,
-        )
-        .map_err(|_| Errno::EFAULT)
+        let write = access == UserAccess::Write;
+        if !crate::process::fault_in_user_range_try(root, ptr, len, write) {
+            return Err(Errno::EFAULT);
+        }
+        validate_against(root, ptr, len, access)
     }
+}
+
+#[cfg(not(test))]
+fn validate_against(root: Frame, ptr: u64, len: usize, access: UserAccess) -> Result<(), Errno> {
+    let len = u64::try_from(len).map_err(|_| Errno::EFAULT)?;
+    kernel_core::user_space::validate_user_range(
+        &kernel_core::paging::IdentityPageMemory,
+        root,
+        ptr,
+        len,
+        access,
+    )
+    .map_err(|_| Errno::EFAULT)
 }
 
 /// Range-only fallback used when no page tables are available (host tests).

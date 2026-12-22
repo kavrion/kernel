@@ -35,6 +35,18 @@ pub(crate) fn is_hostname_sysctl_path(path: &str) -> bool {
     path == "/proc/sys/kernel/hostname" || path.ends_with("/proc/sys/kernel/hostname")
 }
 
+/// True for `/sys/class/tty/tty0/active`.
+///
+/// systemd-logind registers this attribute with epoll; it only needs a
+/// pollable descriptor to accept the registration (VT changes are polled from
+/// the seat state in this kernel).
+pub(crate) fn is_console_active_path(path: &str) -> bool {
+    path == "/sys/class/tty/tty0/active"
+        || path.ends_with("/sys/class/tty/tty0/active")
+        || path.ends_with("/devices/virtual/tty/tty0/active")
+        || path.ends_with("/tty0/active")
+}
+
 /// Data may be read.
 pub const POLLIN: i16 = 0x0001;
 /// Data may be written.
@@ -54,6 +66,9 @@ pub(crate) struct PollState {
     /// Pipe buffered bytes or eventfd counter. Other descriptors use `None`
     /// and rely on readiness transitions.
     pub counter: Option<u64>,
+    /// Monotonic socket activity generation for edge-triggered epoll. Unlike
+    /// `counter`, any change means a fresh edge for the reported direction.
+    pub edge_activity: Option<u64>,
 }
 
 /// Compute the readiness of `fd` for the requested `events`.
@@ -77,6 +92,7 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
         return PollState {
             revents: POLLNVAL,
             counter: None,
+            edge_activity: None,
         };
     };
     let mut entry = object.lock();
@@ -96,11 +112,13 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
                 0
             },
             counter: None,
+            edge_activity: None,
         };
     }
     let mut counter = None;
+    let mut edge_activity = None;
     let revents = match &mut *entry {
-        FdObject::Console { read, write } => {
+        FdObject::Console { read, write, .. } => {
             let mut revents = 0;
             if *read && events & POLLIN != 0 && crate::syscall::console_has_input() {
                 revents |= POLLIN;
@@ -122,7 +140,9 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
                 } else {
                     0
                 }
-            } else if file.path().is_some_and(is_hostname_sysctl_path) {
+            } else if file.path().is_some_and(is_hostname_sysctl_path)
+                || file.path().is_some_and(is_console_active_path)
+            {
                 0
             } else if is_devfs_console_file(file) {
                 let access = file.access_flags() & 0o3;
@@ -182,9 +202,10 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
             }
             revents
         }
-        // Nested epoll descriptors are not modelled: they never report
-        // readiness on their own.
-        FdObject::Epoll(_) | FdObject::Namespace(_) => 0,
+        // Polling an epoll descriptor reports POLLIN while it has ready
+        // events; nested epoll instances are supported recursively.
+        FdObject::Epoll(state) => super::epoll::epoll_fd_poll(slot, state.as_ref(), events),
+        FdObject::Namespace(_) => 0,
         FdObject::Eventfd(eventfd) => {
             counter = debug_counter(eventfd.as_ref(), "count");
             let (readable, writable) = eventfd.poll();
@@ -215,6 +236,7 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
         }
         FdObject::PtyMaster(end) | FdObject::PtySlave(end) => pty_revents(end.ready(), events),
         FdObject::Socket(socket) => {
+            edge_activity = socket.edge_activity();
             let readable = socket.readable();
             let writable = socket.writable();
             let mut revents = 0;
@@ -229,10 +251,15 @@ pub(crate) fn fd_poll_state(slot: usize, fd: u64, events: i16) -> PollState {
             }
             revents
         }
-        // Filesystem-context and mount descriptors have no poll readiness.
-        FdObject::FsContext(_) | FdObject::Mount(_) => 0,
+        // Filesystem-context, mount and dma-buf descriptors have no poll
+        // readiness.
+        FdObject::FsContext(_) | FdObject::Mount(_) | FdObject::DmaBuf(_) => 0,
     };
-    PollState { revents, counter }
+    PollState {
+        revents,
+        counter,
+        edge_activity,
+    }
 }
 
 /// Parser for a `name: <integer>` field in a `Debug` representation.
@@ -455,6 +482,7 @@ mod pty_tests {
     #[test]
     fn classify_ptmx_and_pts_numbers() {
         assert_eq!(classify_path("/dev/ptmx"), Some(PtyPath::Master));
+        assert_eq!(classify_path("/dev/pts/ptmx"), Some(PtyPath::Master));
         assert_eq!(classify_path("/dev/pts/0"), Some(PtyPath::Slave(0)));
         assert_eq!(classify_path("/dev/pts/12"), Some(PtyPath::Slave(12)));
         assert_eq!(classify_path("/dev/pts/"), None);
@@ -680,7 +708,7 @@ mod pty_tests {
         assert_eq!(crate::fd::fd_is_tty(0, master), Some(true));
         assert_eq!(
             crate::fd::fd_status_flags(0, master).unwrap(),
-            OpenFlags::NONBLOCK.bits()
+            OpenFlags::RDWR.bits() | OpenFlags::NONBLOCK.bits()
         );
         assert_eq!(
             crate::fd::fd_lseek(0, master, 0, 0).unwrap_err(),

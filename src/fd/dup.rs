@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use kernel_abi::Errno;
 use kernel_core::{KernelError, KernelResult};
 
-use super::table::{FD_MAX, FD_TABLES, FdSlot, fd_index, table_mut};
+use super::table::{FD_MAX, FD_TABLES, FdSlot, fd_index, table_mut, table_ref};
 
 /// Duplicate `old` into the lowest free descriptor at or above `min`.
 ///
@@ -21,6 +21,11 @@ pub(super) fn fd_dup_min(slot: usize, old: u64, min: u64, cloexec: bool) -> Kern
     if min >= FD_MAX {
         return Err(KernelError::InvalidArgument);
     }
+    let nofile = crate::process::rlimit_cur_for_slot(slot, 7);
+    let cap = usize::try_from(nofile.min(FD_MAX as u64)).unwrap_or(0);
+    if min >= cap {
+        return Err(KernelError::InvalidArgument);
+    }
     let old_index = fd_index(old)?;
     let mut tables = FD_TABLES.lock();
     let table = table_mut(&mut tables, slot)?;
@@ -31,6 +36,7 @@ pub(super) fn fd_dup_min(slot: usize, old: u64, min: u64, cloexec: bool) -> Kern
     let Some(index) = table
         .slots
         .iter()
+        .take(cap)
         .enumerate()
         .skip(min)
         .find_map(|(index, entry)| entry.is_none().then_some(index))
@@ -64,12 +70,9 @@ pub fn fd_dup_from(
     let source_index = fd_index(source_fd)?;
     let mut tables = FD_TABLES.lock();
     let object = {
-        let source = tables
-            .get(source_slot)
-            .ok_or(KernelError::InvalidArgument)?;
+        let source = table_ref(&tables, source_slot)?;
         source
-            .slots
-            .get(source_index)
+            .and_then(|table| table.slots.get(source_index))
             .and_then(|entry| entry.as_ref())
             .map(|entry| Arc::clone(&entry.object))
             .ok_or(KernelError::Abi(Errno::EBADF))?

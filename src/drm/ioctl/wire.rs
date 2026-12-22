@@ -512,3 +512,111 @@ wire_fields!(DrmModeAtomic {
     reserved: u64,
     user_data: u64,
 });
+wire_fields!(DrmModeCloseFb {
+    fb_id: u32,
+    pad: u32,
+});
+wire_fields!(DrmCrtcGetSequence {
+    crtc_id: u32,
+    active: u32,
+    sequence: u64,
+    sequence_ns: i64,
+});
+wire_fields!(DrmCrtcQueueSequence {
+    crtc_id: u32,
+    flags: u32,
+    sequence: u64,
+    user_data: u64,
+});
+wire_fields!(DrmModeCreateLease {
+    object_ids: u64,
+    object_count: u32,
+    flags: u32,
+    lessee_id: u32,
+    fd: u32,
+});
+wire_fields!(DrmModeListLessees {
+    count_lessees: u32,
+    pad: u32,
+    lessees_ptr: u64,
+});
+wire_fields!(DrmModeGetLease {
+    count_objects: u32,
+    pad: u32,
+    objects_ptr: u64,
+});
+wire_fields!(DrmModeRevokeLease { lessee_id: u32 });
+wire_fields!(DrmSetVersion {
+    drm_di_major: i32,
+    drm_di_minor: i32,
+    drm_dd_major: i32,
+    drm_dd_minor: i32,
+});
+wire_fields!(DrmSyncobjCreate {
+    handle: u32,
+    flags: u32,
+});
+wire_fields!(DrmSyncobjDestroy {
+    handle: u32,
+    pad: u32,
+});
+wire_fields!(DrmSyncobjHandle {
+    handle: u32,
+    flags: u32,
+    fd: i32,
+    pad: u32,
+    point: u64,
+});
+wire_fields!(DrmSyncobjTransfer {
+    src_handle: u32,
+    dst_handle: u32,
+    src_point: u64,
+    dst_point: u64,
+    flags: u32,
+    pad: u32,
+});
+wire_fields!(DrmSyncobjWait {
+    handles: u64,
+    timeout_nsec: i64,
+    count_handles: u32,
+    flags: u32,
+    first_signaled: u32,
+    pad: u32,
+    deadline_nsec: u64,
+});
+wire_fields!(DrmSyncobjTimelineWait {
+    handles: u64,
+    points: u64,
+    timeout_nsec: i64,
+    count_handles: u32,
+    flags: u32,
+    first_signaled: u32,
+    pad: u32,
+    deadline_nsec: u64,
+});
+wire_fields!(DrmSyncobjEventfd {
+    handle: u32,
+    flags: u32,
+    point: u64,
+    fd: i32,
+    pad: u32,
+});
+wire_fields!(DrmSyncobjArray {
+    handles: u64,
+    count_handles: u32,
+    pad: u32,
+});
+wire_fields!(DrmSyncobjTimelineArray {
+    handles: u64,
+    points: u64,
+    count_handles: u32,
+    flags: u32,
+});
+
+wire_fields!(DrmModeCrtcLut {
+    crtc_id: u32,
+    gamma_size: u32,
+    red: u64,
+    green: u64,
+    blue: u64,
+});

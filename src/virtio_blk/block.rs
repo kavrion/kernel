@@ -1,9 +1,9 @@
 //! Kernel block-layer adapter for the global virtio-blk driver.
 //!
 //! Both directions translate whole blocks into sector requests and split them
-//! into chunks of at most [`MAX_BULK_REQUEST_BYTES`] (64 sectors, 32 KiB). The
-//! driver itself lowers the chunk size to 4 KiB when its optional bulk DMA
-//! buffer could not be allocated. The legacy device has no negotiated flush
+//! into chunks of at most [`MAX_BULK_REQUEST_BYTES`] (2048 sectors, 1 MiB).
+//! The driver itself lowers the chunk size to the largest bulk DMA buffer it
+//! could allocate (1 MiB down to 32 KiB) or 4 KiB as a last resort. The legacy device has no negotiated flush
 //! feature, so the default no-op `flush` is used: requests complete
 //! synchronously through the used ring and the host persists the image when
 //! QEMU exits.
@@ -11,10 +11,19 @@
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::block::BlockDevice;
 
-use super::{MAX_BULK_REQUEST_BYTES, SECTOR_SIZE, read_sectors, write_sectors};
+use super::{MAX_BULK_REQUEST_BYTES, SECTOR_SIZE, flush, read_sectors, write_sectors};
 
-/// Kernel block device backed by the initialized legacy virtio-blk queue.
-pub struct VirtioBlockDevice;
+/// Kernel block device backed by one initialized virtio-blk queue.
+pub struct VirtioBlockDevice {
+    index: usize,
+}
+
+impl VirtioBlockDevice {
+    /// Bind to the `index`-th initialized virtio-blk disk.
+    pub(crate) const fn new(index: usize) -> Self {
+        Self { index }
+    }
+}
 
 impl BlockDevice for VirtioBlockDevice {
     fn block_size(&self) -> u32 {
@@ -31,7 +40,7 @@ impl BlockDevice for VirtioBlockDevice {
 
         let mut sector = first;
         for chunk in buf.chunks_mut(MAX_BULK_REQUEST_BYTES) {
-            read_sectors(sector, chunk)?;
+            read_sectors(self.index, sector, chunk)?;
             let sectors = chunk.len() / SECTOR_SIZE;
             sector = sector
                 .checked_add(sectors as u64)
@@ -54,13 +63,28 @@ impl BlockDevice for VirtioBlockDevice {
 
         let mut sector = first;
         for chunk in buf.chunks(MAX_BULK_REQUEST_BYTES) {
-            write_sectors(sector, chunk)?;
+            write_sectors(self.index, sector, chunk)?;
             let sectors = chunk.len() / SECTOR_SIZE;
             sector = sector
                 .checked_add(sectors as u64)
                 .ok_or(KernelError::InvalidArgument)?;
         }
         Ok(())
+    }
+
+    fn flush(&self) -> KernelResult<()> {
+        flush(self.index)
+    }
+
+    fn ioctl(&self, request: u32, _arg: u64) -> KernelResult<i64> {
+        const BLKRRPART: u32 = 0x125f;
+        match request {
+            BLKRRPART => {
+                super::reread_partitions(self.index)?;
+                Ok(0)
+            }
+            _ => Err(KernelError::Abi(kernel_abi::Errno::ENOTTY)),
+        }
     }
 }
 
@@ -70,7 +94,7 @@ mod tests {
 
     #[test]
     fn block_adapter_rejects_unaligned_and_overflowing_requests() {
-        let device = VirtioBlockDevice;
+        let device = VirtioBlockDevice::new(0);
         assert_eq!(
             device.read_blocks(0, &mut []),
             Err(KernelError::InvalidArgument)
@@ -88,7 +112,7 @@ mod tests {
 
     #[test]
     fn block_adapter_is_writable_and_validates_before_the_device() {
-        let device = VirtioBlockDevice;
+        let device = VirtioBlockDevice::new(0);
         assert!(device.is_writable());
         assert_eq!(
             device.write_blocks(0, &[]),
@@ -114,18 +138,24 @@ mod tests {
         use super::super::{MAX_REQUEST_BYTES, validate_request, validate_request_with_limit};
 
         let bulk = MAX_BULK_REQUEST_BYTES;
-        assert_eq!(bulk, 64 * SECTOR_SIZE);
+        assert_eq!(bulk, 2048 * SECTOR_SIZE);
         assert_eq!(
             validate_request(1024, 0, MAX_REQUEST_BYTES + SECTOR_SIZE),
             Err(KernelError::InvalidArgument)
         );
+        let bulk_sectors = (MAX_BULK_REQUEST_BYTES / SECTOR_SIZE) as u64;
         assert_eq!(
-            validate_request_with_limit(1024, 0, MAX_BULK_REQUEST_BYTES, MAX_BULK_REQUEST_BYTES),
+            validate_request_with_limit(
+                bulk_sectors,
+                0,
+                MAX_BULK_REQUEST_BYTES,
+                MAX_BULK_REQUEST_BYTES
+            ),
             Ok(())
         );
         assert_eq!(
             validate_request_with_limit(
-                1024,
+                bulk_sectors,
                 0,
                 MAX_BULK_REQUEST_BYTES + SECTOR_SIZE,
                 MAX_BULK_REQUEST_BYTES

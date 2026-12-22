@@ -1,18 +1,90 @@
 //! Path resolution, mount, open and readlink syscalls.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use kernel_abi::Errno;
+use kernel_abi::caps::CAP_SYS_CHROOT;
 use kernel_abi::flags::OpenFlags;
-use kernel_abi::types::{Mode, at};
+use kernel_abi::types::at;
 use kernel_core::{KernelError, KernelResult};
+use kernel_fs::mount::{MountFlags, covering_mount};
 use kernel_fs::path::{MAX_PATH_LEN, resolve_at};
-use kernel_fs::vfs::{S_IFDIR, S_IFMT};
+use kernel_fs::vfs::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT};
 
 use super::super::user::{user_cstr, user_slice_mut};
 
 const MAX_MOUNT_DATA: usize = 4096;
+/// Kernel-tracked `nosymfollow` bit in `MountFlags::bits()`.
+const MOUNT_FLAG_NOSYMFOLLOW: u32 = 1 << 31;
+
+/// Mount flags covering `path` in the calling namespace.
+pub(crate) fn mount_flags_for_path(path: &str) -> MountFlags {
+    let mounts = crate::vfs::mount_table();
+    covering_mount(&mounts, path)
+        .map(|mount| mount.flags())
+        .unwrap_or_default()
+}
+
+fn pop_path_component(current: &mut String, root: &str) {
+    if current == root || current == "/" {
+        return;
+    }
+    if let Some(position) = current.rfind('/') {
+        if position == 0 {
+            current.truncate(1);
+        } else {
+            current.truncate(position);
+        }
+    }
+    if !is_inside_root(root, current) {
+        *current = String::from(root);
+    }
+}
+
+/// Check raw path components for symlinks on `nosymfollow` mounts.
+pub(crate) fn violates_nosymfollow(raw: &str, base: &str, root: &str) -> bool {
+    let mounts = crate::vfs::mount_table();
+    if !mounts
+        .iter()
+        .any(|mount| mount.flags().bits() & MOUNT_FLAG_NOSYMFOLLOW != 0)
+    {
+        return false;
+    }
+    let mut current = if raw.starts_with('/') {
+        String::from(root)
+    } else {
+        String::from(base)
+    };
+    if current.is_empty() {
+        current = String::from("/");
+    }
+    for component in raw.split('/') {
+        match component {
+            "" | "." => continue,
+            ".." => {
+                pop_path_component(&mut current, root);
+                continue;
+            }
+            _ => {}
+        }
+        if current == "/" {
+            current = format!("/{component}");
+        } else {
+            current.push('/');
+            current.push_str(component);
+        }
+        if let Ok(meta) = crate::vfs::lstat_path(&current)
+            && meta.mode & S_IFMT == S_IFLNK
+            && covering_mount(&mounts, &current)
+                .is_some_and(|mount| mount.flags().bits() & MOUNT_FLAG_NOSYMFOLLOW != 0)
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// Decode a Linux `dirfd` argument.
 ///
@@ -30,9 +102,43 @@ pub(crate) fn decode_dirfd(value: u64) -> i64 {
 /// `chroot` the path is anchored at the process root with
 /// [`crate::vfs::resolve_root_path`] and the canonical global path is
 /// returned.
+/// Return the global magic path for `/proc/self/fd/N`-style opens.
+///
+/// The procfs `fd` entries are ordinary symlinks whose target text is a
+/// display string such as `pipe:[3]`; opening them must duplicate the live
+/// descriptor instead of following that text. `resolve_root_path` therefore
+/// preserves a synthetic magic path and `fd_open` performs the duplication.
+fn magic_proc_fd_path(root: &str, cwd: &str, path: &str) -> Option<String> {
+    let logical_cwd = if root == "/" {
+        String::from(cwd)
+    } else {
+        crate::vfs::root_relative_global(root, cwd).ok()?
+    };
+    let logical = if path.starts_with('/') {
+        kernel_fs::path::normalize(path).ok()?
+    } else {
+        kernel_fs::path::resolve_at(&logical_cwd, path).ok()?
+    };
+    let fd = crate::fd::parse_proc_fd_path(&logical, crate::process::current_pid())?;
+    let slot = crate::process::current_resource_slot()
+        .or_else(crate::process::current_index)
+        .unwrap_or(0);
+    if !crate::fd::fd_is_open(slot, fd) {
+        return None;
+    }
+    let prefix = if root == "/" { "" } else { root };
+    Some(format!("{prefix}{logical}"))
+}
+
 fn resolve_path_with(path: &str, follow_final: bool) -> KernelResult<String> {
     let cwd = crate::process::current_cwd();
     let root = crate::process::current_fs_root();
+    if follow_final && let Some(magic) = magic_proc_fd_path(root.as_str(), cwd.as_str(), path) {
+        return Ok(magic);
+    }
+    if violates_nosymfollow(path, cwd.as_str(), root.as_str()) {
+        return Err(KernelError::Abi(Errno::ELOOP));
+    }
     if root.as_str() == "/" {
         return resolve_at(cwd.as_str(), path);
     }
@@ -98,6 +204,12 @@ fn resolve_dirfd_with(dirfd: i64, path: &str, follow_final: bool) -> Result<Stri
     let root = crate::process::current_fs_root();
     let cwd = crate::process::current_cwd();
     if path.starts_with('/') {
+        if violates_nosymfollow(path, root.as_str(), root.as_str()) {
+            return Err(Errno::ELOOP);
+        }
+        if follow_final && let Some(magic) = magic_proc_fd_path(root.as_str(), cwd.as_str(), path) {
+            return Ok(magic);
+        }
         if root.as_str() == "/" {
             return kernel_fs::path::normalize(path).map_err(KernelError::as_errno);
         }
@@ -115,6 +227,9 @@ fn resolve_dirfd_with(dirfd: i64, path: &str, follow_final: bool) -> Result<Stri
     let base = crate::fd::fd_dir_path(slot, fd)
         .map_err(KernelError::as_errno)?
         .ok_or(Errno::EINVAL)?;
+    if violates_nosymfollow(path, &base, root.as_str()) {
+        return Err(Errno::ELOOP);
+    }
     if root.as_str() == "/" || !is_inside_root(root.as_str(), &base) {
         return kernel_fs::path::resolve_at(&base, path).map_err(KernelError::as_errno);
     }
@@ -178,6 +293,9 @@ pub(crate) fn sys_chroot(ptr: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
+    if !crate::process::current_credentials_or_root().has_cap_effective(CAP_SYS_CHROOT) {
+        return Errno::EPERM.as_i64();
+    }
     let root = crate::process::current_fs_root();
     let cwd = crate::process::current_cwd();
     let absolute = match crate::vfs::resolve_root_path(root.as_str(), cwd.as_str(), &path, true) {
@@ -432,6 +550,20 @@ pub(crate) fn sys_unlinkat(dirfd: u64, ptr: u64, flags: u64) -> i64 {
 /// descriptor resolves relative names against its recorded path.
 pub(crate) fn readlink_at(dirfd: i64, path: &str) -> KernelResult<Vec<u8>> {
     let dirfd = i64::from(dirfd as u32 as i32);
+    // Linux allows readlinkat(fd, "", ...) to read the target of an O_PATH
+    // descriptor referring to a symlink; systemd-tmpfiles relies on it after
+    // opening a link with O_PATH|O_NOFOLLOW.
+    if path.is_empty() {
+        if dirfd == i64::from(at::FDCWD) || dirfd < 0 {
+            return Err(KernelError::Abi(Errno::ENOENT));
+        }
+        let fd = u64::try_from(dirfd).map_err(|_| KernelError::Abi(Errno::EBADF))?;
+        let slot = crate::process::current_resource_slot()
+            .or_else(crate::process::current_index)
+            .unwrap_or(0);
+        let inode = crate::vfs::fd_inode(slot, fd)?;
+        return crate::vfs::readlink_inode(inode.as_ref());
+    }
     let absolute = resolve_dirfd_nofollow(dirfd, path).map_err(KernelError::Abi)?;
     crate::vfs::readlink(&absolute)
 }
@@ -475,11 +607,21 @@ pub(crate) fn sys_readlinkat(dirfd: u64, ptr: u64, buf: u64, bufsize: u64) -> i6
     }
 }
 
+/// `creat(path, mode)`: create or truncate a write-only file.
+///
+/// Linux implements `creat` as `open(path, O_CREAT|O_WRONLY|O_TRUNC, mode)`;
+/// routing through [`sys_openat`] applies the same validation and umask.
+pub(crate) fn sys_creat(ptr: u64, mode: u64) -> i64 {
+    let flags = OpenFlags::CREAT.bits() | OpenFlags::WRONLY.bits() | OpenFlags::TRUNC.bits();
+    sys_openat(at::FDCWD as i64, ptr, u64::from(flags), mode)
+}
+
 /// `openat(dirfd, path, flags, mode)`.
 ///
 /// Absolute paths ignore `dirfd`, `AT_FDCWD` resolves against the cwd and a
 /// real directory descriptor resolves relative names against its recorded
 /// path. Flags and the access mode are validated before the path is copied.
+/// The mode is masked by the process umask before reaching the VFS.
 pub(crate) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
     let dirfd = i64::from(dirfd as u32 as i32);
     let Ok(flags) = u32::try_from(flags) else {
@@ -488,6 +630,7 @@ pub(crate) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
     let Ok(mode) = u32::try_from(mode) else {
         return Errno::EINVAL.as_i64();
     };
+    let mode = super::masked_mode(mode);
     let flags = OpenFlags(flags);
     if flags.bits() & 0o3 == 0o3 {
         return Errno::EINVAL.as_i64();
@@ -496,11 +639,36 @@ pub(crate) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    let absolute = match resolve_dirfd(dirfd, &path) {
+    let resolved = if flags.contains(OpenFlags::NOFOLLOW) {
+        resolve_dirfd_nofollow(dirfd, &path)
+    } else {
+        resolve_dirfd(dirfd, &path)
+    };
+    let absolute = match resolved {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    match crate::vfs::open(&absolute, flags, Mode::new(mode & 0o7777)) {
+    // O_NOFOLLOW on a real symlink is ELOOP, except O_PATH (which opens the
+    // link itself) and O_CREAT|O_EXCL (which reports EEXIST).
+    if flags.contains(OpenFlags::NOFOLLOW)
+        && !flags.contains(OpenFlags::PATH)
+        && let Ok(meta) = crate::vfs::lstat_path(&absolute)
+        && meta.mode & S_IFMT == S_IFLNK
+    {
+        if flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL) {
+            return Errno::EEXIST.as_i64();
+        }
+        return Errno::ELOOP.as_i64();
+    }
+    if mount_flags_for_path(&absolute).contains(MountFlags::NODEV)
+        && let Ok(meta) = crate::vfs::stat_path(&absolute)
+    {
+        let kind = meta.mode & S_IFMT;
+        if kind == S_IFCHR || kind == S_IFBLK {
+            return Errno::EACCES.as_i64();
+        }
+    }
+    match crate::vfs::open(&absolute, flags, mode) {
         Ok(fd) => i64::try_from(fd).unwrap_or(Errno::EOVERFLOW.as_i64()),
         Err(error) => error.as_errno().as_i64(),
     }

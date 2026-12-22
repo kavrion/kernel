@@ -31,7 +31,7 @@ use kernel_core::mem::PAGE_SIZE;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_drivers::driver::{PortIo, X86PortIo};
-use kernel_drivers::pci::{LegacyPciConfig, MAX_DEVICE, PciAddress, PciConfig};
+use kernel_drivers::pci::{LegacyPciConfig, PciAddress, PciConfig};
 use kernel_drivers::virtio::{
     VIRTQ_AVAIL_ALIGN, VIRTQ_DESC_ALIGN, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtqDesc, ninep,
     status,
@@ -48,9 +48,7 @@ const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
 /// BAR0 configuration offset.
 const PCI_BAR0: u16 = 0x10;
 /// `0xFFFF` is the "no device" vendor ID.
-const PCI_NO_VENDOR: u16 = 0xffff;
 /// The driver only scans bus 0 (q35 root bus).
-const PCI_BUS: u8 = 0;
 /// Bytes from the I/O BAR base through the largest mount tag.
 const CONFIG_WINDOW_BYTES: u32 =
     legacy::DEVICE_CONFIG as u32 + ninep::CONFIG_TAG as u32 + ninep::MAX_TAG_BYTES as u32;
@@ -390,41 +388,24 @@ impl NinePChannel for Virtio9p {
     }
 }
 
-/// Locate the legacy virtio-9p function on bus 0.
-fn find_legacy_device(config: &LegacyPciConfig) -> KernelResult<PciAddress> {
-    for device in 0..=MAX_DEVICE {
-        let first = PciAddress::new(PCI_BUS, device, 0)?;
-        let vendor = config.vendor_id(first)?;
-        if vendor == PCI_NO_VENDOR {
-            continue;
-        }
-        let functions = if config.header_type(first)? & 0x80 != 0 {
-            8
-        } else {
-            1
-        };
-        for function in 0..functions {
-            let address = PciAddress::new(PCI_BUS, device, function)?;
-            if config.vendor_id(address)? != ninep::PCI_VENDOR_ID {
-                continue;
-            }
-            match config.device_id(address)? {
-                ninep::PCI_DEVICE_ID_LEGACY => return Ok(address),
-                ninep::PCI_DEVICE_ID_MODERN => {
-                    log("kernel: virtio-9p modern not supported\n");
-                    return Err(KernelError::NotSupported);
-                }
-                _ => {}
-            }
-        }
+/// Locate the legacy virtio-9p function anywhere in the PCI hierarchy.
+fn find_legacy_device() -> KernelResult<PciAddress> {
+    let device = crate::pci::find_first(|device| {
+        device.vendor == ninep::PCI_VENDOR_ID
+            && (device.device == ninep::PCI_DEVICE_ID_LEGACY
+                || device.device == ninep::PCI_DEVICE_ID_MODERN)
+    })?;
+    if device.device == ninep::PCI_DEVICE_ID_MODERN {
+        log("kernel: virtio-9p modern not supported\n");
+        return Err(KernelError::NotSupported);
     }
-    Err(KernelError::NotFound)
+    Ok(device.address)
 }
 
 /// Probe and initialize a legacy virtio-9p device.
 fn probe() -> KernelResult<Virtio9p> {
     let mut config = LegacyPciConfig;
-    let address = find_legacy_device(&config)?;
+    let address = find_legacy_device()?;
 
     let bar = config.read32(address, PCI_BAR0)?;
     if bar & 1 == 0 {

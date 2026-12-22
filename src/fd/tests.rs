@@ -470,7 +470,7 @@ fn fifo_opens_share_one_pipe_and_close_produces_eof() {
     .unwrap();
     assert_eq!(
         fd_status_flags(PARENT, write_fd).unwrap(),
-        OpenFlags::NONBLOCK.bits()
+        OpenFlags::WRONLY.bits() | OpenFlags::NONBLOCK.bits()
     );
     let read_end = pipe_read_end(read_fd).unwrap();
     let write_end = pipe_write_end(write_fd).unwrap();
@@ -911,8 +911,8 @@ fn socket_descriptor_stat_io_and_poll_without_stack() {
     assert_eq!(metadata.ino, fd + 1);
     assert_eq!(metadata.size, 0);
 
-    // Sin pila de red, las operaciones de datos fallan con ENETDOWN; un
-    // buffer vacío no toca la cola y devuelve 0.
+    // Sin pila de red, la lectura falla con ENETDOWN y la escritura en un
+    // UDP sin peer falla con EDESTADDRREQ; un buffer vacío devuelve 0.
     let mut buffer = [0u8; 8];
     assert_eq!(
         fd_read(PARENT, fd, &mut buffer).unwrap_err(),
@@ -921,7 +921,7 @@ fn socket_descriptor_stat_io_and_poll_without_stack() {
     assert_eq!(fd_read(PARENT, fd, &mut []).unwrap(), 0);
     assert_eq!(
         fd_write(PARENT, fd, b"ping").unwrap_err(),
-        KernelError::Abi(Errno::ENETDOWN)
+        KernelError::Abi(Errno::EDESTADDRREQ)
     );
 
     // Los sockets son streams: no hay cursor ni lectura posicional, y el

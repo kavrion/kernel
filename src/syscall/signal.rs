@@ -292,8 +292,8 @@ fn encode_stack_t(stack: &crate::process::AltStack) -> [u8; STACK_T_SIZE] {
 /// `ss` is a 24-byte `stack_t` (`ss_sp` at 0, `ss_flags` at 8, `ss_size` at
 /// 16). `ss_flags` may be 0 (enabled, `ss_size >= MINSIGSTKSZ`) or
 /// `SS_DISABLE` (disabled with zero sp/size). `old_ss`, when non-null, receives
-/// the previous state before `ss` is applied. `SS_ONSTACK` is never reported
-/// because signal delivery does not switch to the alternate stack yet.
+/// the previous state before `ss` is applied. Signal delivery switches to the
+/// alternate stack when `SA_ONSTACK` is set and the stack is enabled.
 pub(super) fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64) -> i64 {
     let previous = match crate::process::current_altstack() {
         Ok(stack) => stack,
@@ -438,6 +438,7 @@ pub(super) fn sys_rt_sigreturn() -> i64 {
     match crate::signals::sigreturn(frame) {
         Some((result, mask)) => {
             let _ = crate::process::set_current_sig_blocked(mask);
+            super::time::complete_interrupted_sleep();
             result
         }
         None => Errno::EFAULT.as_i64(),

@@ -2,6 +2,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use kernel_core::arch::monotonic_nanos;
 use kernel_core::arch::x86_64::exceptions::InterruptFrame;
 use kernel_core::arch::x86_64::syscall::{
     read_frame, read_frame_cs, set_kernel_stack, write_frame,
@@ -18,8 +19,9 @@ use crate::signals::{self, SIGKILL, SIGSEGV, valid_user_context};
 
 use super::MAX_PROCESSES;
 use super::pending::{
-    PendingOutcome, complete_pending, has_console_waiters, has_net_waiters, has_pending,
-    next_io_deadline, wake_console_waiters_locked, wake_expired_io,
+    IdleAction, PendingOutcome, complete_pending, has_console_waiters, has_net_waiters,
+    has_pending, idle_action, next_io_deadline, wait_until, wake_console_waiters_locked,
+    wake_expired_io,
 };
 use super::signal::{DeliveryOutcome, deliver_pending};
 use super::table::{INIT_OK, PROCESSES, Process, ProcessTable, current_process_mut};
@@ -28,6 +30,38 @@ use super::table::{INIT_OK, PROCESSES, Process, ProcessTable, current_process_mu
 static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
 /// Console lines emitted for the first preemptions of a boot.
 const PREEMPT_LOG_LIMIT: u64 = 8;
+
+/// Number of `u64` words needed to track one bit per process slot.
+const SLOT_WORDS: usize = MAX_PROCESSES.div_ceil(64);
+
+/// Fixed bitset of process slots.
+///
+/// The scheduler tracks slots that died during one hook (`dead`) and slots
+/// whose descriptor tables must be closed (`close`). A `u64` mask only covered
+/// 64 slots; this bitset scales with `MAX_PROCESSES` and never shifts past the
+/// word width.
+#[derive(Clone, Copy)]
+struct SlotSet {
+    words: [u64; SLOT_WORDS],
+}
+
+impl SlotSet {
+    const fn new() -> Self {
+        Self {
+            words: [0; SLOT_WORDS],
+        }
+    }
+
+    fn mark(&mut self, slot: usize) {
+        if slot < MAX_PROCESSES {
+            self.words[slot / 64] |= 1u64 << (slot % 64);
+        }
+    }
+
+    fn contains(&self, slot: usize) -> bool {
+        slot < MAX_PROCESSES && (self.words[slot / 64] & (1u64 << (slot % 64))) != 0
+    }
+}
 
 /// Snapshot expired `ITIMER_REAL` pids without holding `PROCESSES`.
 fn collect_expired_alarms() -> ([u64; crate::syscall::ALARM_SLOTS], usize) {
@@ -58,20 +92,53 @@ fn mark_expired_alarms(table: &mut ProcessTable, pids: &[u64]) {
 /// when it is `Runnable`. The caller decides whether a win by the current slot
 /// means keeping the live frame instead of switching.
 pub(super) fn next_runnable(table: &ProcessTable) -> Option<usize> {
-    // Borrow the slots instead of copying each `Process`, whose FPU image
-    // would put several kilobytes on the kernel stack.
-    let states: [TaskState; MAX_PROCESSES] = core::array::from_fn(|index| {
-        table.slots[index]
-            .as_ref()
-            .map_or(TaskState::Dead, |process| process.state)
-    });
-    let vruntimes: [u64; MAX_PROCESSES] = core::array::from_fn(|index| {
-        table.slots[index]
-            .as_ref()
-            .map_or(u64::MAX, |process| process.vruntime)
-    });
-    sched::pick_next(&states, &vruntimes, table.current)
+    // Borrow the slots directly instead of materialising the state/vruntime
+    // arrays on the stack: this runs on every scheduling decision.
+    let mut best: Option<(u64, usize)> = None;
+    for (index, slot) in table.slots.iter().enumerate() {
+        let Some(process) = slot.as_ref() else {
+            continue;
+        };
+        if process.state != TaskState::Runnable {
+            continue;
+        }
+        let candidate = (process.vruntime, index);
+        if best.is_none_or(|current| candidate < current) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, index)| index)
 }
+
+/// Whether another runnable slot would win over `current` with `vruntime`.
+///
+/// Mirrors the `(vruntime, index)` order of [`sched::pick_next`] without
+/// building the comparison arrays.
+fn other_runnable_better(table: &ProcessTable, current: usize, vruntime: u64) -> bool {
+    let current_key = (vruntime, current);
+    for (index, slot) in table.slots.iter().enumerate() {
+        if index == current {
+            continue;
+        }
+        let Some(process) = slot.as_ref() else {
+            continue;
+        };
+        if process.state == TaskState::Runnable && (process.vruntime, index) < current_key {
+            return true;
+        }
+    }
+    false
+}
+
+/// Minimum interval between background NIC/input/console polls on the
+/// syscall-exit fast path.
+///
+/// Polling every driver on every syscall cost ~15 µs per `getpid`; the timer
+/// IRQ hook, the idle loop and blocking syscall paths still poll explicitly,
+/// so a 250 µs cap only bounds wake-up latency for already-blocked waiters.
+const BACKGROUND_POLL_INTERVAL_NS: u64 = 250_000;
+/// Monotonic timestamp of the last background poll (0 forces an immediate one).
+static LAST_BACKGROUND_POLL_NS: AtomicU64 = AtomicU64::new(0);
 
 /// `sched_yield`: charge one yield quantum to the running process.
 ///
@@ -124,6 +191,9 @@ pub(super) fn timer_select(table: &mut ProcessTable, saved: &InterruptFrame) -> 
         return TimerDecision::Stay;
     }
     process.vruntime = sched::advance(process.vruntime, 1, process.weight);
+    process.utime_ns = process
+        .utime_ns
+        .saturating_add(crate::syscall::calibrated_nanos_per_tick());
     process.user = *saved;
     process.state = TaskState::Runnable;
 
@@ -210,10 +280,10 @@ fn activate_target(
 /// it. A leader killed while its threads are alive keeps the table until the
 /// last thread exits; the scan also catches a group whose last thread was
 /// freed by the signal path, because its zombie leader is still present.
-fn close_slot_fds(dead: u64) {
+fn close_slot_fds(dead: SlotSet) {
     let close = {
         let table = PROCESSES.lock();
-        let mut close = 0u64;
+        let mut close = SlotSet::new();
         for slot in 0..MAX_PROCESSES {
             let Some(process) = table.slots.get(slot).and_then(|slot| slot.as_ref()) else {
                 continue;
@@ -231,14 +301,14 @@ fn close_slot_fds(dead: u64) {
             if live_group {
                 continue;
             }
-            if dead & (1 << slot) != 0 || process.state == TaskState::Zombie {
-                close |= 1 << slot;
+            if dead.contains(slot) || process.state == TaskState::Zombie {
+                close.mark(slot);
             }
         }
         close
     };
     for slot in 0..MAX_PROCESSES {
-        if close & (1 << slot) != 0 {
+        if close.contains(slot) {
             crate::vfs::fd_close_all(slot);
         }
     }
@@ -260,6 +330,7 @@ fn close_slot_fds(dead: u64) {
 /// `kernel: preempt <n> from=<pid> to=<pid>`.
 pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     super::wait::drain_deferred_reap();
+    super::exit::drain_deferred_fd_close();
     let Some(cs) = read_frame_cs(frame) else {
         return frame;
     };
@@ -309,7 +380,7 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         .and_then(|slot| slot.as_ref())
         .map_or(0, |process| process.pid);
 
-    let mut dead = 0u64;
+    let mut dead = SlotSet::new();
     let mut selected = match timer_select(&mut table, &saved) {
         TimerDecision::Stay => {
             let running = table
@@ -344,7 +415,7 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
                         return frame;
                     }
                     DeliveryOutcome::Died => {
-                        dead |= 1 << current;
+                        dead.mark(current);
                         None
                     }
                     DeliveryOutcome::Stopped => None,
@@ -390,10 +461,11 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
                 }
                 drop(table);
                 close_slot_fds(dead);
+                super::exit::drain_deferred_active_reap();
                 note_preemption(from_pid, next_pid);
                 return frame;
             }
-            DeliveryOutcome::Died => dead |= 1 << next,
+            DeliveryOutcome::Died => dead.mark(next),
             DeliveryOutcome::Stopped => {}
         }
     }
@@ -407,7 +479,11 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
 /// faulting process becomes a zombie and the syscall-exit selector picks the
 /// next runnable task. The returned frame always belongs to a ring-3 context;
 /// if no process can resume the CPU halts.
-pub fn on_page_fault(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+pub fn on_page_fault(
+    frame: *mut InterruptFrame,
+    address: u64,
+    error_code: u64,
+) -> *mut InterruptFrame {
     if frame.is_null() || !INIT_OK.load(Ordering::Acquire) {
         halt_forever();
     }
@@ -417,10 +493,52 @@ pub fn on_page_fault(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     if !saved.is_user() {
         halt_forever();
     }
+    // Demand paging: a non-present fault in a lazy private high VMA gets its
+    // page mapped and the faulting instruction retries without a signal.
+    if super::mm::handle_page_fault(address, error_code) {
+        // No context switch happens here: reload the user SSE image captured
+        // by the exception entry. The per-process image is refreshed by the
+        // next timer preemption or slow syscall exit, so the fast fault path
+        // avoids taking PROCESSES.
+        fpu::restore(&fpu::scratch_state());
+        return frame;
+    }
 
+    deliver_user_signal(frame, SIGSEGV)
+}
+
+/// Ring-3 non-page-fault exception hook (`#GP`, `#UD`, `#BP`, `#DE`, ...).
+///
+/// Maps the architectural exception vector to the Linux signal a process sees
+/// and delivers it through the normal signal machinery instead of halting the
+/// kernel. Kernel-mode exceptions never reach this hook.
+pub fn on_user_exception(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+    if frame.is_null() || !INIT_OK.load(Ordering::Acquire) {
+        halt_forever();
+    }
+    let Some(saved) = read_frame(frame) else {
+        halt_forever();
+    };
+    if !saved.is_user() {
+        halt_forever();
+    }
+    let signal = match saved.vector {
+        0 | 16 | 19 => signals::SIGFPE,
+        1 | 3 => signals::SIGTRAP,
+        6 | 7 => signals::SIGILL,
+        13 => signals::SIGSEGV,
+        17 => signals::SIGBUS,
+        _ => signals::SIGSEGV,
+    };
+    deliver_user_signal(frame, signal)
+}
+
+/// Deliver a synchronous user signal (page fault, trap, illegal instruction,
+/// ...) as the process's handler or default termination action.
+fn deliver_user_signal(frame: *mut InterruptFrame, signal: u64) -> *mut InterruptFrame {
     let mut table = PROCESSES.lock();
     let current = table.current;
-    let bit = signals::signal_bit(SIGSEGV);
+    let bit = signals::signal_bit(signal);
     let Some(process) = table.slots.get_mut(current).and_then(|slot| slot.as_mut()) else {
         drop(table);
         halt_forever();
@@ -458,7 +576,8 @@ pub fn on_page_fault(frame: *mut InterruptFrame) -> *mut InterruptFrame {
             halt_forever();
         }
         DeliveryOutcome::Died => {
-            let dead = 1 << current;
+            let mut dead = SlotSet::new();
+            dead.mark(current);
             drop(table);
             close_slot_fds(dead);
             let result = on_syscall_exit(frame);
@@ -530,21 +649,78 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         halt_forever();
     }
     super::wait::drain_deferred_reap();
-    // Same order as the timer hook: network and input first, process table
-    // afterwards.
-    crate::net::poll();
-    crate::input::poll();
+    super::exit::drain_deferred_fd_close();
     let (expired, expired_count) = collect_expired_alarms();
+
+    // The common syscall (running task stays running, nothing pending,
+    // nothing deliverable, another task is not fairer) only has to save the
+    // frame and reload the FPU image. NIC/input/console polling and the
+    // pending/timer/signal tables are visited on the slow path below or at a
+    // bounded background cadence, so an idle desktop with a blocked epoll
+    // waiter still wakes within 250 us.
+    let now = monotonic_nanos();
+    let last_poll = LAST_BACKGROUND_POLL_NS.load(Ordering::Relaxed);
+    let polled = now.wrapping_sub(last_poll) >= BACKGROUND_POLL_INTERVAL_NS;
+    let mut background_wake = false;
+    let mut console_ready = false;
+    if polled {
+        LAST_BACKGROUND_POLL_NS.store(now, Ordering::Relaxed);
+        background_wake |= crate::net::poll();
+        if super::pending::any_poll_waiters() {
+            background_wake |= crate::input::poll();
+        }
+        if super::pending::any_console_waiters() && crate::syscall::console_has_input() {
+            console_ready = true;
+        }
+    }
+    let Some(saved) = read_frame(frame) else {
+        halt_forever();
+    };
+    {
+        let table = PROCESSES.lock();
+        let initial = table.current;
+        let fast = !background_wake
+            && !console_ready
+            && expired_count == 0
+            && !has_pending(initial)
+            && table
+                .slots
+                .get(initial)
+                .and_then(|slot| slot.as_ref())
+                .is_some_and(|process| {
+                    process.state == TaskState::Running
+                        && process.sig_pending == 0
+                        && !other_runnable_better(&table, initial, process.vruntime)
+                });
+        if fast {
+            let mut table = table;
+            if let Some(process) = table.slots.get_mut(initial).and_then(|slot| slot.as_mut()) {
+                process.user = saved;
+                // Keep the saved FPU image current for a later timer
+                // preemption and reload it before iretq (the kernel may have
+                // used SSE since the entry).
+                fpu::save_scratch_to(&mut process.fpu);
+                fpu::restore(&process.fpu);
+            }
+            return frame;
+        }
+    }
+
+    // Slow path: poll the NIC and input device first (they may wake blocked
+    // waiters through PROCESSES), then take the process table. When the
+    // periodic poll already ran in this entry its result is current enough.
+    if !polled {
+        background_wake |= crate::net::poll();
+        if super::pending::any_poll_waiters() {
+            background_wake |= crate::input::poll();
+        }
+    }
+    let _ = background_wake;
     let mut table = PROCESSES.lock();
-    if crate::syscall::console_has_input() {
+    if console_ready || crate::syscall::console_has_input() {
         wake_console_waiters_locked(&mut table);
     }
     let initial = table.current;
-
-    let Some(saved) = read_frame(frame) else {
-        drop(table);
-        halt_forever();
-    };
     if let Some(process) = table.slots.get_mut(initial).and_then(|slot| slot.as_mut()) {
         // The entry stub saved the live user state in the scratch image before
         // any Rust code ran; persist it before choosing the next task.
@@ -569,7 +745,7 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         }
     }
 
-    let mut dead = 0u64;
+    let mut dead = SlotSet::new();
     mark_expired_alarms(&mut table, &expired[..expired_count]);
     loop {
         let current = table.current;
@@ -592,19 +768,22 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
                 close_slot_fds(dead);
                 halt_forever();
             }
+            let console_ready = console && crate::syscall::console_has_input();
             drop(table);
-            if console && !crate::syscall::console_has_input() {
-                let next_tick = timer::ticks().saturating_add(1);
-                wait_until(deadline.map_or(next_tick, |deadline| deadline.min(next_tick)));
-            }
-            if network {
+            let network_active = network && {
                 crate::input::poll();
-                if !crate::net::poll() {
-                    let next_tick = timer::ticks().saturating_add(1);
-                    wait_until(deadline.map_or(next_tick, |deadline| deadline.min(next_tick)));
-                }
-            } else if let Some(deadline) = deadline {
-                wait_until(deadline);
+                crate::net::poll()
+            };
+            let action = idle_action(
+                console_ready,
+                console,
+                network,
+                network_active,
+                deadline,
+                timer::ticks(),
+            );
+            if let IdleAction::Wait(tick) = action {
+                wait_until(tick);
             }
             let (expired, expired_count) = collect_expired_alarms();
             table = PROCESSES.lock();
@@ -640,7 +819,7 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
                     return frame;
                 }
                 DeliveryOutcome::Died => {
-                    dead |= 1 << current;
+                    dead.mark(current);
                     continue;
                 }
                 DeliveryOutcome::Stopped => continue,
@@ -674,25 +853,10 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
                 super::exit::drain_deferred_active_reap();
                 return frame;
             }
-            DeliveryOutcome::Died => dead |= 1 << next,
+            DeliveryOutcome::Died => dead.mark(next),
             DeliveryOutcome::Stopped => {}
         }
     }
-}
-
-/// Idle with interrupts enabled until `deadline` ticks, then mask them again.
-///
-/// Only called with no runnable task and no process lock held. Timer IRQs see a
-/// ring-0 frame and return through the hook without scheduling, but they still
-/// advance the tick counter used by the deadline.
-fn wait_until(deadline: u64) {
-    let now = timer::ticks();
-    if now >= deadline {
-        return;
-    }
-    let state = kernel_core::irq::disable();
-    kernel_core::arch::wait_ticks(deadline - now);
-    kernel_core::irq::restore(state);
 }
 
 fn halt_forever() -> ! {
@@ -734,5 +898,38 @@ mod alarm_tests {
         table.slots[0] = Some(test_support::fake_process(79, TaskState::Running));
         mark_expired_alarms(&mut table, &[80]);
         assert_eq!(table.slots[0].as_ref().map(|p| p.sig_pending), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+    use crate::process::test_support;
+
+    #[test]
+    fn other_runnable_better_matches_pick_next_order() {
+        let mut table = ProcessTable::new();
+        table.current = 2;
+        table.slots[2] = Some(test_support::fake_process(3, TaskState::Running));
+        // Equal vruntime with a lower index wins the tie.
+        table.slots[1] = Some(test_support::fake_process(2, TaskState::Runnable));
+        assert!(other_runnable_better(&table, 2, 10));
+        // A higher vruntime does not preempt.
+        if let Some(process) = table.slots[1].as_mut() {
+            process.vruntime = 11;
+        }
+        assert!(!other_runnable_better(&table, 2, 10));
+        // Lower vruntime wins regardless of the index.
+        if let Some(process) = table.slots[1].as_mut() {
+            process.vruntime = 9;
+        }
+        assert!(other_runnable_better(&table, 2, 10));
+        // Blocked and zombie slots never compete.
+        if let Some(process) = table.slots[1].as_mut() {
+            process.vruntime = 0;
+            process.state = TaskState::Blocked;
+        }
+        table.slots[0] = Some(test_support::fake_process(1, TaskState::Zombie));
+        assert!(!other_runnable_better(&table, 2, 10));
     }
 }

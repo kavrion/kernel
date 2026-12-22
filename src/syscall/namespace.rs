@@ -4,17 +4,23 @@ use kernel_abi::Errno;
 
 const CLONE_NEWNS: u32 = 0x0002_0000;
 const CLONE_NEWUTS: u32 = 0x0400_0000;
+const CLONE_NEWPID: u32 = 0x2000_0000;
 
-/// `unshare(flags)`: `CLONE_NEWNS` and `CLONE_NEWUTS` are modelled.
+/// `unshare(flags)`: `CLONE_NEWNS` and `CLONE_NEWUTS` are modelled;
+/// `CLONE_NEWPID` is accepted as a namespace-creation request but the kernel
+/// keeps a single flat PID space.
 ///
-/// Flags that request user, pid, net, ipc, cgroup or time namespaces (or any
-/// other unsupported bit) are rejected with `EINVAL` instead of being silently
-/// ignored. Both supported namespaces require `CAP_SYS_ADMIN`.
+/// Arch's `arch-chroot` wraps its offline chroot helper in
+/// `unshare --fork --pid`; accepting the request after the `CAP_SYS_ADMIN`
+/// check lets that standard tool run without pretending to implement PID
+/// isolation. Flags that request user, net, ipc, cgroup or time namespaces
+/// (or any other unsupported bit) are rejected with `EINVAL` instead of being
+/// silently ignored. All supported requests require `CAP_SYS_ADMIN`.
 pub(super) fn sys_unshare(flags: u64) -> i64 {
     let Ok(flags) = u32::try_from(flags) else {
         return Errno::EINVAL.as_i64();
     };
-    if flags & !(CLONE_NEWNS | CLONE_NEWUTS) != 0 {
+    if flags & !(CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWPID) != 0 {
         return Errno::EINVAL.as_i64();
     }
     if flags == 0 {

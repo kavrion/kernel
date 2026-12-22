@@ -69,40 +69,53 @@ dinámicas grandes:
 
 ```text
 0x0040_0000  USER_BASE
-             imagen ELF pequeña (ET_EXEC o ET_DYN) y brk -> crece hacia arriba
-0x007F_C000  USER_STACK_BOTTOM / pila SysV
-0x0080_0000  USER_LIMIT
+             imagen ELF fija (ET_EXEC) / ET_DYN pequeña y brk -> crece hacia arriba
+             (ventana baja de 128 MiB; hasta 0x07FF_C000)
+0x007F_C000  USER_LOW_DYN_LIMIT (umbral de 4 MiB para colocar ET_DYN)
+0x07FF_C000  USER_STACK_BOTTOM / pila SysV estática de 16 KiB
+0x0800_0000  USER_LIMIT
 
-0x0010_0000_0000  USER_HIGH_BASE (región de 1 GiB; intérprete de 8 MiB)
+0x0010_0000_0000  USER_HIGH_BASE (región de 4 GiB; intérprete de 8 MiB)
 0x0010_0080_0000  USER_HIGH_INTERP_LIMIT
-0x0010_0100_0000  USER_HIGH_MAIN_BASE (main ET_DYN grande, ventana de 16 MiB)
-0x0010_0200_0000  USER_HIGH_MAIN_LIMIT / USER_HIGH_MMAP_FLOOR
+0x0010_0100_0000  USER_HIGH_MAIN_BASE (main ET_DYN grande, ventana de 256 MiB)
+0x0010_1100_0000  USER_HIGH_MAIN_LIMIT / USER_HIGH_MMAP_FLOOR
                   mmap anónimo/file-backed -> crece hacia abajo desde MMAP_TOP
-0x0010_3F7F_F000  USER_HIGH_MMAP_TOP (guard page bajo la pila)
-0x0010_3F80_0000  USER_HIGH_STACK_BOTTOM (pila dinámica de 8 MiB)
-0x0010_4000_0000  USER_HIGH_LIMIT
+0x0010_FF7F_F000  USER_HIGH_MMAP_TOP (guard page bajo la pila)
+0x0010_FF80_0000  USER_HIGH_STACK_BOTTOM (pila dinámica de 8 MiB)
+0x0011_0000_0000  USER_HIGH_LIMIT
 ```
 
-Un `ET_DYN` que no cabe en la ventana baja se coloca con bias
-`USER_HIGH_MAIN_BASE - align_down(min_vaddr)` y todos sus `PT_LOAD` deben quedar
-en la ventana de main; es el caso del binario `xpm` 0.1.1 de 8.5 MiB. El main
-alto conserva `brk = USER_BASE` para que `malloc`/`brk` sigan creciendo en la
-ventana baja; un `ET_DYN` pequeño mantiene el camino bajo. Un static PIE
-(`ET_DYN` sin `PT_INTERP`, como `/usr/bin/ldconfig`) usa la misma política de
-bias/ventana, W^X y stack alto, pero sin intérprete: `AT_BASE = 0`,
+Un `ET_DYN` que no cabe en la ventana PIE de 4 MiB (`USER_LOW_DYN_LIMIT`) se
+coloca con bias `USER_HIGH_MAIN_BASE - align_down(min_vaddr)` y todos sus
+`PT_LOAD` deben quedar en la ventana de main de 256 MiB; es el caso de `xpm`
+0.1.1 (8.5 MiB), Hyprland (~16.5 MiB), `xwww` (~42 MiB) o un PIE de prueba con
+64 MiB de `.bss`. Un `ET_EXEC` fijo (con o sin `PT_INTERP`, como `cc1` de GCC
+de ~54 MiB) se mapea en sus direcciones enlazadas dentro de la ventana baja de
+128 MiB; `USER_STACK_BOTTOM` deja sitio para su `brk`. El main alto conserva
+`brk = USER_BASE` para que `malloc`/`brk` sigan creciendo en la ventana baja
+(ahora hasta ~128 MiB); un `ET_DYN` pequeño mantiene el camino bajo. Un static
+PIE (`ET_DYN` sin `PT_INTERP`, como `/usr/bin/ldconfig`) usa la misma política
+de bias/ventana, W^X y stack alto, pero sin intérprete: `AT_BASE = 0`,
 `AT_PHDR`/`AT_ENTRY` describen la imagen principal y `execve` entra por
 `bias + e_entry`. `MainPlan.high` transporta la decisión y `register_vmas`
 registra los `PT_LOAD` del main alto, el intérprete opcional y la pila para que
 `ld.so` o glibc static-PIE puedan aplicar RELRO con `mprotect` (el RELRO de un
-main bajo no se aplica porque `mprotect` bajo sigue siendo no-op).
+main bajo no se aplica porque `mprotect` bajo sigue siendo no-op). El loader
+del main/intérprete y el `UserSink` del camino `ET_EXEC` reservan todas sus
+estructuras de forma fallible (`try_reserve`); un fallo de frames o heap
+devuelve `ENOMEM` sin panic y el `.bss` se zeroa página a página sin alojar un
+buffer del tamaño del segmento.
 
 `brk(12)` mantiene el comportamiento Linux: `0` consulta, crecer mapea páginas
 zeroed RW|USER|NX, decrecer desmapea y libera las páginas por encima del nuevo
 break y una petición que no cabe
 devuelve el break actual. `mmap(9)` admite anónimo privado y fichero en la
 región alta, con `MAP_FIXED` y offset alineado; `munmap` y `mprotect` son reales
-allí y los rangos bajos siguen siendo no-op. W^X se rechaza en `mmap` y
-`mprotect`. La colocación top-down y la inserción de la VMA ocurren bajo el
+allí y los rangos bajos siguen siendo no-op. La política W^X de usuario
+permite `PROT_WRITE|PROT_EXEC` en mapeos anónimos privados tanto en `mmap`
+como en `mprotect` (compatibilidad Linux con libffi/`ctypes`/JITs), pero lo
+rechaza con `-EINVAL` en mapeos de fichero y de dispositivo (y los mapeos de
+kernel siguen siendo W^X). La colocación top-down y la inserción de la VMA ocurren bajo el
 mismo lock de la tabla (`with_table`), así que dos `mmap` concurrentes no
 reservan el mismo hueco; la materialización posterior queda fuera del lock y
 revierte la VMA si falla.
@@ -117,14 +130,24 @@ recortando al tamaño actual. Los inodos sin `shared_writable` rechazan
 devtmpfs y procfs usan copia privada del page cache. `fork` duplica el pin de
 cada hoja `SHARED`; un `mprotect` a RW sobre un mapeo privado pinned copia la
 página a un frame privado y suelta el pin, mientras que sobre un `MAP_SHARED`
-de tmpfs conserva el pin y el PTE `SHARED`. No hay COW ni demand paging.
+de tmpfs conserva el pin y el PTE `SHARED`. No hay COW; los mapeos anónimos y los privados de fichero son bajo demanda con ventana secuencial adaptativa.
 
 La page cache (`src/page_cache.rs`) indexa `PageBuf` de 4 KiB alineados por
-`(fs_id, ino, página)`, con capacidad por defecto de 4096 páginas (16 MiB,
-`DEFAULT_CAPACITY`) y LRU O(log n) mediante un `BTreeSet` de entradas sin pin
-ordenadas por uso; solo desaloja entradas sin pin. `read_page` sirve tanto las
-copias privadas de mappings como las lecturas normales de ficheros regulares
-con `cache_id` menores de 128 KiB (`fd_read`/`fd_pread` en `fd/ops.rs`,
+`(fs_id, ino, página)` en slabs alineados de hasta 128 páginas con mapa de bits
+de ranuras libres y un pool por cache que reutiliza huecos antes de crear otro
+slab y libera los slabs vacíos; la capacidad por defecto es de 40960 páginas
+(160 MiB, `DEFAULT_CAPACITY`, ajustable por RAM con
+`capacity_for_memory`/`set_capacity`) y la LRU es O(log n) mediante un
+`BTreeSet` de entradas sin pin ordenadas por uso; solo desaloja entradas sin
+pin y el allocator UEFI llama a `page_cache::reclaim(bytes)` si una asignación
+falla. `read_page` rellena ventanas alineadas de hasta 256 páginas (1 MiB) con
+una lectura y reutiliza el `scratch`; `read_page_limited` adapta la ventana a
+lecturas pequeñas y `read_pages_window` sirve un rango contiguo a los fallos de
+página por lotes. Los fallos privados de fichero usan búsqueda binaria de VMA,
+ventana adaptativa de hasta 32 páginas, `user::map_pages_bytes` y flush local
+de TLB. Sirve tanto las copias privadas de
+mappings como las lecturas normales de ficheros regulares con `cache_id` menores
+de 128 KiB (`fd_read`/`fd_pread` en `fd/ops/mod.rs`,
 respetando EOF y el cursor); las lecturas de al menos `LARGE_READ_BYPASS`
 (128 KiB) leen directamente del inodo sin insertar en el page cache.
 `pin_page` rellena y fija, `pin_existing` fija una página ya residente (fork),
@@ -137,10 +160,13 @@ en el registro de `CacheId -> InodeRef`, que `mmap` registra explícitamente con
 Límites: sin COW, sin páginas sucias por página y sin coherencia fuerte de
 `write(2)`/`truncate(2)` concurrentes con páginas pinneadas; el writeback de
 `MAP_SHARED` escribible existe para tmpfs vía `shared_writable` y se hace al
-desmapear/`exit` o en `msync`. La ventana baja es de 4 MiB, la región alta de
-1 GiB, el intérprete tiene
-8 MiB, el main alto 16 MiB y `mmap` crece desde `USER_HIGH_MMAP_FLOOR` hasta
-`USER_HIGH_MMAP_TOP` (~984 MiB menos una guard page), con una guard page bajo la
-pila dinámica. La tabla de VMAs es de 1024 entradas (`MAX_VMAS`): los tests usan
-esa constante y el tamaño cubre los mappings de Mesa llvmpipe (`libLLVM`,
-`libgallium` y su clausura). El crecimiento de `brk` sigue limitado a la ventana baja.
+desmapear/`exit` o en `msync`. La ventana baja es de 128 MiB (4 MiB para
+colocar `ET_DYN`, 128 MiB para `ET_EXEC` y `brk`), la región alta de 4 GiB, el
+intérprete tiene 8 MiB, el main alto 256 MiB y `mmap` crece desde
+`USER_HIGH_MMAP_FLOOR` hasta `USER_HIGH_MMAP_TOP` (~3816 MiB menos una guard
+page), con una guard page bajo la pila dinámica. La tabla de VMAs es de hasta
+8192 entradas (`MAX_VMAS`, crece bajo demanda): los tests usan esa constante y
+el tope cubre los mappings de Mesa llvmpipe (`libLLVM`, `libgallium` y su
+clausura). El crecimiento de `brk` sigue limitado a la ventana baja; las
+entradas pinned del page cache pueden superar la capacidad de 160 MiB y viven en
+la arena de heap de 512 MiB.

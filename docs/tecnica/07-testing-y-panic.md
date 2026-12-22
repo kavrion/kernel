@@ -5,15 +5,21 @@ verificación y criterios de aceptación.
 
 ## Panic
 
-En bare metal: escribe `kernel: panic: ...` en COM1 y `hlt` en bucle. En host
-no se compila el handler (evita conflicto con `std`).
+En bare metal: escribe `kernel: panic: <mensaje> at <archivo>:<línea>:<columna>`
+en COM1 y `hlt` en bucle. El stub UEFI usa el mismo formato por el puerto serie
+(`kernel-uefi: panic: <mensaje> at <archivo>:<línea>:<columna>`) con un
+`core::fmt::Write` sobre la UART, sin usar el heap. Si una asignación del
+allocator del stub falla tras agotar el reintento con `page_cache::reclaim`,
+se registra `kernel-uefi: alloc failed size=... align=... free=... largest=...`.
+En host no se compila el handler (evita conflicto con `std`).
 
 ## Tests de host
 
 **El recuento exacto cambia con cada bloque**: ejecuta `cargo test -p kernel`
-para el número vigente de este crate. En la última revisión documentada había
-757 tests de host en este crate (2091 en el workspace a fecha de
-2026-12-14). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
+para el número vigente de este crate. En el corte 2026-12-19 hay 1050 tests
+lib en este crate (`kernel-fs` 372, `kernel-abi` 47, `kernel-gfx` 106 y
+`ext4-ro` 112; el total del workspace se obtiene con
+`cargo test --workspace --offline`). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
 eventfd, red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
 punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
@@ -22,10 +28,10 @@ punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 de punteros inválidos de `stat`/`fstat`/`newfstatat`/`access`/`faccessat`,
 los valores de los relojes (monótono calibrado o fallback nominal) y sus
 errores (`-EINVAL`/`-EFAULT`), y
-número desconocido (`-ENOSYS`). El total de 2091 corresponde al corte
-2026-12-14; en este corte `kernel-fs` suma 330 tests, `kernel-gfx` 106 y
-`kernel-abi` 40. Los tests de los demás crates se ejecutan aparte y no forman
-parte de los de este crate.
+número desconocido (`-ENOSYS`). En el corte 2026-12-17 `kernel` suma 940 tests
+lib, `kernel-fs` 340, `kernel-gfx` 106, `kernel-abi` 45 y `ext4-ro` 31. Los
+tests de los demás crates se ejecutan aparte y no forman parte de los de este
+crate.
 
 ### Scheduler y procesos
 
@@ -45,9 +51,11 @@ parte de los de este crate.
   y `set_fs_base` (slot actual, tabla vacía), fallback 1/0 y FS base 0 antes de
   `init`, rechazo de `init` inválido sin crear procesos, `wait_child`
   (zombie exacto/`-1`, hijos vivos, hijos de otro padre, `ECHILD`), llenado de
-  la tabla de 32 slots con `ENOMEM` y reutilización de huecos, alineación y
-  unicidad de las 32 pilas de 128 KiB y huella estática documentada (1 363 712 B)
-  de proceso/VMA/pending/señales/stacks. `Cwd` cubre default `/`, `set`/`as_str`, ruta relativa y
+  la tabla de 256 slots con `ENOMEM` y reutilización de huecos, alineación y
+  unicidad de las 256 pilas perezosas de 128 KiB y huella estática documentada
+  (1 490 944 B) de proceso/índice de FD/VMA/pending/señales/stacks, además de
+  la actualización de readiness del signalfd al avisar `SIGCHLD`. `Cwd` cubre
+  default `/`, `set`/`as_str`, ruta relativa y
   NUL (`-EINVAL`) y `CWD_MAX + 1` (`-ENAMETOOLONG`); helpers de cwd, máscara de
   señales (`signal_mask_after` BLOCK/UNBLOCK/SETMASK) y `umask` (roundtrip
   `0o022 -> 0o077 -> 0o022`) sobre una tabla fake; `pid_exists` y `kill` con
@@ -153,18 +161,22 @@ parte de los de este crate.
   `PageBuf`, páginas pinned que no se desalojan ni invalidan, no se
   reemplazan, no desplazan la capacidad unpinned y pueden superar la capacidad,
   `unpin`/`unpin_range`, underflows, `pin_existing` sin página (`NotFound`),
-  pins duplicados al estilo `fork`, capacidad por defecto de 4096 páginas
-  (16 MiB), estrés de expulsión con 4096 accesos, `fd_read` a través del page
+  pins duplicados al estilo `fork`, capacidad por defecto de 40960 páginas
+  (160 MiB), estrés de expulsión con 4096 accesos, reutilización de ranuras
+  libres y liberación de slabs vacíos, y escritura de ceros sobre rangos
+  dispersos, `fd_read` a través del page
   cache con invalidación por escritura y cruce de página/EOF, y en
-  `fd/tests/read_bypass.rs` el bypass `>= LARGE_READ_BYPASS` de
+  `fd/tests/read_bypass.rs` el bypass `>= LARGE_READ_BYPASS`, el read-ahead adaptativo de lecturas pequeñas y el de
   `fd_read`/`fd_pread` (sin poblar el page cache), el umbral de 128 KiB, EOF,
   cursor, lecturas parciales y límites `i64`. Los tests de PTEs
   `SHARED`/`SOFTWARE_SHARED`, `clone_user_space` y `clear_user_space` con hojas
   `PROT_NONE` altas viven en `kernel-core`.
-- Tests de `process/vma`: insert/remove/protect, place top-down, splits y
-  pinned/shared. La tabla usa `MAX_VMAS = 1024` y los tests derivan el tamaño de
-  esa constante; las 1024 entradas cubren los mappings de Mesa llvmpipe y sus
-  huecos de guard page.
+- Tests de `process/vma`: insert/remove/protect, place top-down, splits,
+  pinned/shared y política W^X: `wx_tests.rs` cubre `mmap` anónimo privado RWX,
+  `mprotect` RW/RWX/RX y `PROT_NONE`->RWX, rechazo `-EINVAL` en fichero
+  (`mmap` y `mprotect`) y en `MAP_SHARED|MAP_ANONYMOUS`. La tabla crece bajo demanda hasta `MAX_VMAS = 8192` y los
+  tests derivan el límite de esa constante; el tope cubre los mappings de Mesa
+  llvmpipe y sus huecos de guard page sin reservar 8 KiB por slot en reposo.
 
 ### VFS y descriptores
 
@@ -315,7 +327,12 @@ parte de los de este crate.
   uevent de sysfs (`uevent::tests`), `sendmsg` AF_UNIX a pathname/abstract y
   errores, `SCM_RIGHTS` en datagramas/streams con fds de pipe/memfd, cierre del
   original, `MSG_CMSG_CLOEXEC`, truncado con cierre de no entregados y cmsgs
-  malformados, buffers duplicados/`*BUFFORCE`, `SO_PASSPIDFD` y `SO_PEERCRED`.
+  malformados, buffers duplicados/`*BUFFORCE`, `SO_PASSPIDFD`, `SO_PEERCRED`
+  y `SO_PEERGROUPS` (incluido `ERANGE` con `optlen` actualizado y `ENOTCONN`).
+  `syscall/net/icmp_tests.rs` cubre `socket(AF_INET, SOCK_DGRAM/SOCK_RAW,
+  IPPROTO_ICMP)`, metadatos `SO_TYPE`/`SO_DOMAIN`/`SO_PROTOCOL`, bind no local,
+  opciones comunes y errores sin pila; la lógica de permisos
+  (`ping_group_range`/`CAP_NET_RAW`) se prueba en `net::icmp_socket::tests`.
   `syscall/net/rights_tests.rs` simula dos slots de proceso y entrega por
   `SCM_RIGHTS` un listener `AF_UNIX` stream (comprueba `SO_DOMAIN`/`SO_TYPE`/
   `SO_PROTOCOL`/`SO_ACCEPTCONN`, `getsockname`, `listen` compartido, `accept4`
@@ -475,7 +492,8 @@ parte de los de este crate.
   payload y repite con `epoll_create1`/`epoll_ctl(ADD)`/`epoll_wait(-1)`
   comprobando `events` y `data`. Exige `poll ok`, `epoll ok` y
   `poll: status=0`; no necesita busybox. Limitaciones: timeout en ticks sin
-  calibrar, sin `epoll_create`, `EPOLLEXCLUSIVE` ni anidamiento; `EPOLLET` y
+  calibrar, sin `EPOLLEXCLUSIVE` ni anidamiento (`epoll_create` sí está);
+  `EPOLLET` y
   `EPOLLONESHOT` están cubiertos por tests host (`fd/epoll.rs`,
   `syscall/f6_tests.rs`, `syscall/f6_epoll_tests.rs`), y `ppoll` ignora la
   máscara de señales (las señales cancelan con `EINTR`). Eventfd tiene tests de
@@ -534,7 +552,7 @@ parte de los de este crate.
 | `poll-smoke.py` | `poll` bloqueante y `epoll_create1`/`epoll_ctl`/`epoll_wait` | `poll ok`, `epoll ok`, `poll: status=0` |
 | `preempt-smoke.py` | Preempción por timer con un bucle de usuario sin syscalls | Código de salida 0 |
 | `fpu-smoke.py` | Estado FPU/SSE2 por tarea a través de syscalls y preempción | Código de salida 0 |
-| `high-smoke.py` | Región alta de 1 GiB, `mmap`/`mprotect`/`munmap`, W^X, `EFAULT` y `SIGSEGV` | Código de salida 0 |
+| `high-smoke.py` | Región alta de 4 GiB, `mmap`/`mprotect`/`munmap`, W+X anónimo privado y transiciones `mprotect`, `EFAULT` y `SIGSEGV` | Código de salida 0 |
 | `filemap-smoke.py` | `mmap` file-backed de tmpfs y `CpioFs` | `filemap: ok`, `filemap: status=0`, `filemap: share ok` con `CpioFs` |
 | `dyn-smoke.py` | `PT_INTERP`/ld.so con `/usr/bin/hello-dyn` | Código de salida 0 |
 | `bash-smoke.py` | Bash y coreutils dinámicos con pipes | Código de salida 0 |

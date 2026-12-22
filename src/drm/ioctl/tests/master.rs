@@ -62,23 +62,6 @@ fn master_semantics_and_render_node_permissions() {
     assert!(dumb.handle != 0);
     let fb = add_fb2(&render, &dumb);
     assert!(fb != 0);
-    // PRIME is recognised on the render node and fails honestly.
-    user.write_struct(
-        0,
-        DrmPrimeHandle {
-            handle: dumb.handle,
-            flags: 0,
-            fd: 0,
-        },
-    );
-    assert_eq!(
-        dispatch_with(&render, DRM_IOCTL_PRIME_HANDLE_TO_FD, arg, &mut user),
-        Err(KernelError::Abi(Errno::EOPNOTSUPP))
-    );
-    assert_eq!(
-        dispatch_with(&render, DRM_IOCTL_PRIME_FD_TO_HANDLE, arg, &mut user),
-        Err(KernelError::Abi(Errno::EOPNOTSUPP))
-    );
     let mut user = FakeUser::new();
     user.write_struct(
         0,
@@ -90,5 +73,63 @@ fn master_semantics_and_render_node_permissions() {
     assert_eq!(
         dispatch_with(&render, DRM_IOCTL_VERSION, arg, &mut user),
         Ok(0)
+    );
+}
+
+#[test]
+fn auth_magic_tracks_master_state_like_linux() {
+    let backend = Arc::new(DrmBackend::new());
+    let master = DrmFile::new(backend.clone());
+    let client = DrmFile::new(backend);
+    let mut user = FakeUser::new();
+    let arg = user.ptr(0);
+
+    user.write_struct(0, DrmAuth { magic: 0 });
+    assert_eq!(
+        dispatch_with(&master, DRM_IOCTL_GET_MAGIC, arg, &mut user),
+        Ok(0)
+    );
+    let magic = user.read_struct::<DrmAuth>(0).magic;
+    assert_eq!(magic, MOCK_MAGIC);
+
+    // libdrm's drmIsMaster() calls AUTH_MAGIC with magic 0 and treats
+    // -EACCES as "not master": only the master must reach the zero-magic
+    // validation (EINVAL), every other file gets EACCES.
+    user.write_struct(0, DrmAuth { magic: 0 });
+    assert_eq!(
+        dispatch_with(&master, DRM_IOCTL_AUTH_MAGIC, arg, &mut user),
+        Err(KernelError::Abi(Errno::EINVAL))
+    );
+    assert_eq!(
+        dispatch_with(&client, DRM_IOCTL_AUTH_MAGIC, arg, &mut user),
+        Err(KernelError::Abi(Errno::EACCES))
+    );
+
+    user.write_struct(0, DrmAuth { magic });
+    assert_eq!(
+        dispatch_with(&master, DRM_IOCTL_AUTH_MAGIC, arg, &mut user),
+        Ok(0)
+    );
+    assert_eq!(
+        dispatch_with(&client, DRM_IOCTL_AUTH_MAGIC, arg, &mut user),
+        Err(KernelError::Abi(Errno::EACCES))
+    );
+
+    assert_eq!(
+        dispatch_with(&master, DRM_IOCTL_DROP_MASTER, arg, &mut user),
+        Ok(0)
+    );
+    assert_eq!(
+        dispatch_with(&client, DRM_IOCTL_SET_MASTER, arg, &mut user),
+        Ok(0)
+    );
+    user.write_struct(0, DrmAuth { magic: 0 });
+    assert_eq!(
+        dispatch_with(&client, DRM_IOCTL_AUTH_MAGIC, arg, &mut user),
+        Err(KernelError::Abi(Errno::EINVAL))
+    );
+    assert_eq!(
+        dispatch_with(&master, DRM_IOCTL_AUTH_MAGIC, arg, &mut user),
+        Err(KernelError::Abi(Errno::EACCES))
     );
 }

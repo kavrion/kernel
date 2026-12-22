@@ -12,7 +12,9 @@ use kernel_core::mem::{Frame, PAGE_SIZE};
 use kernel_core::paging::{IdentityPageMemory, PageTableBuilder, PageTableEntry, PageTableMemory};
 use kernel_fs::vfs::{Inode, InodeRef, S_IFREG};
 
-use crate::process::mm::{mmap_for_test, mprotect_for_test, munmap_for_test};
+use crate::process::mm::{
+    fault_in_for_test, madvise_for_test, mmap_for_test, mprotect_for_test, munmap_for_test,
+};
 use crate::process::vma::{Vma, VmaKind, file_sharing_policy};
 
 use super::tests::VMA_TEST_LOCK;
@@ -23,6 +25,7 @@ const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 1 << 1;
 const MAP_SHARED: u64 = 0x01;
 const MAP_PRIVATE: u64 = 0x02;
+const MAP_ANONYMOUS: u64 = 0x20;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
 mod host_pool {
@@ -76,7 +79,7 @@ mod host_pool {
     }
 }
 
-struct Cleanup;
+pub(super) struct Cleanup;
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
@@ -86,7 +89,7 @@ impl Drop for Cleanup {
     }
 }
 
-fn setup() -> (Frame, Cleanup) {
+pub(super) fn setup() -> (Frame, Cleanup) {
     crate::vfs::init().unwrap();
     crate::fd::fd_init(SLOT).unwrap();
     crate::process::reset_slot(SLOT);
@@ -104,7 +107,7 @@ fn setup() -> (Frame, Cleanup) {
     (root, Cleanup)
 }
 
-fn open_tmpfs_file(name: &str, size: u64) -> (u64, InodeRef, (u64, u64)) {
+pub(super) fn open_tmpfs_file(name: &str, size: u64) -> (u64, InodeRef, (u64, u64)) {
     let path = alloc::format!("/tmp/{name}");
     let fd = crate::vfs::fd_open(
         SLOT,
@@ -119,7 +122,7 @@ fn open_tmpfs_file(name: &str, size: u64) -> (u64, InodeRef, (u64, u64)) {
     (fd, inode, id)
 }
 
-fn vma_at(slot: usize, address: u64) -> Option<Vma> {
+pub(super) fn vma_at(slot: usize, address: u64) -> Option<Vma> {
     crate::process::with_table(slot, |vmas| {
         vmas.as_slice()
             .iter()
@@ -130,7 +133,7 @@ fn vma_at(slot: usize, address: u64) -> Option<Vma> {
     .flatten()
 }
 
-fn leaf(root: Frame, address: u64) -> PageTableEntry {
+pub(super) fn leaf(root: Frame, address: u64) -> PageTableEntry {
     let memory = IdentityPageMemory;
     let address = address & !(PAGE - 1);
     let pml4 = memory.table(root).entries[((address >> 39) & 0x1ff) as usize];
@@ -436,6 +439,12 @@ fn private_and_read_only_mappings_keep_their_semantics() {
     .unwrap();
     let private_vma = vma_at(SLOT, private).unwrap();
     assert!(!private_vma.shared && !private_vma.pinned && !private_vma.shared_dirty);
+    assert!(!kernel_core::user_space::user_page_present(
+        &IdentityPageMemory,
+        root,
+        private
+    ));
+    assert!(fault_in_for_test(SLOT, root, private, true));
     let private_leaf = leaf(root, private);
     assert!(!private_leaf.is_shared() && private_leaf.is_writable());
     write_phys(private_leaf.address().get(), 0, b"private");
@@ -461,4 +470,174 @@ fn private_and_read_only_mappings_keep_their_semantics() {
     assert_eq!(inode.read(0, &mut data).unwrap(), 7);
     assert_eq!(&data, b"initial");
     assert_eq!(crate::page_cache::stats().refs, baseline);
+}
+
+#[test]
+fn anonymous_mapping_is_lazy_and_madvise_drops_private_pages() {
+    let _vma = VMA_TEST_LOCK.lock();
+    let _vfs = crate::vfs::TEST_LOCK.lock();
+    let (root, _cleanup) = setup();
+    let start = mmap_for_test(
+        SLOT,
+        root,
+        SLOT,
+        0,
+        2 * PAGE,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0,
+    )
+    .unwrap();
+    assert!(!kernel_core::user_space::user_page_present(
+        &IdentityPageMemory,
+        root,
+        start
+    ));
+    assert!(!kernel_core::user_space::user_page_present(
+        &IdentityPageMemory,
+        root,
+        start + PAGE
+    ));
+    assert!(fault_in_for_test(SLOT, root, start, true));
+    assert!(fault_in_for_test(SLOT, root, start + PAGE, false));
+    let first = leaf(root, start);
+    write_phys(first.address().get(), 0, b"lazy");
+
+    madvise_for_test(SLOT, root, start, 2 * PAGE).unwrap();
+    assert!(!kernel_core::user_space::user_page_present(
+        &IdentityPageMemory,
+        root,
+        start
+    ));
+    assert!(!kernel_core::user_space::user_page_present(
+        &IdentityPageMemory,
+        root,
+        start + PAGE
+    ));
+
+    assert!(fault_in_for_test(SLOT, root, start, false));
+    let reloaded = leaf(root, start);
+    let mut bytes = [1u8; 4];
+    read_phys(reloaded.address().get(), 0, &mut bytes);
+    assert_eq!(&bytes, &[0, 0, 0, 0]);
+    munmap_for_test(SLOT, root, start, 2 * PAGE).unwrap();
+}
+
+#[test]
+fn private_file_mapping_faults_from_page_cache_and_reloads_after_drop() {
+    let _vma = VMA_TEST_LOCK.lock();
+    let _vfs = crate::vfs::TEST_LOCK.lock();
+    let (root, _cleanup) = setup();
+    let (fd, inode, _id) = open_tmpfs_file("lazy_private_file", PAGE);
+    assert_eq!(inode.write(0, b"initial").unwrap(), 7);
+
+    let start = mmap_for_test(
+        SLOT,
+        root,
+        SLOT,
+        0,
+        PAGE,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE,
+        fd as i64,
+        0,
+    )
+    .unwrap();
+    assert!(!kernel_core::user_space::user_page_present(
+        &IdentityPageMemory,
+        root,
+        start
+    ));
+    assert!(fault_in_for_test(SLOT, root, start, true));
+    let mapping = leaf(root, start);
+    assert!(!mapping.is_shared() && mapping.is_writable());
+    let mut bytes = [0u8; 7];
+    read_phys(mapping.address().get(), 0, &mut bytes);
+    assert_eq!(&bytes, b"initial");
+    write_phys(mapping.address().get(), 0, b"changed");
+
+    madvise_for_test(SLOT, root, start, PAGE).unwrap();
+    assert!(!kernel_core::user_space::user_page_present(
+        &IdentityPageMemory,
+        root,
+        start
+    ));
+    assert!(fault_in_for_test(SLOT, root, start, false));
+    let reloaded = leaf(root, start);
+    read_phys(reloaded.address().get(), 0, &mut bytes);
+    assert_eq!(&bytes, b"initial");
+    let mut disk = [0u8; 7];
+    assert_eq!(inode.read(0, &mut disk).unwrap(), 7);
+    assert_eq!(&disk, b"initial");
+    munmap_for_test(SLOT, root, start, PAGE).unwrap();
+}
+
+#[test]
+fn mprotect_grants_access_to_untouched_lazy_anonymous_pages() {
+    let _vma = VMA_TEST_LOCK.lock();
+    let _vfs = crate::vfs::TEST_LOCK.lock();
+    let (root, _cleanup) = setup();
+    let start = mmap_for_test(
+        SLOT,
+        root,
+        SLOT,
+        0,
+        PAGE,
+        0,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0,
+    )
+    .unwrap();
+    assert!(!kernel_core::user_space::user_page_present(
+        &IdentityPageMemory,
+        root,
+        start
+    ));
+    mprotect_for_test(SLOT, root, start, PAGE, PROT_READ | PROT_WRITE).unwrap();
+    assert!(!kernel_core::user_space::user_page_present(
+        &IdentityPageMemory,
+        root,
+        start
+    ));
+    assert!(fault_in_for_test(SLOT, root, start, true));
+    assert!(leaf(root, start).is_writable());
+    mprotect_for_test(SLOT, root, start, PAGE, PROT_READ).unwrap();
+    assert!(!leaf(root, start).is_writable());
+    munmap_for_test(SLOT, root, start, PAGE).unwrap();
+}
+
+#[test]
+fn zero_writeback_keeps_sparse_ranges_and_persists_overwrites() {
+    let _vma = VMA_TEST_LOCK.lock();
+    let _vfs = crate::vfs::TEST_LOCK.lock();
+    let (root, _cleanup) = setup();
+    let (fd, inode, _id) = open_tmpfs_file("shared_zero", 2 * PAGE);
+    assert_eq!(inode.write(0, b"nonzero").unwrap(), 7);
+
+    let start = mmap_for_test(
+        SLOT,
+        root,
+        SLOT,
+        0,
+        2 * PAGE,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED,
+        fd as i64,
+        0,
+    )
+    .unwrap();
+    let mapping = leaf(root, start);
+    // Overwrite the first bytes with zeros; leave the second page untouched.
+    write_phys(mapping.address().get(), 0, &[0u8; 7]);
+    munmap_for_test(SLOT, root, start, 2 * PAGE).unwrap();
+
+    let mut data = [0xffu8; 7];
+    assert_eq!(inode.read(0, &mut data).unwrap(), 7);
+    assert_eq!(&data, &[0u8; 7]);
+    let mut untouched = [0xffu8; 16];
+    let read = inode.read(PAGE - 8, &mut untouched).unwrap();
+    assert_eq!(read, 16);
+    assert!(untouched.iter().all(|byte| *byte == 0));
 }

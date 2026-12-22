@@ -3,7 +3,8 @@
 use core::ffi::c_void;
 
 use super::test_support::{
-    RW_MARKER, RW_PAGE_OFFSET, RW_VADDR, RX_MARKER, RX_OFFSET, static_pie_image,
+    RW_MARKER, RW_PAGE_OFFSET, RW_VADDR, RX_MARKER, RX_OFFSET, Segment, build_image, segment,
+    static_pie_image,
 };
 use super::*;
 use alloc::string::String;
@@ -12,7 +13,7 @@ use kernel_core::arch::x86_64::syscall::USER_BASE;
 use kernel_core::frame::BitmapFrameAllocator;
 use kernel_core::mem::{Frame, PAGE_SIZE};
 use kernel_core::paging::{IdentityPageMemory, PageTableBuilder, PageTableEntry, PageTableMemory};
-use kernel_libs::elf::Elf64Header;
+use kernel_libs::elf::{ET_EXEC, Elf64Header, ElfError, PF_R, PF_W, PT_LOAD};
 
 const MAP_POOL_ADDR: usize = 0x0800_0000;
 const MAP_POOL_LEN: usize = 16 * 1024 * 1024;
@@ -33,14 +34,14 @@ unsafe extern "C" {
     ) -> *mut c_void;
 }
 
-fn map_pool() -> u64 {
+fn map_pool_at(address: usize, len: usize) -> u64 {
     // SAFETY: test-only anonymous mapping of a fixed low address below
     // 16 GiB so the identity-mapped frame backend can address it; the
     // arguments match the Linux x86_64 mmap ABI.
     let pointer = unsafe {
         mmap(
-            MAP_POOL_ADDR as *mut c_void,
-            MAP_POOL_LEN,
+            address as *mut c_void,
+            len,
             PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
             -1,
@@ -48,8 +49,12 @@ fn map_pool() -> u64 {
         )
     };
     assert_ne!(pointer as isize, -1, "host frame pool mmap failed");
-    assert_eq!(pointer as usize, MAP_POOL_ADDR);
+    assert_eq!(pointer as usize, address);
     pointer as u64
+}
+
+fn map_pool() -> u64 {
+    map_pool_at(MAP_POOL_ADDR, MAP_POOL_LEN)
 }
 
 fn leaf(memory: &IdentityPageMemory, root: Frame, address: u64) -> PageTableEntry {
@@ -131,4 +136,104 @@ fn static_pie_load_maps_bias_wx_segments_entry_brk_and_stack() {
     let stack_page = leaf(&memory, root, stack.start & !(PAGE_SIZE as u64 - 1));
     assert!(stack_page.is_present() && stack_page.is_user() && stack_page.is_writable());
     assert_ne!(stack_page.bits() & PageTableEntry::NO_EXECUTE, 0);
+}
+
+#[test]
+fn dynamic_load_reports_no_memory_when_frames_run_out() {
+    let base = map_pool_at(0x0900_0000, 1024 * 1024);
+    let mut frames = BitmapFrameAllocator::new();
+    let regions = [MemoryRegion {
+        start: base,
+        len: 1024 * 1024,
+        kind: MemoryKind::Conventional,
+    }];
+    frames.init(&regions).expect("frame allocator");
+    let mut builder = PageTableBuilder::new(IdentityPageMemory, &mut frames).expect("builder");
+
+    let image = static_pie_image();
+    let header = Elf64Header::parse(&image).expect("header");
+    let plan = dynamic::plan_main(&header, &image).expect("plan");
+    let values = auxv_for(&plan, None);
+    let argv = [String::from("ldconfig")];
+    let envp = [String::from("PATH=/usr/bin")];
+    let stack = dynamic::build_stack(&argv, &envp, "/usr/bin/ldconfig", &values, &[0x22u8; 16])
+        .expect("stack");
+
+    // The image fits, but the 8 MiB high stack needs 2048 frames and the
+    // pool only has 256: the loader must report NoMemory instead of panicking.
+    assert_eq!(
+        dynamic::load(&mut builder, &image, &plan, None, &stack).unwrap_err(),
+        ElfError::NoMemory
+    );
+}
+
+#[test]
+fn static_exec_bss_is_zeroed_without_heap_staging() {
+    let base = map_pool_at(0x0a00_0000, 2 * 1024 * 1024);
+    let mut frames = BitmapFrameAllocator::new();
+    let regions = [MemoryRegion {
+        start: base,
+        len: 2 * 1024 * 1024,
+        kind: MemoryKind::Conventional,
+    }];
+    frames.init(&regions).expect("frame allocator");
+    let mut builder = PageTableBuilder::new(IdentityPageMemory, &mut frames).expect("builder");
+
+    let filesz = 0x100u64;
+    let bss_pages = 64u64;
+    let memsz = filesz + bss_pages * PAGE_SIZE as u64;
+    let image = build_image(
+        ET_EXEC,
+        USER_BASE,
+        &[Segment {
+            kind: PT_LOAD,
+            flags: PF_R | PF_W,
+            offset: 0,
+            vaddr: USER_BASE,
+            filesz,
+            memsz,
+        }],
+        0x1000,
+    );
+    let argv = [String::from("bss")];
+    let loaded = crate::user::load_elf(&mut builder, &image, &argv, &[]).expect("load");
+    assert!(loaded.brk >= USER_BASE + memsz);
+
+    let root = builder.root();
+    let memory = IdentityPageMemory;
+    let last_page = (USER_BASE + memsz - PAGE_SIZE as u64) & !(PAGE_SIZE as u64 - 1);
+    let entry = leaf(&memory, root, last_page);
+    assert!(entry.is_present() && entry.is_user() && entry.is_writable());
+    let physical = entry.address().get() as *const u8;
+    // SAFETY: `physical` points at a page inside the fixed host frame pool and
+    // the loader is done with this mapping while the slice is alive.
+    let bytes = unsafe { core::slice::from_raw_parts(physical, PAGE_SIZE) };
+    assert!(bytes.iter().all(|byte| *byte == 0));
+}
+
+#[test]
+fn static_exec_reports_no_memory_when_frames_run_out() {
+    // Four frames: one for the PML4 and three for the page-table levels of
+    // the first segment. The data page allocation then fails with NoMemory.
+    let base = map_pool_at(0x0b00_0000, 16 * 1024);
+    let mut frames = BitmapFrameAllocator::new();
+    let regions = [MemoryRegion {
+        start: base,
+        len: 16 * 1024,
+        kind: MemoryKind::Conventional,
+    }];
+    frames.init(&regions).expect("frame allocator");
+    let mut builder = PageTableBuilder::new(IdentityPageMemory, &mut frames).expect("builder");
+
+    let image = build_image(
+        ET_EXEC,
+        USER_BASE,
+        &[segment(PT_LOAD, PF_R, 0, USER_BASE, 0x1000)],
+        0x1000,
+    );
+    let argv = [String::from("oom")];
+    assert_eq!(
+        crate::user::load_elf(&mut builder, &image, &argv, &[]).unwrap_err(),
+        ElfError::NoMemory
+    );
 }

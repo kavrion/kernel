@@ -40,6 +40,18 @@ pub(super) fn version<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> Ke
     write_arg(user, arg, version)
 }
 
+/// `SET_VERSION`: libdrm's `drmSetInterfaceVersion` negotiates the libdrm
+/// interface (major 1) and the DDX driver version. Accept major 1 and report
+/// the same values back.
+pub(super) fn set_version<U: UserCopy>(arg: u64, user: &mut U) -> KernelResult<i64> {
+    let mut request = read_arg::<U, DrmSetVersion>(user, arg)?;
+    if request.drm_di_major != 1 {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    request.drm_dd_major = 1;
+    write_arg(user, arg, request)
+}
+
 pub(super) fn get_cap<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> KernelResult<i64> {
     let mut capability = read_arg::<U, DrmGetCap>(user, arg)?;
     capability.value = file.get_cap(capability.capability).map_err(kernel_error)?;
@@ -155,11 +167,41 @@ pub(super) fn gem_open<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> K
     write_arg(user, arg, request)
 }
 
-/// PRIME dma-buf transfer is genuinely impossible with the current object
-/// model: dumb buffers are kernel frame runs rather than dma-buf objects and
-/// `CharDevice::ioctl` has no descriptor-install interface. Validate the user
-/// argument and report `EOPNOTSUPP` honestly.
-pub(super) fn prime_unsupported<U: UserCopy>(arg: u64, user: &mut U) -> KernelResult<i64> {
-    let _request = read_arg::<U, DrmPrimeHandle>(user, arg)?;
-    Err(KernelError::Abi(Errno::EOPNOTSUPP))
+/// `PRIME_HANDLE_TO_FD`: export a GEM handle as a dma-buf descriptor.
+pub(super) fn prime_handle_to_fd<U: UserCopy>(
+    file: &DrmFile,
+    arg: u64,
+    user: &mut U,
+) -> KernelResult<i64> {
+    let mut request = read_arg::<U, DrmPrimeHandle>(user, arg)?;
+    if request.flags & !(DRM_CLOEXEC | DRM_RDWR) != 0 {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    let cloexec = request.flags & DRM_CLOEXEC != 0;
+    let object = file.export_dmabuf(request.handle).map_err(kernel_error)?;
+    let fd = crate::fd::fd_dma_buf_install_active(object, cloexec)?;
+    request.fd = i32::try_from(fd).map_err(|_| KernelError::Abi(Errno::EMFILE))?;
+    write_arg(user, arg, request)
+}
+
+/// `PRIME_FD_TO_HANDLE`: import a dma-buf descriptor as a GEM handle.
+pub(super) fn prime_fd_to_handle<U: UserCopy>(
+    file: &DrmFile,
+    arg: u64,
+    user: &mut U,
+) -> KernelResult<i64> {
+    let mut request = read_arg::<U, DrmPrimeHandle>(user, arg)?;
+    if request.flags & !(DRM_CLOEXEC | DRM_RDWR) != 0 {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+    if request.fd < 0 {
+        return Err(KernelError::Abi(Errno::EBADF));
+    }
+    let fd = u64::try_from(request.fd).map_err(|_| KernelError::Abi(Errno::EBADF))?;
+    let Some(object) = crate::fd::fd_dma_buf_get_active(fd)? else {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    };
+    let (handle, _size) = file.import_dmabuf(object.as_ref()).map_err(kernel_error)?;
+    request.handle = handle;
+    write_arg(user, arg, request)
 }

@@ -74,7 +74,10 @@ fn version_cap_unique_and_client_state_roundtrip() {
         dispatch_with(&file, DRM_IOCTL_GET_CAP, arg, &mut user),
         Ok(0)
     );
-    assert_eq!(user.read_struct::<DrmGetCap>(0).value, 0);
+    assert_eq!(
+        user.read_struct::<DrmGetCap>(0).value,
+        DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT
+    );
     user.write_struct(
         0,
         DrmGetCap {

@@ -21,7 +21,10 @@ fn caps_ids_and_resources_match_the_mock_contract() {
     assert_eq!(device.version(), DriverVersion::KAVRION);
     assert_eq!(device.get_cap(DRM_CAP_DUMB_BUFFER), Ok(1));
     assert_eq!(device.get_cap(DRM_CAP_DUMB_PREFERRED_DEPTH), Ok(24));
-    assert_eq!(device.get_cap(DRM_CAP_PRIME), Ok(0));
+    assert_eq!(
+        device.get_cap(DRM_CAP_PRIME),
+        Ok(DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT)
+    );
     assert_eq!(device.get_cap(u64::MAX), Err(DrmError::InvalidArgument));
 
     let mut fbs = [0u32; 2];

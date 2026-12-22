@@ -1,6 +1,8 @@
 //! Process exit, blocking wait/reaping, pending-wait completion and SIGCHLD
 //! notification.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use kernel_abi::Errno;
 use kernel_core::arch::x86_64::exceptions::InterruptFrame;
 use kernel_core::arch::x86_64::syscall::set_frame_result;
@@ -32,6 +34,10 @@ pub const WCONTINUED: i32 = 8;
 static DEFERRED_REAP: SpinLock<[Option<Frame>; MAX_PROCESSES]> =
     SpinLock::new([None; MAX_PROCESSES]);
 
+/// Set whenever [`DEFERRED_REAP`] has at least one queued root, so the
+/// scheduling hooks can skip the queue copy on the common empty path.
+static DEFERRED_REAP_PENDING: AtomicBool = AtomicBool::new(false);
+
 /// Result of one `wait4` attempt against the process table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WaitOutcome {
@@ -60,6 +66,27 @@ pub(super) fn wake_for_sigchld(process: &mut Process, action: SigAction) -> bool
     } else {
         false
     }
+}
+
+/// Whether the parent `ppid` asked the kernel not to leave child zombies.
+///
+/// Linux auto-reaps children when the parent explicitly sets `SIGCHLD` to
+/// `SIG_IGN` or includes `SA_NOCLDWAIT` in its action. The default `SIGCHLD`
+/// disposition also ignores delivery, but unlike an explicit `SIG_IGN` it
+/// keeps zombies for `wait4`.
+pub(super) fn parent_auto_reaps(table: &ProcessTable, ppid: u64) -> bool {
+    if ppid == 0 {
+        return false;
+    }
+    let Some(index) = table.slots.iter().position(|slot| {
+        slot.as_ref()
+            .is_some_and(|process| process.tgid == ppid && process.state != TaskState::Zombie)
+    }) else {
+        return false;
+    };
+    let action = action_for_slot(index, SIGCHLD);
+    action.handler == SIG_IGN
+        || action.flags & u64::from(kernel_abi::signal::action::SA_NOCLDWAIT) != 0
 }
 
 /// Mark `SIGCHLD` pending on the parent thread group and wake its waiters.
@@ -118,12 +145,21 @@ fn notify_parent(table: &mut ProcessTable, ppid: u64, child_pid: u64, child_pgid
             signal_slot = Some(index);
         }
     }
-    if let Some(index) = signal_slot
-        && let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut())
-    {
-        process.sig_pending |= SIGCHLD_BIT;
-        let action = action_for_slot(index, SIGCHLD);
-        wake_for_sigchld(process, action);
+    if let Some(index) = signal_slot {
+        if let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) {
+            process.sig_pending |= SIGCHLD_BIT;
+            let action = action_for_slot(index, SIGCHLD);
+            wake_for_sigchld(process, action);
+        }
+        // A parent waiting through a signalfd (systemd's signal dispatcher, for
+        // example) only sees the readiness cache updated by this notification.
+        // Pending completion runs with `PROCESSES` held, where the signalfd
+        // poll cannot lock the process table again and falls back to that
+        // cache; without this update the SIGCHLD wake-up is lost and the
+        // zombie stays unreaped.
+        let signalfd_slot = super::table::resource_slot_for(table, index);
+        crate::fd::notify_signalfd_signal(signalfd_slot, SIGCHLD);
+        super::pending::wake_signalfd_waiters(table);
     }
 
     for index in 0..MAX_PROCESSES {
@@ -212,7 +248,7 @@ pub fn wait4(pid: i64, status_ptr: u64, options: i32) -> KernelResult<i64> {
 /// released first; this keeps the lock order for the frame allocator honest.
 pub(super) fn release_reaped(reaped: Option<Frame>) {
     if let Some(root) = reaped {
-        crate::init::destroy_address_space(root);
+        super::mm::destroy_address_space_cow(root);
     }
 }
 
@@ -225,6 +261,7 @@ pub(super) fn defer_reaped(reaped: Option<Frame>) {
     let mut queue = DEFERRED_REAP.lock();
     if let Some(slot) = queue.iter_mut().find(|slot| slot.is_none()) {
         *slot = Some(root);
+        DEFERRED_REAP_PENDING.store(true, Ordering::Release);
     } else {
         // The queue is bounded by the process count and drained on the next
         // hook; an overflow would leak, never corrupt.
@@ -236,12 +273,24 @@ pub(super) fn defer_reaped(reaped: Option<Frame>) {
 /// Destroy roots queued by [`defer_reaped`]. Must be called without
 /// `PROCESSES`; the scheduling hooks do this at entry.
 pub(super) fn drain_deferred_reap() {
-    let mut pending = [None; MAX_PROCESSES];
-    {
-        let mut queue = DEFERRED_REAP.lock();
-        core::mem::swap(&mut *queue, &mut pending);
+    if !DEFERRED_REAP_PENDING.swap(false, Ordering::AcqRel) {
+        return;
     }
-    for root in pending.into_iter().flatten() {
+    loop {
+        let root = {
+            let mut queue = DEFERRED_REAP.lock();
+            let mut found = None;
+            for slot in queue.iter_mut() {
+                if let Some(root) = slot.take() {
+                    found = Some(root);
+                    break;
+                }
+            }
+            found
+        };
+        let Some(root) = root else {
+            break;
+        };
         release_reaped(Some(root));
     }
 }
@@ -396,14 +445,15 @@ fn wait_status_writable(status_ptr: u64) -> bool {
 /// must not ask the generic wrappers to resolve the current root again.
 fn status_writable_for(root: Frame, status_ptr: u64) -> bool {
     status_ptr == 0
-        || kernel_core::user_space::validate_user_range(
-            &kernel_core::paging::IdentityPageMemory,
-            root,
-            status_ptr,
-            4,
-            kernel_core::user_space::UserAccess::Write,
-        )
-        .is_ok()
+        || (crate::process::fault_in_user_range_try(root, status_ptr, 4, true)
+            && kernel_core::user_space::validate_user_range(
+                &kernel_core::paging::IdentityPageMemory,
+                root,
+                status_ptr,
+                4,
+                kernel_core::user_space::UserAccess::Write,
+            )
+            .is_ok())
 }
 
 /// Copy the raw wait status using an explicit address-space root.
@@ -438,7 +488,7 @@ fn write_wait_status(status_ptr: u64, status: i32) -> bool {
 /// once per resume (`continue_pending`). `WUNTRACED` gates stop events and
 /// `WCONTINUED` gates continue events.
 pub(super) fn wait_child_event(
-    slots: &mut [Option<Process>; MAX_PROCESSES],
+    slots: &mut [Option<Process>],
     parent: u64,
     parent_pgid: u64,
     pid: i64,
@@ -475,7 +525,7 @@ pub(super) fn wait_child_event(
 /// `Ok(None)`; no matching children return `ECHILD`.
 #[cfg(test)]
 pub(super) fn wait_child(
-    slots: &mut [Option<Process>; MAX_PROCESSES],
+    slots: &mut [Option<Process>],
     parent: u64,
     pid: i64,
 ) -> KernelResult<Option<(u64, i32)>> {
@@ -488,7 +538,7 @@ pub(super) fn wait_child(
 /// filters work without a second table walk by the caller. The root is left
 /// untouched; the caller decides when it is safe to destroy it.
 pub(super) fn wait_child_root(
-    slots: &mut [Option<Process>; MAX_PROCESSES],
+    slots: &mut [Option<Process>],
     parent: u64,
     pid: i64,
     reaped_root: &mut Option<Frame>,
@@ -502,7 +552,7 @@ pub(super) fn wait_child_root(
 }
 
 pub(super) fn wait_child_with_pgid(
-    slots: &mut [Option<Process>; MAX_PROCESSES],
+    slots: &mut [Option<Process>],
     parent: u64,
     parent_pgid: u64,
     pid: i64,
@@ -543,6 +593,7 @@ pub(super) fn wait_child_with_pgid(
                 *reaped_root = Some(process.root);
             }
             slots[index] = None;
+            super::table::release_kernel_stack(index);
             crate::vfs::namespace_forget(index);
             super::uts::forget(index);
             crate::process::seccomp_reset(index);

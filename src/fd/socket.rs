@@ -13,7 +13,7 @@ use kernel_core::KernelResult;
 
 use crate::net::{AcceptedSocket, NetSocket};
 
-use super::table::{FdObject, fd_insert};
+use super::table::{FdObject, fd_insert, fd_insert_with_nofile};
 
 /// Install an arbitrary connected socket in `slot`.
 ///
@@ -22,6 +22,21 @@ use super::table::{FdObject, fd_insert};
 /// and its `Drop` releases the connection and any bound name.
 pub fn fd_socket_install(slot: usize, socket: NetSocket, cloexec: bool) -> KernelResult<u64> {
     fd_insert(slot, FdObject::Socket(Arc::new(socket)), cloexec)
+}
+
+/// Install a socket with a pre-read `RLIMIT_NOFILE` limit (completion path).
+pub fn fd_tcp_accepted_with_limit(
+    slot: usize,
+    accepted: impl Into<AcceptedSocket>,
+    cloexec: bool,
+    nofile: u64,
+) -> KernelResult<u64> {
+    fd_insert_with_nofile(
+        slot,
+        FdObject::Socket(Arc::new(accepted.into().into_net_socket())),
+        cloexec,
+        nofile,
+    )
 }
 
 /// Install an accepted connection in `slot`.

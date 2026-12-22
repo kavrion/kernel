@@ -14,7 +14,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use kernel_core::mem::PAGE_SIZE;
-use kernel_libs::elf::PHDR_SIZE;
+use kernel_libs::elf::{ElfError, PHDR_SIZE};
 
 use crate::user::{USER_HIGH_STACK_BOTTOM, USER_HIGH_STACK_TOP};
 
@@ -78,51 +78,78 @@ pub(crate) fn build_stack(
     execfn: &str,
     auxv: &AuxvValues,
     random: &[u8; 16],
-) -> Option<HighStack> {
-    let layout = stack_layout(argv, envp, execfn)?;
-    let mut bytes = alloc::vec![0u8; layout.total];
+) -> Result<HighStack, ElfError> {
+    let layout = stack_layout(argv, envp, execfn).ok_or(ElfError::Overflow)?;
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes
+        .try_reserve_exact(layout.total)
+        .map_err(|_| ElfError::NoMemory)?;
+    bytes.resize(layout.total, 0);
 
-    put_u64(&mut bytes, 0, u64::try_from(argv.len()).ok()?)?;
+    put_u64(
+        &mut bytes,
+        0,
+        u64::try_from(argv.len()).map_err(|_| ElfError::Overflow)?,
+    )?;
     let mut table = 8usize;
     let mut strings = layout.table_len;
 
     let execfn_offset = strings;
     copy_string(&mut bytes, strings, execfn)?;
-    strings = strings.checked_add(execfn.len())?.checked_add(1)?;
+    strings = strings
+        .checked_add(execfn.len())
+        .and_then(|value| value.checked_add(1))
+        .ok_or(ElfError::Overflow)?;
 
     for argument in argv {
-        let pointer = layout.start.checked_add(u64::try_from(strings).ok()?)?;
+        let pointer = layout
+            .start
+            .checked_add(u64::try_from(strings).map_err(|_| ElfError::Overflow)?)
+            .ok_or(ElfError::Overflow)?;
         put_u64(&mut bytes, table, pointer)?;
-        table = table.checked_add(8)?;
+        table = table.checked_add(8).ok_or(ElfError::Overflow)?;
         copy_string(&mut bytes, strings, argument)?;
-        strings = strings.checked_add(argument.len())?.checked_add(1)?;
+        strings = strings
+            .checked_add(argument.len())
+            .and_then(|value| value.checked_add(1))
+            .ok_or(ElfError::Overflow)?;
     }
     put_u64(&mut bytes, table, 0)?;
-    table = table.checked_add(8)?;
+    table = table.checked_add(8).ok_or(ElfError::Overflow)?;
 
     for variable in envp {
-        let pointer = layout.start.checked_add(u64::try_from(strings).ok()?)?;
+        let pointer = layout
+            .start
+            .checked_add(u64::try_from(strings).map_err(|_| ElfError::Overflow)?)
+            .ok_or(ElfError::Overflow)?;
         put_u64(&mut bytes, table, pointer)?;
-        table = table.checked_add(8)?;
+        table = table.checked_add(8).ok_or(ElfError::Overflow)?;
         copy_string(&mut bytes, strings, variable)?;
-        strings = strings.checked_add(variable.len())?.checked_add(1)?;
+        strings = strings
+            .checked_add(variable.len())
+            .and_then(|value| value.checked_add(1))
+            .ok_or(ElfError::Overflow)?;
     }
     put_u64(&mut bytes, table, 0)?;
-    table = table.checked_add(8)?;
+    table = table.checked_add(8).ok_or(ElfError::Overflow)?;
 
     if strings != layout.random_offset {
-        return None;
+        return Err(ElfError::Overflow);
     }
     let random_start = layout.random_offset;
+    let random_end = random_start.checked_add(16).ok_or(ElfError::Overflow)?;
     bytes
-        .get_mut(random_start..random_start.checked_add(16)?)?
+        .get_mut(random_start..random_end)
+        .ok_or(ElfError::Overflow)?
         .copy_from_slice(random);
     let random_pointer = layout
         .start
-        .checked_add(u64::try_from(random_start).ok()?)?;
+        .checked_add(u64::try_from(random_start).map_err(|_| ElfError::Overflow)?)
+        .ok_or(ElfError::Overflow)?;
     let execfn_pointer = layout
         .start
-        .checked_add(u64::try_from(execfn_offset).ok()?)?;
+        .checked_add(u64::try_from(execfn_offset).map_err(|_| ElfError::Overflow)?)
+        .ok_or(ElfError::Overflow)?;
 
     let pairs = [
         (AT_PHDR, auxv.phdr),
@@ -146,16 +173,16 @@ pub(crate) fn build_stack(
     ];
     for (key, value) in pairs {
         put_u64(&mut bytes, table, key)?;
-        table = table.checked_add(8)?;
+        table = table.checked_add(8).ok_or(ElfError::Overflow)?;
         put_u64(&mut bytes, table, value)?;
-        table = table.checked_add(8)?;
+        table = table.checked_add(8).ok_or(ElfError::Overflow)?;
     }
 
     if table != layout.table_len || !layout.start.is_multiple_of(16) {
-        return None;
+        return Err(ElfError::Overflow);
     }
 
-    Some(HighStack {
+    Ok(HighStack {
         bytes,
         start: layout.start,
     })
@@ -211,20 +238,24 @@ fn stack_layout(argv: &[String], envp: &[String], execfn: &str) -> Option<StackL
     })
 }
 
-fn put_u64(bytes: &mut [u8], offset: usize, value: u64) -> Option<()> {
-    let end = offset.checked_add(8)?;
+fn put_u64(bytes: &mut [u8], offset: usize, value: u64) -> Result<(), ElfError> {
+    let end = offset.checked_add(8).ok_or(ElfError::Overflow)?;
     bytes
-        .get_mut(offset..end)?
+        .get_mut(offset..end)
+        .ok_or(ElfError::Overflow)?
         .copy_from_slice(&value.to_le_bytes());
-    Some(())
+    Ok(())
 }
 
-fn copy_string(bytes: &mut [u8], offset: usize, text: &str) -> Option<()> {
-    let end = offset.checked_add(text.len())?;
+fn copy_string(bytes: &mut [u8], offset: usize, text: &str) -> Result<(), ElfError> {
+    let end = offset.checked_add(text.len()).ok_or(ElfError::Overflow)?;
     // The layout reserves one NUL byte after every string.
     if end >= bytes.len() {
-        return None;
+        return Err(ElfError::Overflow);
     }
-    bytes.get_mut(offset..end)?.copy_from_slice(text.as_bytes());
-    Some(())
+    bytes
+        .get_mut(offset..end)
+        .ok_or(ElfError::Overflow)?
+        .copy_from_slice(text.as_bytes());
+    Ok(())
 }

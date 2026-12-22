@@ -8,61 +8,68 @@ Tabla de procesos, planificación fair, FPU por tarea, `fork`/`clone`, señales,
 `process` es la capa de procesos del crate `kernel`:
 
 ```text
-MAX_PROCESSES = 32
+MAX_PROCESSES = 256
 KERNEL_STACK_SIZE = 128 KiB
 CWD_MAX = 256
 PROCESSES: SpinLock<ProcessTable>
-  slots: [Option<Process>; 32]
+  slots: [Option<Process>; 256]
   current: usize
   next_pid: u64
 Process { pid, ppid, pgid, sid, tgid, group_leader, is_thread,
           state: TaskState, stop_signal: u64, stop_reported: bool,
           continue_pending: bool, root: Frame, kstack_top,
           user: InterruptFrame, fs_base: u64, fpu: FpuState,
-          vruntime: u64, weight: u32, brk: u64, mmap_base: u64, cwd: Cwd,
+          vruntime: u64, utime_ns: u64, stime_ns: u64, weight: u32,
+          brk: u64, mmap_base: u64, cwd: Cwd,
           sig_blocked: u64, sig_pending: u64,
           in_sigsuspend: bool, sigsuspend_old_mask: u64,
           umask: u32, cred: Credentials, robust_list: RobustList,
           exit_status: i32 }
-SIG_ACTIONS: SpinLock<[[SigAction; 64]; 32]>  // por slot y señal-1
-CTTY: SpinLock<[Option<Arc<PtyPair>>; 32]>    // por slot del líder de sesión
+SIG_ACTIONS: SpinLock<[[SigAction; 64]; 256]>  // por slot y señal-1
+CTTY: SpinLock<[Option<Arc<PtyPair>>; 256]>    // por slot del líder de sesión
 Cwd { bytes: [u8; CWD_MAX], len: usize }   // absoluto, sin NUL, Copy
 Credentials { uid/euid/suid, gid/egid/sgid, fsuid/fsgid, groups, ngroups,
               caps: CapabilitySets, keepcaps, securebits }
 CapabilitySets { effective, permitted, inheritable, ambient, bounding }
 ```
 
-Huella estática con `MAX_PROCESSES = 32` (medida con Rust 1.100.0, x86_64):
+Huella estática con `MAX_PROCESSES = 256` (medida con Rust 1.100.0, x86_64):
 
 | Tabla | Tamaño por slot | Total |
 |---|---|---|
-| `PROCESSES` (`Option<Process>` = 1 600 B) | 1 600 B | 51 200 B en BSS |
-| `FD_TABLES` (`FD_MAX = 512`, `Option<FdSlot>` = 16 B) | 8 192 B | 262 144 B = 256 KiB en BSS |
-| `VMA_TABLES` (`MAX_VMAS = 1024`, `Option<Vma>` = 56 B) | 57 344 B | 1 835 008 B = 1 792 KiB en BSS |
-| `PENDING` (`Option<Pending>` = 48 B) | 48 B | 1 536 B en BSS |
-| `SIG_ACTIONS` (`64 × SigAction` de 32 B) | 2 048 B | 65 536 B = 64 KiB en BSS |
-| `STACK_TOPS` | 8 B | 256 B en BSS |
-| `CHILD_STACKS` + `SYSCALL_STACK` (`kernel-core`) | 31 × 16 KiB + 16 KiB | 512 KiB en BSS |
-| pilas de kernel del scheduler | 32 × 128 KiB | 4 MiB en la arena de 128 MiB (no BSS) |
+| `PROCESSES` (`Option<Process>` = 1 632 B) | 1 632 B | 417 792 B en BSS |
+| `FD_TABLES` (`FD_MAX = 512`, `Option<FdSlot>` = 16 B) | índice de 8 B apuntando a una tabla de 8 192 B en heap | 2 048 B en BSS; 8 KiB de heap por slot con tabla asignada |
+| `VMA_TABLES` (`MAX_VMAS = 8192`, cabecera `Option<VmaTable>` = 24 B) | 24 B en BSS + heap perezoso | 6 144 B en BSS |
+| `PENDING` (`Option<Pending>` = 48 B) | 48 B | 12 288 B en BSS |
+| `SIG_ACTIONS` (`64 × SigAction` de 32 B) | 2 048 B | 524 288 B = 512 KiB en BSS |
+| `KERNEL_STACKS` (índice de `Option<Box<[u128]>>`) | 16 B | 4 096 B en BSS |
+| `CHILD_STACKS` + `SYSCALL_STACK` (`kernel-core`) | 31 × 16 KiB + 16 KiB | 512 KiB en BSS (pool temprano fijo) |
+| pilas de kernel del scheduler | 128 KiB asignadas perezosamente por slot usado | hasta 32 MiB en la arena de 512 MiB (no BSS) |
 
-La suma de las tablas listadas es 2 739 968 B (≈ 2.61 MiB, sin contar los
-bytes de los spinlocks), más la arena estática de 128 MiB que ya existía. En
-QEMU con 2 GiB de RAM es despreciable y deja 31 slots de hijo para systemd,
-journald y udevd con workers; con 16 slots se ahorrarían ~0.7 MiB pero solo
-quedarían 15 hijos, un margen insuficiente para una ráfaga de udev.
+La suma de las tablas estáticas listadas es 1 490 944 B (≈ 1.42 MiB, sin
+contar los bytes de los spinlocks ni las tablas de descriptores del heap),
+frente a los ~2.6 MiB anteriores. Con 32 slots la sesión completa con systemd,
+journald, udevd, NetworkManager, logind, hilos de dbus/wireplumber y Hyprland
+con su autostart agotaba la tabla; 256 slots (procesos e hilos comparten
+límite, igual que las tareas de Linux) dejan margen para el escritorio y sus
+servicios auxiliares sin inflar el BSS: las pilas, las tablas de fds y los
+VMAs se asignan bajo demanda.
 
 - PID 1 se crea en `process::init(root, bootstrap_stack, brk)` con el root de
   arranque y el break del loader; `mmap_base` arranca en `USER_STACK_BOTTOM`,
-  `vruntime` en 0 y `weight` en `NICE_0_LOAD`. `process` reserva una vez
-  `STACK_TOPS`, con 32 pilas de 128 KiB alineadas a 16 bytes en el heap
-  (4 MiB); PID 1 y los hijos usan esas pilas. La pila estática de 16 KiB y el
-  pool de 31 pilas hijas de 16 KiB de `kernel-core` (`CHILD_STACK_COUNT = 31`,
-  `CHILD_STACK_PROCESS_LIMIT = 32`) quedan como respaldo de la entrada
+  `vruntime` en 0 y `weight` en `NICE_0_LOAD`. `KERNEL_STACKS` guarda un
+  `Option<Box<[u128]>>` por slot; `kernel_stack_top(slot)` reserva la pila de
+  128 KiB alineada a 16 bytes en el heap la primera vez que el slot la necesita
+  y la guarda en la caja. Si `try_reserve_exact` falla, `fork`/`clone`
+  devuelven `ENOMEM` sin abortar. Al cosechar un hijo o liberar un hilo no
+  actual, `release_kernel_stack(slot)` devuelve la pila al heap, de modo que
+  una ráfaga de hijos cortos no deja 128 KiB retenidos por cada slot tocado.
+  PID 1 y los hijos usan esas pilas. La pila estática de 16 KiB y el pool fijo
+  de 31 pilas hijas de 16 KiB de `kernel-core` (`CHILD_STACK_COUNT = 31`,
+  `CHILD_STACK_PROCESS_LIMIT = 256`) quedan como respaldo de la entrada
   temprana; el assert de compilación exige que `MAX_PROCESSES` coincida con
   `CHILD_STACK_PROCESS_LIMIT`. `clone_address_space` es demasiado profundo
-  para las pilas estáticas y desbordaba el área GS adyacente. Las pilas se
-  filtran (no hay liberación) porque no existe un camino de release de stacks
-  todavía.
+  para las pilas estáticas y desbordaba el área GS adyacente.
 - `init` es idempotente (`Once`), no crea nada sin root, pila o `brk` válidos
   (`USER_BASE..=USER_STACK_BOTTOM`) y registra `on_syscall_exit` con
   `set_syscall_exit_hook` y `on_timer` con `set_timer_hook`; después deja
@@ -119,16 +126,30 @@ contexto, que vive **por valor** en `Process::user` (un `InterruptFrame` de
 
 `on_syscall_exit`:
 
+0. Fast path: si el slot actual sigue `Running`, no tiene `sig_pending` ni
+   operación en `Pending` (bitmask atómica de `pending.rs`), no ha vencido
+   ningún `ITIMER_REAL`, no hay despertar de red/entrada/consola en este pase y
+   ningún otro `Runnable` gana por `(vruntime, índice)`, el hook solo actualiza
+   `process.user`, guarda/recarga la imagen FPU y vuelve sin tomar el lock de
+   `PENDING` ni recorrer el bucle de selección. Los drenajes de roots/fds
+   diferidos llevan un `AtomicBool` que los convierte en un load en el caso
+   vacío. `net::poll`/`input::poll` (este último solo con waiters de
+   `poll`/`epoll`/`select`) y la comprobación de consola se hacen como máximo
+   una vez cada 250 µs (`BACKGROUND_POLL_INTERVAL_NS`); el hook de timer, el
+   bucle idle y las syscalls bloqueantes siguen sondeando explícitamente.
+   `next_runnable` recorre los slots directamente sin construir arrays de
+   estado/`vruntime` en la pila.
 1. `read_frame(frame)` copia el contexto actual. Si el proceso está `Running`,
    pasa a `Runnable` y guarda `process.user`; si está `Blocked` (recién salido
    de `rt_sigsuspend`) también lo guarda, sin cambiar el estado. En ambos casos
    `fpu::save_scratch_to(&mut process.fpu)` persiste el estado x87/SSE que la
    entrada guardó en el scratch.
-2. `next_runnable(table)` construye los arrays de estado y `vruntime` y llama
-   a `sched::pick_next`: el `Runnable` con menor `(vruntime, índice)`, con el
+2. `next_runnable(table)` recorre los slots y elige el `Runnable` con menor
+   `(vruntime, índice)` (orden equivalente a `sched::pick_next`), con el
    actual incluido si quedó `Runnable`. La salida de syscall **no** carga
-   `vruntime`, así que el coste de las syscalls no se mide. Es una función
-   pura de `sched` y testeable.
+   `vruntime`; el tiempo de dispatch sí se acumula aparte en `stime_ns` mediante
+   `process_table_ready()` y `account_system_nanos()` alrededor del dispatcher, y
+   se convierte a ticks `USER_HZ=100` en `/proc/<pid>/stat` y `getrusage`.
 3. Si el elegido es el actual, lo vuelve a marcar `Running`. Si tiene una
    operación en `Pending`, llama a `complete_pending` antes de entregar
    señales: `wait4` cosecha/escribe/cancela y `Pending::Vfork` deja al padre
@@ -159,7 +180,8 @@ hilo y provocaba falsos `POLLNVAL` y el crash GLib/NetworkManager
 
 1. Ignora punteros nulos, frames de kernel y la llamada antes de `init`.
 2. Con la tabla bloqueada, si el proceso actual existe y está `Running`, primero
-   carga un tick de `vruntime` (`sched::advance(vruntime, 1, weight)`), después
+   carga un tick de `vruntime` (`sched::advance(vruntime, 1, weight)`) y suma
+   `calibrated_nanos_per_tick()` a `utime_ns`, después
    guarda `process.user` y su `fpu` desde el scratch, y lo pasa a `Runnable`;
    si no está `Running` pero sigue vivo (`Blocked`), el estado FPU también se
    guarda y no se carga `vruntime`; un frame de ring 3 solo puede pertenecer al
@@ -263,7 +285,10 @@ El estado se guarda en la **entrada** y se restaura en la **salida**:
 - `on_syscall_exit` y `on_timer` hacen `fpu::save_scratch_to(&mut current.fpu)`
   antes de elegir destino (solo `Running`/`Blocked`) y `fpu::restore(&target.fpu)`
   al final, después de CR3/TSS/FS/GS y de `deliver_pending`, también cuando
-  `next == current`; el kernel pudo usar SSE entre la entrada y la salida.
+  `next == current`; el kernel pudo usar SSE entre la entrada y la salida. El
+  fast path de `on_syscall_exit` mantiene la misma pareja save/restore y
+  `on_page_fault` solo recarga `fpu::scratch_state()` porque no cambia de tarea;
+  el estado por proceso se persiste en la siguiente preempción o salida lenta.
 
 `fork` copia el estado vivo del padre (`fpu::scratch_state()`, ya guardado por
 la entrada) al hijo; `execve` hace `fpu::reset_scratch()` y deja el
@@ -308,8 +333,10 @@ del mismo modo, `fork` copia solo los campos pequeños del padre.
    `cwd`, `sig_blocked` y `umask` del padre. El `fpu` del hijo se escribe
    directamente en la tabla desde `fpu::scratch_state()` (el estado vivo que
    guardó la entrada), no desde el campo `parent.fpu`, que puede estar
-   desactualizado. El padre recibe el PID; el hijo continúa tras el `syscall`
-   con 0.
+   desactualizado. Tras soltar la tabla, `proc_backend::inherit_command` copia
+   la entrada de cmdline/exe del padre al hijo (también en `clone_thread`) para
+   que `/proc/<pid>/exe` funcione antes del `execve`. El padre recibe el PID;
+   el hijo continúa tras el `syscall` con 0.
 
 Los recursos se reservan antes de ocupar el slot, así que un fallo no deja
 procesos a medias. Sin slot, frames o pila se devuelve `ENOMEM`; los errores
@@ -326,8 +353,9 @@ tabla con `current_resource_slot`, así que un hilo ve los mismos descriptores
 que su líder. `tgkill` puede dirigirse a cualquier `tid` del grupo y
 `exit_group` termina el grupo completo.
 Los detalles de `tgid`/`group_leader` viven en la tabla de procesos; el estado
-de señales se mantiene por slot. El máximo es de 32 slots (PID 1 más 31
-procesos/hilos) y `exec` solo se permite desde el líder.
+de señales se mantiene por slot. El máximo es de 256 slots (PID 1 más 255
+procesos/hilos; los hilos de un proceso consumen slots como en Linux) y `exec`
+solo se permite desde el líder.
 
 ## cwd por proceso
 
@@ -429,8 +457,10 @@ estuviera bloqueado.
   detalle de bytes de control, `SIGTTIN`/`SIGTTOU`, `TOSTOP` y terminal de
   control está en `04-ipc-terminal-proc.md`.
 - `umask` (95) guarda `mask as u32` en el proceso (inicial `0o022`) y devuelve
-  la anterior. El valor se conserva en `fork` y `execve`, pero todavía no se
-  aplica a `open`/`create`.
+  la anterior. El valor se conserva en `fork` y `execve`, y `syscall/fs` lo
+  aplica a `open(O_CREAT)`/`creat`, `mkdir`/`mkdirat` y `mknod`/`mknodat`
+  (`mode & 0o7777 & !umask` salvo los bits de tipo de `mknod`, que se
+  conservan); `chmod` no lo aplica.
 - Cada proceso guarda `pgid` y `sid`; PID 1 arranca en 1/1, `fork` los hereda
   y `execve` los conserva. `getpgrp`/`getpgid`/`getsid` consultan la tabla y
   `setpgid`/`setsid` los actualizan; `setpgid` repetido es no-op y `setsid`
@@ -477,15 +507,16 @@ ambient vacíos.
   actuales devuelven `WouldBlock` antes de `init`; los que reciben un PID
   devuelven `ESRCH` si no existe. Un `ngroups` fuera de rango en un setter se
   rechaza con `EINVAL` y no modifica el slot.
-- `syscall/caps.rs` implementa `capget`/`capset` versión 3: header de 8 bytes
-  y dos `CapUserData` de 12 bytes para los bits 0..31 y 32..63. `capget`
-  resuelve PID 0/actual al slot llamante y cualquier otro PID con
-  `credentials_of`; no hay mediación de permisos, así que leer otro proceso
-  está permitido (simplificación documentada). Con `data == NULL` y versión 3
-  `capget` devuelve 0; con una versión desconocida escribe de vuelta
-  `LINUX_CAPABILITY_VERSION_3` en el campo `version` (preservando `pid`,
-  comprobando `EFAULT`) antes de devolver `-EINVAL`, como hace `cap-ng` al
-  sondear el kernel. `capset` solo escribe el llamante (otro PID existente
+- `syscall/caps.rs` implementa `capget`/`capset` versiones 1, 2 y 3: header de
+  8 bytes y una o dos `CapUserData` de 12 bytes (v1 solo la palabra baja 0..31;
+  v2/v3 dos para 0..31 y 32..63). `capget` resuelve PID 0/actual al slot
+  llamante y cualquier otro PID con `credentials_of`; no hay mediación de
+  permisos, así que leer otro proceso está permitido (simplificación
+  documentada). Copia solo las entradas de la versión pedida (v1 no toca la
+  segunda), no reescribe el header en éxito y con `data == NULL` devuelve 0;
+  con una versión desconocida escribe de vuelta `LINUX_CAPABILITY_VERSION_3` en
+  el campo `version` (preservando `pid`, comprobando `EFAULT`) antes de
+  devolver `-EINVAL`, como hace `cap-ng` al sondear el kernel. `capset` solo escribe el llamante (otro PID existente
   `-EPERM`, desconocido `-ESRCH`), exige effective ⊆ permitted, permitted ⊆
   old.permitted y ⊆ bounding, permite activar en effective bits ya presentes
   en permitted y aplica las reglas Linux de inheritable (`old.inheritable |
@@ -669,6 +700,20 @@ guarda `señal` en los 7 bits bajos (`+0x80` si core), limpia pending/acciones,
 el zombie, cierra sus fds fuera del lock y cambia de tarea; si PID 1 sale y no
 queda nadie, el CPU se detiene.
 
+Dos reglas POSIX evitan la acumulación de zombis:
+
+- Si el padre fijó `SIGCHLD` explícitamente a `SIG_IGN` o incluyó
+  `SA_NOCLDWAIT` (como hace Hyprland para sus `exec_cmd`), el hijo no se
+  conserva como zombi: `discard_slot` libera el slot, devuelve su pila al heap,
+  suelta los pins de VMA y encola el root para destruirlo tras el cambio de CR3
+  (`DEFERRED_ACTIVE_REAP`). Los fds de una muerte por señal se cierran en el
+  hook de planificación mediante `DEFERRED_FD_CLOSE`. El `SIGCHLD` por defecto
+  no auto-cosecha: solo la acción explícita `SIG_IGN` o `SA_NOCLDWAIT`.
+- Al terminar el grupo de un padre, `reparent_children` pasa sus hijos vivos (y
+  zombis pendientes) a PID 1; los zombis reparentados reciben el aviso normal
+  para que `wait4`/`waitid` de systemd los coseche. Así los nietos de un
+  proceso que muere sin esperar no quedan huérfanos con un `ppid` ya inexistente.
+
 `wait4(pid, status, options, rusage)` solo considera hijos del proceso actual:
 
 - `pid > 0` el exacto, `pid == -1` cualquiera, `pid == 0` el pgrp del llamador
@@ -685,7 +730,7 @@ queda nadie, el CPU se detiene.
   devuelve 0. El hook de salida guarda el frame y elige otro proceso.
 - Sin hijos devuelve `ECHILD`. `rusage` se ignora.
 
-La tabla `Pending` (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`, 32 × 48 B)
+La tabla `Pending` (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`, 256 × 48 B)
 contiene `Wait`, `WaitId`, `Vfork`, `ConsoleRead`, `SignalWait`, `Futex`,
 `PipeRead`, `PipeWrite`, `EventfdRead`, `SignalfdRead`, `InotifyRead`,
 `TimerfdRead`, `PtyRead`, `PtyWrite`, `NetRead`, `NetAccept`, `Poll`, `Epoll`
@@ -737,9 +782,14 @@ Los namespaces user/pid/net/ipc/cgroup/time siguen sin soporte (`EINVAL`).
 
 Los límites del scheduler están al final de la sección de fórmulas CFS-like.
 
-- La tabla admite 32 procesos/hilos (PID 1 en el slot 0 y 31 hijos). No se
+- La tabla admite 256 procesos/hilos (PID 1 en el slot 0 y 255 hijos). No se
   aplica `RLIMIT_NPROC` (se informa `RLIM_INFINITY`); cuando la tabla está
   llena, `fork`/`clone` devuelven `-ENOMEM` y un slot cosechado se reutiliza.
+- El aviso de `SIGCHLD` al padre (`notify_parent` en `wait.rs`) actualiza la
+  caché de readiness de sus signalfds y despierta lecturas/`poll`/`epoll` de
+  signalfd. El completion corre con `PROCESSES` tomado y no puede volver a
+  consultar la tabla; sin esa notificación un padre que espera `SIGCHLD` por
+  signalfd (el despachador de systemd) perdía el aviso y acumulaba zombis.
 - `vfork` se sirve como `fork`; `clone` sin `CLONE_THREAD` también copia el
   address space, mientras que `CLONE_THREAD|CLONE_VM` crea un hilo real que
   comparte root y VMAs del líder. No hay compartición de address space entre
@@ -753,10 +803,14 @@ Los límites del scheduler están al final de la sección de fórmulas CFS-like.
   `while (!got_sigchld && !pending_sig) sigsuspend()` porque el handler de
   busybox se ejecuta de verdad.
 - `arch_prctl` solo cubre FS; GS no está soportado.
-- Los zombies solo se recogen con `wait4`: sin padre que espere, el slot queda
-  ocupado. El reaping y `execve` liberan el root y los frames privados; las
-  hojas `SHARED` solo se desenlazan porque las posee el page cache. Un
-  `execve` fallido destruye el root clonado.
+- Los zombies se recogen con `wait4`/`waitid`; un padre con `SIG_IGN` o
+  `SA_NOCLDWAIT` en `SIGCHLD` los auto-cosecha al salir, y los hijos de un
+  proceso que termina se reparentan a PID 1 para que systemd los recoja. Sin
+  padre que espere y sin auto-reap, el slot queda ocupado. El reaping y
+  `execve` liberan el root, los frames privados y la pila de kernel del slot;
+  las hojas `SHARED` solo se desenlazan porque las posee el page cache. Un
+  `execve` fallido destruye el root clonado y devuelve `ENOMEM` si el heap no
+  puede reservar la imagen o la pila inicial en vez de abortar el kernel.
 - `wait4` bloquea sobre `Pending::Wait`; `waitid` sobre `Pending::WaitId`; no
   hay restart con `SA_RESTART` (una señal entregable devuelve `-EINTR`).
   `wait4` acepta `WUNTRACED` y `WCONTINUED`; los filtros de pgrp (`pid <= 0`)

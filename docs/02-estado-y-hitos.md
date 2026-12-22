@@ -91,7 +91,7 @@ kernel>
 La aceptación F1
 (busybox/ash, señales, scheduler preemptivo, VFS/fds y virtio legacy) está
 cubierta por los smokes de `kernel-tests`; F2 cubre terminal, metadatos,
-`poll`/`ppoll`, la familia `epoll` básica, la región alta de usuario de 1 GiB
+`poll`/`ppoll`, la familia `epoll` básica, la región alta de usuario de 4 GiB
 (`USER_HIGH_SIZE`, `0x10_0000_0000`), `mmap`/`munmap`/`mprotect` con VMAs,
 validación por PTE y
 `SIGSEGV` en page faults de ring 3, page cache, `CpioFs`, `mmap` file-backed,
@@ -209,8 +209,8 @@ básicos. `clone3` (435) cubre el subconjunto de systemd: `clone_args` de
 64/80/88 bytes, fork/hilo y `CLONE_PIDFD`. Quedan `epoll` avanzado,
 `rseq` real (`EOPNOTSUPP` tras validar), `pselect` completo, robust list sin
 procesar y los namespaces restantes/
-`CLONE_INTO_CGROUP` de `clone3`. Límites de hilos: máximo 32 slots (PID 1 y 31
-hijos), exec solo desde el líder. Higher-half y SMP siguen pendientes; el heap tiene
+`CLONE_INTO_CGROUP` de `clone3`. Límites de hilos: máximo 256 slots (PID 1 y
+255 hijos), exec solo desde el líder. Higher-half y SMP siguen pendientes; el heap tiene
 `alloc`/`free` reales y el reaping/exec liberan address spaces.
 
 
@@ -230,8 +230,8 @@ que rechaza ficheros regulares con
 que acepta `chmod`/`chown`/`O_TRUNC`. La cadena de ejecución ya funciona
 (capabilities/ambient caps, credenciales, `close_range`, `clone3` con pidfd y
 `vfork` con pila): los generadores salen con 0 y `systemd-executor` executa
-`/proc/self/fd/9`. El arranque multiusuario con udevd usa 32 slots de
-proceso/hilo (PID 1 + 31 hijos), `fork`/`clone` devuelven `-ENOMEM` solo con la
+`/proc/self/fd/9`. El arranque multiusuario con udevd usaba 32 slots de
+proceso/hilo (hoy ampliados a 256), `fork`/`clone` devuelven `-ENOMEM` solo con la
 tabla llena (nunca `-EAGAIN` por falta de hueco) y `execve` acepta hasta 128
 `argv` y 256 `envp` con cadenas de hasta 4096 B.
 
@@ -261,8 +261,10 @@ El smoke **Multi-User System** está **verde en imagen release** (KVM):
 snapshot de uevents y crea `dev-ttyS0.device` (`Found device /dev/ttyS0`),
 `serial-getty@ttyS0.service` inicia sesión con autologin root y `/dev/ttyS0`
 da una shell interactiva (`uid=0`, `tty` = `/dev/ttyS0`, prompt
-`[root@kavrion ~]#`). Tiempos de referencia: ~42 s de pared en modo contenedor
-y ~60 s en `F6_SYSTEMD_NOCONTAINER=1` con login. `filemap-smoke.py` también es
+`[root@kavrion ~]#`). Tiempos de referencia del corte 2026-12-14: ~42 s de
+pared en modo contenedor y ~60 s en `F6_SYSTEMD_NOCONTAINER=1` con login (el
+corte vigente 2026-12-17 baja a ~28 s con la caché de directorios de ext4).
+`filemap-smoke.py` también es
 verde. La imagen debe compilarse con `cargo xtask image --release`: en debug el
 kernel es demasiado lento para el arranque completo.
 
@@ -280,8 +282,8 @@ Oleadas posteriores (2026-12-15): `unshare`/`setns` de montaje por proceso,
 `open_tree`/`mount_setattr`, seccomp BPF, file capabilities y permisos VFS;
 `cgroup.events` con `IN_MODIFY`, inotify real sin shim; netlink `ROUTE` con
 provider del kernel; `KmaManager` integrado en el arranque; TPM 2.0 CRB con
-PCR 16, `/dev/tpm0` y `/sys/class/tpm/tpm0`; y región alta de 1 GiB con
-`MAX_VMAS = 1024`. Mesa/Wayland y los smokes de laboratorio
+PCR 16, `/dev/tpm0` y `/sys/class/tpm/tpm0`; y región alta de 4 GiB con
+`MAX_VMAS = 8192` (tabla bajo demanda). Mesa/Wayland y los smokes de laboratorio
 `mesa-smoke.py`/`wayland-smoke.py` pasan sin shim (`F6_SYSTEMD_SHIM=0`,
 `WAYLAND_SMOKE_SHIM=0`), igual que `sandbox-smoke.py`, `tpm-smoke.py` y
 `secureboot-smoke.py`; no están cableados en `matrix-smoke.sh` (salvo `KMA=1`
@@ -314,32 +316,85 @@ opcional). La deuda detallada está en
 **Consola, login, UTS y syscalls.**
 
 - Disciplina canónica de consola (`ICANON`/`ECHO`/`ISIG` y `Pending::ConsoleRead`
-  con sondeo UART), `getrusage` (98, `struct rusage` de 144 bytes a cero para
-  `RUSAGE_SELF`/`CHILDREN`/`THREAD`), `openat2` con `RESOLVE_*` (máscara 0x3f
+  con sondeo UART), `getrusage` (98, `struct rusage` de 144 bytes con
+  `ru_utime`/`ru_stime` para `SELF`/`THREAD` y ceros para `CHILDREN`), `openat2` con `RESOLVE_*` (máscara 0x3f
   delegada, best-effort), namespaces UTS/mnt en `/proc/<pid>/ns`, resolución de
   paths mágicos y `access`, alias `/dev/tty0`, `fsopen` de `sysfs`.
-- Instalación/live: `getty@tty1`, hwdb pregenerado y
+- Instalación/live: `xinstall` quedó cerrado el 2026-12-17 con validación
+  post-instalación y autoinstalación `cidata`, confirmado en la ISO online final
+  del 2026-12-20; deja `getty@tty1`, hwdb pregenerado y
   `systemd-hwdb-update.service` enmascarado, branding Kavrion en
-  `os-release`/`issue`/systemd y login x/kavrion con `zsh`.
+  `os-release`/`issue`/systemd y login x/kavrion con `zsh`. La ISO live sigue
+  usando el kernel de compatibilidad Arch enmascarado con `quiet` (Kavrion aún
+  no tiene ISO9660, SquashFS ni dispositivos loop); el sistema instalado arranca
+  con Kavrion sobre ext4.
+
+**Identidad del kernel (2026-12-17).** `repos/kernel-abi/src/identity.rs`
+define `SYSNAME="Linux"` (compatibilidad glibc/systemd/userland),
+`PRODUCT="Kavrion"`, `PRODUCT_VERSION="0.1.0"`, `RELEASE="0.1.0-kavrion"`,
+`VERSION="#1 Kavrion 0.1.0"`, `MACHINE="x86_64"`, `VERSION_LINE="Kavrion
+version 0.1.0-kavrion (Kavrion) #1 Kavrion 0.1.0"`, `OS_RELEASE=RELEASE` y
+`VERSION_SYSCTL=VERSION`. `uname` en `syscall/misc.rs`, `KERNEL_NAME`/
+`KERNEL_RELEASE` en `lib.rs` y procfs (`/proc/version` y
+`/proc/sys/kernel/{ostype,osrelease,version}`) usan esas constantes. Verificado
+en VM instalada: `uname -a` -> `Linux kavrion 0.1.0-kavrion #1 Kavrion 0.1.0
+x86_64 GNU/Linux`; `hostnamectl` -> `Operating System: Kavrion`, `Kernel: Linux
+0.1.0-kavrion`; `/proc/sys/kernel/osrelease` -> `0.1.0-kavrion`.
+
+**Rendimiento de arranque (2026-12-17).** `kernel-fs/src/ext4_fs/dir_cache.rs`
+añade una caché de directorios por montaje (LRU acotada a 16384 entradas;
+`BTreeMap<String, Arc<InodeSlot>>` por inodo de directorio; se invalida en
+create/mkdir/unlink/rmdir/symlink/hard_link/rename). `inode_cache.rs` guarda
+`Weak<InodeSlot>` en la tabla; los slots los poseen handles vivos y entradas de
+la caché de directorios. `lookup` consulta/llena la caché con `readdir_inode`
+(`ext4-ro/src/path.rs`). Medido en VM: `os.stat /usr/bin/ls` 1.004 ms -> 0.068
+ms; `scandir+stat` de todo `/usr/bin` 1365.6 ms -> 186.7 ms. QEMU/OVMF/KVM sobre
+imagen instalada baja de ~41 s de pared (37.3-37.7 s userspace) a ~28 s; línea
+final de systemd: `Startup finished in 250ms (kernel) + 24.897s (userspace) =
+25.148s`. Fases: firmware load 0.506s, kernel-uefi start 0.633s, kernel boot ok
+0.640s, entering userland 0.816s, systemd start 1.163s, local-fs target 11.793s,
+sysinit target 22.375s, basic target 22.881s, multi-user target 25.879s, login
+prompt 26.288s. El kernel pesa ~0.25 s; userspace es dominante.
+
+**Rendimiento de directorios y lectura (2026-12-19).** `Inode::readdir_cached`
+comparte el snapshot del listado en ext4 (respaldado por `DirCache` y
+`ext4_ro::Ext4::for_each_entry_in` en streaming) y tmpfs (generación +
+snapshot); `syscall/fs/io.rs` empaqueta `getdents`/`getdents64` directamente
+desde él. En la imagen `hyprland-target-w2.qcow2` con QEMU/OVMF/KVM:
+`getdents` de `/usr/lib` cacheado 386 ms -> 0-1 ms; `ls /usr/lib` en bucle
+(~37 ms por invocación, frente a ~440 ms de la medición interactiva previa);
+`read(2)` de 48 MiB en bloques de 4 KiB 1392 ms -> ~424 ms (~118 MB/s) con el
+detector secuencial de 32 páginas; `getdents+stat` de `/usr/lib` 1686 ms ->
+~124-376 ms según calentamiento; `ldconfig -X` en caliente 2.29 s -> 1.3-1.4 s.
+El coste residual dominante de los comandos externos es el arranque de proceso
+(~/15 ms por `fork+exec+wait` de `/usr/bin/true`), ajeno a VFS.
 
 **Validación local.** `cargo test --workspace --offline`, `cargo fmt --check`,
-clippy host+UEFI y tests de packaging en verde. QEMU/OVMF (imagen release, KVM)
-llega a Multi-User en ~41 s, con 0 unidades fallidas, sin crash GLib y solo
-`kernel: enosys 467` benigno; imagen `cache/live-test/target.qcow2`, log
-`cache/live-test/final3-serial.log`.
+clippy host+UEFI y tests de packaging en verde (kernel 1009 tests lib, kernel-fs
+370, kernel-abi 47, ext4-ro 112). QEMU/OVMF (imagen release, KVM) llega a
+Multi-User en ~28 s, con validación post-instalación superada (`polkit.service`
+falla en el perfil `core` mínimo, limitación conocida), sin crash GLib y solo
+`kernel: enosys 467` benigno; imagen `cache/live-test/install-target.qcow2` y log
+`cache/live-test/final4-serial.log` (ignorados por git).
 
-**Limitaciones vigentes.** `ping` falla por falta de sockets ICMP `SOCK_DGRAM`/
-`SOCK_RAW`; el DNS externo no se puede verificar en el entorno; LUKS y btrfs
-quedan fuera del MVP; `uname` 0.1.0 provoca el taint old-kernel; polkit y las
-ACL de journal tienen limitaciones.
+**Limitaciones vigentes.** Los sockets ICMP `SOCK_DGRAM` y `SOCK_RAW` funcionan
+y `ping_group_range` se expone en `/proc/sys/net/ipv4/ping_group_range`; faltan
+los errores ICMP completos. El DNS externo no se puede verificar en el entorno;
+LUKS y btrfs quedan fuera del MVP; systemd mantiene el Warning/taint old-kernel
+benigno por la versión numérica `0.1.0` (< 5.14) aunque la identidad ya es
+Kavrion y `sysname` sigue `Linux` por compatibilidad; polkit y las ACL de
+journal tienen limitaciones. La ISO live usa el kernel de compatibilidad Arch
+con `quiet`; Kavrion no tiene aún ISO9660, SquashFS ni loop devices.
 
 **Pendientes obligatorios del propietario.**
 
-1. Identidad del kernel: `uname`/`hostnamectl` muestran Linux 0.1.0; deben
-   mostrar Kavrion sin romper la compatibilidad Linux (systemd/glibc/
-   NetworkManager/iproute2).
-2. Reducir el tiempo de arranque del kernel: medir fases (~41 s totales,
-   userspace dominante, kernel ~0.2-0.25 s).
-3. Garantizar que `xinstall` instale todo lo que contempla (paquetes,
-   servicios, bootloader, usuario, NetworkManager, perfiles/autoinstall) sin
-   fallos silenciosos y con validación post-instalación.
+1. Identidad del kernel: cerrada el 2026-12-17 con `kernel-abi::identity`
+   (`SYSNAME="Linux"`, `PRODUCT="Kavrion"`, release `0.1.0-kavrion`).
+2. Tiempo de arranque: cerrado el 2026-12-17 con la caché de directorios de
+   ext4 (~28 s de pared, kernel ~0.25 s, userspace dominante).
+3. `xinstall`: cerrado el 2026-12-17 con validación post-instalación y
+   autoinstalación `cidata`, confirmado en la ISO online final del 2026-12-20
+   (paquetes, servicios, bootloader, usuario, NetworkManager y perfiles sin
+   fallos silenciosos). Próximo hito: live Kavrion completa con
+   ISO9660/SquashFS/dispositivos loop; siguen abiertos hardware físico,
+   scheduler SMP por CPU, aislamiento DMA estricto y CI local/remota.

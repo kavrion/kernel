@@ -17,19 +17,20 @@ use alloc::format;
 use alloc::string::String;
 
 use kernel_core::KernelResult;
-use kernel_core::arch::x86_64::ticks;
+use kernel_core::arch::monotonic_nanos;
 use kernel_net::{
     DhcpClient, DhcpEvent, DhcpLease, Ipv4Addr, MacAddr, NetConfig, NetDevice, NetStack,
 };
 
-/// Nominal probe window (about 2 s with the 100 Hz clock).
-const PROBE_TICKS: u64 = 200;
-/// Nominal interval between retransmissions (about 0.66 s).
-const RETRY_TICKS: u64 = 66;
-/// Hard poll budget used when the timer is missing or does not advance.
-const PROBE_POLL_BUDGET: u32 = 500_000;
-/// Polls between retransmissions when the timer does not advance.
-const RETRY_POLLS: u32 = 100_000;
+/// Wall-clock probe window; bridges with STP take a few seconds to start
+/// forwarding guest frames.
+const PROBE_NANOS: u64 = 7_000_000_000;
+/// Interval between DHCP retransmissions.
+const RETRY_NANOS: u64 = 500_000_000;
+/// Hard poll budget used when the monotonic clock does not advance.
+const PROBE_POLL_BUDGET: u32 = 12_000_000;
+/// Polls between retransmissions when the monotonic clock does not advance.
+const RETRY_POLLS: u32 = 500_000;
 /// Buffer for one DHCP datagram; the BOOTP header and options fit.
 const DHCP_BUFFER_LEN: usize = 1024;
 /// Kavrion transaction id salt mixed with the clock.
@@ -118,21 +119,25 @@ pub(crate) fn prefix_from_mask(mask: Ipv4Addr) -> Option<u8> {
 
 /// Bounded DHCP probe over the temporary boot stack.
 ///
-/// Returns the lease from the ACK, or `None` when the probe cannot emit the
-/// message, receives a NAK or exhausts the window. The caller decides the
-/// fallback.
-pub(crate) fn probe<D: NetDevice>(stack: &mut NetStack<D>, mac: MacAddr) -> Option<DhcpLease> {
+/// Returns the bound client and lease from the ACK, or `None` when the probe
+/// cannot emit the message, receives a NAK or exhausts the window. The caller
+/// decides the fallback and installs the client into the runtime renewal
+/// tracker.
+pub(crate) fn probe<D: NetDevice>(
+    stack: &mut NetStack<D>,
+    mac: MacAddr,
+) -> Option<(DhcpClient, DhcpLease)> {
     if stack.udp_bind(DHCP_CLIENT_PORT).is_err() {
         return None;
     }
     let mut client = DhcpClient::new(mac);
-    let mut payload = client.start(transaction_id(mac, ticks())).ok()?;
+    let mut payload = client.start(transaction_id(mac, monotonic_nanos())).ok()?;
     if send(stack, &payload).is_err() {
         return None;
     }
 
-    let started = ticks();
-    let mut sent_at_tick = started;
+    let started = monotonic_nanos();
+    let mut sent_at_time = started;
     let mut sent_at_poll = 0u32;
     let mut polls = 0u32;
     let mut buffer = [0u8; DHCP_BUFFER_LEN];
@@ -148,36 +153,40 @@ pub(crate) fn probe<D: NetDevice>(stack: &mut NetStack<D>, mac: MacAddr) -> Opti
                             return None;
                         }
                         payload = request;
-                        sent_at_tick = ticks();
+                        sent_at_time = monotonic_nanos();
                         sent_at_poll = polls;
                     }
                     Err(_) => return None,
                 },
-                Ok(DhcpEvent::Ack) => return client.lease(),
+                Ok(DhcpEvent::Ack) => {
+                    let lease = client.lease()?;
+                    return Some((client, lease));
+                }
                 Ok(DhcpEvent::Nak) => {
                     // A NAK restarts the transaction with a fresh xid.
-                    payload = client.start(transaction_id(mac, ticks())).ok()?;
+                    payload = client.start(transaction_id(mac, monotonic_nanos())).ok()?;
                     if send(stack, &payload).is_err() {
                         return None;
                     }
-                    sent_at_tick = ticks();
+                    sent_at_time = monotonic_nanos();
                     sent_at_poll = polls;
                 }
                 Ok(DhcpEvent::Ignored) | Err(_) => {}
             }
         }
 
-        let now = ticks();
-        if now.wrapping_sub(started) >= PROBE_TICKS || polls >= PROBE_POLL_BUDGET {
+        let now = monotonic_nanos();
+        let elapsed = now.saturating_sub(started);
+        if elapsed >= PROBE_NANOS || (elapsed == 0 && polls >= PROBE_POLL_BUDGET) {
             return None;
         }
-        if now.wrapping_sub(sent_at_tick) >= RETRY_TICKS
-            || polls.wrapping_sub(sent_at_poll) >= RETRY_POLLS
+        if now.saturating_sub(sent_at_time) >= RETRY_NANOS
+            || (elapsed == 0 && polls.wrapping_sub(sent_at_poll) >= RETRY_POLLS)
         {
             if send(stack, &payload).is_err() {
                 return None;
             }
-            sent_at_tick = now;
+            sent_at_time = now;
             sent_at_poll = polls;
         }
         core::hint::spin_loop();
@@ -185,7 +194,7 @@ pub(crate) fn probe<D: NetDevice>(stack: &mut NetStack<D>, mac: MacAddr) -> Opti
 }
 
 /// Transaction xid derived from the MAC and the clock, without extra state.
-fn transaction_id(mac: MacAddr, now: u64) -> u32 {
+pub(crate) fn transaction_id(mac: MacAddr, now: u64) -> u32 {
     let mut mac_part = 0u32;
     for byte in mac.octets() {
         mac_part = mac_part.rotate_left(5) ^ u32::from(byte);

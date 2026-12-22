@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use kernel_fs::devfs;
-use kernel_fs::sysfs::{Uevent, set_uevent_hook};
+use kernel_fs::sysfs::{NetDeviceInfo, Uevent, set_net_devices_hook, set_uevent_hook};
 use kernel_net::netlink::{NetlinkSocket as RawNetlinkSocket, broadcast_uevent};
 
 /// Next `SEQNUM` handed to a uevent message.
@@ -42,9 +42,10 @@ fn next_seqnum() -> u32 {
 /// Fixed terminal nodes published by devtmpfs.
 ///
 /// `ptmx` is included because udev needs its `add` event to create
-/// `/dev/ptmx`; `tty`, `tty1`, `ttyS0` and `console` cover the serial and
-/// virtual consoles exposed by this kernel.
-const TTY_NODES: [&str; 5] = ["console", "ptmx", "tty", "tty1", "ttyS0"];
+/// `/dev/ptmx`; `tty`, `tty0`, `tty1`, `ttyS0` and `console` cover the serial
+/// and virtual consoles exposed by this kernel. `tty0` is the active virtual
+/// console whose sysfs `active` attribute systemd-logind opens.
+const TTY_NODES: [&str; 6] = ["console", "ptmx", "tty", "tty0", "tty1", "ttyS0"];
 
 /// Devices replayed when a socket binds the uevent kernel group.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -180,18 +181,37 @@ fn snapshot_messages(inventory: &Inventory) -> Vec<Vec<u8>> {
             &extras,
         ));
     }
+    // Parent input device shared by the evdev nodes; logind/libseat use it to
+    // authorize TakeDevice for the child event nodes.
+    messages.push(format_uevent(
+        "add",
+        "/devices/virtual/input",
+        "input",
+        next_seqnum(),
+        &[],
+    ));
     for (name, major, minor) in &inventory.chars {
-        let (subsystem, devpath) = match name.strip_prefix("input/") {
-            Some(leaf) => ("input", format!("/devices/virtual/input/{leaf}")),
-            None => ("char", format!("/devices/virtual/{name}")),
+        let (subsystem, devpath, devtype) = match name.strip_prefix("input/") {
+            Some(leaf) => ("input", format!("/devices/virtual/input/{leaf}"), None),
+            None => match name.strip_prefix("dri/") {
+                Some(leaf) => (
+                    "drm",
+                    format!("/devices/virtual/drm/{leaf}"),
+                    Some("drm_minor"),
+                ),
+                None => ("char", format!("/devices/virtual/{name}"), None),
+            },
         };
         let major = major.to_string();
         let minor = minor.to_string();
-        let extras = [
+        let mut extras = alloc::vec![
             ("DEVNAME", name.as_str()),
             ("MAJOR", major.as_str()),
             ("MINOR", minor.as_str()),
         ];
+        if let Some(devtype) = devtype {
+            extras.push(("DEVTYPE", devtype));
+        }
         messages.push(format_uevent(
             "add",
             &devpath,
@@ -264,6 +284,9 @@ fn format_sysfs_uevent(event: &Uevent<'_>) -> Vec<u8> {
         push_property(&mut message, "MAJOR", &major.to_string());
         push_property(&mut message, "MINOR", &minor.to_string());
     }
+    if let Some(ifindex) = event.ifindex {
+        push_property(&mut message, "IFINDEX", &ifindex.to_string());
+    }
     if !event.devname.is_empty() {
         if event.subsystem == "net" {
             push_property(&mut message, "INTERFACE", event.devname);
@@ -287,6 +310,60 @@ fn on_sysfs_uevent(event: &Uevent<'_>) {
     }
 }
 
+/// Format a MAC address as lowercase colon-separated octets.
+fn format_address(address: kernel_net::addr::MacAddr) -> String {
+    let octets = address.octets();
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
+    )
+}
+
+/// Linux `operstate` attribute text for an `IF_OPER_*` value.
+fn operstate_name(state: u8) -> &'static str {
+    match state {
+        kernel_net::netlink::IF_OPER_NOTPRESENT => "notpresent",
+        kernel_net::netlink::IF_OPER_DOWN => "down",
+        kernel_net::netlink::IF_OPER_LOWERLAYERDOWN => "lowerlayerdown",
+        kernel_net::netlink::IF_OPER_TESTING => "testing",
+        kernel_net::netlink::IF_OPER_DORMANT => "dormant",
+        kernel_net::netlink::IF_OPER_UP => "up",
+        kernel_net::netlink::IF_OPER_UNKNOWN => "unknown",
+        _ => "unknown",
+    }
+}
+
+/// Live network-interface inventory served to `/sys/class/net/<iface>`.
+///
+/// Reads the `NETLINK_ROUTE` snapshot provider, so the sysfs attributes agree
+/// with `ip link` and udev's `net_id` builtin without duplicating stack state
+/// in `kernel-fs`.
+fn sysfs_net_devices() -> Vec<NetDeviceInfo> {
+    let snapshot = kernel_net::netlink::route_snapshot();
+    snapshot
+        .links
+        .into_iter()
+        .map(|link| {
+            let address = format_address(link.address);
+            let arp_type = u32::from(link.link_type);
+            let mut info = NetDeviceInfo::new(&link.name, link.ifindex, arp_type, address.as_str());
+            info.iflink = link.ifindex;
+            info.addr_len = 6;
+            info.flags = link.flags;
+            info.mtu = link.mtu;
+            info.operstate = String::from(operstate_name(link.operstate));
+            info.carrier = u8::from(
+                link.flags & kernel_net::netlink::IFF_RUNNING != 0
+                    || link.operstate == kernel_net::netlink::IF_OPER_UP,
+            );
+            if link.link_type != kernel_net::netlink::ARPHRD_LOOPBACK {
+                info.speed = Some(10_000);
+            }
+            info
+        })
+        .collect()
+}
+
 /// Install the sysfs uevent hook.
 ///
 /// Idempotent: called when `net::init` runs and lazily when the first
@@ -294,6 +371,7 @@ fn on_sysfs_uevent(event: &Uevent<'_>) {
 /// observe synthetic `/sys/.../uevent` writes.
 pub(crate) fn init() {
     set_uevent_hook(on_sysfs_uevent);
+    set_net_devices_hook(sysfs_net_devices);
 }
 
 #[cfg(test)]
@@ -342,7 +420,10 @@ mod tests {
     #[test]
     fn uevent_formatter_encodes_lab_devices() {
         let messages = snapshot_messages(&inventory());
-        assert_eq!(messages.len(), 7);
+        assert_eq!(messages.len(), 8);
+
+        let input_parent = find(&messages, "DEVPATH=/devices/virtual/input\0");
+        assert_eq!(property(input_parent, "SUBSYSTEM"), b"input");
 
         let disk = find(&messages, "DEVPATH=/devices/virtual/block/vda\0");
         assert_eq!(first_token(disk), b"add@/devices/virtual/block/vda");
@@ -405,6 +486,17 @@ mod tests {
     }
 
     #[test]
+    fn uevent_live_snapshot_replays_tty0() {
+        let messages = snapshot_messages(&live_inventory());
+        let tty = find(&messages, "DEVPATH=/devices/virtual/tty/tty0\0");
+        assert_eq!(first_token(tty), b"add@/devices/virtual/tty/tty0");
+        assert_eq!(property(tty, "SUBSYSTEM"), b"tty");
+        assert_eq!(property(tty, "DEVNAME"), b"tty0");
+        assert_eq!(property(tty, "MAJOR"), b"4");
+        assert_eq!(property(tty, "MINOR"), b"0");
+    }
+
+    #[test]
     fn partition_names_match_linux_conventions() {
         assert!(!is_partition_name("vda"));
         assert!(is_partition_name("vda1"));
@@ -424,6 +516,7 @@ mod tests {
             devname: "ttyS0",
             major: Some(4),
             minor: Some(64),
+            ifindex: None,
             uuid: Some("01234567-89ab-cdef-0123-456789abcdef"),
         };
         let message = format_sysfs_uevent(&event);
@@ -449,10 +542,12 @@ mod tests {
             devname: "eth0",
             major: None,
             minor: None,
+            ifindex: Some(2),
             uuid: None,
         };
         let message = format_sysfs_uevent(&net);
         assert_eq!(property(&message, "INTERFACE"), b"eth0");
+        assert_eq!(property(&message, "IFINDEX"), b"2");
         assert!(message.windows(7).all(|window| window != b"DEVNAME"));
     }
 
@@ -490,5 +585,18 @@ mod tests {
         assert_eq!(property(message, "SYNTH_UUID"), uuid.as_bytes());
         assert_eq!(received.source_pid, 0);
         assert_eq!(received.source_groups, KOBJECT_UEVENT_KERNEL_GROUP);
+    }
+
+    #[test]
+    fn input_event1_replays_canonical_sysfs_devpath() {
+        let mut inventory = inventory();
+        inventory.chars.push((String::from("input/event1"), 13, 65));
+        let messages = snapshot_messages(&inventory);
+        let event = find(&messages, "DEVPATH=/devices/virtual/input/event1\0");
+        assert_eq!(first_token(event), b"add@/devices/virtual/input/event1");
+        assert_eq!(property(event, "SUBSYSTEM"), b"input");
+        assert_eq!(property(event, "DEVNAME"), b"input/event1");
+        assert_eq!(property(event, "MAJOR"), b"13");
+        assert_eq!(property(event, "MINOR"), b"65");
     }
 }

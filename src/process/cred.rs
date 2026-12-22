@@ -242,6 +242,32 @@ impl Credentials {
         }
     }
 
+    /// Least-privileged credentials used when a fail-closed check cannot read
+    /// the running process: nobody IDs, no effective/permitted capabilities.
+    pub const fn nobody() -> Self {
+        Self {
+            uid: 65534,
+            euid: 65534,
+            suid: 65534,
+            gid: 65534,
+            egid: 65534,
+            sgid: 65534,
+            fsuid: 65534,
+            fsgid: 65534,
+            groups: [0; MAX_GROUPS],
+            ngroups: 0,
+            caps: CapabilitySets {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+                ambient: 0,
+                bounding: CapabilitySets::ALL_KNOWN,
+            },
+            keepcaps: false,
+            securebits: 0,
+        }
+    }
+
     /// Supplementary groups actually stored, never more than [`MAX_GROUPS`].
     pub fn groups(&self) -> &[u32] {
         let count = usize::from(self.ngroups).min(MAX_GROUPS);
@@ -516,9 +542,14 @@ impl Credentials {
     /// functional. `SECBIT_KEEP_CAPS` is cleared as Linux does on exec.
     pub fn after_exec(&mut self) {
         let ambient = self.caps.ambient;
-        if self.euid == 0 && !self.has_securebit(SECBIT_NOROOT) {
-            self.caps.permitted = self.caps.bounding | ambient;
-            self.caps.effective = self.caps.permitted;
+        if (self.uid == 0 || self.euid == 0) && !self.has_securebit(SECBIT_NOROOT) {
+            self.caps.permitted =
+                (self.caps.bounding | self.caps.inheritable | ambient) & CapabilitySets::ALL_KNOWN;
+            self.caps.effective = if self.euid == 0 {
+                self.caps.permitted
+            } else {
+                ambient
+            };
         } else {
             self.caps.permitted = ambient;
             self.caps.effective = ambient;
@@ -563,14 +594,31 @@ impl Credentials {
     }
 }
 
-/// Credentials of the running slot, falling back to conventional root
-/// credentials when the table is not initialized or the current slot is empty.
+/// Credentials of the running slot, with a fail-closed fallback.
 ///
-/// VFS permission checks use this helper so early boot, initramfs callers and
-/// host tests without a live process table keep the historical root behavior.
+/// VFS permission checks use this helper because many call sites cannot
+/// propagate an error. When the process table contains at least one process
+/// but the current slot cannot be read, the result is [`Credentials::nobody`]
+/// so a failed lookup can never grant root or effective capabilities. Only the
+/// completely empty bootstrap table (early boot before any process exists, or
+/// a host fixture that did not install one) keeps the historical root identity
+/// needed by VFS initialization.
 pub fn current_credentials_or_root() -> Credentials {
     let table = PROCESSES.lock();
-    credentials_in(&table).unwrap_or_else(|_| Credentials::root())
+    match credentials_in(&table) {
+        Ok(creds) => creds,
+        Err(_) => fallback_credentials(&table),
+    }
+}
+
+/// Fallback identity after a failed credential lookup: never root once any
+/// process exists in the table.
+fn fallback_credentials(table: &ProcessTable) -> Credentials {
+    if !INIT_OK.load(Ordering::Acquire) && table.slots.iter().all(Option::is_none) {
+        Credentials::root()
+    } else {
+        Credentials::nobody()
+    }
 }
 
 /// Credentials of the running slot.
@@ -599,12 +647,11 @@ pub fn set_current_credentials(creds: Credentials) -> KernelResult<()> {
 
 /// Credentials of the process whose PID (or TID) is `pid`.
 ///
-/// Returns `ESRCH` when no slot has that PID, including before the table is
-/// initialized. PID 0 is not special here; callers resolve "self" first.
+/// Returns `ESRCH` when no slot has that PID. The lookup reads the slot table
+/// directly so host fixtures with installed fake processes work before the
+/// kernel's `INIT_OK` flag is set. PID 0 is not special here; callers resolve
+/// "self" first.
 pub fn credentials_of(pid: u64) -> KernelResult<Credentials> {
-    if !INIT_OK.load(Ordering::Acquire) {
-        return Err(KernelError::Abi(Errno::ESRCH));
-    }
     let table = PROCESSES.lock();
     credentials_of_in(&table, pid)
 }

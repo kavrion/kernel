@@ -201,3 +201,30 @@ fn capacity_is_parsed_as_a_little_endian_u64() {
     assert_eq!(capacity, 0x0000_0001_1234_5678);
     assert_eq!(validate_request(capacity, capacity - 1, 512), Ok(()));
 }
+
+#[test]
+fn driver_requests_flush_and_modern_version() {
+    let features = modern_driver_features();
+    assert_eq!(
+        features & virtio_feature::VERSION_1,
+        virtio_feature::VERSION_1
+    );
+    assert_eq!(features & u64::from(blk::F_FLUSH), u64::from(blk::F_FLUSH));
+}
+
+#[test]
+fn flush_without_a_device_is_not_found() {
+    assert_eq!(flush(0), Err(KernelError::NotFound));
+}
+
+#[test]
+fn flush_request_frame_has_no_data_descriptor() {
+    // Header chains directly to the status byte at descriptor 2.
+    let header = VirtqDesc::new(0x1000, REQUEST_HEADER_BYTES, DESC_HEADER_FLAGS, 2);
+    let status = VirtqDesc::new(0x3000, 1, DESC_STATUS_FLAGS, 0);
+    assert!(header.has_next());
+    assert_eq!(header.next, 2);
+    assert!(!status.has_next());
+    assert!(status.is_write());
+    assert_eq!(blk::REQ_FLUSH, 4);
+}

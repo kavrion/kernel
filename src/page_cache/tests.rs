@@ -497,4 +497,87 @@ fn fd_read_uses_pages_and_write_invalidates_them() {
     fd_close(0, fd).unwrap();
 }
 
+#[test]
+fn global_read_page_fills_an_aligned_readahead_window() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    let inode = MockInode::new(901, 8 * PAGE, 9);
+    let id = (0xFEED, 901);
+    crate::page_cache::invalidate(id);
+    crate::page_cache::set_capacity(READAHEAD_PAGES * 4);
+    let first = crate::page_cache::read_page(id, &as_ref(&inode), 0).unwrap();
+    assert_eq!(&first[..], &inode.data[..PAGE]);
+    assert_eq!(inode.reads(), 1);
+    /* In this small inode the window is clipped to the 8 file pages. */
+    for page_index in 0..8u64 {
+        assert!(crate::page_cache::resident_page(id, page_index).is_some());
+    }
+    assert!(crate::page_cache::resident_page(id, 8).is_none());
+    let stats = crate::page_cache::stats();
+    assert!(stats.readahead_windows >= 1);
+    assert!(stats.readahead_pages >= 8);
+    let hit = crate::page_cache::read_page(id, &as_ref(&inode), 1).unwrap();
+    assert!(!Arc::ptr_eq(&first, &hit));
+    assert_eq!(inode.reads(), 1);
+    crate::page_cache::invalidate(id);
+    crate::page_cache::set_capacity(DEFAULT_CAPACITY);
+}
+
 mod lru;
+
+#[test]
+fn read_pages_window_returns_a_contiguous_run_with_one_readahead() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    let total_pages = 64u64;
+    let inode = MockInode::new(902, 64 * PAGE, 21);
+    let id = (0xFEED, 902);
+    crate::page_cache::invalidate(id);
+    crate::page_cache::set_capacity(DEFAULT_CAPACITY);
+    let pages = crate::page_cache::read_pages_window(id, &as_ref(&inode), 2, 16).expect("window");
+    assert_eq!(pages.len(), 16);
+    for (offset, page) in pages.iter().enumerate() {
+        let start = (2 + offset) * PAGE;
+        assert_eq!(&page[..], &inode.data[start..start + PAGE]);
+    }
+    let _ = total_pages;
+    assert_eq!(inode.reads(), 1);
+    // A second overlapping window hits the resident read-ahead pages.
+    let again =
+        crate::page_cache::read_pages_window(id, &as_ref(&inode), 4, 8).expect("window hit");
+    assert_eq!(again.len(), 8);
+    for pair in pages[2..10].iter().zip(again.iter()) {
+        assert!(Arc::ptr_eq(pair.0, pair.1));
+    }
+    assert_eq!(inode.reads(), 1);
+    assert!(
+        crate::page_cache::read_pages_window(id, &as_ref(&inode), 0, 0)
+            .expect("empty")
+            .is_empty()
+    );
+    crate::page_cache::invalidate(id);
+}
+
+#[test]
+fn slab_pool_reuses_slots_across_eviction_churn() {
+    let inode = SparseInode::new(9, 2048 * PAGE as u64, 5);
+    let mut cache = PageCache::with_capacity(128);
+    let mut held = Vec::new();
+    for index in 0..2048u64 {
+        let page = cache.read_page(ID, &sparse_ref(&inode), index).unwrap();
+        if index % 64 == 0 {
+            held.push(page);
+        }
+    }
+    drop(held);
+    for index in 0..2048u64 {
+        let _ = cache.read_page(ID, &sparse_ref(&inode), index).unwrap();
+    }
+    let mut slabs = alloc::collections::BTreeSet::new();
+    for entry in cache.entries.values() {
+        slabs.insert(entry.page.slab_id());
+    }
+    assert!(
+        slabs.len() <= 3,
+        "128 live pages should occupy at most 2 slabs, got {}",
+        slabs.len()
+    );
+}

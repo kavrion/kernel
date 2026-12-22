@@ -1,5 +1,5 @@
 use super::*;
-use kernel_drivers::virtio_gpu::MockGpu;
+use kernel_drivers::virtio_gpu::{MockGpu, cmd};
 use kernel_gfx::drm::{DRM_FORMAT_XRGB8888, KmsMode, MOCK_CONNECTOR_ID, MOCK_CRTC_ID};
 
 fn backend() -> VirtioGpuBackend<MockGpu> {
@@ -234,6 +234,54 @@ fn atomic_commit_and_argb_framebuffer_program_scanout() {
     device.atomic_commit(&disable, false).unwrap();
     assert_eq!(device.state.lock().gpu.scanout(SCANOUT_ID), None);
     assert_eq!(device.destroy_blob(blob), Ok(()));
+    device.remove_fb(fb).unwrap();
+    device.destroy_dumb(dumb.handle).unwrap();
+}
+
+#[test]
+fn active_atomic_commit_reflushes_same_framebuffer() {
+    use crate::drm::backend::AtomicProp;
+    use crate::drm::props::{PRIMARY_PLANE_ID, PROP_FB_ID};
+    use kernel_gfx::drm::DRM_MODE_OBJECT_PLANE;
+
+    let device = backend();
+    let dumb = device.create_dumb(DumbBuffer::new(64, 64, 32)).unwrap();
+    let fb = device
+        .add_fb2(fb_request(dumb.handle, 64, 64, dumb.pitch))
+        .unwrap();
+    let connectors = [MOCK_CONNECTOR_ID];
+    let mode = KmsMode::new(64, 64, 60);
+    device
+        .set_crtc(&SetCrtcRequest::new(
+            MOCK_CRTC_ID,
+            fb,
+            Some(mode),
+            &connectors,
+        ))
+        .unwrap();
+
+    let before = device.state.lock().gpu.queue().command_count();
+    let props = [AtomicProp {
+        obj_id: PRIMARY_PLANE_ID,
+        obj_type: DRM_MODE_OBJECT_PLANE,
+        prop_id: PROP_FB_ID,
+        value: u64::from(fb),
+    }];
+    let result = device.atomic_commit(&props, false).unwrap();
+    assert!(result.active);
+    assert!(!result.changed);
+    let state = device.state.lock();
+    let queue = state.gpu.queue();
+    assert!(queue.command_count() >= before + 2);
+    assert_eq!(queue.last_type(), cmd::RESOURCE_FLUSH);
+    assert_eq!(
+        state.gpu.scanout(SCANOUT_ID),
+        Some(queue.scanout_resource(SCANOUT_ID).unwrap())
+    );
+
+    drop(state);
+    let disable = SetCrtcRequest::new(MOCK_CRTC_ID, 0, None, &[]);
+    device.set_crtc(&disable).unwrap();
     device.remove_fb(fb).unwrap();
     device.destroy_dumb(dumb.handle).unwrap();
 }

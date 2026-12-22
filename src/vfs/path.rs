@@ -122,6 +122,7 @@ pub(crate) fn metadata_for(inode: &dyn Inode) -> Metadata {
         ino: inode.ino().get(),
         mode: inode.mode().get(),
         size: inode.size(),
+        blocks: inode.blocks(),
         uid: inode.uid(),
         gid: inode.gid(),
         nlink: inode.nlink(),
@@ -409,6 +410,14 @@ pub fn readlink(path: &str) -> KernelResult<Vec<u8>> {
     let (mount, normalized) = mount_snapshot_current(&absolute)?;
     let creds = current_fs_credentials();
     let inode = walk_mount_nofollow_as(&mount, &normalized, &creds)?;
+    readlink_inode(inode.as_ref())
+}
+
+/// Read the target of an inode that must be a symbolic link.
+///
+/// Shared by path-based `readlink(2)` and `readlinkat(fd, "", ...)` on an
+/// `O_PATH|O_NOFOLLOW` descriptor.
+pub(crate) fn readlink_inode(inode: &dyn Inode) -> KernelResult<Vec<u8>> {
     if inode.file_type() != FileType::Symlink {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
@@ -441,6 +450,18 @@ pub(crate) fn target_for_mutation(path: &str) -> KernelResult<InodeRef> {
     }
     let creds = current_fs_credentials();
     walk_mount_as(&mount, &normalized, &creds)
+}
+
+/// Resolve the final component of `path` without following a symlink and
+/// require it to be on a writable mount.
+pub(crate) fn target_for_mutation_nofollow(path: &str) -> KernelResult<InodeRef> {
+    let absolute = path::resolve_at("/", path)?;
+    let (mount, normalized) = mount_snapshot_current(&absolute)?;
+    if mount.flags().contains(MountFlags::RDONLY) {
+        return Err(KernelError::Abi(Errno::EROFS));
+    }
+    let creds = current_fs_credentials();
+    walk_mount_nofollow_as(&mount, &normalized, &creds)
 }
 
 /// Resolve the parent directory of `path` and require it to be writable.

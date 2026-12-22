@@ -19,6 +19,8 @@
 //! boot allocator and zeroes them through the identity map; dropping the entry
 //! returns those frames.
 
+use alloc::vec::Vec;
+
 use kernel_core::sync::SpinLock;
 
 use kernel_gfx::drm::{
@@ -29,9 +31,10 @@ use kernel_gfx::drm::{
     DRM_CAP_SYNCOBJ_TIMELINE, DRM_CAP_TIMESTAMP_MONOTONIC, DRM_CAP_VBLANK_HIGH_CRTC,
     DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_MAX_DUMB_HEIGHT, DRM_MAX_DUMB_WIDTH,
     DRM_MODE_CONNECTED, DRM_MODE_CONNECTOR_VIRTUAL, DRM_MODE_ENCODER_VIRTUAL,
-    DRM_MODE_PAGE_FLIP_EVENT, DRM_MODE_PAGE_FLIP_FLAGS, DRM_VBLANK_ABSOLUTE, DRM_VBLANK_RELATIVE,
-    DriverVersion, DrmDevice, DrmError, DrmModeFbCmd, DrmModeFbCmd2, DrmModeModeInfo,
-    DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer, DumbLimits, EncoderInfo,
+    DRM_MODE_FB_INTERLACED, DRM_MODE_FB_MODIFIERS, DRM_MODE_PAGE_FLIP_EVENT,
+    DRM_MODE_PAGE_FLIP_FLAGS, DRM_PRIME_CAP_EXPORT, DRM_PRIME_CAP_IMPORT, DRM_VBLANK_ABSOLUTE,
+    DRM_VBLANK_RELATIVE, DriverVersion, DrmDevice, DrmError, DrmModeFbCmd, DrmModeFbCmd2,
+    DrmModeModeInfo, DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer, DumbLimits, EncoderInfo,
     MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID, MOCK_MAGIC, PageFlip, ResourceInfo,
     ScanoutInfo, SetCrtcRequest,
 };
@@ -45,13 +48,17 @@ mod device;
 mod gem;
 mod ops;
 mod props;
+mod simpledrm;
 mod state;
+mod syncobj;
 #[cfg(test)]
 mod tests_support;
 
 pub(crate) use atomic::{AtomicProp, AtomicResult};
 pub(crate) use ops::{BackendKind, DrmBackendOps};
 pub(crate) use props::PlaneInfo;
+#[allow(unused_imports)]
+pub(crate) use simpledrm::SimpleFramebufferBackend;
 
 /// Size of one user/device page.
 const PAGE: u64 = kernel_core::mem::PAGE_SIZE as u64;
@@ -81,18 +88,23 @@ impl DrmBackend {
             // Flip/vblank events carry calibrated monotonic timestamps and the
             // CRTC id in every event.
             DRM_CAP_TIMESTAMP_MONOTONIC | DRM_CAP_CRTC_IN_VBLANK_EVENT => Ok(1),
-            // No dma-buf PRIME, async flips, cursor plane, modifiers, syncobj
-            // or targeted flips are implemented; report them as absent.
+            // GEM objects can be exported to and imported from dma-buf/PRIME
+            // descriptors (card0 and renderD128 share the same backend).
+            DRM_CAP_PRIME => Ok(DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT),
+            // A cursor plane is exposed with 64x64 hardware-cursor dimensions
+            // even though software compositors draw the cursor themselves.
+            DRM_CAP_CURSOR_WIDTH | DRM_CAP_CURSOR_HEIGHT => Ok(64),
+            // AddFB2 accepts the LINEAR modifier with the MODIFIERS flag and
+            // the plane advertises it through IN_FORMATS.
+            DRM_CAP_ADDFB2_MODIFIERS => Ok(1),
+            // Syncobj binary and timeline point operations are implemented
+            // (export/import as sync_file descriptors is not).
+            DRM_CAP_SYNCOBJ | DRM_CAP_SYNCOBJ_TIMELINE => Ok(1),
+            // Async flips, high-CRTC vblank and targeted flips stay absent.
             DRM_CAP_VBLANK_HIGH_CRTC
             | DRM_CAP_DUMB_PREFER_SHADOW
-            | DRM_CAP_PRIME
             | DRM_CAP_ASYNC_PAGE_FLIP
-            | DRM_CAP_CURSOR_WIDTH
-            | DRM_CAP_CURSOR_HEIGHT
-            | DRM_CAP_ADDFB2_MODIFIERS
             | DRM_CAP_PAGE_FLIP_TARGET
-            | DRM_CAP_SYNCOBJ
-            | DRM_CAP_SYNCOBJ_TIMELINE
             | DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP => Ok(0),
             _ => Err(DrmError::InvalidArgument),
         }
@@ -133,6 +145,75 @@ impl DrmBackend {
         self.state.lock().master == Some(owner)
     }
 
+    /// Revoke DRM master (VT switch away from the session).
+    ///
+    /// The next file that opens `card0` becomes master, or the old session's
+    /// compositor can reacquire it with `SET_MASTER` after switching back.
+    pub(crate) fn revoke_master(&self) {
+        self.state.lock().master = None;
+    }
+
+    /// Connector DPMS state (`DRM_MODE_DPMS_*`).
+    pub(crate) fn connector_dpms(&self) -> u32 {
+        self.state.lock().connector_dpms
+    }
+
+    /// Legacy `GETGAMMA` ramp: 256 R, G and B entries (identity when unset).
+    pub(crate) fn gamma_ramp(&self) -> Vec<u16> {
+        let state = self.state.lock();
+        if state.legacy_gamma.len() == crate::drm::props::GAMMA_LUT_SIZE as usize * 3 {
+            return state.legacy_gamma.clone();
+        }
+        let mut ramp = Vec::with_capacity(crate::drm::props::GAMMA_LUT_SIZE as usize * 3);
+        for index in 0..crate::drm::props::GAMMA_LUT_SIZE {
+            let value = u16::try_from(u32::from(index as u16) * 257).unwrap_or(u16::MAX);
+            ramp.push(value);
+            ramp.push(value);
+            ramp.push(value);
+        }
+        ramp
+    }
+
+    /// Program the legacy `SETGAMMA` ramp after validating its length.
+    pub(crate) fn set_gamma_ramp(&self, ramp: Vec<u16>) -> Result<(), DrmError> {
+        if ramp.len() != crate::drm::props::GAMMA_LUT_SIZE as usize * 3 {
+            return Err(DrmError::InvalidArgument);
+        }
+        self.state.lock().legacy_gamma = ramp;
+        Ok(())
+    }
+
+    /// Copy the synthesized EDID blob of the connector.
+    pub(crate) fn connector_edid(&self) -> Result<Vec<u8>, DrmError> {
+        let state = self.state.lock();
+        let blob = state
+            .blobs
+            .get(&state.edid_blob)
+            .ok_or(DrmError::NotFound)?;
+        Ok(blob.data.clone())
+    }
+
+    /// Run `f` with the dumb-buffer bytes backing `fb_id`.
+    ///
+    /// The backend state lock is held across the callback so the buffer cannot
+    /// be freed or reallocated while it is scanned out.
+    pub(crate) fn with_fb_bytes<R>(
+        &self,
+        fb_id: u32,
+        f: impl FnOnce(&[u8], u32, u32, u32, u32) -> R,
+    ) -> Result<R, DrmError> {
+        let state = self.state.lock();
+        let fb = state.fbs.get(&fb_id).copied().ok_or(DrmError::NotFound)?;
+        let entry = state.dumbs.get(&fb.handle).ok_or(DrmError::NotFound)?;
+        Ok(f(
+            entry.memory.as_slice(),
+            entry.width,
+            entry.height,
+            entry.pitch,
+            fb.format,
+        ))
+    }
+
     /// Current vblank sequence number.
     pub(crate) fn vblank_sequence(&self) -> u32 {
         let sequence = self.state.lock().vblank_sequence;
@@ -143,7 +224,20 @@ impl DrmBackend {
         MOCK_MAGIC
     }
 
-    pub(crate) fn auth_magic(&self, _magic: u32) -> Result<(), DrmError> {
+    /// `AUTH_MAGIC`: authenticate a client from the master file.
+    ///
+    /// Linux only lets the current master authenticate another client. libdrm
+    /// probes master state with `drmAuthMagic(fd, 0)` and treats `-EACCES` as
+    /// "not master" but every other result (including `-EINVAL`) as "master",
+    /// so the owner check must happen before the zero-magic validation.
+    pub(crate) fn auth_magic(&self, owner: u64, magic: u32) -> Result<(), DrmError> {
+        let state = self.state.lock();
+        if state.master != Some(owner) {
+            return Err(DrmError::AccessDenied);
+        }
+        if magic == 0 {
+            return Err(DrmError::InvalidArgument);
+        }
         Ok(())
     }
 
@@ -334,8 +428,11 @@ impl DrmBackend {
     }
 
     pub(crate) fn add_fb2(&self, request: DrmModeFbCmd2) -> Result<u32, DrmError> {
+        let known_flags = DRM_MODE_FB_INTERLACED | DRM_MODE_FB_MODIFIERS;
+        let modifier_requested = request.flags & DRM_MODE_FB_MODIFIERS != 0;
         if request.fb_id != 0
-            || request.flags != 0
+            || request.flags & !known_flags != 0
+            || request.flags & DRM_MODE_FB_INTERLACED != 0
             || !matches!(
                 request.pixel_format,
                 DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888
@@ -343,11 +440,14 @@ impl DrmBackend {
         {
             return Err(DrmError::InvalidArgument);
         }
+        // Linux ignores `modifier[]` unless DRM_MODE_FB_MODIFIERS is set. The
+        // only modifier this linear-only device supports is LINEAR (0), which
+        // GBM/EGL clients may pass explicitly with the flag set.
         if request.handles[0] == 0
             || request.handles[1..].iter().any(|handle| *handle != 0)
             || request.pitches[1..].iter().any(|pitch| *pitch != 0)
             || request.offsets.iter().any(|offset| *offset != 0)
-            || request.modifier.iter().any(|modifier| *modifier != 0)
+            || (modifier_requested && request.modifier.iter().any(|modifier| *modifier != 0))
         {
             return Err(DrmError::InvalidArgument);
         }
@@ -537,6 +637,7 @@ impl DrmBackend {
     pub(crate) fn set_default_mode(&self, width: u32, height: u32) {
         let mut state = self.state.lock();
         state.mode = DrmModeModeInfo::new(width.max(1), height.max(1), 60);
+        state.refresh_edid();
     }
 
     /// Snapshot of one dumb buffer: `(width, height, pitch, physical base)`.

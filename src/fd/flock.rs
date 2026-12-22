@@ -111,6 +111,236 @@ pub(crate) fn release_owner(owner: u64) {
     }
 }
 
+/// High bit tagging process-owned POSIX record locks (vs open-description
+/// owners allocated by [`new_owner`], which start at one).
+const POSIX_OWNER_FLAG: u64 = 1 << 63;
+
+/// One byte-range record lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecordLock {
+    key: CacheId,
+    owner: u64,
+    pid: i32,
+    exclusive: bool,
+    start: u64,
+    end: u64,
+}
+
+/// Conflicting record lock reported by `F_GETLK`/`F_OFD_GETLK`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecordConflict {
+    pub pid: i32,
+    pub exclusive: bool,
+    pub start: u64,
+    pub end: u64,
+}
+
+static RECORD_LOCKS: SpinLock<Vec<RecordLock>> = SpinLock::new(Vec::new());
+
+/// Owner token for POSIX process-associated record locks.
+pub(crate) fn posix_record_owner(pid: u64) -> u64 {
+    POSIX_OWNER_FLAG | (pid & !POSIX_OWNER_FLAG)
+}
+
+/// Convert a Linux `struct flock` range into `[start, end)` byte offsets.
+///
+/// `whence` uses the Linux `SEEK_SET`/`SEEK_CUR`/`SEEK_END` values; `offset`
+/// is the descriptor cursor and `size` the inode size. A zero `l_len` extends
+/// to EOF (`u64::MAX`). Negative lengths lock the preceding range.
+pub(crate) fn flock_range(
+    whence: i32,
+    l_start: i64,
+    l_len: i64,
+    offset: u64,
+    size: u64,
+) -> Result<(u64, u64), kernel_abi::Errno> {
+    let base = match whence {
+        0 => 0i64,
+        1 => i64::try_from(offset).map_err(|_| kernel_abi::Errno::EOVERFLOW)?,
+        2 => i64::try_from(size).map_err(|_| kernel_abi::Errno::EOVERFLOW)?,
+        _ => return Err(kernel_abi::Errno::EINVAL),
+    };
+    let start = base
+        .checked_add(l_start)
+        .ok_or(kernel_abi::Errno::EOVERFLOW)?;
+    if start < 0 {
+        return Err(kernel_abi::Errno::EINVAL);
+    }
+    let start_u = start as u64;
+    if l_len == 0 {
+        return Ok((start_u, u64::MAX));
+    }
+    if l_len > 0 {
+        let end = start_u
+            .checked_add(l_len as u64)
+            .ok_or(kernel_abi::Errno::EOVERFLOW)?;
+        Ok((start_u, end))
+    } else {
+        let new_start = start_u
+            .checked_sub(l_len.unsigned_abs())
+            .ok_or(kernel_abi::Errno::EINVAL)?;
+        Ok((new_start, start_u))
+    }
+}
+
+fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+/// Remove or split the owner's locks overlapping `[start, end)`.
+fn cut_owner_range(
+    locks: &mut Vec<RecordLock>,
+    key: CacheId,
+    owner: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    let mut changed = false;
+    let mut index = 0;
+    while index < locks.len() {
+        let entry = locks[index];
+        if entry.key == key
+            && entry.owner == owner
+            && ranges_overlap(entry.start, entry.end, start, end)
+        {
+            locks.swap_remove(index);
+            changed = true;
+            if entry.start < start {
+                locks.push(RecordLock {
+                    start: entry.start,
+                    end: start,
+                    ..entry
+                });
+            }
+            if end < entry.end {
+                locks.push(RecordLock {
+                    start: end,
+                    end: entry.end,
+                    ..entry
+                });
+            }
+        } else {
+            index += 1;
+        }
+    }
+    changed
+}
+
+fn merge_owner_locks(locks: &mut Vec<RecordLock>, key: CacheId, owner: u64) {
+    let mut index = 0;
+    while index < locks.len() {
+        let mut other = index + 1;
+        while other < locks.len() {
+            let left = locks[index];
+            let right = locks[other];
+            if left.key == key
+                && left.owner == owner
+                && right.key == key
+                && right.owner == owner
+                && left.exclusive == right.exclusive
+                && left.start <= right.end
+                && right.start <= left.end
+            {
+                locks[index].start = left.start.min(right.start);
+                locks[index].end = left.end.max(right.end);
+                locks.swap_remove(other);
+                continue;
+            }
+            other += 1;
+        }
+        index += 1;
+    }
+}
+
+/// Try to install or convert an owner's record lock on `[start, end)`.
+pub(crate) fn record_try_lock(
+    key: CacheId,
+    owner: u64,
+    pid: i32,
+    exclusive: bool,
+    start: u64,
+    end: u64,
+) -> KernelResult<()> {
+    let mut locks = RECORD_LOCKS.lock();
+    let conflict = locks.iter().any(|entry| {
+        entry.key == key
+            && entry.owner != owner
+            && ranges_overlap(entry.start, entry.end, start, end)
+            && (exclusive || entry.exclusive)
+    });
+    if conflict {
+        return Err(KernelError::WouldBlock);
+    }
+    cut_owner_range(&mut locks, key, owner, start, end);
+    locks.push(RecordLock {
+        key,
+        owner,
+        pid,
+        exclusive,
+        start,
+        end,
+    });
+    merge_owner_locks(&mut locks, key, owner);
+    Ok(())
+}
+
+/// Remove an owner's record locks on `[start, end)`.
+pub(crate) fn record_unlock(key: CacheId, owner: u64, start: u64, end: u64) -> bool {
+    let changed = {
+        let mut locks = RECORD_LOCKS.lock();
+        cut_owner_range(&mut locks, key, owner, start, end)
+    };
+    if changed {
+        crate::process::wake_flock_waiters();
+    }
+    changed
+}
+
+/// Release every record lock owned by `owner`.
+pub(crate) fn record_release_owner(owner: u64) -> bool {
+    let changed = {
+        let mut locks = RECORD_LOCKS.lock();
+        let before = locks.len();
+        locks.retain(|entry| entry.owner != owner);
+        locks.len() != before
+    };
+    if changed {
+        crate::process::wake_flock_waiters();
+    }
+    changed
+}
+
+/// Release every POSIX record lock owned by process `pid`.
+pub(crate) fn record_release_process(pid: u64) -> bool {
+    record_release_owner(posix_record_owner(pid))
+}
+
+/// Find the first conflicting record lock for `owner` on `[start, end)`.
+pub(crate) fn record_query(
+    key: CacheId,
+    owner: u64,
+    exclusive: bool,
+    start: u64,
+    end: u64,
+) -> Option<RecordConflict> {
+    let locks = RECORD_LOCKS.lock();
+    locks
+        .iter()
+        .filter(|entry| {
+            entry.key == key
+                && entry.owner != owner
+                && ranges_overlap(entry.start, entry.end, start, end)
+                && (exclusive || entry.exclusive)
+        })
+        .min_by_key(|entry| entry.start)
+        .map(|entry| RecordConflict {
+            pid: entry.pid,
+            exclusive: entry.exclusive,
+            start: entry.start,
+            end: entry.end,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +367,42 @@ mod tests {
         assert_eq!(try_lock(key, 5, false), Ok(()));
         release_owner(4);
         release_owner(5);
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    #[test]
+    fn record_locks_conflict_and_split_ranges() {
+        let key = (7, 99);
+        assert_eq!(record_try_lock(key, 1, 100, true, 0, 100), Ok(()));
+        assert_eq!(
+            record_try_lock(key, 2, 101, false, 50, 150),
+            Err(KernelError::WouldBlock)
+        );
+        assert_eq!(record_try_lock(key, 2, 101, false, 100, 200), Ok(()));
+        let conflict = record_query(key, 2, true, 0, 200).unwrap();
+        assert_eq!(conflict.pid, 100);
+        assert_eq!((conflict.start, conflict.end), (0, 100));
+        assert!(record_unlock(key, 1, 0, 50));
+        assert_eq!(record_query(key, 2, true, 0, 50), None);
+        assert_eq!(record_try_lock(key, 2, 101, true, 0, 50), Ok(()));
+        assert!(record_release_owner(1));
+        assert!(record_release_owner(2));
+        assert_eq!(record_query(key, 3, true, 0, 200), None);
+    }
+
+    #[test]
+    fn negative_and_open_ended_ranges_follow_linux() {
+        assert_eq!(flock_range(0, 10, 5, 0, 100), Ok((10, 15)));
+        assert_eq!(flock_range(1, -4, 10, 20, 100), Ok((16, 26)));
+        assert_eq!(flock_range(2, -10, 0, 0, 100), Ok((90, u64::MAX)));
+        assert_eq!(flock_range(0, 30, -10, 0, 100), Ok((20, 30)));
+        assert_eq!(
+            flock_range(0, -1, 1, 0, 100),
+            Err(kernel_abi::Errno::EINVAL)
+        );
     }
 }

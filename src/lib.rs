@@ -8,7 +8,9 @@
 extern crate alloc;
 
 mod acpi;
+pub mod ahci;
 pub mod console;
+pub mod crypto;
 pub mod drm;
 mod dynamic;
 pub mod e1000e;
@@ -19,10 +21,12 @@ pub mod init;
 pub(crate) mod input;
 pub(crate) mod iommu;
 mod kma;
+pub mod loop_device;
 pub(crate) mod mmio_mapper;
 pub mod net;
 pub mod nvme;
 pub mod page_cache;
+mod pci;
 pub mod proc_backend;
 pub mod process;
 pub mod pty;
@@ -36,6 +40,7 @@ pub mod vfs;
 pub mod virtio_9p;
 pub mod virtio_blk;
 pub(crate) mod virtio_gpu;
+mod virtio_modern;
 pub mod virtio_net;
 pub mod virtio_rng;
 
@@ -51,5 +56,5 @@ pub use kernel_gfx as gfx_api;
 pub use kernel_net as net_api;
 
 /// Kernel identity reported by `uname`.
-pub const KERNEL_NAME: &str = "kernel";
-pub const KERNEL_RELEASE: &str = env!("CARGO_PKG_VERSION");
+pub const KERNEL_NAME: &str = kernel_abi::identity::PRODUCT;
+pub const KERNEL_RELEASE: &str = kernel_abi::identity::RELEASE;

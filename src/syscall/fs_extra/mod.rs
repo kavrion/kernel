@@ -11,6 +11,8 @@
 //! offsets, and `setxattrat` wires the new `xattr_args` ABI into the existing
 //! xattr path.
 
+use alloc::format;
+use alloc::string::String;
 use core::mem::size_of;
 
 use kernel_abi::Errno;
@@ -18,17 +20,29 @@ use kernel_abi::flags::OpenFlags;
 use kernel_abi::flags::xattr::{CREATE as XATTR_CREATE, REPLACE as XATTR_REPLACE};
 use kernel_abi::structs::{OpenHow, XattrArgs};
 use kernel_abi::types::at;
-use kernel_fs::vfs::FileType;
+use kernel_core::KernelError;
+use kernel_fs::mount::{MountFlags, covering_mount};
+use kernel_fs::vfs::{S_IFBLK, S_IFCHR, S_IFLNK, S_IFMT};
 
-use super::fs::{decode_dirfd, resolve_dirfd, resolve_dirfd_nofollow, sys_openat};
+use super::fs::{decode_dirfd, resolve_dirfd, resolve_dirfd_nofollow};
 use super::user::{read_user, user_cstr, user_slice, user_slice_mut};
 use super::xattr::{fd_inode, read_name, read_value, set_xattr_inode, write_inode_path};
+
+mod copy;
+
+#[cfg(test)]
+pub(super) use copy::COPY_CHUNK;
+pub(super) use copy::{clone_file_range, sys_copy_file_range};
 
 const OPEN_HOW_SIZE: usize = size_of::<OpenHow>();
 const MAX_OPEN_HOW_SIZE: usize = 4096;
 const OPEN_HOW_RESOLVE_SUPPORTED: u64 = 0x3f;
+const RESOLVE_NO_XDEV: u64 = 0x01;
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 const RESOLVE_BENEATH: u64 = 0x08;
 const RESOLVE_IN_ROOT: u64 = 0x10;
+const MOUNT_FLAG_NOSYMFOLLOW: u32 = 1 << 31;
 const O_CREAT: u64 = 0o100;
 const O_TMPFILE: u64 = 0o20200000;
 const O_PATH: u64 = 0o10000000;
@@ -57,8 +71,6 @@ const AT_EMPTY_PATH: u32 = at::EMPTY_PATH as u32;
 const FADV_NORMAL: i32 = 0;
 const FADV_NOREUSE: i32 = 5;
 
-const COPY_CHUNK: usize = 4096;
-
 const MAX_XATTR_ARGS_SIZE: usize = 4096;
 
 fn active_slot() -> usize {
@@ -76,8 +88,130 @@ fn decode_fd(value: u64) -> Result<u64, Errno> {
     }
 }
 
-/// `openat2(dirfd, path, how, size)`: validated `open_how` v0 delegated to
-/// `openat`.
+fn openat2_mount_flags(path: &str) -> MountFlags {
+    let mounts = crate::vfs::mount_table();
+    covering_mount(&mounts, path)
+        .map(|mount| mount.flags())
+        .unwrap_or_default()
+}
+
+fn openat2_mount_id(path: &str) -> Option<u64> {
+    let mounts = crate::vfs::mount_table();
+    covering_mount(&mounts, path).map(|mount| mount.id())
+}
+
+fn openat2_is_under(root: &str, path: &str) -> bool {
+    root == "/"
+        || path == root
+        || (path.starts_with(root) && path.as_bytes().get(root.len()) == Some(&b'/'))
+}
+
+fn openat2_pop_component(current: &mut String, root: &str) {
+    if current == root || current == "/" {
+        return;
+    }
+    if let Some(position) = current.rfind('/') {
+        if position == 0 {
+            current.truncate(1);
+        } else {
+            current.truncate(position);
+        }
+    }
+    if !openat2_is_under(root, current) {
+        *current = String::from(root);
+    }
+}
+
+fn openat2_is_magic_link(path: &str) -> bool {
+    if let Some(position) = path.rfind("/proc/") {
+        let rest = &path[position + 6..];
+        if rest.contains("/ns/") || rest.contains("/fd/") {
+            return true;
+        }
+    }
+    path.contains("/dev/char/") || path.contains("/dev/block/")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn openat2_check_walk(
+    raw: &str,
+    start: &str,
+    root: &str,
+    beneath: Option<&str>,
+    no_symlinks: bool,
+    no_magiclinks: bool,
+) -> Result<(), Errno> {
+    let mounts = crate::vfs::mount_table();
+    let mut current = String::from(start);
+    if current.is_empty() {
+        current = String::from("/");
+    }
+    for component in raw.split('/') {
+        match component {
+            "" | "." => continue,
+            ".." => {
+                if beneath.is_some_and(|base| current == base) {
+                    return Err(Errno::EXDEV);
+                }
+                openat2_pop_component(&mut current, root);
+                if let Some(base) = beneath
+                    && !openat2_is_under(base, &current)
+                {
+                    return Err(Errno::EXDEV);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if current == "/" {
+            current = format!("/{component}");
+        } else {
+            current.push('/');
+            current.push_str(component);
+        }
+        let Ok(meta) = crate::vfs::lstat_path(&current) else {
+            continue;
+        };
+        if meta.mode & S_IFMT != S_IFLNK {
+            continue;
+        }
+        if no_magiclinks && openat2_is_magic_link(&current) {
+            return Err(Errno::ELOOP);
+        }
+        if no_symlinks {
+            return Err(Errno::ELOOP);
+        }
+        if covering_mount(&mounts, &current)
+            .is_some_and(|mount| mount.flags().bits() & MOUNT_FLAG_NOSYMFOLLOW != 0)
+        {
+            return Err(Errno::ELOOP);
+        }
+        if let Some(base) = beneath {
+            let target = crate::vfs::readlink(&current).map_err(|_| Errno::ELOOP)?;
+            let target = core::str::from_utf8(&target).map_err(|_| Errno::EINVAL)?;
+            if target.starts_with('/') {
+                return Err(Errno::EXDEV);
+            }
+            let parent = current.rsplit_once('/').map_or("/", |(parent, _)| parent);
+            let resolved =
+                kernel_fs::path::resolve_at(parent, target).map_err(KernelError::as_errno)?;
+            if !openat2_is_under(base, &resolved) {
+                return Err(Errno::EXDEV);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `openat2(dirfd, path, how, size)`: open with Linux `RESOLVE_*` containment.
+///
+/// `RESOLVE_BENEATH` rejects absolute paths and `..`/symlink escapes with
+/// `EXDEV`, `RESOLVE_IN_ROOT` anchors absolute paths at the directory
+/// descriptor, `RESOLVE_NO_SYMLINKS` and `RESOLVE_NO_MAGICLINKS` reject links
+/// with `ELOOP`, and `RESOLVE_NO_XDEV` rejects crossing a mount point with
+/// `EXDEV`. Symlink chains are checked component-by-component on the raw path;
+/// the underlying walker still performs the final resolution.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sys_openat2(dirfd: u64, path_ptr: u64, how_ptr: u64, size: u64) -> i64 {
     let Ok(size) = usize::try_from(size) else {
         return Errno::EINVAL.as_i64();
@@ -119,7 +253,120 @@ pub(super) fn sys_openat2(dirfd: u64, path_ptr: u64, how_ptr: u64, size: u64) ->
     {
         return Errno::EINVAL.as_i64();
     }
-    sys_openat(decode_dirfd(dirfd), path_ptr, how.flags, how.mode)
+    let path = match user_cstr(path_ptr, kernel_fs::path::MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    if path.is_empty() {
+        return Errno::ENOENT.as_i64();
+    }
+    let dirfd_i = decode_dirfd(dirfd);
+    let beneath = how.resolve & RESOLVE_BENEATH != 0;
+    let in_root = how.resolve & RESOLVE_IN_ROOT != 0;
+    if beneath && path.starts_with('/') {
+        return Errno::EXDEV.as_i64();
+    }
+    let root_obj = crate::process::current_fs_root();
+    let cwd_obj = crate::process::current_cwd();
+    let root = String::from(root_obj.as_str());
+    let cwd = String::from(cwd_obj.as_str());
+    let base = if path.starts_with('/') && !in_root {
+        // Absolute paths ignore dirfd unless IN_ROOT anchors them.
+        root.clone()
+    } else if dirfd_i == i64::from(at::FDCWD) {
+        cwd
+    } else {
+        let Ok(fd) = u64::try_from(dirfd_i) else {
+            return Errno::EBADF.as_i64();
+        };
+        let slot = active_slot();
+        match crate::fd::fd_dir_path(slot, fd) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Errno::EINVAL.as_i64(),
+            Err(error) => return error.as_errno().as_i64(),
+        }
+    };
+    let walk_start = if in_root || beneath {
+        base.clone()
+    } else if path.starts_with('/') {
+        root.clone()
+    } else {
+        base.clone()
+    };
+    let walk_root = if in_root || beneath {
+        base.clone()
+    } else {
+        root
+    };
+    let needs_walk = beneath
+        || how.resolve & RESOLVE_NO_SYMLINKS != 0
+        || how.resolve & RESOLVE_NO_MAGICLINKS != 0
+        || crate::vfs::mount_table()
+            .iter()
+            .any(|mount| mount.flags().bits() & MOUNT_FLAG_NOSYMFOLLOW != 0);
+    if needs_walk
+        && let Err(errno) = openat2_check_walk(
+            &path,
+            &walk_start,
+            &walk_root,
+            beneath.then_some(base.as_str()),
+            how.resolve & RESOLVE_NO_SYMLINKS != 0,
+            how.resolve & RESOLVE_NO_MAGICLINKS != 0,
+        )
+    {
+        return errno.as_i64();
+    }
+    let flags = OpenFlags(how.flags as u32);
+    let follow_final = !flags.contains(OpenFlags::NOFOLLOW);
+    let absolute = if in_root || beneath {
+        match crate::vfs::resolve_root_path(&base, &base, &path, follow_final) {
+            Ok(path) => path,
+            Err(error) => return error.as_errno().as_i64(),
+        }
+    } else if follow_final {
+        match resolve_dirfd(dirfd_i, &path) {
+            Ok(path) => path,
+            Err(errno) => return errno.as_i64(),
+        }
+    } else {
+        match resolve_dirfd_nofollow(dirfd_i, &path) {
+            Ok(path) => path,
+            Err(errno) => return errno.as_i64(),
+        }
+    };
+    if (beneath || in_root) && !openat2_is_under(&base, &absolute) {
+        return Errno::EXDEV.as_i64();
+    }
+    if how.resolve & RESOLVE_NO_XDEV != 0 {
+        let base_mount = openat2_mount_id(&base);
+        let target_mount = openat2_mount_id(&absolute);
+        if base_mount.is_none() || target_mount.is_none() || base_mount != target_mount {
+            return Errno::EXDEV.as_i64();
+        }
+    }
+    if flags.contains(OpenFlags::NOFOLLOW)
+        && !flags.contains(OpenFlags::PATH)
+        && let Ok(meta) = crate::vfs::lstat_path(&absolute)
+        && meta.mode & S_IFMT == S_IFLNK
+    {
+        if flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL) {
+            return Errno::EEXIST.as_i64();
+        }
+        return Errno::ELOOP.as_i64();
+    }
+    if openat2_mount_flags(&absolute).contains(MountFlags::NODEV)
+        && let Ok(meta) = crate::vfs::stat_path(&absolute)
+    {
+        let kind = meta.mode & S_IFMT;
+        if kind == S_IFCHR || kind == S_IFBLK {
+            return Errno::EACCES.as_i64();
+        }
+    }
+    let mode = super::fs::masked_mode(how.mode as u32);
+    match crate::vfs::open(&absolute, flags, mode) {
+        Ok(fd) => i64::try_from(fd).unwrap_or(Errno::EOVERFLOW.as_i64()),
+        Err(error) => error.as_errno().as_i64(),
+    }
 }
 
 /// `fadvise64(fd, offset, len, advice)`: validate and accept the hint as a
@@ -211,153 +458,6 @@ fn set_position(slot: usize, fd: u64, position: u64) -> Result<(), Errno> {
     crate::fd::fd_lseek(slot, fd, position, kernel_abi::types::seek::SET)
         .map(|_| ())
         .map_err(|error| error.as_errno())
-}
-
-fn classify_copy_fd(slot: usize, fd: u64, readable: bool) -> Result<(), Errno> {
-    let inode = crate::fd::fd_inode(slot, fd).map_err(|error| error.as_errno())?;
-    if inode.file_type() != FileType::File {
-        return Err(Errno::EINVAL);
-    }
-    let flags = crate::fd::fd_status_flags(slot, fd).map_err(|error| error.as_errno())?;
-    if flags & O_PATH as u32 != 0 {
-        return Err(Errno::EBADF);
-    }
-    let access = flags & 0o3;
-    if readable && access == 0o1 {
-        return Err(Errno::EBADF);
-    }
-    if !readable && access == 0o0 {
-        return Err(Errno::EBADF);
-    }
-    Ok(())
-}
-
-/// `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)`: copy bytes
-/// between regular files through pread/pwrite.
-pub(super) fn sys_copy_file_range(
-    fd_in_arg: u64,
-    off_in: u64,
-    fd_out_arg: u64,
-    off_out: u64,
-    len: u64,
-    flags: u64,
-) -> i64 {
-    if flags != 0 {
-        return Errno::EINVAL.as_i64();
-    }
-    let fd_in = match decode_fd(fd_in_arg) {
-        Ok(fd) => fd,
-        Err(errno) => return errno.as_i64(),
-    };
-    let fd_out = match decode_fd(fd_out_arg) {
-        Ok(fd) => fd,
-        Err(errno) => return errno.as_i64(),
-    };
-    let slot = active_slot();
-    if let Err(errno) = classify_copy_fd(slot, fd_in, true) {
-        return errno.as_i64();
-    }
-    if let Err(errno) = classify_copy_fd(slot, fd_out, false) {
-        return errno.as_i64();
-    }
-    let in_offset = match read_offset(off_in) {
-        Ok(offset) => offset,
-        Err(errno) => return errno.as_i64(),
-    };
-    let out_offset = match read_offset(off_out) {
-        Ok(offset) => offset,
-        Err(errno) => return errno.as_i64(),
-    };
-    let mut in_pos = match in_offset {
-        Some(position) => position,
-        None => match current_position(slot, fd_in) {
-            Ok(position) => position,
-            Err(errno) => return errno.as_i64(),
-        },
-    };
-    let mut out_pos = match out_offset {
-        Some(position) => position,
-        None => match current_position(slot, fd_out) {
-            Ok(position) => position,
-            Err(errno) => return errno.as_i64(),
-        },
-    };
-    if len == 0 {
-        return 0;
-    }
-    let mut buffer = [0u8; COPY_CHUNK];
-    let mut total = 0u64;
-    let mut error = None;
-    while total < len {
-        let want = usize::try_from((len - total).min(COPY_CHUNK as u64)).unwrap_or(COPY_CHUNK);
-        let read = match crate::fd::fd_pread(slot, fd_in, &mut buffer[..want], in_pos) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(failure) => {
-                if total == 0 {
-                    error = Some(failure.as_errno());
-                }
-                break;
-            }
-        };
-        let mut written = 0usize;
-        while written < read {
-            match crate::fd::fd_pwrite(slot, fd_out, &buffer[written..read], out_pos) {
-                Ok(0) => break,
-                Ok(count) => {
-                    let Ok(next_out) = advance_offset(out_pos, count) else {
-                        if total == 0 && written == 0 {
-                            error = Some(Errno::EOVERFLOW);
-                        }
-                        break;
-                    };
-                    written += count;
-                    out_pos = next_out;
-                }
-                Err(failure) => {
-                    if total == 0 && written == 0 {
-                        error = Some(failure.as_errno());
-                    }
-                    break;
-                }
-            }
-        }
-        if written > 0 {
-            match advance_offset(in_pos, written) {
-                Ok(next_in) => in_pos = next_in,
-                Err(errno) => {
-                    if total == 0 {
-                        error = Some(errno);
-                    }
-                    total += written as u64;
-                    break;
-                }
-            }
-            total += written as u64;
-        }
-        if written < read {
-            break;
-        }
-    }
-    if total > 0 || error.is_none() {
-        if off_in != 0 {
-            let _ = write_offset(off_in, in_pos);
-        } else if total > 0 && set_position(slot, fd_in, in_pos).is_err() {
-            error = Some(Errno::EOVERFLOW);
-        }
-        if off_out != 0 {
-            let _ = write_offset(off_out, out_pos);
-        } else if total > 0 && set_position(slot, fd_out, out_pos).is_err() {
-            error = Some(Errno::EOVERFLOW);
-        }
-    }
-    match error {
-        Some(errno) if total == 0 => errno.as_i64(),
-        _ => match i64::try_from(total) {
-            Ok(total) => total,
-            Err(_) => Errno::EOVERFLOW.as_i64(),
-        },
-    }
 }
 
 /// `setxattrat(dfd, path, at_flags, name, args, size)`: path/dirfd-aware

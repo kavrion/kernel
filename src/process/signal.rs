@@ -3,6 +3,7 @@
 use core::sync::atomic::Ordering;
 
 use kernel_abi::Errno;
+use kernel_abi::caps::CAP_KILL;
 use kernel_core::arch::monotonic_nanos;
 use kernel_core::arch::x86_64::exceptions::InterruptFrame;
 use kernel_core::mem::Frame;
@@ -158,6 +159,52 @@ pub fn set_current_sig_blocked(mask: u64) -> KernelResult<()> {
     }
     let mut table = PROCESSES.lock();
     set_sig_blocked(&mut table, signals::sanitize_blocked(mask))
+}
+
+/// Signal masks exposed by `/proc/<pid>/status` (`SigBlk`/`SigPnd`/`SigIgn`/`SigCgt`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SignalStatus {
+    pub blocked: u64,
+    pub pending: u64,
+    pub ignored: u64,
+    pub caught: u64,
+}
+
+/// Build the Linux signal masks for `pid` from the live process and action tables.
+///
+/// `SigIgn` records explicit `SIG_IGN` dispositions and `SigCgt` records user
+/// handlers > `SIG_IGN`; systemd's `Type=notify-reload` units check `SigCgt`
+/// for `SIGHUP` before accepting READY=1.
+pub fn signal_status_for_pid(pid: u64) -> Option<SignalStatus> {
+    if !INIT_OK.load(Ordering::Acquire) {
+        return None;
+    }
+    let table = PROCESSES.lock();
+    let index = table
+        .slots
+        .iter()
+        .position(|slot| slot.as_ref().is_some_and(|process| process.pid == pid))?;
+    let process = table.slots.get(index).and_then(|slot| slot.as_ref())?;
+    let mut status = SignalStatus {
+        blocked: process.sig_blocked,
+        pending: process.sig_pending,
+        ignored: 0,
+        caught: 0,
+    };
+    let leader = action_leader(index);
+    let actions = SIG_ACTIONS.lock();
+    if let Some(actions) = actions.get(leader) {
+        for signal in 1..=SIGNAL_COUNT as u64 {
+            let action = actions[(signal - 1) as usize];
+            let bit = signals::signal_bit(signal);
+            if action.handler == SIG_IGN {
+                status.ignored |= bit;
+            } else if action.handler > SIG_IGN {
+                status.caught |= bit;
+            }
+        }
+    }
+    Some(status)
 }
 
 /// Action of `signal` for the running process, or the default before init.
@@ -391,25 +438,77 @@ pub fn send_signal(pid: i64, signal: u64) -> KernelResult<()> {
     send_signal_in(&mut table, pid, signal)
 }
 
+/// Sender identity captured before iterating mutable process slots.
+#[derive(Clone, Copy)]
+struct SignalSender {
+    cred: super::cred::Credentials,
+    tgid: u64,
+    sid: u64,
+}
+
+fn signal_sender(table: &ProcessTable) -> Option<SignalSender> {
+    current_process(table).map(|process| SignalSender {
+        cred: process.cred,
+        tgid: process.tgid,
+        sid: process.sid,
+    })
+}
+
+/// Linux `kill_ok_by_cred` plus the same-session `SIGCONT` exception.
+fn can_signal(sender: Option<SignalSender>, target: &Process, signal: u64) -> bool {
+    let Some(sender) = sender else {
+        return false;
+    };
+    if sender.tgid == target.tgid {
+        return true;
+    }
+    let target_cred = target.cred;
+    if sender.cred.euid == target_cred.suid
+        || sender.cred.euid == target_cred.uid
+        || sender.cred.uid == target_cred.suid
+        || sender.cred.uid == target_cred.uid
+        || sender.cred.has_cap_effective(CAP_KILL)
+    {
+        return true;
+    }
+    signal == SIGCONT && sender.sid == target.sid
+}
+
 pub(super) fn send_signal_in(table: &mut ProcessTable, pid: i64, signal: u64) -> KernelResult<()> {
     let target = signal_target(table, pid).ok_or(KernelError::Abi(Errno::ESRCH))?;
+    let sender = signal_sender(table);
     let bit = if signal == 0 {
         0
     } else {
         signals::signal_bit(signal)
     };
-    let mut matched_indices = alloc::vec::Vec::new();
-    for (index, slot) in table.slots.iter_mut().enumerate() {
-        let Some(process) = slot.as_mut() else {
+    let mut matched = 0usize;
+    let mut authorized = alloc::vec::Vec::new();
+    for (index, slot) in table.slots.iter().enumerate() {
+        let Some(process) = slot.as_ref() else {
             continue;
         };
         if !target.matches(process) {
             continue;
         }
-        matched_indices.push(index);
-        if signal == 0 {
-            continue;
+        matched += 1;
+        if can_signal(sender, process, signal) {
+            authorized.push(index);
         }
+    }
+    if matched == 0 {
+        return Err(KernelError::Abi(Errno::ESRCH));
+    }
+    if authorized.is_empty() {
+        return Err(KernelError::Abi(Errno::EPERM));
+    }
+    if signal == 0 {
+        return Ok(());
+    }
+    for &index in &authorized {
+        let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) else {
+            continue;
+        };
         process.sig_pending |= bit;
         if process.state == TaskState::Blocked
             && (process.sig_blocked & bit == 0 || super::pending::signal_wait_matches(index, bit))
@@ -417,17 +516,11 @@ pub(super) fn send_signal_in(table: &mut ProcessTable, pid: i64, signal: u64) ->
             process.state = TaskState::Runnable;
         }
     }
-    if matched_indices.is_empty() {
-        return Err(KernelError::Abi(Errno::ESRCH));
-    }
-    if signal == 0 {
-        return Ok(());
-    }
     let stop_signal = matches!(
         signal,
         SIGSTOP | signals::SIGTSTP | signals::SIGTTIN | signals::SIGTTOU
     );
-    for index in matched_indices {
+    for index in authorized {
         if stop_signal {
             let action = action_for_slot(index, signal);
             if signals::disposition(action, signal) == Disposition::Stop {
@@ -613,6 +706,15 @@ pub fn tgkill(tgid: i64, tid: i64, signal: u64) -> KernelResult<()> {
     }) else {
         return Err(KernelError::Abi(Errno::ESRCH));
     };
+    let sender = signal_sender(&table);
+    let allowed = table
+        .slots
+        .get(index)
+        .and_then(|slot| slot.as_ref())
+        .is_some_and(|target| can_signal(sender, target, signal));
+    if !allowed {
+        return Err(KernelError::Abi(Errno::EPERM));
+    }
     if signal == 0 {
         return Ok(());
     }
@@ -816,7 +918,7 @@ pub(super) fn deliver_pending(
     frame: *mut InterruptFrame,
 ) -> DeliveryOutcome {
     loop {
-        let Some((pending, blocked, in_sigsuspend, old_mask)) = table
+        let Some((pending, blocked, in_sigsuspend, old_mask, altstack)) = table
             .slots
             .get(index)
             .and_then(|slot| slot.as_ref())
@@ -826,6 +928,7 @@ pub(super) fn deliver_pending(
                     process.sig_blocked,
                     process.in_sigsuspend,
                     process.sigsuspend_old_mask,
+                    process.altstack,
                 )
             })
         else {
@@ -858,8 +961,9 @@ pub(super) fn deliver_pending(
                     .get(index)
                     .and_then(|slot| slot.as_ref())
                     .map_or(Frame::default(), |process| process.root);
+                let alt = (!altstack.is_disabled()).then_some((altstack.sp, altstack.size));
                 let delivered =
-                    signals::deliver(frame, root, signal, action, blocked, restore_mask);
+                    signals::deliver(frame, root, signal, action, blocked, restore_mask, alt);
                 if let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut())
                     && delivered
                 {

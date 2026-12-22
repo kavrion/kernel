@@ -32,8 +32,8 @@ use kernel_drivers::e1000e::{
     DMA_FRAMES, E1000e, E1000eError, InitOptions, MIN_BAR_BYTES, MTU, pci_ids,
 };
 use kernel_drivers::pci::{
-    Bar, CAP_ID_MSIX, LegacyPciConfig, MAX_DEVICE, MsixCapability, MsixTable, PciAddress,
-    PciConfig, find_capability, read_bars,
+    Bar, CAP_ID_MSIX, MsixCapability, MsixTable, PciAddress, PciConfig, PciEnumerator,
+    PciScanConfig, find_capability, read_bars,
 };
 use kernel_drivers::vtd;
 use kernel_net::{MacAddr, NetDevice, NetdevFlags};
@@ -46,10 +46,6 @@ const PCI_COMMAND: u16 = 0x04;
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 /// PCI command: ser bus-master (necesario para el DMA de RX/TX).
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
-/// `0xffff` es el vendor ID de "sin dispositivo".
-const PCI_NO_VENDOR: u16 = 0xffff;
-/// Solo se escanea el bus 0 (bus raíz de q35).
-const PCI_BUS: u8 = 0;
 /// Límite físico de cuatro niveles de paging.
 const MAX_PHYS_EXCLUSIVE: u64 = 1 << 52;
 /// Tamaño de página como `u64` para validar la BAR.
@@ -147,35 +143,18 @@ impl NetDevice for E1000eNet {
     }
 }
 
-/// Localiza un 82574L/82574LA/82583V en el bus 0.
-fn find_e1000e(config: &LegacyPciConfig) -> KernelResult<PciAddress> {
-    for device in 0..=MAX_DEVICE {
-        let first = PciAddress::new(PCI_BUS, device, 0)?;
-        let vendor = config.vendor_id(first)?;
-        if vendor == PCI_NO_VENDOR {
-            continue;
-        }
-        let functions = if config.header_type(first)? & 0x80 != 0 {
-            8
-        } else {
-            1
-        };
-        for function in 0..functions {
-            let address = PciAddress::new(PCI_BUS, device, function)?;
-            let vendor = config.vendor_id(address)?;
-            if vendor == PCI_NO_VENDOR {
-                continue;
-            }
-            if pci_ids::is_supported(vendor, config.device_id(address)?) {
-                return Ok(address);
-            }
-        }
-    }
-    Err(KernelError::NotFound)
+/// Localiza un 82574L/82574LA/82583V en la jerarquía PCI enumerada.
+fn find_e1000e(config: &mut crate::acpi::PciAccess) -> KernelResult<PciAddress> {
+    let inventory = PciEnumerator::new(PciScanConfig::full()).scan(config)?;
+    inventory
+        .iter()
+        .find(|device| pci_ids::is_supported(device.vendor, device.device))
+        .map(|device| device.address)
+        .ok_or(KernelError::NotFound)
 }
 
 /// Habilita memoria y bus-master conservando el resto del registro command.
-fn enable_pci(config: &mut LegacyPciConfig, address: PciAddress) -> KernelResult<()> {
+fn enable_pci(config: &mut crate::acpi::PciAccess, address: PciAddress) -> KernelResult<()> {
     let command = config.read16(address, PCI_COMMAND)?;
     config.write16(
         address,
@@ -185,7 +164,7 @@ fn enable_pci(config: &mut LegacyPciConfig, address: PciAddress) -> KernelResult
 }
 
 /// Decodifica y valida BAR0 antes de mapearla.
-fn bar0(config: &mut LegacyPciConfig, address: PciAddress) -> KernelResult<(PhysAddr, u64)> {
+fn bar0(config: &mut crate::acpi::PciAccess, address: PciAddress) -> KernelResult<(PhysAddr, u64)> {
     let bars = read_bars(config, address)?;
     let Bar::Memory { base, size, .. } = bars[0] else {
         return Err(KernelError::NotSupported);
@@ -205,12 +184,14 @@ fn bar0(config: &mut LegacyPciConfig, address: PciAddress) -> KernelResult<(Phys
 
 /// Prueba PCI, mapea la BAR y arranca el controlador.
 fn probe() -> Result<E1000eNet, ProbeError> {
-    let mut config = LegacyPciConfig;
-    let address = find_e1000e(&config).map_err(|error| ProbeError::new("pci", error))?;
+    crate::acpi::with_pci_config(probe_with_config)
+}
+
+fn probe_with_config(config: &mut crate::acpi::PciAccess) -> Result<E1000eNet, ProbeError> {
+    let address = find_e1000e(config).map_err(|error| ProbeError::new("pci", error))?;
     let ir_route = crate::iommu::interrupt_route(address.bdf());
-    let (bar, bar_size) =
-        bar0(&mut config, address).map_err(|error| ProbeError::new("bar", error))?;
-    enable_pci(&mut config, address).map_err(|error| ProbeError::new("enable", error))?;
+    let (bar, bar_size) = bar0(config, address).map_err(|error| ProbeError::new("bar", error))?;
+    enable_pci(config, address).map_err(|error| ProbeError::new("enable", error))?;
 
     let mut mapper =
         ActivePageTablesMapper::new().map_err(|error| ProbeError::new("mapper", error))?;
@@ -221,7 +202,7 @@ fn probe() -> Result<E1000eNet, ProbeError> {
     let dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DMA_FRAMES))
         .ok_or_else(|| ProbeError::new("dma", KernelError::NoMemory))?;
 
-    let bars = read_bars(&mut config, address).map_err(|error| ProbeError::new("bars", error))?;
+    let bars = read_bars(config, address).map_err(|error| ProbeError::new("bars", error))?;
 
     // QEMU puede tardar en levantar el link; el fallback DHCP/estático del
     // stack tolera un arranque con `link=down`.
@@ -232,8 +213,8 @@ fn probe() -> Result<E1000eNet, ProbeError> {
     let apic_id = kernel_core::arch::x86_64::apic::LocalApic::new(apic_base).id() as u8;
     let vector = kernel_core::arch::x86_64::msi::MSI_VECTOR_BASE;
     let mut vectors = 0usize;
-    if let Ok(Some(capability)) = find_capability(&config, address, CAP_ID_MSIX)
-        && let Ok(mut msix) = MsixCapability::parse(&config, address, capability)
+    if let Ok(Some(capability)) = find_capability(&*config, address, CAP_ID_MSIX)
+        && let Ok(mut msix) = MsixCapability::parse(&*config, address, capability)
         && kernel_core::arch::x86_64::msi::register(vector, e1000e_irq).is_ok()
     {
         {
@@ -243,7 +224,7 @@ fn probe() -> Result<E1000eNet, ProbeError> {
                     Ok(mut table_window) => {
                         let message_vector = ir_route.map_or(vector, |route| route.vector);
                         match nic.enable_msix(
-                            &mut config,
+                            config,
                             address,
                             &bars,
                             msix,
@@ -270,7 +251,7 @@ fn probe() -> Result<E1000eNet, ProbeError> {
                                     ) {
                                         Ok(()) => log_line("kernel: e1000e msix ir=1\n"),
                                         Err(error) => {
-                                            let _ = msix.set_enabled(&mut config, address, false);
+                                            let _ = msix.set_enabled(config, address, false);
                                             vectors = 0;
                                             log_line("kernel: e1000e msix ir error=");
                                             log_line(crate::acpi::error_tag(error));

@@ -21,13 +21,15 @@ use kernel_fs::vfs::InodeRef;
 
 use super::MAX_PROCESSES;
 
+mod slot;
+
 /// Maximum number of VMAs tracked per process.
 ///
 /// Mesa llvmpipe maps `libLLVM`, `libgallium` and their dependency closure
 /// through many small `mmap` calls with guard gaps (the previous 256-entry
-/// table filled after ~251 mappings); 1024 entries leave headroom without
-/// growing the per-process static table beyond a couple of MiB.
-pub const MAX_VMAS: usize = 1024;
+/// table filled after ~251 mappings); Hyprland and Mesa llvmpipe exceed a
+/// thousand mappings during startup, so keep generous headroom here.
+pub const MAX_VMAS: usize = 8192;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 const PROT_READ_BIT: u8 = 1 << 0;
@@ -198,6 +200,7 @@ impl Vma {
             .checked_add(start - self.start)
             .ok_or(KernelError::InvalidArgument)?;
         let pages = (end - start) / PAGE;
+        let mut existing = [0u8; PAGE_SIZE];
         for _ in 0..pages {
             let size = inode.size();
             if offset >= size {
@@ -207,7 +210,24 @@ impl Vma {
             let page =
                 crate::page_cache::resident_page(id, offset / PAGE).ok_or(KernelError::NotFound)?;
             let data = page.as_slice();
-            inode.write(offset, &data[..len])?;
+            let data = &data[..len];
+            if data.iter().all(|byte| *byte == 0) {
+                // Writing zeros over a sparse range is a no-op: keep the
+                // inode sparse instead of materializing zero pages. Read the
+                // old bytes first so overwriting nonzero data with zeros is
+                // still persisted.
+                let old = inode
+                    .read(offset, &mut existing[..len])
+                    .map(|read| read.min(len))
+                    .unwrap_or(0);
+                if existing[..old].iter().all(|byte| *byte == 0) {
+                    offset = offset
+                        .checked_add(PAGE)
+                        .ok_or(KernelError::InvalidArgument)?;
+                    continue;
+                }
+            }
+            inode.write(offset, data)?;
             offset = offset
                 .checked_add(PAGE)
                 .ok_or(KernelError::InvalidArgument)?;
@@ -216,17 +236,23 @@ impl Vma {
     }
 }
 
-/// Fixed, sorted, non-overlapping VMA table.
-#[derive(Clone, Copy, Debug)]
+/// Sorted, non-overlapping VMA table backed by a heap vector.
+///
+/// The backing vector grows on demand instead of reserving all
+/// [`MAX_VMAS`] slots per process: with 256 process slots an eager
+/// 8192-entry table would reserve ~117 MiB for VMAs alone. Entries are dense
+/// (`Some`) and the vector length is the live VMA count, so a typical process
+/// pays only a few KiB; [`VmaTable::reset`] returns the allocation to the
+/// heap when a slot is recycled or a process exits/execs.
+#[derive(Clone, Debug)]
 pub struct VmaTable {
-    slots: [Option<Vma>; MAX_VMAS],
+    slots: Vec<Option<Vma>>,
 }
 
-/// Collect transformed entries without a second 64 KiB array on the stack.
+/// Collect transformed entries without a second fixed-size array on the stack.
 ///
-/// The fixed table itself lives in the per-slot static; operations that can
-/// split entries rebuild a heap buffer (with a fallible reservation) and copy
-/// the leading slots back in place.
+/// Operations that can split entries build a heap buffer with a fallible
+/// reservation and then move it into place.
 fn transformed_builder(capacity: usize) -> KernelResult<Vec<Option<Vma>>> {
     let mut slots = Vec::new();
     slots
@@ -236,36 +262,34 @@ fn transformed_builder(capacity: usize) -> KernelResult<Vec<Option<Vma>>> {
 }
 
 impl VmaTable {
-    /// Create an empty table.
-    pub const fn new() -> Self {
-        Self {
-            slots: [None; MAX_VMAS],
-        }
+    /// Create an empty table without allocating.
+    pub fn new() -> Self {
+        Self { slots: Vec::new() }
     }
 
-    /// Clear every entry.
+    /// Clear every entry and release the backing allocation.
     pub fn reset(&mut self) {
-        self.slots.fill(None);
+        self.slots = Vec::new();
     }
 
     /// Number of stored VMAs.
     pub fn len(&self) -> usize {
-        self.slots.iter().take_while(|slot| slot.is_some()).count()
+        self.slots.len()
     }
 
     /// Whether the table is empty.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.slots.is_empty()
     }
 
-    /// View the backing array; live entries are the leading `Some` values.
+    /// View the backing array; live entries are stored densely as `Some`.
     pub fn as_slice(&self) -> &[Option<Vma>] {
         &self.slots
     }
 
     /// Entry at `index` in sorted order.
     pub fn get(&self, index: usize) -> Option<Vma> {
-        self.slots.iter().flatten().nth(index).copied()
+        self.slots.get(index).and_then(|slot| *slot)
     }
 
     /// Whether `start..end` is fully covered by one or more adjacent VMAs.
@@ -303,9 +327,9 @@ impl VmaTable {
     pub fn insert(&mut self, vma: Vma) -> KernelResult<()> {
         Self::validate_range(vma.start, vma.end)?;
         Self::validate_backing(&vma)?;
-        let len = self.len();
+        let len = self.slots.len();
         let mut position = len;
-        for (index, slot) in self.slots.iter().take(len).enumerate() {
+        for (index, slot) in self.slots.iter().enumerate() {
             let Some(existing) = *slot else {
                 break;
             };
@@ -319,10 +343,14 @@ impl VmaTable {
         if len == MAX_VMAS {
             return Err(KernelError::NoMemory);
         }
-        if position < len {
-            self.slots.copy_within(position..len, position + 1);
+        self.slots
+            .try_reserve(1)
+            .map_err(|_| KernelError::NoMemory)?;
+        if position == len {
+            self.slots.push(Some(vma));
+        } else {
+            self.slots.insert(position, Some(vma));
         }
-        self.slots[position] = Some(vma);
         Ok(())
     }
 
@@ -375,23 +403,17 @@ impl VmaTable {
                 out.push(Some(sliced(vma, end, vma.end)));
             }
         }
-        Self::replace_slots(&mut self.slots, &out);
+        self.slots = out;
         Ok(removed)
-    }
-
-    /// Copy a transformed prefix back into the fixed slot array and clear the
-    /// rest, leaving no stale entries behind.
-    fn replace_slots(slots: &mut [Option<Vma>; MAX_VMAS], out: &[Option<Vma>]) {
-        for (index, slot) in slots.iter_mut().enumerate() {
-            *slot = out.get(index).copied().flatten();
-        }
     }
 
     /// Change the protection of `start..end`, splitting VMAs at the boundaries.
     ///
     /// The range must be fully covered by existing VMAs. `WRITE | EXEC` is
-    /// rejected with `InvalidArgument` because F2 enforces W^X. The pin state
-    /// of every covered piece is preserved.
+    /// accepted only when every covered VMA is anonymous private (Linux ABI
+    /// compatibility for libffi/ctypes/JITs); file and device VMAs reject it
+    /// with `InvalidArgument`. The pin state of every covered piece is
+    /// preserved.
     pub fn protect_range(&mut self, start: u64, end: u64, prot: u8) -> KernelResult<()> {
         self.protect_range_inner(start, end, prot, None, None)
     }
@@ -430,12 +452,10 @@ impl VmaTable {
         shared_dirty: Option<bool>,
     ) -> KernelResult<()> {
         Self::validate_range(start, end)?;
-        if prot & WX_BITS == WX_BITS {
-            return Err(KernelError::InvalidArgument);
-        }
         if !self.contains(start, end) {
             return Err(KernelError::NotFound);
         }
+        let write_exec = prot & WX_BITS == WX_BITS;
         let len = self.len();
         let mut out = transformed_builder(len.saturating_add(2))?;
         for slot in &self.slots {
@@ -455,6 +475,9 @@ impl VmaTable {
                 }
                 out.push(Some(sliced(vma, vma.start, start)));
             }
+            if write_exec && !allows_write_execute(&vma) {
+                return Err(KernelError::InvalidArgument);
+            }
             let covered_start = vma.start.max(start);
             let covered_end = vma.end.min(end);
             let mut covered = sliced(vma, covered_start, covered_end);
@@ -472,7 +495,7 @@ impl VmaTable {
                 out.push(Some(sliced(vma, end, vma.end)));
             }
         }
-        Self::replace_slots(&mut self.slots, &out);
+        self.slots = out;
         Ok(())
     }
 
@@ -504,11 +527,18 @@ impl VmaTable {
         highest_start(upper, floor, len)
     }
 
-    /// Replace this table with a copy of `other`.
-    pub fn copy_from(&mut self, other: &VmaTable) {
-        for (destination, source) in self.slots.iter_mut().zip(other.slots.iter()) {
-            *destination = *source;
+    /// Replace this table with a fallible copy of `other`.
+    pub fn copy_from(&mut self, other: &VmaTable) -> KernelResult<()> {
+        if core::ptr::eq(self, other) {
+            return Ok(());
         }
+        let needed = other.slots.len();
+        self.slots.clear();
+        self.slots
+            .try_reserve(needed)
+            .map_err(|_| KernelError::NoMemory)?;
+        self.slots.extend_from_slice(&other.slots);
+        Ok(())
     }
 
     fn validate_backing(vma: &Vma) -> KernelResult<()> {
@@ -569,110 +599,21 @@ fn highest_start(upper: u64, lower: u64, len: u64) -> Option<u64> {
 ///
 /// Lock order is `PROCESSES -> VMA_TABLES`; never acquire `PROCESSES` while
 /// holding this lock.
-pub(super) static VMA_TABLES: SpinLock<[VmaTable; MAX_PROCESSES]> =
-    SpinLock::new([VmaTable::new(); MAX_PROCESSES]);
+#[cfg(test)]
+pub(crate) static VMA_TEST_LOCK: SpinLock<()> = SpinLock::new(());
 
-/// Release the backing reference held by one VMA piece.
-///
-/// File VMAs release page-cache pins; device VMAs release the page range in
-/// their mapping token. Anonymous VMAs have no reference. The caller must not
-/// hold a page-table lock that the release path needs.
-pub(crate) fn release_vma(vma: &Vma) {
-    let pages = (vma.end - vma.start) / PAGE;
-    if pages == 0 {
-        return;
-    }
-    match vma.kind {
-        VmaKind::File if vma.pinned => {
-            if let Some(id) = vma.file {
-                let shared_writable = vma.shared
-                    && crate::page_cache::inode(id).is_some_and(|inode| inode.shared_writable());
-                if shared_writable && vma.shared_dirty {
-                    let _ = vma.writeback_shared_range(vma.start, vma.end);
-                }
-                crate::page_cache::unpin_range(id, vma.file_offset / PAGE, pages);
-                if shared_writable {
-                    // The inode may have changed while the page was pinned
-                    // (invalidate skips pinned entries); drop any stale
-                    // unpinned entries once this VMA no longer pins them.
-                    crate::page_cache::invalidate(id);
-                }
-            }
-        }
-        VmaKind::Device => {
-            if let Some((token, _)) = vma.file {
-                // A token may already be gone when teardown races with the
-                // last owner; every other error is ignored for the same
-                // reason and must not abort exit or munmap.
-                let _ =
-                    kernel_fs::char::release_device_mapping(token, vma.file_offset / PAGE, pages);
-            }
-        }
-        VmaKind::Anon | VmaKind::File => {}
-    }
-}
+pub(super) static VMA_TABLES: SpinLock<[Option<VmaTable>; MAX_PROCESSES]> =
+    SpinLock::new([const { None }; MAX_PROCESSES]);
 
-/// Clear the table of `slot`, releasing its page-cache pins and device
-/// mappings.
-///
-/// Out-of-range slots are ignored. The VMA table is the pin ledger, so this is
-/// the single place that guarantees an exec, exit or reap does not leak pins
-/// or device-mapping references.
-pub fn reset_slot(slot: usize) {
-    let mut released = Vec::new();
-    let mut tables = VMA_TABLES.lock();
-    if let Some(table) = tables.get_mut(slot) {
-        for vma in table.as_slice().iter().flatten() {
-            released.push(*vma);
-        }
-        table.reset();
-    }
-    drop(tables);
-    for vma in &released {
-        release_vma(vma);
-    }
-}
+pub(crate) use slot::release_vma;
+pub use slot::{copy_slot, register_root, reset_slot, root_slot, with_table};
 
-/// Copy the parent table into the child slot for `fork`.
+/// Whether a VMA may carry `PROT_WRITE | PROT_EXEC`.
 ///
-/// Out-of-range slots are ignored. Device VMAs take one mapping reference in
-/// the child, matching the shared PTEs copied by `clone_user_space`. The caller
-/// holds `PROCESSES`, so the order is `PROCESSES -> VMA_TABLES`.
-pub fn copy_slot(parent: usize, child: usize) {
-    if parent == child || parent >= MAX_PROCESSES || child >= MAX_PROCESSES {
-        return;
-    }
-    let mut tables = VMA_TABLES.lock();
-    let (source, destination) = if parent < child {
-        let (left, right) = tables.split_at_mut(child);
-        (&left[parent], &mut right[0])
-    } else {
-        let (left, right) = tables.split_at_mut(parent);
-        (&right[0], &mut left[child])
-    };
-    for vma in source.slots.iter().flatten() {
-        if vma.kind == VmaKind::Device
-            && let Some((token, _)) = vma.file
-        {
-            let _ = kernel_fs::char::retain_device_mapping(
-                token,
-                vma.file_offset / PAGE,
-                (vma.end - vma.start) / PAGE,
-            );
-        }
-    }
-    for (destination_slot, source_slot) in destination.slots.iter_mut().zip(source.slots.iter()) {
-        *destination_slot = *source_slot;
-    }
-}
-
-/// Run `f` on the table of `slot`, returning `None` for an invalid slot.
-///
-/// The callback runs while `VMA_TABLES` is held. The caller holds `PROCESSES`
-/// if both locks are needed, preserving `PROCESSES -> VMA_TABLES`.
-pub fn with_table<R>(slot: usize, f: impl FnOnce(&mut VmaTable) -> R) -> Option<R> {
-    let mut tables = VMA_TABLES.lock();
-    tables.get_mut(slot).map(f)
+/// Only anonymous private mappings allow W+X, matching Linux for libffi,
+/// ctypes and JITs. File and device mappings keep the W^X restriction.
+pub(super) fn allows_write_execute(vma: &Vma) -> bool {
+    vma.kind == VmaKind::Anon && !vma.shared
 }
 
 /// Decide how a file mapping interacts with the page cache.
@@ -766,40 +707,11 @@ pub(super) fn materialize_file(
     Ok(())
 }
 
-/// Restore shared PTEs in `[start, end)` after a failed private conversion.
-pub(super) fn remap_shared_range(
-    root: Frame,
-    vma: Vma,
-    start: u64,
-    end: u64,
-    protection: u64,
-) -> bool {
-    let Some(id) = vma.file else {
-        return false;
-    };
-    let Some(inode) = crate::page_cache::inode(id) else {
-        return false;
-    };
-    let flags = page_flags(protection).union(PageFlags::SHARED);
-    let mut page = start;
-    while page < end {
-        let Ok(file_page) = vma.file_page_for(page) else {
-            return false;
-        };
-        let Ok(data) = crate::page_cache::read_page(id, &inode, file_page) else {
-            return false;
-        };
-        if crate::user::map_page_phys(root, page, data.physical_address(), flags).is_none() {
-            return false;
-        }
-        page += PAGE;
-    }
-    true
-}
-
 #[cfg(test)]
 mod device_tests;
 #[cfg(test)]
 mod shared_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wx_tests;

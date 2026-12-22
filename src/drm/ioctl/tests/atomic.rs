@@ -362,3 +362,105 @@ fn atomic_rejects_foreign_framebuffers_and_oversized_requests() {
         Err(KernelError::Abi(Errno::EACCES))
     );
 }
+
+#[test]
+fn atomic_commits_queue_flip_events_without_pending_flip_errors() {
+    let file = file();
+    let first = create_dumb(&file, 64, 64);
+    let fb_first = add_fb2(&file, &first);
+    let second = create_dumb(&file, 64, 64);
+    let fb_second = add_fb2(&file, &second);
+    let mode = DrmModeModeInfo::new(64, 64, 60);
+    let blob = create_mode_blob(&file, &mode);
+    enable_atomic(&file);
+
+    let mut modeset = AtomicBuilder::new();
+    modeset
+        .object(
+            MOCK_CRTC_ID,
+            &[(PROP_ACTIVE, 1), (PROP_MODE_ID, u64::from(blob))],
+        )
+        .object(
+            MOCK_CONNECTOR_ID,
+            &[(PROP_CRTC_ID, u64::from(MOCK_CRTC_ID))],
+        )
+        .object(
+            PRIMARY_PLANE_ID,
+            &[
+                (PROP_CRTC_ID, u64::from(MOCK_CRTC_ID)),
+                (PROP_FB_ID, u64::from(fb_first)),
+            ],
+        );
+    assert_eq!(
+        modeset.call(
+            &file,
+            DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT,
+            0x101,
+            0,
+        ),
+        Ok(0)
+    );
+
+    // A nonblocking commit and a following blocking commit arrive while the
+    // modeset flip event is still unread: both succeed and preserve FIFO
+    // completion ordering.
+    let mut second_commit = AtomicBuilder::new();
+    second_commit.object(PRIMARY_PLANE_ID, &[(PROP_FB_ID, u64::from(fb_second))]);
+    assert_eq!(
+        second_commit.call(
+            &file,
+            DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT,
+            0x102,
+            0,
+        ),
+        Ok(0)
+    );
+    let mut third_commit = AtomicBuilder::new();
+    third_commit.object(PRIMARY_PLANE_ID, &[(PROP_FB_ID, u64::from(fb_first))]);
+    assert_eq!(
+        third_commit.call(&file, DRM_MODE_PAGE_FLIP_EVENT, 0x103, 0),
+        Ok(0)
+    );
+
+    assert_eq!(file.poll_events(0x0001), 0x0001);
+    let mut events = [0u8; 96];
+    let mut total = 0usize;
+    while total < events.len() {
+        match file.read_events(&mut events[total..]) {
+            Ok(read) if read > 0 => total += read,
+            _ => break,
+        }
+    }
+    assert_eq!(total, 96);
+    let expected = [0x101u64, 0x102, 0x103];
+    let mut last_sequence = 0u32;
+    for (index, cookie) in expected.into_iter().enumerate() {
+        let offset = index * 32;
+        assert_eq!(
+            u32::from_le_bytes(events[offset..offset + 4].try_into().unwrap()),
+            DRM_EVENT_FLIP_COMPLETE
+        );
+        assert_eq!(
+            u64::from_le_bytes(events[offset + 8..offset + 16].try_into().unwrap()),
+            cookie
+        );
+        let sequence = u32::from_le_bytes(events[offset + 24..offset + 28].try_into().unwrap());
+        assert!(sequence > last_sequence);
+        last_sequence = sequence;
+    }
+    assert_eq!(file.poll_events(0x0001), 0);
+
+    // A TEST_ONLY commit never emits a completion event.
+    let mut test_only = AtomicBuilder::new();
+    test_only.object(PRIMARY_PLANE_ID, &[(PROP_FB_ID, u64::from(fb_second))]);
+    assert_eq!(
+        test_only.call(
+            &file,
+            DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_PAGE_FLIP_EVENT,
+            0x999,
+            0,
+        ),
+        Ok(0)
+    );
+    assert_eq!(file.poll_events(0x0001), 0);
+}

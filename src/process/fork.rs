@@ -105,6 +105,7 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
     let frame = current_frame().ok_or(KernelError::WouldBlock)?;
     let parent_frame = read_frame(frame).ok_or(KernelError::WouldBlock)?;
     let child_user = child_context(&parent_frame, stack);
+    let inherited_limits = super::table::external_limits_for_pid(super::current_pid());
     // Copy only the small fields needed to build the child. Copying the whole
     // `Process` would put an extra 512-byte FPU image on a 64 KiB kernel stack.
     let (
@@ -121,6 +122,7 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
         parent_sig_blocked,
         parent_umask,
         parent_cred,
+        parent_limits,
         child_vruntime,
         child_weight,
         parent_slot,
@@ -140,6 +142,20 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
             .get(parent_slot)
             .and_then(|slot| slot.as_ref())
             .ok_or(KernelError::WouldBlock)?;
+        let merged_limits = super::table::merge_limits(&leader.limits, &inherited_limits);
+        let nproc = merged_limits[super::table::RLIMIT_NPROC as usize].rlim_cur;
+        if nproc != u64::MAX {
+            let uid = parent.cred.uid;
+            let live = table
+                .slots
+                .iter()
+                .flatten()
+                .filter(|process| process.state != TaskState::Zombie && process.cred.uid == uid)
+                .count() as u64;
+            if live >= nproc {
+                return Err(KernelError::Abi(Errno::EAGAIN));
+            }
+        }
         let slot = reserve_child_slot(&table)?;
         let (child_vruntime, child_weight) = child_scheduling(parent);
         (
@@ -151,11 +167,12 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
             parent.fs_base,
             leader.brk,
             leader.mmap_base,
-            leader.cwd,
-            leader.fs_root,
+            leader.cwd.clone(),
+            leader.fs_root.clone(),
             parent.sig_blocked,
             leader.umask,
             child_credentials(parent),
+            merged_limits,
             child_vruntime,
             child_weight,
             parent_slot,
@@ -163,9 +180,29 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
         )
     };
 
-    let root = crate::init::clone_address_space(parent_root)?;
+    // Cloning the page tables and duplicating the page-cache pins must be
+    // atomic with respect to sibling faults, mmap, mprotect and munmap: a
+    // concurrent private drop or unmap could free a shared cache frame while
+    // the child root still points at it. MEM_LOCK is the same lock used by
+    // those paths and by the demand-paging fault handler.
+    let root = {
+        let _mem = crate::process::MEM_LOCK.lock();
+        let root = super::mm::clone_address_space_cow(parent_root)?;
+        if let Err(error) = super::mm::pin_forked_file_pages(parent_slot) {
+            super::mm::destroy_address_space_cow(root);
+            return Err(error);
+        }
+        root
+    };
+    // The parent's writable PTEs were downgraded to read-only; reload CR3 so
+    // no stale writable translation survives in the TLB.
+    #[cfg(not(test))]
+    {
+        let _ = kernel_core::cpu::switch_address_space(parent_root);
+    }
     let Some(stack_top) = kernel_stack_top(slot) else {
-        crate::init::destroy_address_space(root);
+        super::mm::destroy_address_space_cow(root);
+        super::mm::unpin_forked_file_pages(parent_slot);
         return Err(KernelError::NoMemory);
     };
     // Children inherit a private copy of the parent's descriptors sharing the
@@ -177,21 +214,16 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
             crate::vfs::fd_close_all(slot);
             if let Err(retry) = crate::vfs::fd_copy(parent_slot, slot) {
                 crate::vfs::fd_close_all(slot);
-                crate::init::destroy_address_space(root);
+                super::mm::destroy_address_space_cow(root);
+                super::mm::unpin_forked_file_pages(parent_slot);
                 return Err(retry);
             }
         } else {
             crate::vfs::fd_close_all(slot);
-            crate::init::destroy_address_space(root);
+            super::mm::destroy_address_space_cow(root);
+            super::mm::unpin_forked_file_pages(parent_slot);
             return Err(error);
         }
-    }
-    // The child page tables already share the parent's cache pages; duplicate
-    // one page-cache pin per shared PTE before publishing the child.
-    if let Err(error) = super::mm::pin_forked_file_pages(parent_slot) {
-        crate::vfs::fd_close_all(slot);
-        crate::init::destroy_address_space(root);
-        return Err(error);
     }
     let mut table = PROCESSES.lock();
     match table.slots.get(slot) {
@@ -200,7 +232,7 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
             drop(table);
             super::mm::unpin_forked_file_pages(parent_slot);
             crate::vfs::fd_close_all(slot);
-            crate::init::destroy_address_space(root);
+            super::mm::destroy_address_space_cow(root);
             return Err(KernelError::Busy);
         }
     }
@@ -225,6 +257,8 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
         fs_base: parent_fs_base,
         fpu: fpu::default_state(),
         vruntime: child_vruntime,
+        utime_ns: 0,
+        stime_ns: 0,
         weight: child_weight,
         brk: parent_brk,
         mmap_base: parent_mmap_base,
@@ -237,16 +271,30 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
         altstack: AltStack::disabled(),
         umask: parent_umask,
         cred: parent_cred,
+        limits: parent_limits,
         // The robust futex list belongs to the dead thread of the parent; the
         // child starts with none, matching Linux's per-task list.
         robust_list: RobustList::EMPTY,
         exit_status: 0,
     });
     // The child is a new group leader and owns a copy of the leader VMA table;
-    // its address space was cloned eagerly above, so the table describes the
-    // same mappings.
+    // its address space was cloned copy-on-write above, so the table describes
+    // the same mappings.
     set_action_leader(slot, slot);
-    copy_slot(parent_slot, slot);
+    super::vma::register_root(slot, root);
+    if let Err(error) = copy_slot(parent_slot, slot) {
+        // Roll back the published slot if the child VMA table could not grow.
+        table.slots[slot] = None;
+        clear_actions_for_slot(slot);
+        super::signal::reset_action_leader(slot);
+        clear_pending(slot);
+        drop(table);
+        super::table::release_kernel_stack(slot);
+        super::mm::unpin_forked_file_pages(parent_slot);
+        crate::vfs::fd_close_all(slot);
+        super::mm::destroy_address_space_cow(root);
+        return Err(error);
+    }
     // Signal dispositions are inherited across fork; pending signals are not.
     copy_actions_for_slot(parent_slot, slot);
     // Reused slots start free of pending syscall state.
@@ -265,6 +313,7 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
     }
     crate::process::seccomp_inherit(caller_seccomp_slot, slot);
     drop(table);
+    crate::proc_backend::inherit_command(parent_pid, pid);
     crate::syscall::inherit_priority(parent_pid, pid);
     Ok(pid)
 }
@@ -296,6 +345,7 @@ pub fn clone_thread(
     }
     let mut child_user = child_context(&parent_frame, None);
     child_user.rsp = child_stack;
+    let inherited_limits = super::table::external_limits_for_pid(super::current_pid());
 
     let (
         parent_pid,
@@ -313,6 +363,7 @@ pub fn clone_thread(
         leader_umask,
         parent_fs_base,
         parent_cred,
+        parent_limits,
         child_vruntime,
         child_weight,
         slot,
@@ -328,6 +379,20 @@ pub fn clone_thread(
             .get(leader_index)
             .and_then(|slot| slot.as_ref())
             .ok_or(KernelError::WouldBlock)?;
+        let merged_limits = super::table::merge_limits(&leader.limits, &inherited_limits);
+        let nproc = merged_limits[super::table::RLIMIT_NPROC as usize].rlim_cur;
+        if nproc != u64::MAX {
+            let uid = parent.cred.uid;
+            let live = table
+                .slots
+                .iter()
+                .flatten()
+                .filter(|process| process.state != TaskState::Zombie && process.cred.uid == uid)
+                .count() as u64;
+            if live >= nproc {
+                return Err(KernelError::Abi(Errno::EAGAIN));
+            }
+        }
         let slot = reserve_child_slot(&table)?;
         let (child_vruntime, child_weight) = child_scheduling(parent);
         (
@@ -340,12 +405,13 @@ pub fn clone_thread(
             leader.root,
             leader.brk,
             leader.mmap_base,
-            leader.cwd,
-            leader.fs_root,
+            leader.cwd.clone(),
+            leader.fs_root.clone(),
             parent.sig_blocked,
             leader.umask,
             parent.fs_base,
             child_credentials(parent),
+            merged_limits,
             child_vruntime,
             child_weight,
             slot,
@@ -396,6 +462,8 @@ pub fn clone_thread(
         fs_base: tls.unwrap_or(parent_fs_base),
         fpu: fpu::default_state(),
         vruntime: child_vruntime,
+        utime_ns: 0,
+        stime_ns: 0,
         weight: child_weight,
         brk: leader_brk,
         mmap_base: leader_mmap_base,
@@ -408,6 +476,7 @@ pub fn clone_thread(
         altstack: AltStack::disabled(),
         umask: leader_umask,
         cred: parent_cred,
+        limits: parent_limits,
         robust_list: RobustList::EMPTY,
         exit_status: 0,
     });
@@ -421,12 +490,14 @@ pub fn clone_thread(
     super::uts::inherit(leader_index, slot);
     crate::process::seccomp_inherit(caller_seccomp_slot, slot);
     drop(table);
+    crate::proc_backend::inherit_command(parent_pid, pid);
     crate::syscall::inherit_priority(parent_pid, pid);
     Ok(pid)
 }
 
 fn writable_user_cell(root: Frame, address: u64) -> bool {
     address != 0
+        && crate::process::fault_in_user_range_try(root, address, 4, true)
         && user_space::validate_user_range(&IdentityPageMemory, root, address, 4, UserAccess::Write)
             .is_ok()
 }

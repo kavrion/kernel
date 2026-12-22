@@ -48,15 +48,15 @@ pub(crate) fn enforce(
         SeccompResult::Allow | SeccompResult::Log => None,
         SeccompResult::Errno(errno) => Some(-i64::from(errno)),
         SeccompResult::Trap => {
-            crate::process::seccomp_queue_sigsys(false);
+            crate::process::seccomp_queue_sigsys(result);
             Some(Errno::ENOSYS.as_i64())
         }
         SeccompResult::KillThread => {
-            crate::process::seccomp_queue_sigsys(false);
+            crate::process::seccomp_queue_sigsys(result);
             Some(Errno::ENOSYS.as_i64())
         }
         SeccompResult::KillProcess => {
-            crate::process::seccomp_queue_sigsys(true);
+            crate::process::seccomp_queue_sigsys(result);
             Some(Errno::ENOSYS.as_i64())
         }
     }

@@ -16,13 +16,15 @@ use kernel_core::mem::{Frame, PageFlags};
 use kernel_core::paging::{
     FrameMemory, FrameSource, IdentityPageMemory, PageTableBuilder, PageTableEntry, PageTableMemory,
 };
-use kernel_core::user_space::{self, USER_HIGH_BASE, USER_HIGH_LIMIT};
+use kernel_core::user_space::{USER_HIGH_BASE, USER_HIGH_LIMIT};
 use kernel_core::{KernelError, KernelResult};
 
 use crate::user::{USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP};
 
+use super::super::table::{RLIMIT_AS, rlimit_cur_for_slot};
 use super::super::vma::{Vma, VmaKind, VmaTable};
-use super::{MEM_LOCK, PAGE, mapping_target, page_flags, with_table};
+use super::cow::{COW_PAGE, COW_WRITE};
+use super::{MEM_LOCK, PAGE, mapping_target, page_flags, unmap_user_range_cow, with_table};
 
 const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
@@ -139,7 +141,7 @@ fn slice_vma(vma: Vma, start: u64, end: u64) -> Vma {
 
 fn snapshot_table(index: usize) -> KernelResult<VmaTable> {
     let mut table = VmaTable::new();
-    with_table(index, |vmas| table.copy_from(vmas)).ok_or(KernelError::WouldBlock)?;
+    with_table(index, |vmas| table.copy_from(vmas)).ok_or(KernelError::WouldBlock)??;
     Ok(table)
 }
 
@@ -147,10 +149,7 @@ fn unmap_pages(root: Frame, start: u64, end: u64) -> KernelResult<()> {
     if start >= end {
         return Ok(());
     }
-    crate::init::with_frames(|frames| {
-        let mut frames = &mut *frames;
-        user_space::unmap_user_range(&mut IdentityPageMemory, &mut frames, root, start, end)
-    })
+    unmap_user_range_cow(root, start, end)
 }
 
 fn next_table<M: PageTableMemory, F: FrameSource>(
@@ -305,7 +304,7 @@ fn move_pages(root: Frame, from: u64, to: u64, len: u64) -> KernelResult<()> {
 }
 
 /// Copy private anonymous pages into fresh frames for `MREMAP_DONTUNMAP`.
-fn copy_anon_pages(root: Frame, from: u64, to: u64, len: u64) -> KernelResult<()> {
+fn copy_anon_pages(root: Frame, from: u64, to: u64, len: u64, writable: bool) -> KernelResult<()> {
     if len == 0 {
         return Ok(());
     }
@@ -323,7 +322,8 @@ fn copy_anon_pages(root: Frame, from: u64, to: u64, len: u64) -> KernelResult<()
             if let Some(entry) = find_leaf(&builder, old)?
                 && entry.is_present()
             {
-                if entry.is_shared() {
+                let cow = entry.bits() & COW_PAGE != 0;
+                if entry.is_shared() && !cow {
                     return Err(abi(Errno::EINVAL));
                 }
                 let source = Frame(entry.address());
@@ -333,7 +333,15 @@ fn copy_anon_pages(root: Frame, from: u64, to: u64, len: u64) -> KernelResult<()
                     .ok_or(KernelError::NoMemory)?;
                 let mut memory = IdentityPageMemory;
                 memory.copy_frame(source, destination);
-                let bits = (entry.bits() & !ADDRESS_MASK) | destination.start().get();
+                let mut flags = entry.bits() & !(ADDRESS_MASK | COW_PAGE | COW_WRITE);
+                if cow {
+                    if writable {
+                        flags |= PageTableEntry::WRITABLE;
+                    } else {
+                        flags &= !PageTableEntry::WRITABLE;
+                    }
+                }
+                let bits = flags | destination.start().get();
                 let (dest_pt, dest_index) = leaf_slot(&builder, page)?;
                 builder.memory_mut().table_mut(dest_pt).entries[dest_index] =
                     PageTableEntry::from_bits(bits);
@@ -606,7 +614,8 @@ fn dontunmap(index: usize, root: Frame, req: &Request, source: Vma) -> KernelRes
     let mut preview = snapshot_table(index)?;
     preview.insert(new_piece)?;
     unmap_pages(root, new_start, new_end)?;
-    if let Err(error) = copy_anon_pages(root, req.old_start, new_start, req.new_len) {
+    let writable = source.prot & (1 << 1) != 0;
+    if let Err(error) = copy_anon_pages(root, req.old_start, new_start, req.new_len, writable) {
         let _ = unmap_pages(root, new_start, new_end);
         return Err(error);
     }
@@ -619,6 +628,27 @@ fn dontunmap(index: usize, root: Frame, req: &Request, source: Vma) -> KernelRes
 }
 
 fn mremap_request(index: usize, root: Frame, req: Request) -> KernelResult<u64> {
+    let address_limit = rlimit_cur_for_slot(index, RLIMIT_AS as usize);
+    if address_limit != u64::MAX && req.new_len > req.old_len {
+        let current = with_table(index, |vmas| {
+            vmas.as_slice()
+                .iter()
+                .flatten()
+                .try_fold(0u64, |total, vma| {
+                    total.checked_add(vma.end.checked_sub(vma.start)?)
+                })
+        })
+        .ok_or(KernelError::WouldBlock)?
+        .ok_or(KernelError::NoMemory)?;
+        let extra = req
+            .new_len
+            .checked_sub(req.old_len)
+            .ok_or(KernelError::NoMemory)?;
+        let total = current.checked_add(extra).ok_or(KernelError::NoMemory)?;
+        if total > address_limit {
+            return Err(KernelError::NoMemory);
+        }
+    }
     let source = with_table(index, |vmas| covering_vma(vmas, req.old_start, req.old_end))
         .ok_or(KernelError::WouldBlock)?
         .ok_or(abi(Errno::EFAULT))?;

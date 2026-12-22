@@ -129,7 +129,7 @@ fn et_dyn_prefers_the_low_window_when_it_fits() {
 
 #[test]
 fn large_et_dyn_is_biased_to_the_high_main_window() {
-    // 6 MiB does not fit in the 4 MiB low window but fits the 16 MiB high
+    // 6 MiB does not fit in the 4 MiB PIE low window but fits the 256 MiB high
     // main window; the break must stay at USER_BASE for malloc/brk.
     let image = build_image(
         ET_DYN,
@@ -155,8 +155,68 @@ fn large_et_dyn_is_biased_to_the_high_main_window() {
     assert_eq!(plan.brk, USER_BASE);
     assert_eq!(plan.phdr, USER_HIGH_MAIN_BASE + EHDR_SIZE as u64);
     assert_eq!(plan.phnum, 1);
-    assert_eq!(USER_HIGH_MMAP_FLOOR - USER_HIGH_MAIN_BASE, 16 * 1024 * 1024);
+    assert_eq!(
+        USER_HIGH_MMAP_FLOOR - USER_HIGH_MAIN_BASE,
+        256 * 1024 * 1024
+    );
     assert_eq!(USER_HIGH_MMAP_FLOOR, USER_HIGH_MAIN_LIMIT);
+}
+
+#[test]
+fn large_fixed_exec_fits_the_extended_low_window() {
+    // GCC's cc1 is a ~54 MiB fixed-address ET_EXEC with PT_INTERP; it must be
+    // planned at its linked low addresses instead of being rejected as ENOEXEC.
+    const IMAGE_BYTES: u64 = 54 * 1024 * 1024;
+    let image = build_image(
+        ET_EXEC,
+        USER_BASE + 0x1000,
+        &[Segment {
+            kind: PT_LOAD,
+            flags: PF_R | PF_X,
+            offset: 0,
+            vaddr: USER_BASE,
+            filesz: 0x1000,
+            memsz: IMAGE_BYTES,
+        }],
+        0x1000,
+    );
+    let header = Elf64Header::parse(&image).expect("header");
+    let plan = dynamic::plan_main(&header, &image).expect("large ET_EXEC plan");
+
+    assert!(!plan.high);
+    assert_eq!(plan.bias, 0);
+    assert_eq!(plan.entry, USER_BASE + 0x1000);
+    assert_eq!(
+        plan.brk,
+        crate::user::page_align_up(USER_BASE + IMAGE_BYTES).expect("aligned break")
+    );
+    assert!(plan.brk <= USER_STACK_BOTTOM);
+}
+
+#[test]
+fn large_et_dyn_bss_fits_the_high_main_window() {
+    const BSS_BYTES: u64 = 64 * 1024 * 1024 + 0x1000;
+    let image = build_image(
+        ET_DYN,
+        0x1000,
+        &[Segment {
+            kind: PT_LOAD,
+            flags: PF_R | PF_W,
+            offset: 0,
+            vaddr: 0,
+            filesz: 0x1000,
+            memsz: BSS_BYTES,
+        }],
+        0x1000,
+    );
+    let header = Elf64Header::parse(&image).expect("header");
+    let plan = dynamic::plan_main(&header, &image).expect("64 MiB PIE plan");
+
+    assert!(plan.high);
+    assert_eq!(plan.bias, USER_HIGH_MAIN_BASE);
+    assert_eq!(plan.entry, USER_HIGH_MAIN_BASE + 0x1000);
+    assert_eq!(plan.brk, USER_BASE);
+    assert!(plan.bias + BSS_BYTES <= USER_HIGH_MAIN_LIMIT);
 }
 
 #[test]
@@ -410,7 +470,7 @@ fn dynamic_stack_is_aligned_and_carries_the_full_auxv() {
 fn dynamic_stack_rejects_more_than_eight_mebibytes() {
     let too_big = [String::from("x").repeat(USER_HIGH_STACK_SIZE as usize)];
     assert!(dynamic::stack_size(&too_big, &[], "/bin/big").is_none());
-    assert!(dynamic::build_stack(&too_big, &[], "/bin/big", &auxv(), &[0u8; 16]).is_none());
+    assert!(dynamic::build_stack(&too_big, &[], "/bin/big", &auxv(), &[0u8; 16]).is_err());
 }
 
 // Static PIE (`ET_DYN` without `PT_INTERP`) support.

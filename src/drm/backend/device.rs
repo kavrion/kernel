@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use kernel_gfx::drm::DrmModeSetPlane;
+use kernel_gfx::drm::{DrmClipRect, DrmModeSetPlane};
 
 use super::atomic::{AtomicProp, AtomicResult};
 use super::props::PlaneInfo;
@@ -36,7 +36,7 @@ impl DrmDevice for DrmBackend {
     }
 
     fn auth_magic(&mut self, magic: u32) -> Result<(), DrmError> {
-        DrmBackend::auth_magic(self, magic)
+        DrmBackend::auth_magic(self, 0, magic)
     }
 
     fn dumb_limits(&self) -> DumbLimits {
@@ -149,12 +149,32 @@ impl DrmBackendOps for DrmBackend {
         DrmBackend::is_master(self, owner)
     }
 
+    fn revoke_master(&self) {
+        DrmBackend::revoke_master(self);
+    }
+
+    fn connector_dpms(&self) -> u32 {
+        DrmBackend::connector_dpms(self)
+    }
+
+    fn connector_edid(&self) -> Result<Vec<u8>, DrmError> {
+        DrmBackend::connector_edid(self)
+    }
+
+    fn gamma_ramp(&self) -> Vec<u16> {
+        DrmBackend::gamma_ramp(self)
+    }
+
+    fn set_gamma_ramp(&self, ramp: Vec<u16>) -> Result<(), DrmError> {
+        DrmBackend::set_gamma_ramp(self, ramp)
+    }
+
     fn get_magic(&self) -> u32 {
         DrmBackend::get_magic(self)
     }
 
-    fn auth_magic(&self, magic: u32) -> Result<(), DrmError> {
-        DrmBackend::auth_magic(self, magic)
+    fn auth_magic(&self, owner: u64, magic: u32) -> Result<(), DrmError> {
+        DrmBackend::auth_magic(self, owner, magic)
     }
 
     fn vblank_sequence(&self) -> u32 {
@@ -294,8 +314,8 @@ impl DrmBackendOps for DrmBackend {
         DrmBackend::set_object_property(self, obj_id, obj_type, prop_id, value)
     }
 
-    fn dirty_fb(&self, fb_id: u32, flags: u32, num_clips: u32) -> Result<(), DrmError> {
-        DrmBackend::dirty_fb(self, fb_id, flags, num_clips)
+    fn dirty_fb(&self, fb_id: u32, flags: u32, clips: &[DrmClipRect]) -> Result<(), DrmError> {
+        DrmBackend::dirty_fb(self, fb_id, flags, clips)
     }
 
     fn set_plane(&self, request: &DrmModeSetPlane) -> Result<(), DrmError> {
@@ -308,5 +328,35 @@ impl DrmBackendOps for DrmBackend {
         test_only: bool,
     ) -> Result<AtomicResult, DrmError> {
         DrmBackend::atomic_commit(self, props, test_only)
+    }
+
+    fn syncobj_create(&self, signaled: bool) -> Result<u32, DrmError> {
+        DrmBackend::syncobj_create(self, signaled)
+    }
+
+    fn syncobj_destroy(&self, handle: u32) -> Result<(), DrmError> {
+        DrmBackend::syncobj_destroy(self, handle)
+    }
+
+    fn syncobj_signal(&self, handle: u32, point: Option<u64>) -> Result<(), DrmError> {
+        DrmBackend::syncobj_signal(self, handle, point)
+    }
+
+    fn syncobj_reset(&self, handle: u32) -> Result<(), DrmError> {
+        DrmBackend::syncobj_reset(self, handle)
+    }
+
+    fn syncobj_point(&self, handle: u32) -> Result<u64, DrmError> {
+        DrmBackend::syncobj_point(self, handle)
+    }
+
+    fn syncobj_transfer(
+        &self,
+        src_handle: u32,
+        src_point: u64,
+        dst_handle: u32,
+        dst_point: u64,
+    ) -> Result<(), DrmError> {
+        DrmBackend::syncobj_transfer(self, src_handle, src_point, dst_handle, dst_point)
     }
 }

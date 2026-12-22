@@ -68,6 +68,13 @@ pub(super) struct PlaneState {
     pub(super) src_h: u32,
 }
 
+/// One syncobj timeline/binary point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SyncobjEntry {
+    /// Current signaled point (0 = unsignaled, 1 = binary signaled).
+    pub(super) point: u64,
+}
+
 pub(super) struct BackendState {
     pub(super) mode: DrmModeModeInfo,
     pub(super) dumbs: BTreeMap<u32, DumbEntry>,
@@ -82,6 +89,7 @@ pub(super) struct BackendState {
     pub(super) master: Option<u64>,
     pub(super) connector_dpms: u32,
     pub(super) plane: PlaneState,
+    pub(super) cursor: PlaneState,
     pub(super) blobs: BTreeMap<u32, BlobEntry>,
     pub(super) next_blob: u32,
     pub(super) flink_names: BTreeMap<u32, u32>,
@@ -89,12 +97,23 @@ pub(super) struct BackendState {
     pub(super) next_flink: u32,
     /// Current CRTC `MODE_ID` blob id (0 when no mode is active).
     pub(super) crtc_mode_blob: u32,
+    /// Current CRTC gamma/degamma LUT blob ids (0 when unset).
+    pub(super) gamma_lut_blob: u32,
+    pub(super) degamma_lut_blob: u32,
+    /// Immutable internal blobs exposed through plane/connector properties.
+    pub(super) in_formats_blob: u32,
+    pub(super) edid_blob: u32,
+    pub(super) syncobjs: BTreeMap<u32, SyncobjEntry>,
+    pub(super) next_syncobj: u32,
+    /// Legacy `MODE_SETGAMMA` ramp (256 x R,G,B u16) when programmed.
+    pub(super) legacy_gamma: Vec<u16>,
 }
 
 impl BackendState {
     pub(super) fn new() -> Self {
-        Self {
-            mode: DrmModeModeInfo::new(DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_REFRESH_HZ),
+        let mode = DrmModeModeInfo::new(DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_REFRESH_HZ);
+        let mut state = Self {
+            mode,
             dumbs: BTreeMap::new(),
             fbs: BTreeMap::new(),
             scanout: ScanoutInfo::default(),
@@ -105,25 +124,103 @@ impl BackendState {
             vblank_sequence: 0,
             master: None,
             connector_dpms: DRM_MODE_DPMS_ON,
-            plane: PlaneState {
-                crtc_id: 0,
-                fb_id: 0,
-                crtc_x: 0,
-                crtc_y: 0,
-                crtc_w: 0,
-                crtc_h: 0,
-                src_x: 0,
-                src_y: 0,
-                src_w: 0,
-                src_h: 0,
-            },
+            plane: PlaneState::default(),
+            cursor: PlaneState::default(),
             blobs: BTreeMap::new(),
             next_blob: 1,
             flink_names: BTreeMap::new(),
             flink_by_handle: BTreeMap::new(),
             next_flink: 1,
             crtc_mode_blob: 0,
+            gamma_lut_blob: 0,
+            degamma_lut_blob: 0,
+            in_formats_blob: 0,
+            edid_blob: 0,
+            syncobjs: BTreeMap::new(),
+            next_syncobj: 1,
+            legacy_gamma: Vec::new(),
+        };
+        state.in_formats_blob = state
+            .install_internal_blob(crate::drm::props::in_formats_blob())
+            .unwrap_or(0);
+        state.edid_blob = state
+            .install_internal_blob(crate::drm::props::synth_edid(
+                DEFAULT_WIDTH,
+                DEFAULT_HEIGHT,
+                DEFAULT_REFRESH_HZ,
+            ))
+            .unwrap_or(0);
+        state
+    }
+
+    /// Install an immutable internal blob with one persistent reference.
+    pub(super) fn install_internal_blob(&mut self, data: Vec<u8>) -> Option<u32> {
+        let id = self.allocate_blob()?;
+        self.blobs.insert(id, BlobEntry { data, refs: 1 });
+        Some(id)
+    }
+
+    /// Replace the CRTC gamma LUT blob reference.
+    pub(super) fn set_gamma_blob(&mut self, blob_id: u32) {
+        self.set_lut_blob(true, blob_id);
+    }
+
+    /// Replace the CRTC degamma LUT blob reference.
+    pub(super) fn set_degamma_blob(&mut self, blob_id: u32) {
+        self.set_lut_blob(false, blob_id);
+    }
+
+    fn set_lut_blob(&mut self, gamma: bool, blob_id: u32) {
+        let previous = if gamma {
+            self.gamma_lut_blob
+        } else {
+            self.degamma_lut_blob
+        };
+        if previous == blob_id {
+            return;
         }
+        if gamma {
+            self.gamma_lut_blob = blob_id;
+        } else {
+            self.degamma_lut_blob = blob_id;
+        }
+        if previous != 0 {
+            self.blob_put(previous);
+        }
+        if blob_id != 0 {
+            if let Some(blob) = self.blobs.get_mut(&blob_id) {
+                blob.refs = blob.refs.saturating_add(1);
+            } else if gamma {
+                self.gamma_lut_blob = 0;
+            } else {
+                self.degamma_lut_blob = 0;
+            }
+        }
+    }
+
+    /// Refresh the synthesized EDID after a connector mode change.
+    pub(super) fn refresh_edid(&mut self) {
+        if self.edid_blob == 0 {
+            return;
+        }
+        let (width, height, _) = self.mode.geometry();
+        let refresh = self.mode.vrefresh.max(1);
+        let data = crate::drm::props::synth_edid(width, height, refresh);
+        if let Some(blob) = self.blobs.get_mut(&self.edid_blob) {
+            blob.data = data;
+        }
+    }
+
+    /// Allocate a syncobj handle id.
+    pub(super) fn allocate_syncobj(&mut self) -> Option<u32> {
+        for _ in 0..=1024 {
+            let id = self.next_syncobj.max(1);
+            self.next_syncobj = id.checked_add(1).unwrap_or(1);
+            if !self.syncobjs.contains_key(&id) {
+                return Some(id);
+            }
+        }
+        None
     }
 
     pub(super) fn allocate_handle(&mut self) -> Option<u32> {
@@ -181,7 +278,10 @@ impl BackendState {
             return Err(DrmError::InvalidArgument);
         }
         let dumb = self.dumbs.get(&handle).ok_or(DrmError::NotFound)?;
-        if dumb.width != width || dumb.height != height || dumb.pitch != pitch {
+        let needed = u64::from(pitch)
+            .checked_mul(u64::from(height))
+            .ok_or(DrmError::InvalidArgument)?;
+        if pitch < width.saturating_mul(4) || needed > dumb.size {
             return Err(DrmError::InvalidArgument);
         }
         Ok(())
@@ -265,10 +365,11 @@ impl BackendState {
         };
     }
 
-    /// Detach the primary plane and clear the scanout.
+    /// Detach the primary and cursor planes and clear the scanout.
     pub(super) fn disable_scanout(&mut self) {
         self.scanout = ScanoutInfo::default();
         self.plane = PlaneState::default();
+        self.cursor = PlaneState::default();
         self.set_mode_blob(0);
     }
 

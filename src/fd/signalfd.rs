@@ -221,7 +221,7 @@ pub fn fd_signalfd(slot: usize, mask: u64, flags: u64) -> KernelResult<u64> {
 /// pending signal, and `read_without_wake` recomputes the cache after a read.
 pub(crate) fn signalfd_notify_slot(slot: usize, pending: u64) {
     let tables = FD_TABLES.lock();
-    let Some(table) = tables.get(slot) else {
+    let Some(table) = tables.get(slot).and_then(Option::as_deref) else {
         return;
     };
     for entry in table.slots.iter().flatten() {

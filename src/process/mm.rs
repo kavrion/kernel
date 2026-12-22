@@ -24,21 +24,39 @@ use kernel_fs::vfs::FileType;
 use crate::user::{USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP, USER_STACK_BOTTOM, page_align_up};
 
 use super::mm_device::{DeviceMapGuard, materialize_device};
-use super::table::{INIT_OK, PROCESSES, mapping_target, resource_index};
+use super::table::{INIT_OK, PROCESSES, RLIMIT_AS, RLIMIT_DATA, mapping_target, resource_index};
 pub(super) use super::vma::page_flags;
 use super::vma::{
-    Vma, VmaKind, VmaTable, file_sharing_policy, materialize_file, release_vma, remap_shared_range,
-    with_table,
+    Vma, VmaKind, VmaTable, allows_write_execute, file_sharing_policy, materialize_file,
+    release_vma, with_table,
 };
 
+mod cow;
+mod fault;
+mod fork_pins;
+mod madvise;
 mod mremap;
+
+pub(super) use cow::unmap_user_range_cow;
+pub(crate) use cow::{clone_address_space_cow, destroy_address_space_cow, release_root_for_exec};
+
+#[cfg(test)]
+pub(super) use fault::fault_in_for_test;
+#[cfg(not(test))]
+pub(crate) use fault::fault_in_user_range;
+pub(crate) use fault::{fault_in_user_range_try, handle_page_fault};
+pub(crate) use madvise::madvise_drop;
+#[cfg(test)]
+pub(super) use madvise::madvise_for_test;
+
+pub(super) use fork_pins::{pin_forked_file_pages, unpin_forked_file_pages};
 
 pub(super) const PAGE: u64 = PAGE_SIZE as u64;
 /// Serializes address-space mutations that update both page tables and the
 /// VMA table. Threads of one process can call mmap/munmap/mprotect
 /// concurrently; keeping the whole operation atomic prevents a placement from
 /// materializing frames for a range that another thread just removed.
-static MEM_LOCK: SpinLock<()> = SpinLock::new(());
+pub(crate) static MEM_LOCK: SpinLock<()> = SpinLock::new(());
 
 /// Drop cached user translations; host tests have no installed user CR3.
 fn flush_user_tlb(start: u64, end: u64) {
@@ -108,6 +126,9 @@ pub fn brk(new: u64) -> KernelResult<u64> {
         };
     }
 
+    let external_data =
+        crate::syscall::limit_of_pid_for_enforcement(crate::process::current_pid(), RLIMIT_DATA)
+            .map_or(u64::MAX, |limit| limit.rlim_cur);
     let mut table = PROCESSES.lock();
     let index = resource_index(&table).ok_or(KernelError::WouldBlock)?;
     let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) else {
@@ -121,6 +142,15 @@ pub fn brk(new: u64) -> KernelResult<u64> {
         return Ok(current);
     }
     if new > current {
+        let data_limit = process.limits[RLIMIT_DATA as usize]
+            .rlim_cur
+            .min(external_data);
+        if data_limit != u64::MAX {
+            let used = new.saturating_sub(USER_BASE);
+            if used > data_limit {
+                return Ok(current);
+            }
+        }
         let start = page_align_up(current).ok_or(KernelError::InvalidArgument)?;
         let end = page_align_up(new).ok_or(KernelError::InvalidArgument)?;
         if start < end && crate::user::map_anon(process.root, start, end).is_none() {
@@ -128,10 +158,7 @@ pub fn brk(new: u64) -> KernelResult<u64> {
         }
     } else if let Some((start, end)) = brk_shrink_range(current, new) {
         let root = process.root;
-        crate::init::with_frames(|frames| {
-            let mut frames = &mut *frames;
-            user_space::unmap_user_range(&mut IdentityPageMemory, &mut frames, root, start, end)
-        })?;
+        unmap_user_range_cow(root, start, end)?;
         flush_user_tlb(start, end);
     }
     process.brk = new;
@@ -149,12 +176,15 @@ fn validate_mmap(
     if length == 0 {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
-    if protection & !PROT_BITS != 0
-        || protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC)
-    {
+    if protection & !PROT_BITS != 0 {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
     let anonymous = flags & MAP_ANONYMOUS != 0;
+    // Linux allows writable+executable anonymous private mappings for libffi,
+    // ctypes and JITs. File-backed and device mappings stay W^X-enforced.
+    if protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) && !anonymous {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
     if anonymous {
         if flags & MAP_PRIVATE == 0 || flags & MAP_SHARED != 0 || offset != 0 {
             return Err(KernelError::Abi(Errno::EINVAL));
@@ -198,7 +228,9 @@ fn validate_mmap(
 /// through pinned PTEs; private writable mappings keep private copies.
 /// `MAP_SHARED` writable file mappings are `EINVAL` unless the inode reports
 /// `kernel_fs::vfs::Inode::shared_writable`. Writability plus execution is
-/// `EINVAL`.
+/// accepted for anonymous private mappings (Linux ABI compatibility for
+/// libffi/ctypes/JITs) and rejected with `EINVAL` for file and device
+/// mappings.
 ///
 /// A character-device descriptor that implements `mmap` accepts only
 /// `MAP_SHARED` and never `PROT_EXEC`; the driver supplies the physical pages
@@ -240,6 +272,22 @@ pub(super) fn mmap_for_test(
     )
 }
 
+fn mapped_bytes_excluding(vmas: &VmaTable, skip: Option<(u64, u64)>) -> Option<u64> {
+    let mut total = 0u64;
+    for vma in vmas.as_slice().iter().flatten() {
+        let mut bytes = vma.end.checked_sub(vma.start)?;
+        if let Some((start, end)) = skip {
+            let overlap_start = vma.start.max(start);
+            let overlap_end = vma.end.min(end);
+            if overlap_start < overlap_end {
+                bytes = bytes.checked_sub(overlap_end.checked_sub(overlap_start)?)?;
+            }
+        }
+        total = total.checked_add(bytes)?;
+    }
+    Some(total)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mmap_request(
     slot: usize,
@@ -255,6 +303,7 @@ fn mmap_request(
 ) -> KernelResult<u64> {
     let anonymous = flags & MAP_ANONYMOUS != 0;
     let shared = flags & MAP_SHARED != 0;
+    let address_limit = super::table::rlimit_cur_for_slot(index, RLIMIT_AS as usize);
 
     // A character device that supports mmap owns the physical pages. Ask it
     // before the generic file path; a non-character descriptor returns
@@ -289,6 +338,16 @@ fn mmap_request(
     let file = if anonymous || device_mapping.is_some() {
         None
     } else {
+        if protection & PROT_EXEC != 0
+            && let Ok(Some(path)) = crate::fd::fd_recorded_path(slot, fd as u64)
+        {
+            let mounts = crate::vfs::mount_table();
+            if kernel_fs::mount::covering_mount(&mounts, &path)
+                .is_some_and(|mount| mount.flags().contains(kernel_fs::mount::MountFlags::NOEXEC))
+            {
+                return Err(KernelError::Abi(Errno::EACCES));
+            }
+        }
         let inode = crate::vfs::fd_inode(slot, fd as u64)?;
         if inode.file_type() != FileType::File {
             return Err(KernelError::Abi(Errno::EINVAL));
@@ -318,11 +377,19 @@ fn mmap_request(
         let end = address
             .checked_add(length)
             .ok_or(KernelError::InvalidArgument)?;
+        if address_limit != u64::MAX {
+            let remaining = with_table(index, |vmas| {
+                mapped_bytes_excluding(vmas, Some((address, end)))
+            })
+            .ok_or(KernelError::WouldBlock)?
+            .ok_or(KernelError::NoMemory)?;
+            let total = remaining.checked_add(length).ok_or(KernelError::NoMemory)?;
+            if total > address_limit {
+                return Err(KernelError::NoMemory);
+            }
+        }
         // MAP_FIXED replaces whatever was mapped in the high range.
-        crate::init::with_frames(|frames| {
-            let mut frames = &mut *frames;
-            user_space::unmap_user_range(&mut IdentityPageMemory, &mut frames, root, address, end)
-        })?;
+        unmap_user_range_cow(root, address, end)?;
         let removed = with_table(index, |vmas| vmas.remove_range_reporting(address, end))
             .ok_or(KernelError::WouldBlock)??;
         // The old leaves may still be cached even with no new mapping.
@@ -335,6 +402,13 @@ fn mmap_request(
         // Placement and insertion must share one table lock: two concurrent
         // `mmap` calls would otherwise reserve the same gap and overlap.
         with_table(index, |vmas| -> KernelResult<(u64, u64)> {
+            if address_limit != u64::MAX {
+                let total = mapped_bytes_excluding(vmas, None).ok_or(KernelError::NoMemory)?;
+                let total = total.checked_add(length).ok_or(KernelError::NoMemory)?;
+                if total > address_limit {
+                    return Err(KernelError::NoMemory);
+                }
+            }
             let start = vmas
                 .place_top_down(USER_HIGH_MMAP_TOP, USER_HIGH_MMAP_FLOOR, length, PAGE)
                 .ok_or(KernelError::NoMemory)?;
@@ -359,31 +433,18 @@ fn mmap_request(
     }
 
     if protection != 0 {
+        // Device mappings and page-cache-shared file mappings materialize
+        // eagerly. Anonymous and private non-pinned file mappings stay lazy:
+        // the VMA carries the protection and the fault handler allocates a
+        // zero page or loads the private file page on first touch.
         let result = if let Some((_, mapping)) = &device_mapping {
             materialize_device(root, start, end, mapping, protection)
         } else {
             match &file {
-                Some((inode, id, share_pages, _)) => materialize_file(
-                    root,
-                    start,
-                    end,
-                    offset,
-                    *id,
-                    inode,
-                    protection,
-                    *share_pages,
-                ),
-                None => crate::user::map_anon(root, start, end)
-                    .ok_or(KernelError::NoMemory)
-                    .and_then(|()| {
-                        user_space::protect_user_range(
-                            &mut IdentityPageMemory,
-                            root,
-                            start,
-                            end,
-                            page_flags(protection),
-                        )
-                    }),
+                Some((inode, id, share_pages, _)) if *share_pages => {
+                    materialize_file(root, start, end, offset, *id, inode, protection, true)
+                }
+                _ => Ok(()),
             }
         };
         if let Err(error) = result {
@@ -397,10 +458,7 @@ fn mmap_request(
 
 /// Release a partially materialized mapping after a failure.
 fn rollback_mapping(index: usize, root: kernel_core::mem::Frame, start: u64, end: u64) {
-    let _ = crate::init::with_frames(|frames| {
-        let mut frames = &mut *frames;
-        user_space::unmap_user_range(&mut IdentityPageMemory, &mut frames, root, start, end)
-    });
+    let _ = unmap_user_range_cow(root, start, end);
     let _ = with_table(index, |vmas| vmas.remove_range(start, end));
     flush_user_tlb(start, end);
 }
@@ -461,10 +519,7 @@ pub(super) fn munmap_for_test(
 }
 
 fn munmap_request(index: usize, root: Frame, address: u64, end: u64) -> KernelResult<()> {
-    crate::init::with_frames(|frames| {
-        let mut frames = &mut *frames;
-        user_space::unmap_user_range(&mut IdentityPageMemory, &mut frames, root, address, end)
-    })?;
+    unmap_user_range_cow(root, address, end)?;
     let removed = with_table(index, |vmas| vmas.remove_range_reporting(address, end))
         .ok_or(KernelError::WouldBlock)??;
     flush_user_tlb(address, end);
@@ -476,9 +531,7 @@ fn validate_mprotect(address: u64, length: u64, protection: u64) -> KernelResult
     if length == 0 {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
-    if protection & !PROT_BITS != 0
-        || protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC)
-    {
+    if protection & !PROT_BITS != 0 {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
     let length = page_align_up(length).ok_or(KernelError::InvalidArgument)?;
@@ -506,8 +559,9 @@ fn validate_mprotect(address: u64, length: u64, protection: u64) -> KernelResult
 /// that grants permissions. Shared file mappings of `shared_writable` inodes
 /// keep their pins and page sharing when write permission is enabled; other
 /// shared file mappings reject `PROT_WRITE` with `EINVAL`. Writable plus
-/// executable is `EINVAL`. Low-window ranges keep the previous successful
-/// no-op behavior.
+/// executable is accepted only when every covered VMA is anonymous private;
+/// file and device VMAs reject it with `EINVAL`. Low-window ranges keep the
+/// previous successful no-op behavior.
 pub fn mprotect(address: u64, length: u64, protection: u64) -> KernelResult<()> {
     let _mem = MEM_LOCK.lock();
     let Some(end) = validate_mprotect(address, length, protection)? else {
@@ -551,6 +605,7 @@ fn mprotect_request(
         while cursor < end {
             let vma = vma_at(vmas, cursor).ok_or(KernelError::NotFound)?;
             let segment_end = vma.end.min(end);
+            segments.try_reserve(1).map_err(|_| KernelError::NoMemory)?;
             segments.push((vma, cursor, segment_end));
             cursor = segment_end;
         }
@@ -563,6 +618,16 @@ fn mprotect_request(
         && segments
             .iter()
             .any(|(vma, _, _)| vma.kind == VmaKind::Device)
+    {
+        return Err(KernelError::Abi(Errno::EINVAL));
+    }
+
+    // Writable plus executable is allowed only for anonymous private VMAs
+    // (libffi/ctypes/JITs); file and device mappings stay W^X-enforced.
+    if protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC)
+        && segments
+            .iter()
+            .any(|(vma, _, _)| !allows_write_execute(vma))
     {
         return Err(KernelError::Abi(Errno::EINVAL));
     }
@@ -592,7 +657,7 @@ fn mprotect_request(
 
     // Preflight the VMA splits so a full table fails before any PTE changes.
     let mut preview = VmaTable::new();
-    with_table(index, |vmas| preview.copy_from(vmas)).ok_or(KernelError::WouldBlock)?;
+    with_table(index, |vmas| preview.copy_from(vmas)).ok_or(KernelError::WouldBlock)??;
     for (_, segment_start, segment_end) in &segments {
         preview.protect_range_with_pinned(*segment_start, *segment_end, protection as u8, false)?;
     }
@@ -632,41 +697,14 @@ fn mprotect_request(
         let dirty_after = vma.shared_dirty || grants_dirty;
 
         if convert {
-            let Some((id, inode)) = vma
-                .file
-                .and_then(|id| crate::page_cache::inode(id).map(|inode| (id, inode)))
-            else {
+            let Some(id) = vma.file else {
                 return Err(KernelError::NoMemory);
             };
             let first_page = vma.file_page_for(segment_start)?;
-            let flags = page_flags(protection);
-            let mut page = segment_start;
-            while page < segment_end {
-                let file_page = vma.file_page_for(page)?;
-                let outcome = match crate::page_cache::read_page(id, &inode, file_page) {
-                    Ok(data) => crate::user::map_page_bytes(root, page, &data, flags)
-                        .ok_or(KernelError::NoMemory),
-                    Err(error) => Err(error),
-                };
-                if let Err(error) = outcome {
-                    let _ = crate::init::with_frames(|frames| {
-                        let mut frames = &mut *frames;
-                        user_space::unmap_user_range(
-                            &mut IdentityPageMemory,
-                            &mut frames,
-                            root,
-                            segment_start,
-                            page,
-                        )
-                    });
-                    let _ = remap_shared_range(root, vma, segment_start, page, protection);
-                    return Err(error);
-                }
-                page += PAGE;
-            }
             let count = (segment_end - segment_start) / PAGE;
+            unmap_user_range_cow(root, segment_start, segment_end)?;
             crate::page_cache::unpin_range(id, first_page, count);
-        } else if materialize {
+        } else if materialize && wants_share {
             let flags = page_flags(protection);
             let mut pinned = 0u64;
             let first_page = if wants_share {
@@ -705,16 +743,7 @@ fn mprotect_request(
                     _ => crate::user::map_zero_page(root, page, flags).ok_or(KernelError::NoMemory),
                 };
                 if let Err(error) = outcome {
-                    let _ = crate::init::with_frames(|frames| {
-                        let mut frames = &mut *frames;
-                        user_space::unmap_user_range(
-                            &mut IdentityPageMemory,
-                            &mut frames,
-                            root,
-                            segment_start,
-                            page,
-                        )
-                    });
+                    let _ = unmap_user_range_cow(root, segment_start, page);
                     if pinned > 0
                         && let Some(id) = vma.file
                     {
@@ -743,6 +772,7 @@ fn mprotect_request(
             segment_end,
             page_flags(protection),
         )?;
+        cow::adjust_cow_protection(root, segment_start, segment_end, protection);
     }
     flush_user_tlb(address, end);
     Ok(())
@@ -752,62 +782,6 @@ fn mprotect_request(
 fn release_removed(removed: &[Vma]) {
     for vma in removed {
         release_vma(vma);
-    }
-}
-
-/// Pin the child copies of the parent's shared file pages for `fork`.
-///
-/// The child page tables already point at the parent's physical cache pages;
-/// this adds one page-cache pin per shared PTE. On failure every pin taken by
-/// this call is released before returning.
-pub(super) fn pin_forked_file_pages(parent_slot: usize) -> KernelResult<()> {
-    let ranges = with_table(parent_slot, |vmas| {
-        vmas.as_slice()
-            .iter()
-            .flatten()
-            .filter(|vma| vma.pinned)
-            .filter_map(|vma| {
-                vma.file
-                    .map(|id| (id, vma.file_offset / PAGE, (vma.end - vma.start) / PAGE))
-            })
-            .collect::<Vec<_>>()
-    })
-    .ok_or(KernelError::WouldBlock)?;
-    let mut pinned = Vec::new();
-    for (id, first, count) in ranges {
-        for offset in 0..count {
-            let Some(page) = first.checked_add(offset) else {
-                break;
-            };
-            if let Err(error) = crate::page_cache::pin_existing(id, page) {
-                for (id, page) in pinned.iter().rev().copied() {
-                    crate::page_cache::unpin(id, page);
-                }
-                return Err(error);
-            }
-            pinned.push((id, page));
-        }
-    }
-    Ok(())
-}
-
-/// Release the child pins added by [`pin_forked_file_pages`].
-pub(super) fn unpin_forked_file_pages(parent_slot: usize) {
-    let Some(ranges) = with_table(parent_slot, |vmas| {
-        vmas.as_slice()
-            .iter()
-            .flatten()
-            .filter(|vma| vma.pinned)
-            .filter_map(|vma| {
-                vma.file
-                    .map(|id| (id, vma.file_offset / PAGE, (vma.end - vma.start) / PAGE))
-            })
-            .collect::<Vec<_>>()
-    }) else {
-        return;
-    };
-    for (id, first, count) in ranges {
-        crate::page_cache::unpin_range(id, first, count);
     }
 }
 

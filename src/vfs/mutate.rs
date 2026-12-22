@@ -17,7 +17,7 @@ use kernel_fs::vfs::{
 use crate::vfs::namespace::{mount_snapshot_current, with_vfs};
 use crate::vfs::path::{
     DEV_LINKS, dev_virtual_path, identity_at, mutable_parent_with, parent_identity,
-    target_for_mutation,
+    target_for_mutation, target_for_mutation_nofollow,
 };
 use crate::vfs::permissions::{self, current_fs_credentials};
 
@@ -260,9 +260,32 @@ pub fn chown(path: &str, uid: u32, gid: u32) -> KernelResult<()> {
     Ok(())
 }
 
+/// Change ownership without following a final symlink (`lchown`).
+pub fn lchown(path: &str, uid: u32, gid: u32) -> KernelResult<()> {
+    let inode = target_for_mutation_nofollow(path)?;
+    let new_uid = (uid != inode.uid()).then_some(uid);
+    let new_gid = (gid != inode.gid()).then_some(gid);
+    permissions::check_chown(inode.as_ref(), new_uid, new_gid)?;
+    inode.set_owner(uid, gid)?;
+    crate::fd::notify_attrib(path);
+    Ok(())
+}
+
 /// Update the access and modification times of `path`.
 pub fn set_times(path: &str, atime: Option<Timespec>, mtime: Option<Timespec>) -> KernelResult<()> {
     let inode = target_for_mutation(path)?;
+    inode.set_times(atime, mtime)?;
+    crate::fd::notify_attrib(path);
+    Ok(())
+}
+
+/// Update timestamps without following a final symlink (`AT_SYMLINK_NOFOLLOW`).
+pub fn set_times_nofollow(
+    path: &str,
+    atime: Option<Timespec>,
+    mtime: Option<Timespec>,
+) -> KernelResult<()> {
+    let inode = target_for_mutation_nofollow(path)?;
     inode.set_times(atime, mtime)?;
     crate::fd::notify_attrib(path);
     Ok(())
@@ -375,6 +398,9 @@ pub(crate) fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResul
                 with_vfs(|vfs| vfs.create_as(&absolute, Mode::new(mode.get() & 0o7777), &creds))?;
             permissions::assign_new_owner(inode.as_ref())?;
             let file = InodeFile::open(inode, flags)?;
+            // A freshly created file is already empty; calling `truncate(0)`
+            // here would emit an extra metadata mutation and barrier for the
+            // common `O_CREAT|O_TRUNC` open.
             crate::fd::notify_create(&absolute, false);
             Ok(file)
         }

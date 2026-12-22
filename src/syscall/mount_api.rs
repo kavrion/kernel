@@ -374,6 +374,16 @@ pub(super) fn sys_open_tree(dfd: u64, path_ptr: u64, flags: u64) -> i64 {
     if clone && let Err(error) = crate::vfs::permissions::require_sys_admin() {
         return error.as_errno().as_i64();
     }
+    // File bind mounts are implemented by the legacy mount(2) path; report
+    // unsupported here so libmount falls back instead of cloning the whole
+    // covering mount and failing to attach it onto a non-directory.
+    let metadata = match crate::vfs::stat_path(&target) {
+        Ok(metadata) => metadata,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    if metadata.mode & kernel_fs::vfs::S_IFMT != kernel_fs::vfs::S_IFDIR {
+        return Errno::ENOSYS.as_i64();
+    }
     match crate::vfs::open_tree_current(&target, clone, recursive) {
         Ok(kernel_fs::mount::OpenTree::Detached(tree)) => {
             match crate::fd::fd_open_tree_detached(slot, tree, cloexec) {
@@ -426,10 +436,15 @@ pub(super) fn sys_mount_setattr(dfd: u64, path_ptr: u64, flags: u64, uattr: u64,
     // systemd passes a negative sentinel in `userns_fd` when IDMAP is not
     // requested; Linux only consumes the field together with
     // MOUNT_ATTR_IDMAP, which this kernel rejects as unsupported.
+    const MS_PROPAGATION_MASK: u64 = (1 << 14) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
     if attr.propagation != 0
-        || attr.userns_fd != 0
-            && attr.attr_set & u64::from(kernel_abi::mount::MOUNT_ATTR_IDMAP) != 0
+        && (attr.propagation & !MS_PROPAGATION_MASK != 0
+            || (attr.propagation & ((1 << 17) | (1 << 18) | (1 << 19) | (1 << 20))).count_ones()
+                != 1)
     {
+        return Errno::EINVAL.as_i64();
+    }
+    if attr.userns_fd != 0 && attr.attr_set & u64::from(kernel_abi::mount::MOUNT_ATTR_IDMAP) != 0 {
         return Errno::EINVAL.as_i64();
     }
     let Ok(attr_set) = u32::try_from(attr.attr_set) else {

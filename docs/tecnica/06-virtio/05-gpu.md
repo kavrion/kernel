@@ -111,13 +111,17 @@ libdrm/wlroots/Mesa (ver `kernel/src/drm/{events,props}.rs`, `backend/{gem,props
   admite core/GEM/dumb/ADDFB y devuelve `EACCES` para modeset, master y auth.
   Varios fds (y `dup`/`fork`) comparten el mismo backend.
 - **Core y GEM:** `VERSION`, `GET_CAP` (`DRM_CAP_DUMB_BUFFER=1`,
-  `DRM_CAP_PRIME=0`), `GET_UNIQUE`, `SET_UNIQUE`/`DROP_UNIQUE` (solo limpiar con
-  `unique_len=0`; otro valor `EOPNOTSUPP`), `GET_MAGIC`/`AUTH_MAGIC`,
-  `SET_MASTER`/`DROP_MASTER` (master único; conflicto `EACCES`),
-  `SET_CLIENT_CAP`/`GET_CLIENT_CAP` (universal planes, atomic, aspect ratio;
-  `GET_CLIENT_CAP` es extensión Kavrion), `SET_CLIENT_NAME` (≤ 64 B),
-  `GEM_CLOSE`/`GEM_FLINK`/`GEM_OPEN` con refcounts de handles/fbs/blobs y
-  `PRIME_HANDLE_TO_FD`/`PRIME_FD_TO_HANDLE` que responden `EOPNOTSUPP`.
+  `DRM_CAP_PRIME=IMPORT|EXPORT`, `DRM_CAP_TIMESTAMP_MONOTONIC=1`,
+  `DRM_CAP_CRTC_IN_VBLANK_EVENT=1`), `GET_UNIQUE`, `SET_UNIQUE`/`DROP_UNIQUE`
+  (solo limpiar con `unique_len=0`; otro valor `EOPNOTSUPP`),
+  `GET_MAGIC`/`AUTH_MAGIC` (solo el master autentica; `magic=0` devuelve
+  `EINVAL` y un fd no-master `EACCES`, semántica que usa `drmIsMaster()`),
+  `SET_MASTER`/`DROP_MASTER` (master único; conflicto `EACCES`), `SET_CLIENT_CAP`/`GET_CLIENT_CAP` (universal planes, atomic,
+  aspect ratio; `GET_CLIENT_CAP` es extensión Kavrion), `SET_CLIENT_NAME`
+  (≤ 64 B), `GEM_CLOSE`/`GEM_FLINK`/`GEM_OPEN` con refcounts de
+  handles/fbs/blobs y `PRIME_HANDLE_TO_FD`/`PRIME_FD_TO_HANDLE` con dma-buf
+  reales en la tabla de fds del proceso (export/import entre fds y entre
+  `card0`/`renderD128`, `mmap` compartido y `lseek(SEEK_END)`).
 - **KMS:** `GETRESOURCES`, `GETCRTC`/`SETCRTC`, `GETENCODER`, `GETCONNECTOR`
   (patrón de dos llamadas), `GETFB`/`ADDFB`/`ADDFB2`/`GETFB2`/`RMFB`,
   `CREATE_DUMB`/`MAP_DUMB`/`DESTROY_DUMB`, `DIRTYFB` (valida flags,
@@ -126,26 +130,37 @@ libdrm/wlroots/Mesa (ver `kernel/src/drm/{events,props}.rs`, `backend/{gem,props
   y `PAGE_FLIP` con `PAGE_FLIP_EVENT`.
 - **Propiedades y blobs:** `GETPROPERTY`, `GETPROPBLOB`, `CREATEPROPBLOB`,
   `DESTROYPROPBLOB`, `OBJ_GETPROPERTIES`, `OBJ_SETPROPERTY`, `SETPROPERTY`
-  (legacy). Catálogo de 14 propiedades (`DPMS`, `CRTC_ID`, `ACTIVE`,
-  `MODE_ID`, `type`, `FB_ID`, `CRTC_X/Y/W/H`, `SRC_X/Y/W/H`), ids de objeto
-  `CRTC`/`CONNECTOR`/`ENCODER` = 1 y plano primario = 2.
+  (legacy). Catálogo de 16 propiedades (`DPMS`, `CRTC_ID`, `ACTIVE`,
+  `MODE_ID`, `type`, `FB_ID`, `CRTC_X/Y/W/H`, `SRC_X/Y/W/H` y
+  `GAMMA_LUT_SIZE`/`DEGAMMA_LUT_SIZE` inmutables a 0 para que los clientes
+  detecten que no hay LUT sin tratar la propiedad ausente como error), ids de
+  objeto `CRTC`/`CONNECTOR`/`ENCODER` = 1 y plano primario = 2.
 - **Atomic:** `MODE_ATOMIC` exige `CAP` atomic activo; valida flags
   (`TEST_ONLY`, `NONBLOCK`, `ALLOW_MODESET`, `PAGE_FLIP_EVENT`; `ASYNC` y
   desconocidos `EINVAL`) y aplica de forma coherente: objetos ≤ 32, props ≤ 128,
   CRTC/connector/plano con sus propiedades conocidas, FB y modo compatibles. Un
   commit `TEST_ONLY` valida sin aplicar; el resto actualiza scanout, propiedades
-  y secuencia vblank.
+  y secuencia vblank. En virtio-gpu un commit activo rehace siempre
+  `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH`, incluso si reutiliza el mismo fb
+  (el cliente puede haber redibujado el buffer).
 - **Eventos:** `read` sobre el fd DRM entrega `drm_event_vblank` de 32 bytes
   (tipo `VBLANK`/`FLIP_COMPLETE`, `user_data`, `tv_sec`/`tv_usec` monótonos,
   `sequence`, `crtc_id`) de una cola acotada de 32; `poll` informa `POLLIN` si
-  hay eventos. La cola llena descarta el evento nuevo y cuenta el drop.
+  hay eventos. La cola llena descarta el evento nuevo y cuenta el drop. El
+  flip se completa síncronamente en el backend (`pages`/`flush` hechos antes de
+  volver del ioctl), así que varios commits seguidos con `PAGE_FLIP_EVENT`
+  (incluido `MODE_ATOMIC | NONBLOCK`) se aceptan sin `EBUSY` mientras haya
+  eventos sin leer y dejan un `FLIP_COMPLETE` FIFO por commit; `TEST_ONLY` no
+  encola eventos.
 - **Formatos:** `ADDFB2` acepta `XRGB8888` y `ARGB8888` (el plano anuncia
-  ambos); `ADDFB` legacy sigue siendo XRGB8888 con `bpp=32`.
+  ambos) y `DRM_MODE_FB_MODIFIERS` con `modifier = LINEAR (0)`; sin el flag
+  ignora `modifier[]` como Linux. Los handles importados por PRIME de un bo GBM
+  pasan `ADDFB2` igual que un dumb local (mismas dimensiones/pitch). `ADDFB`
+  legacy sigue siendo XRGB8888 con `bpp=32`.
 - **Límites honestos:** un solo CRTC/connector/plano primario a pantalla
-  completa; sin cursor, plano overlay, flip asíncrono, modifiers, PRIME
-  dma-buf, syncobj, leases ni fences. El flip sigue siendo síncrono (el evento
-  se encola al completar) y los ids históricos de CRTC/connector/encoder se
-  mantienen en 1.
+  completa; sin cursor, plano overlay, flip asíncrono, modifiers con tiling,
+  syncobj, leases ni fences. El flip sigue siendo síncrono (el evento se encola
+  al completar) y los ids históricos de CRTC/connector/encoder se mantienen en 1.
 
 ## Guía de uso
 
@@ -154,3 +169,43 @@ carácter están en
 [05 — VFS y descriptores](../05-vfs-y-descriptores.md#nodos-de-carácter-dinámicos-y-devdricard0);
 la tabla de módulos del crate, en
 [03 — arquitectura](../../03-arquitectura.md#módulos).
+
+## Escritorio, VT y GOP (2026-12-19)
+
+- **Backend GOP/simple-framebuffer:** si no hay virtio-gpu, `select_backend()`
+  usa `SimpleFramebufferBackend` cuando `gfx::fbcon` registró el framebuffer
+  UEFI (`scanout_geometry`). Los dumb buffers viven en memoria normal y cada
+  `SETCRTC`/`PAGE_FLIP`/commit atómico (y `DIRTYFB` por clips) copia el
+  rectángulo visible al framebuffer de firmware mediante `fbcon::blit_rect`;
+  DPMS off lo borra a negro. El backend conserva toda la semántica del backend
+  de memoria (GEM/PRIME, propiedades, blobs, cursor).
+- **Plano cursor y LUT:** se exponen dos planos (`PRIMARY_PLANE_ID=2`,
+  `CURSOR_PLANE_ID=3`); el cursor acepta `ARGB8888`/`XRGB8888` con
+  `CRTC_X/Y` como hotspot y `CRTC_W/H` como tamaño. `GAMMA_LUT_SIZE`/
+  `DEGAMMA_LUT_SIZE` valen 256 y los blobs `GAMMA_LUT`/`DEGAMMA_LUT` de
+  1536 B se validan y guardan (no se aplican aún al scanout software). También
+  se implementan los ioctls legacy `MODE_GETGAMMA`/`MODE_SETGAMMA` con una rampa
+  de 256 entradas RGB por CRTC (`DrmModeCrtcLut`, 32 B).
+- **IN_FORMATS/EDID/DPMS:** el plano publica `IN_FORMATS` con el modificador
+  LINEAR para XRGB8888/ARGB8888; el conector publica `EDID` (blob 1.3 de
+  128 B sintetizado para el modo actual) y `DPMS`. El backend virtio-gpu
+  desactiva el scanout con DPMS off y lo reprograma al volver a On.
+- **Syncobj:** se implementan create/destroy/signal/reset/query/wait/
+  timeline_wait/timeline_signal/transfer con puntos monótonos síncronos; la
+  exportación/importación como sync_file y `EVENTFD` devuelven
+  `EOPNOTSUPP`. `DRM_CAP_SYNCOBJ`/`_TIMELINE` se anuncian a 1.
+- **DIRTYFB parcial:** los clips se decodifican en los ioctls y el backend
+  virtio-gpu hace `TRANSFER_TO_HOST_2D`+`RESOURCE_FLUSH` por rectángulo; el
+  backend GOP copia solo los clips.
+- **VT y master:** `console::set_console_vt_active` notifica a un hook
+  registrado por DRM que revoca el master (`revoke_master`) y vacía la cola de
+  teclado pendiente. El compositor antiguo pierde los ioctls privilegiados y
+  puede volver a adquirir master con `SET_MASTER` al retomar su VT; un nuevo
+  abridor de `card0` también puede ser master mientras no haya otro.
+- **Sysfs/DRM:** el hook de `sysfs` publica el conector como
+  `card0-<Tipo>-<id>` con `status`, `modes`, `edid` binario, `enabled`,
+  `dpms`, `uevent` (`HOTPLUG=1`) y enlace de clase; `/sys/class/tty/tty0/active`
+  refleja el VT activo real.
+- **Límites:** el cursor no se compone en scanout software; no hay hotplug
+  dinámico de conectores ni modo múltiple; sync_file/eventfd de syncobj y
+  `DMA_BUF_IOCTL_SYNC` (manejado en `syscall/io.rs`) quedan como deuda.

@@ -19,11 +19,13 @@
 //! and releases it on `munmap`, `exec` and `exit`.
 
 pub(crate) mod backend;
+mod dma_buf;
 pub(crate) mod events;
 pub(crate) mod file;
 pub(crate) mod ioctl;
 mod memory;
 pub(crate) mod props;
+mod sysfs_hooks;
 mod virtio;
 
 #[cfg(test)]
@@ -65,14 +67,40 @@ pub fn init() -> KernelResult<()> {
     log_kind(backend.kind());
     let node: Arc<dyn CharDevice> = Arc::new(DrmNode::new(Arc::clone(&backend)));
     devfs::register_char_device("dri/card0", DRM_MAJOR, DRM_MINOR, node)?;
-    let render: Arc<dyn CharDevice> = Arc::new(DrmNode::new_render(backend));
+    let render: Arc<dyn CharDevice> = Arc::new(DrmNode::new_render(Arc::clone(&backend)));
     if let Err(error) =
         devfs::register_char_device("dri/renderD128", DRM_MAJOR, DRM_RENDER_MINOR, render)
     {
         let _ = devfs::unregister_char_device("dri/card0");
         return Err(error);
     }
+    sysfs_hooks::install(&backend);
     Ok(())
+}
+
+/// Fall back to the firmware GOP/simple-framebuffer backend when no
+/// virtio-gpu device exists (real UEFI hardware, bochs/VGA firmware scanout).
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn select_framebuffer_backend() -> Arc<dyn DrmBackendOps> {
+    use kernel_core::console::Console;
+    match crate::gfx::fbcon::scanout_geometry() {
+        Some((width, height, _stride)) => {
+            let console = &crate::console::EARLY_CONSOLE;
+            console.write_str("kernel: simpledrm ok width=");
+            console.write_u64(u64::from(width));
+            console.write_str(" height=");
+            console.write_u64(u64::from(height));
+            console.write_str("\n");
+            Arc::new(backend::SimpleFramebufferBackend::new(width, height))
+        }
+        None => choose_backend(None),
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+#[allow(dead_code)]
+fn select_framebuffer_backend() -> Arc<dyn DrmBackendOps> {
+    choose_backend(None)
 }
 
 /// Selection result independent from the probe: a missing device keeps the
@@ -97,11 +125,11 @@ fn select_backend() -> Arc<dyn DrmBackendOps> {
         }
         Err(KernelError::NotFound) => {
             crate::console::EARLY_CONSOLE.write_str("kernel: virtio-gpu none\n");
-            choose_backend(None)
+            select_framebuffer_backend()
         }
         Err(_) => {
             crate::console::EARLY_CONSOLE.write_str("kernel: virtio-gpu error\n");
-            choose_backend(None)
+            select_framebuffer_backend()
         }
     }
 }

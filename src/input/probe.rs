@@ -6,15 +6,17 @@
 //! `VIRTIO_F_VERSION_1`, programs one event queue backed by a contiguous DMA
 //! window, and reads the configuration selectors into [`InputInfo`].
 //!
-//! Limits: one queue, one device, polling only, no packed rings, no IOMMU and
+//! Limits: one queue per device, polling only, no packed rings, no IOMMU and
 //! no MSI-X. The DMA window is never freed because `DmaBuffer` has no release
 //! path yet; a failed probe leaks its frames for the kernel lifetime.
+
+use alloc::vec::Vec;
 
 use kernel_core::dma::DmaBuffer;
 use kernel_core::mem::PhysAddr;
 use kernel_core::mmio::MmioRegion;
 use kernel_core::{KernelError, KernelResult};
-use kernel_drivers::pci::{Bar, LegacyPciConfig, MAX_DEVICE, PciAddress, PciConfig};
+use kernel_drivers::pci::{Bar, LegacyPciConfig, PciAddress, PciConfig};
 use kernel_drivers::virtio::feature as virtio_feature;
 use kernel_drivers::virtio::{VirtioQueue, status};
 use kernel_drivers::virtio_input::{
@@ -25,48 +27,28 @@ use kernel_drivers::virtio_pci_modern::{
     ModernVirtioPci, VirtioPciCapability, VirtioPciCaps, common,
 };
 
-use super::evdev::{ABS_CNT, EV_SND, InputAbsInfo, PROP_BITS_BYTES};
+use super::evdev::{ABS_CNT, EV_FF, EV_SND, InputAbsInfo, PROP_BITS_BYTES};
 use super::queue::{ModernInputQueue, ModernNotifier, RingLayout, choose_queue_size};
 use super::{InputDevice, InputInfo, MAX_NAME_BYTES};
 use crate::mmio_mapper::ActivePageTablesMapper;
 
 /// PCI bus scanned for the modern virtio-input function (q35 root bus).
-const PCI_BUS: u8 = 0;
 /// PCI command register offset.
 const PCI_COMMAND: u16 = 0x04;
 /// PCI command: respond to memory-space accesses.
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 /// PCI command: become a bus master (needed for DMA).
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
-/// `0xffff` is the "no device" vendor id.
-const PCI_NO_VENDOR: u16 = 0xffff;
-
 /// Virtio feature bits requested by this driver: modern transport only.
 const INPUT_DRIVER_FEATURES: u64 = virtio_feature::VERSION_1;
 
-/// Locate `1af4:1052` on bus 0.
-fn find_modern_input(config: &LegacyPciConfig) -> KernelResult<PciAddress> {
-    for device in 0..=MAX_DEVICE {
-        let first = PciAddress::new(PCI_BUS, device, 0)?;
-        if config.vendor_id(first)? == PCI_NO_VENDOR {
-            continue;
-        }
-        let functions = if config.header_type(first)? & 0x80 != 0 {
-            8
-        } else {
-            1
-        };
-        for function in 0..functions {
-            let address = PciAddress::new(PCI_BUS, device, function)?;
-            if config.vendor_id(address)? != virtio_input::PCI_VENDOR_ID {
-                continue;
-            }
-            if config.device_id(address)? == virtio_input::PCI_DEVICE_ID_MODERN {
-                return Ok(address);
-            }
-        }
-    }
-    Err(KernelError::NotFound)
+/// Locate every `1af4:1052` function in the PCI hierarchy.
+fn find_modern_inputs() -> KernelResult<Vec<PciAddress>> {
+    let devices = crate::pci::find_all(|device| {
+        device.vendor == virtio_input::PCI_VENDOR_ID
+            && device.device == virtio_input::PCI_DEVICE_ID_MODERN
+    })?;
+    Ok(devices.into_iter().map(|device| device.address).collect())
 }
 
 /// Enable memory-space decoding and bus mastering.
@@ -227,6 +209,7 @@ fn read_info(transport: &mut ModernVirtioPci<MmioRegion>) -> KernelResult<InputI
     info.sw_bits_len = read_bits_into(&mut reader, ev::SW, &mut info.sw_bits);
     info.led_bits_len = read_bits_into(&mut reader, ev::LED, &mut info.led_bits);
     info.snd_bits_len = read_bits_into(&mut reader, EV_SND, &mut info.snd_bits);
+    info.ff_bits_len = read_bits_into(&mut reader, EV_FF, &mut info.ff_bits);
     if let Ok(ids) = read_devids(&mut reader) {
         info.ids = ids;
     }
@@ -251,10 +234,9 @@ fn read_info(transport: &mut ModernVirtioPci<MmioRegion>) -> KernelResult<InputI
     Ok(info)
 }
 
-/// Probe the modern virtio-input function.
-pub(super) fn probe() -> KernelResult<(InputDevice, InputInfo)> {
+/// Probe one modern virtio-input function.
+fn probe_at(address: PciAddress) -> KernelResult<(InputDevice, InputInfo)> {
     let mut config = LegacyPciConfig;
-    let address = find_modern_input(&config)?;
 
     let caps = VirtioPciCaps::discover(&mut config, address)?;
     validate_caps(&caps)?;
@@ -321,4 +303,32 @@ pub(super) fn probe() -> KernelResult<(InputDevice, InputInfo)> {
     let mut ring = ModernInputQueue::new(notifier, dma, layout)?;
     ring.publish_all()?;
     Ok((InputDevice { virtio, ring }, info))
+}
+
+/// Probe every modern virtio-input function on bus 0.
+///
+/// A single broken function does not hide the others; the first probe error
+/// is returned only when no device could be initialized.
+pub(super) fn probe_all() -> KernelResult<Vec<(InputDevice, InputInfo)>> {
+    let addresses = find_modern_inputs()?;
+    let mut devices = Vec::new();
+    let mut first_error = None;
+    for address in addresses {
+        match probe_at(address) {
+            Ok(device) => devices.push(device),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    if devices.is_empty() {
+        Err(match first_error {
+            Some(error) => error,
+            None => KernelError::NotFound,
+        })
+    } else {
+        Ok(devices)
+    }
 }

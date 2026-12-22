@@ -27,6 +27,7 @@
 //! are woken when the timer or a syscall hook drains the NIC with activity.
 
 mod cred;
+mod exec_prep;
 mod exit;
 mod file_caps;
 mod fork;
@@ -56,6 +57,7 @@ pub use cred::{
     current_credentials, current_credentials_or_root, current_egid, current_euid, current_fsgid,
     current_fsuid, current_gid, current_uid, set_credentials_of, set_current_credentials,
 };
+pub(crate) use exec_prep::prepare_exec_threads;
 pub use exit::{exit, exit_group};
 pub use file_caps::{
     ExecImage, FileCapability, apply_exec_credentials, apply_exec_credentials_current,
@@ -64,7 +66,11 @@ pub use fork::{clone_thread, fork, fork_with_stack, fork_with_stack_namespace};
 pub use fpu::reset_fpu_for_exec;
 pub use futex::FutexKey;
 pub(crate) use futex::{block_on_futex, wake_futex};
+pub(crate) use mm::MEM_LOCK;
+#[cfg(not(test))]
+pub(crate) use mm::fault_in_user_range;
 pub use mm::{brk, mmap, mprotect, munmap};
+pub(crate) use mm::{fault_in_user_range_try, madvise_drop};
 #[cfg(test)]
 pub(crate) use pending::PENDING_TEST_LOCK;
 pub(crate) use pending::signal_wait_siginfo;
@@ -73,9 +79,10 @@ pub(crate) use pending::{
     PipeWaiter, block_on_console_read, block_on_epoll, block_on_eventfd_read, block_on_flock,
     block_on_inotify_read, block_on_net_accept, block_on_net_read, block_on_pipe_read,
     block_on_pipe_write, block_on_poll, block_on_pty_read, block_on_pty_write,
-    block_on_signalfd_read, block_on_timerfd_read, block_on_vfork, completion_active,
-    wake_eventfd_waiters, wake_flock_waiters, wake_inotify_waiters, wake_net_waiters,
-    wake_pipe_waiters, wake_poll_waiters, wake_pty_waiters, wake_vfork_waiters,
+    block_on_record_lock, block_on_select, block_on_signalfd_read, block_on_timerfd_read,
+    block_on_vfork, completion_active, wake_eventfd_waiters, wake_flock_waiters,
+    wake_inotify_waiters, wake_net_waiters, wake_pipe_waiters, wake_poll_waiters, wake_pty_waiters,
+    wake_vfork_waiters,
 };
 pub use robust::{ROBUST_LIST_HEAD_SIZE, RobustList, current_robust_list, set_current_robust_list};
 pub use sched::{on_page_fault, on_syscall_exit, on_timer, preemptions, yield_current};
@@ -89,20 +96,24 @@ pub(crate) use seccomp::{
 };
 pub use session::{current_pgid, current_sid, pgid_of, setpgid, setsid, sid_of};
 pub use signal::{
-    SigTimedWaitOutcome, begin_sigsuspend, begin_sigtimedwait, current_sig_blocked,
+    SigTimedWaitOutcome, SignalStatus, begin_sigsuspend, begin_sigtimedwait, current_sig_blocked,
     current_sig_pending, pending_signal_for_slot, pid_exists, reset_signals_for_exec,
     send_console_signal, send_signal, set_current_sig_blocked, set_signal_action, signal_action,
-    signal_blocked_or_ignored, signal_mask_after, take_pending_signal_for_slot, tgkill,
-    try_pending_signal_for_slot,
+    signal_blocked_or_ignored, signal_mask_after, signal_status_for_pid,
+    take_pending_signal_for_slot, tgkill, try_pending_signal_for_slot,
 };
 pub use signal::{current_altstack, set_current_altstack};
+pub(crate) use table::rlimit_cur_for_slot;
 pub use table::{
-    ALTSTACK_SS_DISABLE, AltStack, Cwd, ProcessInfo, current_brk, current_cwd, current_fs_base,
-    current_fs_root, current_index, current_mmap_base, current_pid, current_ppid,
-    current_resource_slot, current_root, current_tgid, current_umask, init, process_info,
-    process_snapshot, set_current_brk, set_current_clear_child_tid, set_current_cwd,
-    set_current_fs_base, set_current_fs_root, set_current_mmap_base, set_current_root,
-    set_current_umask,
+    ALTSTACK_SS_DISABLE, AltStack, Cwd, DEFAULT_RLIMITS, ProcessInfo, RLIM_INFINITY, RLIMIT_AS,
+    RLIMIT_CORE, RLIMIT_COUNT, RLIMIT_CPU, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_LOCKS, RLIMIT_MEMLOCK,
+    RLIMIT_MSGQUEUE, RLIMIT_NICE, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_RSS, RLIMIT_RTPRIO,
+    RLIMIT_RTTIME, RLIMIT_SIGPENDING, RLIMIT_STACK, account_system_nanos, cpu_time_ns, current_brk,
+    current_cwd, current_fs_base, current_fs_root, current_index, current_mmap_base, current_pid,
+    current_ppid, current_resource_slot, current_rlimit, current_root, current_tgid, current_umask,
+    cwd_of, fs_root_of, init, process_info, process_snapshot, process_table_ready, set_current_brk,
+    set_current_clear_child_tid, set_current_cwd, set_current_fs_base, set_current_fs_root,
+    set_current_mmap_base, set_current_rlimit, set_current_root, set_current_umask,
 };
 pub(crate) use tty::{
     clear_current_tty, current_is_session_leader, current_tty, pgrp_in_session, set_current_tty,
@@ -114,16 +125,15 @@ pub use waitid::{SIGINFO_SIZE, waitid};
 #[cfg(test)]
 pub(crate) use waitid::{WaitIdEvent, WaitIdOutcome, waitid_siginfo, waitid_test};
 
-/// Maximum number of processes, including PID 1.
+/// Maximum number of tasks (processes and `CLONE_THREAD` threads), including
+/// PID 1.
 ///
-/// 32 slots leave headroom for systemd, journald and udevd with its workers.
-/// PID 1 occupies slot 0; every slot owns a heap-backed kernel stack. The
-/// static pool in `kernel-core` has one stack per child slot, so its
-/// `CHILD_STACK_PROCESS_LIMIT` must match this constant.
-pub const MAX_PROCESSES: usize = 32;
-
-const _: () =
-    assert!(MAX_PROCESSES == kernel_core::arch::x86_64::syscall::CHILD_STACK_PROCESS_LIMIT);
+/// Every thread is a scheduling slot, so the old 256-slot table was exhausted
+/// by desktop sessions, browsers and build jobs. 2048 slots are backed by the
+/// same lazily allocated structures as before (process slots, kernel stacks,
+/// VMAs and descriptor tables on the heap) and freed slots are reused by the
+/// next `fork`/`clone`. PID 1 occupies slot 0.
+pub const MAX_PROCESSES: usize = 2048;
 
 /// Slot index of the current process without requiring a successfully
 /// initialized process table.
@@ -150,30 +160,33 @@ pub(crate) fn current_slot_lenient() -> usize {
 ///
 /// Used by `seccomp(SECCOMP_FILTER_FLAG_TSYNC)` without holding `PROCESSES`
 /// while the seccomp state table is updated.
-pub(crate) fn current_tgid_slots() -> ([usize; MAX_PROCESSES], usize) {
+pub(crate) fn current_tgid_slots() -> kernel_core::KernelResult<alloc::vec::Vec<usize>> {
     let table = table::PROCESSES.lock();
-    let mut slots = [0usize; MAX_PROCESSES];
-    let mut count = 0usize;
+    let mut slots = alloc::vec::Vec::new();
+    slots
+        .try_reserve_exact(1)
+        .map_err(|_| kernel_core::KernelError::NoMemory)?;
     let Some(tgid) = table
         .slots
         .get(table.current)
         .and_then(|slot| slot.as_ref())
         .map(|process| process.tgid)
     else {
-        slots[0] = table.current;
-        return (slots, 1);
+        slots.push(table.current);
+        return Ok(slots);
     };
     for (index, slot) in table.slots.iter().enumerate() {
-        if slot.as_ref().is_some_and(|process| process.tgid == tgid) && count < MAX_PROCESSES {
-            slots[count] = index;
-            count += 1;
+        if slot.as_ref().is_some_and(|process| process.tgid == tgid) {
+            slots
+                .try_reserve(1)
+                .map_err(|_| kernel_core::KernelError::NoMemory)?;
+            slots.push(index);
         }
     }
-    if count == 0 {
-        slots[0] = table.current;
-        count = 1;
+    if slots.is_empty() {
+        slots.push(table.current);
     }
-    (slots, count)
+    Ok(slots)
 }
 
 /// Size of each process kernel stack.
@@ -190,8 +203,9 @@ pub const KERNEL_STACK_SIZE: usize = 128 * 1024;
 const _: () = assert!(KERNEL_STACK_SIZE >= 128 * 1024);
 const _: () = assert!(KERNEL_STACK_SIZE.is_multiple_of(16));
 
-/// Capacity of the inline per-process working directory.
-pub const CWD_MAX: usize = 256;
+/// Maximum length of a per-process working directory or logical root
+/// (`PATH_MAX` on Linux x86_64).
+pub const CWD_MAX: usize = 4096;
 /// Default file-creation mask, matching a conventional root umask.
 pub const DEFAULT_UMASK: u32 = 0o022;
 
@@ -219,7 +233,7 @@ pub(crate) mod test_support {
     use super::signal::{
         DeliveryOutcome, deliver_pending, reset_action_leaders, set_action_leader,
     };
-    use super::table::{AltStack, Cwd, PROCESSES, Process, ProcessTable};
+    use super::table::{AltStack, Cwd, DEFAULT_RLIMITS, PROCESSES, Process, ProcessTable};
 
     /// Serializes tests that temporarily mutate the global process table.
     pub(crate) static TABLE_TEST_LOCK: SpinLock<()> = SpinLock::new(());
@@ -244,6 +258,8 @@ pub(crate) mod test_support {
             fs_base: 0,
             fpu: fpu::default_state(),
             vruntime: 0,
+            utime_ns: 0,
+            stime_ns: 0,
             weight: NICE_0_LOAD,
             brk: 0x0060_0000,
             mmap_base: USER_STACK_BOTTOM,
@@ -256,6 +272,7 @@ pub(crate) mod test_support {
             altstack: AltStack::disabled(),
             umask: DEFAULT_UMASK,
             cred: Credentials::root(),
+            limits: DEFAULT_RLIMITS,
             robust_list: RobustList::EMPTY,
             exit_status: 0,
         }
@@ -358,6 +375,14 @@ pub(crate) mod test_support {
     pub(crate) fn set_continue_pending(slot: usize) {
         if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
             process.continue_pending = true;
+        }
+    }
+
+    /// Set accumulated user and system CPU nanoseconds of a fake slot.
+    pub(crate) fn set_cpu_time_ns(slot: usize, user_ns: u64, system_ns: u64) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.utime_ns = user_ns;
+            process.stime_ns = system_ns;
         }
     }
 

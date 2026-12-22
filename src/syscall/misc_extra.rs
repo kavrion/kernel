@@ -10,7 +10,7 @@ use kernel_abi::Errno;
 use kernel_fs::path::MAX_PATH_LEN;
 
 use super::fs::{decode_dirfd, resolve_dirfd, resolve_dirfd_nofollow};
-use super::user::{read_user, user_cstr, user_slice, user_slice_mut};
+use super::user::{read_user, user_cstr, user_slice, user_slice_mut, write_user};
 
 /// Maximum key type/description length accepted by `add_key` validation.
 const MAX_KEY_TYPE_LEN: usize = 64;
@@ -185,6 +185,70 @@ pub(super) fn sys_rseq(ptr: u64, len: u64, flags: u64, _sig: u64) -> i64 {
         return Errno::EFAULT.as_i64();
     }
     Errno::EOPNOTSUPP.as_i64()
+}
+
+/// `ioperm(from, num, turn_on)`: x86 I/O permission bitmap is not modelled.
+///
+/// Validate the port range first (Linux rejects an overflowing or out-of-range
+/// request with `EINVAL`) and then report `EPERM`: without `CAP_SYS_RAWIO`
+/// Linux reports the same errno, and this kernel keeps the call honestly
+/// refused even for privileged callers because no TSS I/O bitmap exists.
+pub(super) fn sys_ioperm(from: u64, num: u64, _turn_on: u64) -> i64 {
+    const IO_BITMAP_BITS: u64 = 65_536;
+    let Some(end) = from.checked_add(num) else {
+        return Errno::EINVAL.as_i64();
+    };
+    if end <= from || end > IO_BITMAP_BITS {
+        return Errno::EINVAL.as_i64();
+    }
+    Errno::EPERM.as_i64()
+}
+
+/// Linux NUMA policy constants used by `get_mempolicy`.
+const MPOL_DEFAULT: i32 = 0;
+const MPOL_F_NODE: u32 = 1;
+const MPOL_F_ADDR: u32 = 2;
+const MPOL_F_MEMS_ALLOWED: u32 = 4;
+/// Largest nodemask accepted by this stub (Linux `MAX_NUMNODES` is 1024).
+const MAX_NODEMASK_BITS: u64 = 1024;
+
+/// `get_mempolicy(mode, nodemask, maxnode, addr, flags)`.
+///
+/// The kernel exposes a single memory node with the default policy. Mode and
+/// nodemask reflect that single-node view: `mode` is `MPOL_DEFAULT`, the
+/// default-policy nodemask is empty, and `MPOL_F_MEMS_ALLOWED` sets node 0.
+/// Bad flags, oversize masks and invalid user pointers return the Linux errno.
+pub(super) fn sys_get_mempolicy(
+    mode_ptr: u64,
+    nodemask_ptr: u64,
+    maxnode: u64,
+    _addr: u64,
+    flags: u64,
+) -> i64 {
+    let Ok(flags) = u32::try_from(flags) else {
+        return Errno::EINVAL.as_i64();
+    };
+    let known = MPOL_F_NODE | MPOL_F_ADDR | MPOL_F_MEMS_ALLOWED;
+    if flags & !known != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    if maxnode > MAX_NODEMASK_BITS {
+        return Errno::EINVAL.as_i64();
+    }
+    if mode_ptr != 0 && write_user(mode_ptr, MPOL_DEFAULT) != 0 {
+        return Errno::EFAULT.as_i64();
+    }
+    if nodemask_ptr != 0 && maxnode != 0 {
+        let bytes = usize::try_from(maxnode.div_ceil(8)).unwrap_or(usize::MAX);
+        let Some(mask) = user_slice_mut(nodemask_ptr, bytes) else {
+            return Errno::EFAULT.as_i64();
+        };
+        mask.fill(0);
+        if flags & MPOL_F_MEMS_ALLOWED != 0 {
+            mask[0] = 1;
+        }
+    }
+    0
 }
 
 #[cfg(test)]

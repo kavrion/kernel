@@ -34,8 +34,9 @@ de eventfd) que `epoll` usa para detectar actividad nueva sin una época global;
 el resto de descriptores usa `None` y se apoya en transiciones de readiness.
 Un `poll`/`ppoll` sin descriptores listos valida el deadline y bloquea el proceso
 con
-`Pending::Poll`; `ppoll` ignora la máscara de señales. Un `epoll_create1` crea
-un `FdObject::Epoll` con una lista de intereses `(fd, events, data, token)`; el
+`Pending::Poll`; `ppoll` ignora la máscara de señales. `epoll_create(size)`
+(213) exige `size > 0` y delega en `epoll_create1(0)`, que crea un
+`FdObject::Epoll` con una lista de intereses `(fd, events, data, token)`; el
 token es el de vida del slot (`fd_slot_token`), de modo que un fd cerrado y
 reutilizado no hereda el interés viejo: `epoll_ctl` purga la entrada obsoleta
 antes de `ADD`/`DEL`/`MOD` y `epoll_collect` la descarta al encontrar otro
@@ -94,13 +95,14 @@ y ambos coinciden, también tras remontar `/mnt`.
 
 ## Red y multiplexación
 
-Los sockets viven en `kernel/src/net.rs` y `kernel/src/net/tcp_socket.rs`; la
-pila (`kernel-net::NetStack`) no conoce procesos. El puente es
+Los sockets viven en `kernel/src/net.rs`, `kernel/src/net/tcp_socket.rs` y
+`kernel/src/net/icmp_socket.rs` (ICMP ping/raw); la pila (`kernel-net::NetStack`)
+no conoce procesos. El puente es
 `Pending::NetRead`:
 
-- `read` sobre `FdObject::Socket` llama a `NetSocket::read`. UDP intenta extraer
-  un datagrama (filtrando por peer si el socket está conectado); TCP devuelve
-  bytes, 0 tras FIN/RST o `WouldBlock` si aún no hay datos. Sin datos, el
+- `read` sobre `FdObject::Socket` llama a `NetSocket::read`. UDP/ICMP intentan
+  extraer un datagrama (filtrando por peer o id si el socket está conectado);
+  TCP devuelve bytes, 0 tras FIN/RST o `WouldBlock` si aún no hay datos. Sin datos, el
   syscall guarda `Pending::NetRead { socket, ptr, len, from }`, marca el proceso
   `Blocked` y devuelve 0. El `Arc<NetSocket>` mantiene vivo el socket aunque se
   cierre el descriptor o se haga `fork` durante la espera.
@@ -112,28 +114,45 @@ pila (`kernel-net::NetStack`) no conoce procesos. El puente es
   activo. Reintenta la lectura sin drenar la NIC (`completion_active` evita un
   `net::poll` anidado); si sigue vacío, vuelve a `Blocked`, y una señal
   entregable cancela con `-EINTR`.
-- `send`/`sendto`/`write` no duermen: UDP reintenta un ARP pendiente con un
-  número acotado de drenajes y devuelve `-EAGAIN` si no se resuelve; TCP envía
-  como mucho un MSS y devuelve los bytes aceptados. `sendto` sobre TCP escribe
-  en el stream conectado si `sockaddr` es nulo y devuelve `-EISCONN` si no.
-  `sendto`/`recvfrom` exigen `flags == 0`; `MSG_DONTWAIT` no está soportado.
-- `setsockopt` (54) y `getsockopt` (55) cubren `SOL_SOCKET` (`SO_ERROR`,
-  `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`, `SO_ACCEPTCONN`, `SO_PASSCRED`,
-  `SO_PASSRIGHTS`, buffers/timeouts, timestamps OLD/NEW y
-  `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`), `IPPROTO_IP`/`IPPROTO_TCP` y
+- `send`/`sendto`/`write` no duermen salvo `SO_SNDTIMEO`/backpressure: UDP e
+  ICMP reintentan un ARP pendiente con un número acotado de drenajes y
+  devuelven `-EAGAIN` si no se resuelve; TCP acepta bytes en la cola de envío
+  de la pila (128 KiB o `SO_SNDBUF`) y devuelve la escritura parcial/`-EAGAIN`
+  si está llena. ICMP ping (`SOCK_DGRAM`) reescribe el id y el checksum en el
+  kernel; `SOCK_RAW` exige `CAP_NET_RAW` y entrega/recibe la cabecera IPv4
+  completa. `sendto` sobre TCP escribe en el stream conectado si `sockaddr` es
+  nulo y devuelve `-EISCONN` si no. `MSG_DONTWAIT`/`MSG_NOSIGNAL` se aceptan
+  en envío; en recepción `MSG_DONTWAIT` devuelve `-EAGAIN` y `MSG_PEEK` copia
+  TCP sin consumir. `SO_RCVTIMEO`/`SO_SNDTIMEO` se almacenan y acotan las
+  esperas (la recepción bloqueante con timeout usa un bucle acotado de poll).
+- `setsockopt` (54) y `getsockopt` (55) cubren `SOL_SOCKET` (`SO_ERROR` que
+  devuelve y limpia el error asíncrono de TCP/UDP, `SO_TYPE`, `SO_DOMAIN`,
+  `SO_PROTOCOL`, `SO_ACCEPTCONN`, `SO_PASSCRED`, `SO_PEERCRED`,
+  `SO_PEERGROUPS` en `AF_UNIX`, `SO_PASSRIGHTS`, `SO_KEEPALIVE`,
+  `SO_RCVBUF`/`SO_SNDBUF` con `*BUFFORCE`, `SO_RCVTIMEO`/`SO_SNDTIMEO`,
+  `SO_BINDTODEVICE` con `CAP_NET_RAW` y validación `lo`/NIC activa,
+  `SO_PRIORITY` (0..=6 sin `CAP_NET_ADMIN`), timestamps OLD/NEW y
+  `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`), `IPPROTO_IP` (`IP_TOS` aplicado,
+  `IP_RECVTTL`/`IP_RETOPTS`/`IP_PKTINFO` almacenados), `IPPROTO_TCP`
+  (`TCP_NODELAY`, `TCP_KEEPIDLE`/`KEEPINTVL`/`KEEPCNT` aplicados a la pila) y
   `SOL_NETLINK` (`NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP`/
   `NETLINK_LIST_MEMBERSHIPS` y booleanas `PKTINFO`/`BROADCAST_ERROR`/
   `NO_ENOBUFS`/`LISTEN_ALL_NSID`/`CAP_ACK`/`EXT_ACK`/`GET_STRICT_CHK`). Validan
   tamaños y punteros (`-EINVAL`/`-EFAULT`),
   devuelven `-ENOPROTOOPT` para nivel/opción desconocidos y `-ENOTSOCK` para
   descriptores que no son socket; los filtros BPF se aceptan como no-op
-  estructural.
+  estructural. `SO_PRIORITY` se guarda sin qdisc; el timestamping de hardware
+  y la entrega de datos de `IP_RECVTTL`/`IP_RETOPTS`/`IP_PKTINFO` quedan
+  pendientes.
 
 `kernel::net::poll` drena la NIC una vez (consulta el used ring RX, procesa las
-tramas y encola datagramas o datos TCP). Devuelve `true` si procesó al menos
-una trama; en ese caso, tras soltar el lock de la pila, llama a
-`wake_net_waiters`, que marca `Runnable` los `Pending::NetRead`, `Poll` y
-`Epoll` afectados. Se invoca desde:
+tramas, ejecuta temporizadores TCP/ARP y el cliente DHCP de renovación) y
+devuelve `true` si hubo actividad; en ese caso, tras soltar el lock de la
+pila, llama a `wake_net_waiters`, que marca `Runnable` los
+`Pending::NetRead`/`NetAccept`, `Poll` y `Epoll` afectados. También
+`net/dhcp_runtime.rs` aplica leases nuevos a `NetConfig` y refresca el
+inventario rtnetlink; `net/route.rs` implementa mutaciones reales de
+enlace/address/route/neighbor. Se invoca desde:
 
 - `on_timer`, antes de tomar `PROCESSES`, para que un paquete que llega durante
   la preempción pueda despertar a un lector;
@@ -143,15 +162,20 @@ una trama; en ese caso, tras soltar el lock de la pila, llama a
   hasta que llega tráfico o vence un deadline de `poll`/`epoll`.
 
 `fd_poll` consulta `NetSocket::readable`/`writable` para `poll`/`ppoll` y
-`epoll_wait`: UDP informa de datagramas y de pila disponible; TCP de datos/EOF
-y de `Established`. La consulta de readiness drena la NIC fuera del completion,
+`epoll_wait`: UDP e ICMP informan de datagramas/mensajes y de pila disponible;
+TCP de datos/EOF y de `Established`. La consulta de readiness drena la NIC fuera del completion,
 de modo que un `poll` del usuario ve los paquetes ya recibidos. Un
 `Pending::NetRead` no tiene deadline propio: espera hasta datos, EOF o señal.
 `ppoll`/`epoll_pwait` siguen ignorando la máscara de señales.
 
-Limitaciones: la configuración es estática (`10.0.2.15/24`, gw `10.0.2.2`, DNS
-`10.0.2.3`), no hay `O_NONBLOCK` ni `MSG_DONTWAIT` generales para sockets UDP/TCP
-(UNIX y `accept4` sí los modelan). `sendmsg`/`recvmsg` cubren todas las familias:
+Limitaciones: la configuración de arranque es `10.0.2.15/24`, gw `10.0.2.2`, DNS
+`10.0.2.3` (DHCP o fallback), mutable por DHCP runtime/rtnetlink; el fichero
+`/etc/resolv.conf` no se reescribe en renovaciones; `O_NONBLOCK`/`SOCK_NONBLOCK` (y `fcntl(F_SETFL)`) y `MSG_DONTWAIT`
+se modelan en sockets IPv4 UDP/TCP, UNIX, ICMP, netlink y `accept4`. `SO_PEERGROUPS` devuelve los grupos
+suplementarios del peer `AF_UNIX`; `/proc/sys/net/ipv4/ping_group_range` (0644)
+lee y escribe `"<low> <high>"` en `0..=0x7fffffff` (por defecto `0 2147483647`,
+rango de Arch/systemd) y su escritura actualiza el rango efectivo para
+`SOCK_DGRAM` ICMP sin `CAP_NET_RAW`; `low > high` deshabilita esos sockets. `sendmsg`/`recvmsg` cubren todas las familias:
 en `AF_UNIX` `sendmsg` acepta `sockaddr_un` pathname/abstract o el peer
 conectado, encola streams y adjunta `SCM_RIGHTS` y credenciales al primer byte, mientras `recvmsg` instala los
 fds recibidos como referencias al mismo `FdObject` compartido del emisor
@@ -161,14 +185,25 @@ entregados, junto a `SCM_CREDENTIALS` y cmsgs de timestamp
 (`SO_TIMESTAMP*`, `SO_TIMESTAMPNS*`, `SO_TIMESTAMPING*` OLD/NEW); `socketpair`
 crea pares `AF_UNIX`. Las opciones incluyen `SO_RCVBUF`/`SO_SNDBUF` duplicados
 con topes, `*BUFFORCE` con `CAP_NET_ADMIN`, `SO_PASSPIDFD`, `SO_PEERCRED` en
-`AF_UNIX` y `SOL_NETLINK` ADD/DROP/LIST. TCP no retransmite, no estima RTT y
-usa una ventana fija. `recv` bloquea siempre salvo no-bloqueo y `send` no
-bloquea. Quedan pendientes `SCM_PIDFD`, los filtros BPF reales y el
-timestamping de hardware.
+`AF_UNIX` y `SOL_NETLINK` ADD/DROP/LIST. TCP es fiable (retransmisión/RTO, OOO,
+ventana del peer y `window scale` del peer, congestión mínima, keepalive,
+`TIME_WAIT` e ICMP errors) y anuncia el hueco libre de la cola RX (máximo
+65535) con ACK de actualización al drenar. `sendmsg` admite IPv4 TCP (escritura
+parcial por iovecs) y UDP. `recv` bloquea salvo `O_NONBLOCK`/`MSG_DONTWAIT`;
+`send` aplica backpressure/SO_SNDTIMEO y TCP acepta hasta el hueco de su cola
+de envío. Quedan pendientes `SCM_PIDFD`, filtros BPF reales, timestamping de
+hardware y un `Pending::NetRead` con deadline para `SO_RCVTIMEO` sin bucle de
+polling.
 
 ## futex privado y robust list
 
-`syscall/futex.rs` implementa el subconjunto mínimo:
+`syscall/futex.rs` implementa `WAIT`/`WAKE`, bitsets y las operaciones de
+prioridad heredada `FUTEX_LOCK_PI`/`FUTEX_LOCK_PI2`/`FUTEX_TRYLOCK_PI`/
+`FUTEX_UNLOCK_PI` (suficiente para que glibc cree mutex PI recursivos: la sonda
+de `pthread_mutex_init` usa `UNLOCK_PI` sobre palabra 0 y espera `EPERM`, no
+`ENOSYS`; `UNLOCK_PI` transfiere la propiedad al primer waiter bloqueado y
+`LOCK_PI` duerme con `Pending::Futex` en contienda). El resto del subconjunto
+mínimo:
 
 - `FUTEX_WAIT` valida `uaddr` con `read_user::<u32>` (ventana de usuario, sin
   desreferenciar fuera de ella), compara el valor con `val` y solo bloquea si
@@ -267,7 +302,9 @@ readiness. `TIOCGPTN`/`TIOCSPTLCK` gestionan el maestro; `TIOCSCTTY` asigna el
 par como terminal de control de la sesión y `TIOCNOTTY` lo retira. La E/S
 bloqueante usa `Pending::PtyRead/PtyWrite`; el wake marca también `Poll`/
 `Epoll`, que reevalúan readiness. Un `select`/`pselect6` traduce `fd_set` a
-`fd_poll` (no bloquea; `poll`/PTY blocking cubren la espera). Los layouts de
+`fd_poll` y espera en bucle acotado (drena NIC/entrada y duerme un tick)
+hasta que algún descriptor esté listo o venza el timeout; así lo usan
+`wget` y otras herramientas que esperan con `select(2)`. Los layouts de
 `termios`/`termios2` y los códigos `ioctl` están en
 `01-arranque-y-abi.md`.
 
@@ -313,11 +350,30 @@ pueda abrir su nodo.
 (reloj monótono calibrado en nanosegundos con frecuencia 1e9), meminfo, mounts,
 procesos, VMA, fds, `fdinfo`, cmdline, `exe` y `fd/N`;
 `/proc/self` es un alias de directorio al pid actual. Sin backend mantiene el
-árbol estático de fallback. `fdinfo` tiene un directorio dinámico y un fichero
+árbol estático de fallback. `/proc/<pid>/status` emite `CapInh`, `CapPrm`,
+`CapEff`, `CapBnd` y `CapAmb` (16 dígitos hex) desde las credenciales del PID;
+sin credenciales usa root para el PID 1 sintético y ceros para el resto, nunca
+`u64::MAX`. `/proc/<pid>/exe` (y `fd/N`) devuelve la ruta del
+ejecutable recortando el prefijo del root lógico del proceso, de modo que
+`readlink`, `realpath` y el seguimiento del symlink por el VFS funcionan dentro
+de un chroot (por ejemplo `/mnt/tmp/tool` se publica como `/tmp/tool`). El
+backend hereda cmdline/exe del padre en `fork`/`CLONE_THREAD` antes de
+`execve`, de modo que un hijo recién bifurcado sigue resolviendo
+`/proc/self/exe`, y poda entradas de PIDs muertos en su tabla de 256 comandos. `fdinfo` tiene un directorio dinámico y un fichero
 por descriptor con `pos:`, `flags:` (octal con prefijo 0), `mnt_id:`, `ino:` y
 `Pid:\t<pid>` para pidfds; el backend rellena `ProcFdInfo` y procfs solo
 formatea. Un fd cerrado no aparece y su `lookup` devuelve `-ENOENT`; el acceso
 directo con un descriptor inválido sigue siendo `-EBADF` en la capa `fd`.
+El árbol raíz incluye `/proc/loadavg` (`0.00 0.00 0.00 running/total last_pid`
+calculado del snapshot de procesos: `R`/`D` cuentan como running, el total y el
+mayor PID; con tabla vacía `1/1 <self_pid>`) y `/proc/kmsg` (0400 root) con el
+texto plano del ring del kernel (`ProcBackend::kmsg`). Las líneas
+`kernel: ...` del boot se capturan en `console/klog.rs` y se exponen también en
+`/dev/kmsg` con formato Linux `priority,seq,usec,flags;mensaje`; journald
+escucha el nodo con `epoll` y `O_NONBLOCK`, y `dmesg` usa `/dev/kmsg` o
+`syslog(2)` (103). `/proc/<pid>/stat` publica `utime`/`stime` en ticks
+`USER_HZ=100` desde la contabilidad del scheduler/dispatcher.
+
 Además de `oom_score`/`oom_score_adj`, procfs sirve nodos sintéticos de login:
 `/proc/<pid>/loginuid` (lectura `4294967295` si no se ha fijado, escritura
 decimal o `-1`, y `truncate(0)`; guarda el último pid escritor),
@@ -330,7 +386,9 @@ son aproximados o cero. `/proc/sys/kernel/hostname` y `domainname` leen y
 escriben el namespace UTS actual a través de métodos opcionales de
 `ProcBackend` (`hostname`/`domainname`/`set_hostname`/`set_domainname`); la
 escritura exige `CAP_SYS_ADMIN` y mantiene el fallback estático cuando no hay
-backend. Los enlaces mágicos `/proc/{self,pid}/ns/{mnt,uts}` se resuelven en el
+backend. `/proc/sys/net/ipv4/ping_group_range` (0644) valida `"<low> <high>"`
+en `0..=0x7fffffff` (`low > high` permitido) y delega en
+`ProcBackend::set_ping_group_range`. Los enlaces mágicos `/proc/{self,pid}/ns/{mnt,uts}` se resuelven en el
 VFS con `readlink` `mnt:[id]`/`uts:[id]`, `stat`/`lstat`,
 `access`/`faccessat`/`faccessat2` y `open` como descriptor de namespace para
 `setns`; `/proc/<pid>/ns` aparece en `readdir` con las entradas `mnt` y `uts`.
@@ -362,8 +420,10 @@ externo modifica el framebuffer.
 
 ## Límites de IPC, red y terminal
 
-- `futex` cubre `WAIT`/`WAKE` y bitsets privados con timeouts (`WAIT` relativo,
-  `WAIT_BITSET` absoluto); sin futex compartido entre procesos,
+- `futex` cubre `WAIT`/`WAKE`, bitsets privados con timeouts (`WAIT` relativo,
+  `WAIT_BITSET` absoluto) y PI `LOCK`/`UNLOCK`/`TRYLOCK`; faltan
+  `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI` para condvar PI y sin futex compartido
+  entre procesos,
   `REQUEUE`, `WAKE_OP` ni prioridad heredada. La robust list se guarda pero no
   se procesa en `exit`; los hilos del mismo `tgid` comparten dominio, pero dos
   procesos distintos no.
@@ -374,19 +434,22 @@ externo modifica el framebuffer.
   con `POLLPRI`; `ppoll`/`epoll_pwait` ignoran la máscara de señales. La
   familia `epoll` soporta `EPOLLET` (estado por registro y contador de
   pipe/eventfd) y `EPOLLONESHOT` (rearme por `EPOLL_CTL_MOD`); faltan
-  `epoll_create` (213), `EPOLLEXCLUSIVE` y anidamiento; `eventfd`, `timerfd`,
-  sockets, `pidfd` e inotify se pueden observar, y solo existen
-  `epoll_create1`, `epoll_ctl` y `epoll_wait`/`epoll_pwait`/`epoll_pwait2`.
+  `EPOLLEXCLUSIVE` y anidamiento; `eventfd`, `timerfd`, sockets, `pidfd` e
+  inotify se pueden observar, y existen `epoll_create`/`epoll_create1`,
+  `epoll_ctl` y `epoll_wait`/`epoll_pwait`/`epoll_pwait2`.
 - La red está limitada a una interfaz (virtio-net legacy o el fallback e1000e)
-  con configuración DHCP/estática de QEMU user-mode; faltan sockets ICMP
-  `SOCK_DGRAM`/`SOCK_RAW` (por eso `ping` falla) y el DNS externo no se puede
-  verificar en el entorno. `recv`/`read` bloquean con `Pending::NetRead` sin
-  `O_NONBLOCK` ni `MSG_DONTWAIT`; `send`/`write` no duermen y TCP acepta como
-  mucho un MSS. Hay `listen`/`accept`/`accept4`, `socketpair`, `sendmsg`/
-  `recvmsg` para todas las familias y `setsockopt`/`getsockopt` con timestamps,
-  credenciales y `SOL_NETLINK`; faltan retransmisión/RTO/ventana dinámica, `O_NONBLOCK`
-  general en UDP/TCP, IPv6, DHCP/DNS en kernel, `SCM_PIDFD`,
-  timestamps de hardware y filtros BPF reales. netlink cubre
+  con configuración DHCP/estática de QEMU user-mode; los sockets ICMP
+  `SOCK_DGRAM` (ping) y `SOCK_RAW` ya funcionan (`ping -c 1 127.0.0.1` y
+  `10.0.2.2` con usuario `x` y root), el rango de grupos se configura por
+  `/proc/sys/net/ipv4/ping_group_range` (`low > high` deniega sin
+  `CAP_NET_RAW`); quedan los errores ICMP completos y el DNS externo no se
+  puede verificar en el entorno. `recv`/`read` bloquean con `Pending::NetRead` salvo `O_NONBLOCK`/`MSG_DONTWAIT`
+  (también en UDP/TCP); `send`/`write` no duermen y TCP acepta como mucho un
+  MSS. Hay `listen`/`accept`/`accept4`, `socketpair`, `sendmsg`/`recvmsg` para
+  todas las familias (TCP/UDP `sendmsg` incluido) y `setsockopt`/`getsockopt`
+  con timestamps, credenciales y `SOL_NETLINK`; faltan retransmisión/RTO,
+  window scaling, reensamblado fuera de orden, IPv6, DHCP/DNS en kernel,
+  `SCM_PIDFD`, timestamps de hardware y filtros BPF reales. netlink cubre
   `ROUTE`/`KOBJECT_UEVENT`/`GENERIC` mínimo con rutas, vecinos, multicast,
   ACK/DONE (ACK con el `nlmsg_pid` del emisor), opciones booleanas y
   `NETLINK_PKTINFO`, `ROUTE`/`KOBJECT_UEVENT` con grupos 1/2/3,
@@ -414,3 +477,41 @@ externo modifica el framebuffer.
   `execve`. `/dev/pts/N` no aparece dinámicamente en readdir y no hay
   `siginfo` para las señales de control; el resto del ciclo (Ctrl-Z, `jobs`,
   `bg`, `fg`, Ctrl-C y `SIGWINCH`) está cubierto por `ptyjob`.
+
+## Superficies de escritorio en /proc y /sys (2026-12-19)
+
+- **/proc/<pid>:** añadidos `comm` (lectura/escritura, 15 B, también por
+  tarea), `statm`, `smaps` (resumen derivado de `maps` si el backend no da
+  contabilidad), `environ` (bloque vacío hasta que `execve` registre envp),
+  `auxv` (AT_PAGESZ/AT_CLKTCK/AT_NULL), `io` (ceros), `sched`, `task/<tid>/`
+  con `comm` y el resto de ficheros por hilo, y `mem` (lectura solo del propio
+  proceso vía `user_slice`; otro PID devuelve `EACCES`).
+- **/proc/<pid>/task:** `kernel::proc_backend` registra la pertenencia de
+  hilos en `inherit_command` (un hijo con `ppid` copiado del líder es un
+  `CLONE_THREAD`) y expone `thread_ids`/`thread_count`; `/proc/<pid>/stat` y
+  `status` publican el número real de hilos y `status` añade señales,
+  `Cpus_allowed` y conmutaciones de contexto.
+- **/proc global:** `/proc/stat` (cpu/cpu0 con ticks USER_HZ derivados del
+  reloj monótono y `cpu_time_ns` de los procesos, `btime`, `processes`,
+  `procs_running/blocked`), `/proc/cpuinfo`, `/proc/net/{dev,route,arp,tcp,
+  tcp6,udp,udp6,unix,protocols}` (dev/route/arp se construyen desde
+  `kernel_net::route_snapshot()`; tcp/udp/unix son cabeceras hasta que
+  `kernel-net` publique tablas de sockets).
+- **/proc/sys:** árbol ampliado a `kernel`, `kernel/random` (`boot_id`,
+  `uuid`, `entropy_avail`), `fs`, `fs/inotify`, `net/ipv4`, `net/core` y `vm`
+  con knobs numéricos escribibles (se guarda un override acotado), hostname/
+  domainname y `kernel.core_pattern` de cadena.
+- **Control de acceso:** `ProcBackend::check_process_access(pid, writable)` se
+  aplica antes de leer/escribir nodos por PID; el backend real permite al
+  propio proceso, a root/`CAP_SYS_PTRACE` o al mismo UID, y deniega el resto
+  con `EACCES`.
+- **/sys:** clases nuevas `sound`, `backlight`, `power_supply`, `thermal`,
+  `hwmon`, `leds`, `rfkill`; `/sys/firmware/efi`, `/sys/module`,
+  `/sys/bus/{pci,usb}/{devices,drivers}` y `/sys/devices/system/cpu/`
+  (`possible/present/online/kernel_max`, `cpu0/online`). `/sys/class/drm`
+  publica conectores con `status/modes/edid/enabled/dpms`; `/sys/class/input`
+  admite hasta 32 nodos y añade `capabilities/ff`.
+- **Teclado local a consola:** `kernel/src/input` traduce EV_KEY con el keymap
+  US y modificadores por dispositivo a una cola en `console.rs`
+  (`push_keyboard_input`/`pop_keyboard_input`); falta conectar esa cola al
+  lector de `syscall/io.rs` (ver deuda).

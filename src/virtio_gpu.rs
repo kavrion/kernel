@@ -32,7 +32,7 @@
 use kernel_core::dma::DmaBuffer;
 use kernel_core::mmio::MmioRegion;
 use kernel_core::{KernelError, KernelResult};
-use kernel_drivers::pci::{Bar, LegacyPciConfig, MAX_DEVICE, PciAddress, PciConfig};
+use kernel_drivers::pci::{Bar, LegacyPciConfig, PciAddress, PciConfig};
 use kernel_drivers::virtio::feature as virtio_feature;
 use kernel_drivers::virtio::{VirtioQueue, status};
 use kernel_drivers::virtio_gpu::protocol::{self, MAX_SCANOUTS, config};
@@ -49,16 +49,12 @@ pub(crate) use queue::ModernGpuQueue;
 use queue::{GpuQueueAdapter, GpuRingLayout, ModernNotifier, choose_queue_size};
 
 /// PCI bus scanned for the modern virtio-gpu function (q35 root bus).
-const PCI_BUS: u8 = 0;
 /// PCI command register offset.
 const PCI_COMMAND: u16 = 0x04;
 /// PCI command: respond to memory-space accesses.
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 /// PCI command: become a bus master (needed for DMA).
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
-/// `0xffff` is the "no device" vendor ID.
-const PCI_NO_VENDOR: u16 = 0xffff;
-
 /// Used-ring polls before a command is declared timed out.
 const GPU_POLL_LIMIT: u32 = 10_000_000;
 /// Virtio feature bits the driver supports: modern transport only.
@@ -71,29 +67,12 @@ pub(crate) const GPU_DRIVER_FEATURES: u64 = virtio_feature::VERSION_1;
 const DEFAULT_WIDTH: u32 = 1024;
 const DEFAULT_HEIGHT: u32 = 768;
 
-/// Locate `1af4:1050` on bus 0.
-fn find_modern_gpu(config: &LegacyPciConfig) -> KernelResult<PciAddress> {
-    for device in 0..=MAX_DEVICE {
-        let first = PciAddress::new(PCI_BUS, device, 0)?;
-        if config.vendor_id(first)? == PCI_NO_VENDOR {
-            continue;
-        }
-        let functions = if config.header_type(first)? & 0x80 != 0 {
-            8
-        } else {
-            1
-        };
-        for function in 0..functions {
-            let address = PciAddress::new(PCI_BUS, device, function)?;
-            if config.vendor_id(address)? != protocol::PCI_VENDOR_ID {
-                continue;
-            }
-            if config.device_id(address)? == protocol::PCI_DEVICE_ID_MODERN {
-                return Ok(address);
-            }
-        }
-    }
-    Err(KernelError::NotFound)
+/// Locate `1af4:1050` anywhere in the PCI hierarchy.
+fn find_modern_gpu() -> KernelResult<PciAddress> {
+    let device = crate::pci::find_first(|device| {
+        device.vendor == protocol::PCI_VENDOR_ID && device.device == protocol::PCI_DEVICE_ID_MODERN
+    })?;
+    Ok(device.address)
 }
 
 /// Enable memory-space decoding and bus mastering.
@@ -195,7 +174,7 @@ fn native_mode(display: &DisplayInfo) -> (u32, u32) {
 /// was found but its transport, DMA window or first `GET_DISPLAY_INFO` failed.
 pub(crate) fn probe() -> KernelResult<(VirtioGpu2D<ModernGpuQueue>, (u32, u32))> {
     let mut config = LegacyPciConfig;
-    let address = find_modern_gpu(&config)?;
+    let address = find_modern_gpu()?;
 
     // Capability discovery reads BARs through the standard write-all-ones
     // probe while memory decoding is still disabled, as the PCI layer expects.

@@ -86,8 +86,8 @@ El driver:
   del dispositivo, negocia features de driver 0 y no usa `FEATURES_OK` (no
   existe en legacy);
 - selecciona la cola 0, lee su tamaño máximo y publica el PFN del `DmaBuffer`
-  de 4 páginas (`phys >> 12`), reserva además un búfer bulk opcional de 8
-  páginas para peticiones de hasta 32 KiB, lee la capacidad en sectores de 512
+  de 4 páginas (`phys >> 12`), reserva además un búfer bulk opcional de hasta 256
+  páginas (1 MiB, con fallback 128/64/32/16/8) para peticiones de hasta 1 MiB, lee la capacidad en sectores de 512
   bytes y escribe `DRIVER_OK`;
 - usa un layout de cola dimensionado con el `Queue Size` del dispositivo. QEMU
   reporta 256 entradas para virtio-blk legacy y el transporte legacy no permite
@@ -100,7 +100,7 @@ El driver:
   `{type, reserved=0, sector}`, copia los datos solo en escritura, publica
   `avail.idx`, hace fence, notifica la cola 0 y hace polling del `used.idx`
   con un límite de 200M iteraciones (`spin_loop`), sin IRQ; el descriptor de
-  datos apunta al área inline de 4 KiB o al búfer bulk de 32 KiB;
+  datos apunta al área inline de 4 KiB o al búfer bulk de hasta 1 MiB;
 - interpreta el status `0=OK`, `1=IOERR`, `2=UNSUPP`;
 - `register_block_devices(capacity)` publica `vda` y las particiones primarias
   `vdaN` en devfs, con `vda` primero para que un disco sin tabla siga visible.
@@ -110,8 +110,8 @@ API pública: `init() -> KernelResult<(bus, device, capacity_sectors)>`
 `write_sectors(sector, &[u8])`, `capacity_sectors()` y
 `register_block_devices(capacity) -> KernelResult<Vec<String>>`, todas sobre
 `SpinLock<Option<VirtioBlk>>`. Las transferencias exigen múltiplos de 512 bytes
-y rango válido dentro de la capacidad; el máximo es 32 KiB (64 sectores) con el
-búfer bulk o 4 KiB (8 sectores) sin él, y `VirtioBlockDevice` trocea rangos
+y rango válido dentro de la capacidad; el máximo es 1 MiB (2048 sectores) con el
+búfer bulk completo (o el bulk menor conseguido) o 4 KiB (8 sectores) sin él, y `VirtioBlockDevice` trocea rangos
 mayores. El self-test de `init` lee el sector 0 y registra
 `kernel: virtio-blk sector0=<hex>` con sus primeros cuatro bytes; después el
 registro lee MBR/GPT y el driver no escribe nunca automáticamente.
@@ -155,11 +155,15 @@ F3 integra `libs/ext4-ro` como filesystem real de solo lectura:
   `ext4-ro` se compila como miembro del workspace raíz.
 - `VirtioBlockDevice` implementa `BlockDevice` sobre el driver global: 512
   bytes por bloque, valida múltiplo/overflow y trocea la lectura en peticiones
-  de hasta 32 KiB (64 sectores); el driver las reduce a 4 KiB si no pudo
+  de hasta 1 MiB (2048 sectores); el driver las reduce al bulk disponible o a 4 KiB si no pudo
   reservar el búfer bulk.
 - El adaptador `Ext4Device` de `kernel-fs` mantiene una caché de bloques de
-  4 KiB por montaje (512 entradas, 2 MiB) con read-ahead de 8 bloques (32 KiB)
-  e invalidación en `write_blocks`; cada `Ext4Inode` cachea su inodo parseado
+  4 KiB por montaje (512 entradas LRU, 2 MiB) con read-ahead de 8 bloques
+  (32 KiB), bypass directo para lecturas/escrituras >= 64 KiB y escritura
+  diferida en caché que `barrier` vuelca coalesciendo bloques contiguos al
+  final de cada operación; las mutaciones usan las APIs por inodo de
+  `ext4-ro` y la caché de directorios es perezosa (`Ready`/`Pending`); cada
+  `Ext4Inode` cachea su inodo parseado
   en un `InodeSlot` compartido por los handles vivos, actualizado tras
   `write`/`truncate`. Las lecturas normales de ficheros regulares por
   descriptor pasan por el page cache read-through de `kernel`
@@ -320,7 +324,8 @@ DHCP usa el mismo `NetStack` genérico y la configuración de QEMU user-mode
 identifica el driver activo; `kernel: net ok` indica pila publicada,
 `kernel: net none` que no hay NIC y `kernel: net error` que la inicialización
 falló. La pila (en `kernel-net`)
-resuelve ARP, responde ICMP echo, mantiene colas UDP de 16 datagramas/64 KiB y
+resuelve ARP, responde ICMP echo y ofrece sockets ICMP ping/raw (id/checksum
+en ping, cabecera IP en raw, loopback local), mantiene colas UDP de 16 datagramas/64 KiB y
 conexiones TCP activas y pasivas; `kernel/src/net.rs` añade `UdpSocket`/
 `TcpSocket`/`NetSocket`, puerto efímero, peer, listeners, handles aceptados y
 `Drop` que libera el puerto/handle.
@@ -349,25 +354,40 @@ mensajes/64 KiB, máximo 64 KiB por mensaje), trunca al buffer del receptor con
 derechos y las credenciales del primer byte; seqpacket los entrega por
 mensaje. Las lecturas que drenan capacidad llaman a `wake_net_waiters` (fuera
 de la ruta de finalización) para despertar `poll`/`epoll` de escritura. `SO_PASSRIGHTS` y `SO_PASSPIDFD` se almacenan,
-`SO_PEERCRED` devuelve el peer `AF_UNIX`, `SO_RCVBUF`/`SO_SNDBUF` duplican el
+`SO_PEERCRED` devuelve el peer `AF_UNIX`, `SO_PEERGROUPS` sus grupos
+suplementarios, `SO_RCVBUF`/`SO_SNDBUF` duplican el
 valor con topes Linux y `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` exigen
 `CAP_NET_ADMIN`; `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` validan la estructura del
 filtro y `SOL_NETLINK` implementa ADD/DROP/LIST_MEMBERSHIPS.
 Sobre TCP, `sendto`/`recvfrom` con dirección nula usan el stream conectado
-(`sendto` no nula da `EISCONN`). `recv`/`read` bloquean con `Pending::NetRead`
-y `accept` con `Pending::NetAccept`; `send`/`write` no bloquean y TCP acepta
-como mucho un MSS por llamada. `kernel::net::poll` drena la NIC desde el
-timer, la salida de syscall y el idle del scheduler, y `wake_net_waiters`
-despierta `NetRead`/`NetAccept`/`Poll`/`Epoll`; las escrituras y lecturas de
-streams y seqpacket `AF_UNIX` despiertan ambos extremos cuando cambian datos o
-capacidad.
+(`sendto` no nula da `EISCONN`); `MSG_PEEK` copia sin consumir y
+`MSG_DONTWAIT` devuelve `EAGAIN`. `recv`/`read` bloquean con
+`Pending::NetRead` y `accept` con `Pending::NetAccept`; `send`/`write` aceptan
+datos en la cola TCP (128 KiB o `SO_SNDBUF`) y aplican backpressure. El TCP de
+`kernel-net` es fiable (retransmisión SYN/datos/FIN, RTT/RTO, reensamblado
+fuera de orden, ventana dinámica y `window scale` del peer, congestión mínima,
+keepalive, `TIME_WAIT`, errores ICMP a sockets); `net/dhcp_runtime.rs` renueva
+y aplica leases (IP/máscara/gateway/DNS) y `net/route.rs` aplica mutaciones
+rtnetlink a la pila/FIB/ARP viva. `setsockopt`/`getsockopt` aplican además
+`SO_KEEPALIVE`/`TCP_KEEP*`, `SO_RCVBUF`/`SO_SNDBUF`, `SO_BINDTODEVICE`,
+`SO_PRIORITY`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `IP_TOS`,
+`IP_RECVTTL`/`IP_RETOPTS`/`IP_PKTINFO` y `SO_ERROR`. `kernel::net::poll` drena
+la NIC y ejecuta temporizadores/DHCP desde el timer, la salida de syscall y el
+idle del scheduler, y `wake_net_waiters` despierta
+`NetRead`/`NetAccept`/`Poll`/`Epoll`; las escrituras y lecturas de streams y
+seqpacket `AF_UNIX` despiertan ambos extremos cuando cambian datos o capacidad.
 
 Limitaciones de red: una sola interfaz (virtio-net o e1000e, nunca ambas),
-sin `O_NONBLOCK`/`MSG_DONTWAIT` generales para sockets, sin
-retransmisión/RTO/ventana dinámica, TCP con un MSS por `send`, sin IPv6, sin
-reensamblado de fragmentos IPv4 ni timestamps de hardware; tampoco hay sockets
-ICMP `SOCK_DGRAM`/`SOCK_RAW` (por eso `ping` falla) y el DNS externo no se
-puede verificar en el entorno. `SCM_PIDFD`, los
+con `O_NONBLOCK`/`SOCK_NONBLOCK` y `MSG_DONTWAIT` en sockets de red, sin SACK
+selectivo/SYN cookies/PMTU, `window scale` del peer con nuestro campo sin
+escalar, sin IPv6, sin reensamblado de fragmentos IPv4 ni timestamps de
+hardware; `SO_RCVTIMEO` usa un bucle acotado de poll y `SO_PRIORITY` no tiene
+qdisc; el DNS externo se actualiza en `NetConfig` pero `/etc/resolv.conf` no
+se reescribe en renovaciones; `ping_group_range` ya es el sysctl
+`/proc/sys/net/ipv4/ping_group_range` (0644, escritura validada que actualiza
+el rango efectivo vía `icmp_socket`); `ping` funciona con `SOCK_DGRAM` (usuario
+`x` y root) y `SOCK_RAW` (root), y un rango `low > high` deniega con `EACCES`
+sin `CAP_NET_RAW`; el DNS externo no se puede verificar en el entorno. `SCM_PIDFD`, los
 filtros BPF reales siguen pendientes; `SCM_RIGHTS` comparte el mismo
 open-file-description también entre slots; `getsockopt` cubre
 `SOL_SOCKET` y `SOL_NETLINK`. e1000e usa MSI-X (vector 0x50) con contador de

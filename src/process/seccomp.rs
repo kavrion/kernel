@@ -386,15 +386,18 @@ pub(crate) fn set_no_new_privs() -> KernelResult<()> {
 /// Install a verified filter program, optionally across the thread group.
 pub(crate) fn install_filter(filter: Vec<SockFilter>, tsync: bool) -> KernelResult<()> {
     let program: Arc<[SockFilter]> = Arc::from(filter);
-    let (slots, count) = if tsync {
-        crate::process::current_tgid_slots()
+    let slots = if tsync {
+        crate::process::current_tgid_slots()?
     } else {
-        let mut slots = [0usize; MAX_PROCESSES];
-        slots[0] = current_slot();
-        (slots, 1)
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(1)
+            .map_err(|_| KernelError::NoMemory)?;
+        slots.push(current_slot());
+        slots
     };
     let mut guard = SECCOMP.lock();
-    for slot in &slots[..count] {
+    for slot in &slots {
         let entry = guard.get_mut(*slot).ok_or(KernelError::InvalidArgument)?;
         let state = entry.get_or_insert_with(|| SeccompSlot::new(false));
         state.filters.push(Arc::clone(&program));
@@ -456,15 +459,53 @@ pub(crate) fn inherit(parent_slot: usize, child_slot: usize) {
     }
 }
 
-/// Queue `SIGSYS` on the current thread or its entire thread group.
+/// Apply a lethal or trapping seccomp verdict to the calling task.
 ///
-/// Used by the syscall dispatcher for `TRAP`, `KILL_THREAD` and
-/// `KILL_PROCESS` actions; delivery goes through the normal signal machinery
-/// on syscall exit.
-pub(crate) fn queue_sigsys_current(kill_group: bool) {
+/// `SECCOMP_RET_KILL_THREAD` and `SECCOMP_RET_KILL_PROCESS` terminate the
+/// target slots immediately through the process exit machinery instead of
+/// relying on a deliverable `SIGSYS`. `SECCOMP_RET_TRAP` forces `SIGSYS`
+/// pending on the calling thread with its block mask cleared; an ignored
+/// `SIGSYS` is treated as lethal so the verdict can never be swallowed.
+pub(crate) fn queue_sigsys_current(action: SeccompResult) {
+    match action {
+        SeccompResult::KillThread => terminate_current(false),
+        SeccompResult::KillProcess => terminate_current(true),
+        SeccompResult::Trap => force_sigsys_trap(),
+        _ => {}
+    }
+}
+
+fn force_sigsys_trap() {
+    use crate::signals::{Disposition, SIGSYS};
     use kernel_core::task::TaskState;
+
     let mut table = super::table::PROCESSES.lock();
     let current = table.current;
+    let bit = crate::signals::signal_bit(SIGSYS);
+    let ignored = super::signal::action_for_slot(current, SIGSYS);
+    if crate::signals::disposition(ignored, SIGSYS) == Disposition::Ignore {
+        super::exit::terminate_slot(&mut table, current, SIGSYS, false);
+        return;
+    }
+    let Some(process) = table.slots.get_mut(current).and_then(|slot| slot.as_mut()) else {
+        return;
+    };
+    process.sig_pending |= bit;
+    process.sig_blocked &= !bit;
+    if process.state == TaskState::Blocked {
+        process.state = TaskState::Runnable;
+    }
+}
+
+fn terminate_current(kill_group: bool) {
+    use crate::signals::SIGSYS;
+
+    let mut table = super::table::PROCESSES.lock();
+    let current = table.current;
+    if !kill_group {
+        super::exit::terminate_slot(&mut table, current, SIGSYS, false);
+        return;
+    }
     let Some(tgid) = table
         .slots
         .get(current)
@@ -473,21 +514,14 @@ pub(crate) fn queue_sigsys_current(kill_group: bool) {
     else {
         return;
     };
-    let bit = crate::signals::signal_bit(crate::signals::SIGSYS);
-    for (index, slot) in table.slots.iter_mut().enumerate() {
-        let Some(process) = slot.as_mut() else {
-            continue;
-        };
-        if !kill_group && index != current {
-            continue;
+    let mut targets = alloc::vec::Vec::new();
+    for (index, slot) in table.slots.iter().enumerate() {
+        if slot.as_ref().is_some_and(|process| process.tgid == tgid) {
+            targets.push(index);
         }
-        if kill_group && process.tgid != tgid {
-            continue;
-        }
-        process.sig_pending |= bit;
-        if process.state == TaskState::Blocked && process.sig_blocked & bit == 0 {
-            process.state = TaskState::Runnable;
-        }
+    }
+    for index in targets {
+        super::exit::terminate_slot(&mut table, index, SIGSYS, false);
     }
 }
 

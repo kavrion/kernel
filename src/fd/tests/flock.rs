@@ -216,3 +216,30 @@ fn flock_syscall_reports_eagain_with_lock_nb_and_unlocks() {
     fd_close(PARENT, second).unwrap();
     cleanup();
 }
+
+#[test]
+fn closing_ofd_owner_releases_record_locks() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+
+    // An open-file-description record lock shares the descriptor owner token;
+    // closing the last reference must drop it instead of blocking later opens.
+    let first = fd_open(PARENT, "/dev/console", OpenFlags::RDWR, Mode::new(0)).unwrap();
+    let (key, owner) = fd_flock_target(PARENT, first).unwrap();
+    assert_eq!(
+        crate::fd::record_try_lock(key, owner, -1, true, 0, u64::MAX),
+        Ok(())
+    );
+    fd_close(PARENT, first).unwrap();
+
+    let second = fd_open(PARENT, "/dev/console", OpenFlags::RDWR, Mode::new(0)).unwrap();
+    let (second_key, second_owner) = fd_flock_target(PARENT, second).unwrap();
+    assert_eq!(second_key, key);
+    assert_ne!(second_owner, owner);
+    assert_eq!(
+        crate::fd::record_try_lock(second_key, second_owner, -1, true, 0, u64::MAX),
+        Ok(())
+    );
+    fd_close(PARENT, second).unwrap();
+    cleanup();
+}

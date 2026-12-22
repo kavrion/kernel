@@ -20,11 +20,9 @@
 //! writeback call [`crate::fs::Inode::read`]/`write` with the lock released,
 //! because the filesystem may take its own locks or poll virtio-blk.
 
-use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ops::Deref;
 
 use kernel_core::{KernelError, KernelResult};
 
@@ -36,75 +34,48 @@ pub const PAGE: usize = 4096;
 /// Stable filesystem-wide inode identity: `(fs_id, ino)`.
 pub type CacheId = (u64, u64);
 
-#[repr(C, align(4096))]
-struct PageData([u8; PAGE]);
+mod slab;
 
-/// One page-aligned, page-exclusive page-cache buffer.
+pub use slab::PageBuf;
+use slab::SlabPool;
+
+/// Default number of cached pages (160 MiB at [`PAGE`] bytes per page).
 ///
-/// The payload is a separate allocation so its address is 4 KiB aligned even
-/// though the surrounding `Arc` header is not. The kernel identity map turns
-/// that address into the physical page mapped into user page tables; the
-/// cache keeps the buffer alive while a pin exists.
-pub struct PageBuf {
-    data: alloc::boxed::Box<PageData>,
+/// The kernel bootstrap heap is a 512 MiB arena shared with VFS, process and
+/// driver allocations, so the global cache budget is capped here and may be
+/// lowered at boot according to usable RAM via
+/// [`crate::page_cache::set_capacity`]. Cached pages live in page-aligned
+/// slabs, so each 4 KiB page costs roughly 4.1 KiB of heap instead of the
+/// ~8 KiB paid by one aligned allocation per page; 160 MiB keeps the whole
+/// 154 MiB libLLVM mapping warm across repeated demand-paging passes and
+/// leaves ample headroom for process state.
+pub const DEFAULT_CAPACITY: usize = 40_960;
+/// Upper bound for the dynamic global cache budget (160 MiB).
+pub const MAX_CAPACITY: usize = 40_960;
+/// Lower bound for the dynamic global cache budget (4 MiB).
+pub const MIN_CAPACITY: usize = 1024;
+/// Number of pages read in one read-ahead window (256 * 4 KiB = 1 MiB).
+///
+/// Matches the largest single virtio-blk bulk request so a miss turns into
+/// one million-byte DMA transfer instead of two 512 KiB requests.
+pub const READAHEAD_PAGES: usize = 256;
+
+/// Compute a page-cache budget in pages from usable RAM.
+///
+/// Reserves 1/16 of RAM for the page cache, clamped to the heap-safe bounds
+/// above. With 4 GiB of RAM the cap (32 MiB) applies; smaller VMs shrink it.
+pub fn capacity_for_memory(total_bytes: u64) -> usize {
+    let budget_pages = total_bytes / 16 / PAGE as u64;
+    usize::try_from(budget_pages)
+        .unwrap_or(MAX_CAPACITY)
+        .clamp(MIN_CAPACITY, MAX_CAPACITY)
 }
-
-impl PageBuf {
-    fn new_zeroed() -> Option<Self> {
-        let layout = Layout::new::<PageData>();
-        // SAFETY: `PageData` has a non-zero size and a power-of-two alignment,
-        // so the layout is valid. `alloc_zeroed` returns either null or a
-        // valid pointer owned by the global allocator.
-        let pointer = unsafe { alloc_zeroed(layout) }.cast::<PageData>();
-        if pointer.is_null() {
-            return None;
-        }
-        // SAFETY: `pointer` came from the global allocator with exactly this
-        // layout and is now owned exclusively by the box.
-        Some(Self {
-            data: unsafe { alloc::boxed::Box::from_raw(pointer) },
-        })
-    }
-
-    /// Immutable page bytes.
-    pub fn as_slice(&self) -> &[u8] {
-        &self.data.0
-    }
-
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.data.0
-    }
-
-    /// Physical address of the page under the identity map.
-    pub fn physical_address(&self) -> u64 {
-        self.data.0.as_ptr() as u64
-    }
-}
-
-impl Deref for PageBuf {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
-    }
-}
-
-impl core::fmt::Debug for PageBuf {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("PageBuf")
-            .field("physical_address", &self.physical_address())
-            .finish_non_exhaustive()
-    }
-}
-
-/// Default number of cached pages (16 MiB at [`PAGE`] bytes per page).
-pub const DEFAULT_CAPACITY: usize = 4096;
 
 /// Cache counters. `pages` and `bytes` describe the current map; the rest are
 /// cumulative event counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheStats {
+    pub capacity: usize,
     pub pages: usize,
     pub bytes: usize,
     /// Entries with at least one live user PTE.
@@ -121,6 +92,10 @@ pub struct CacheStats {
     pub pinned_skips: u64,
     /// Unpins observed with a zero pin count.
     pub pin_underflows: u64,
+    /// Read-ahead windows filled (including the single-page ones).
+    pub readahead_windows: u64,
+    /// Pages loaded by read-ahead windows.
+    pub readahead_pages: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -158,6 +133,11 @@ pub struct PageCache {
     inodes: BTreeMap<CacheId, InodeRef>,
     capacity: usize,
     clock: u64,
+    /// Reusable read-ahead staging buffer, filled by `fill_window`.
+    scratch: Vec<u8>,
+    /// Pool of page-aligned slab buffers backing this cache's entries,
+    /// created lazily so `new`/`with_capacity` stay usable in const statics.
+    pool: Option<Arc<SlabPool>>,
     stats: CacheStats,
 }
 
@@ -169,13 +149,17 @@ impl PageCache {
 
     /// Create a cache with an explicit capacity (tests and tuning).
     pub const fn with_capacity(capacity: usize) -> Self {
+        let capacity = if capacity == 0 { 1 } else { capacity };
         Self {
             entries: BTreeMap::new(),
             evictable: BTreeSet::new(),
             inodes: BTreeMap::new(),
-            capacity: if capacity == 0 { 1 } else { capacity },
+            capacity,
             clock: 0,
+            scratch: Vec::new(),
+            pool: None,
             stats: CacheStats {
+                capacity,
                 pages: 0,
                 bytes: 0,
                 pinned_pages: 0,
@@ -188,7 +172,101 @@ impl PageCache {
                 unpin_events: 0,
                 pinned_skips: 0,
                 pin_underflows: 0,
+                readahead_windows: 0,
+                readahead_pages: 0,
             },
+        }
+    }
+
+    /// Change the evictable page budget, immediately trimming unpinned
+    /// entries when shrinking. Pinned entries remain until their PTEs go away.
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity.max(1);
+        while self.evictable.len() > self.capacity {
+            if !self.evict_one_unpinned() {
+                break;
+            }
+        }
+    }
+
+    /// Evict up to `max_pages` unpinned entries, returning how many were
+    /// removed. Pinned entries stay resident. Used to return heap memory to
+    /// the allocator when a large transient allocation needs it.
+    pub fn evict_pages(&mut self, max_pages: usize) -> usize {
+        let mut evicted = 0usize;
+        while evicted < max_pages {
+            if !self.evict_one_unpinned() {
+                break;
+            }
+            evicted += 1;
+        }
+        evicted
+    }
+
+    /// Current evictable page budget.
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Record one read-ahead fill for observability.
+    pub fn note_readahead(&mut self, pages: usize) {
+        if pages > 0 {
+            self.stats.readahead_windows = self.stats.readahead_windows.saturating_add(1);
+            self.stats.readahead_pages = self
+                .stats
+                .readahead_pages
+                .saturating_add(u64::try_from(pages).unwrap_or(u64::MAX));
+        }
+    }
+
+    /// Evict unpinned entries so `pages` new pages fit within the budget
+    /// before their buffers are allocated (avoids a transient heap peak).
+    pub(super) fn make_room(&mut self, pages: usize) {
+        let target = self.capacity.saturating_sub(pages);
+        while self.evictable.len() > target {
+            if !self.evict_one_unpinned() {
+                break;
+            }
+        }
+    }
+
+    /// Allocate one page buffer from the slab pool, using a free slot from an
+    /// existing slab before asking for a new 512 KiB slab.
+    fn allocate_page(&mut self) -> Option<PageBuf> {
+        let pool = self.pool.get_or_insert_with(SlabPool::new);
+        pool.take()
+    }
+
+    /// Take one page buffer from the slab pool.
+    pub(super) fn take_page(&mut self) -> Option<PageBuf> {
+        self.allocate_page()
+    }
+
+    /// Take exactly `count` page buffers, reusing free slab slots first.
+    pub(super) fn take_buffers(&mut self, count: usize) -> KernelResult<Vec<PageBuf>> {
+        let mut buffers = Vec::new();
+        buffers
+            .try_reserve_exact(count)
+            .map_err(|_| KernelError::NoMemory)?;
+        while buffers.len() < count {
+            let Some(page) = self.allocate_page() else {
+                drop(buffers);
+                return Err(KernelError::NoMemory);
+            };
+            buffers.push(page);
+        }
+        Ok(buffers)
+    }
+
+    /// Take the reusable read-ahead staging buffer.
+    pub(super) fn take_scratch(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.scratch)
+    }
+
+    /// Return the read-ahead staging buffer for reuse.
+    pub(super) fn return_scratch(&mut self, scratch: Vec<u8>) {
+        if scratch.capacity() <= 1024 * 1024 {
+            self.scratch = scratch;
         }
     }
 
@@ -211,7 +289,8 @@ impl PageCache {
         if let Some(page) = self.probe(key) {
             return Ok(page);
         }
-        let page = fill_page(inode, page_index)?;
+        let buffer = self.take_page().ok_or(KernelError::NoMemory)?;
+        let page = fill_page(inode, page_index, buffer)?;
         Ok(self.insert_filled(key, page, 0))
     }
 
@@ -234,7 +313,8 @@ impl PageCache {
         if let Some(page) = self.probe_shared(key) {
             return Ok(page);
         }
-        let page = fill_page(inode, page_index)?;
+        let buffer = self.take_page().ok_or(KernelError::NoMemory)?;
+        let page = fill_page(inode, page_index, buffer)?;
         Ok(self.insert_filled(key, page, 1))
     }
 
@@ -346,7 +426,7 @@ impl PageCache {
             }
         });
         for key in removed {
-            self.entries.remove(&key);
+            let _ = self.entries.remove(&key);
         }
         let skipped = self.entries.keys().filter(|key| key.id == id).count();
         self.stats.pinned_skips += skipped as u64;
@@ -354,15 +434,15 @@ impl PageCache {
 
     /// Drop every unpinned cached page.
     pub fn invalidate_all(&mut self) {
+        let mut kept = BTreeMap::new();
         let mut skipped = 0usize;
-        self.entries.retain(|_, entry| {
+        for (key, entry) in core::mem::take(&mut self.entries) {
             if entry.pins > 0 {
                 skipped += 1;
-                true
-            } else {
-                false
+                kept.insert(key, entry);
             }
-        });
+        }
+        self.entries = kept;
         self.evictable.clear();
         self.stats.pinned_skips += skipped as u64;
     }
@@ -380,6 +460,7 @@ impl PageCache {
             }
         }
         CacheStats {
+            capacity: self.capacity,
             pages,
             bytes: pages.saturating_mul(PAGE),
             pinned_pages,
@@ -392,6 +473,8 @@ impl PageCache {
             unpin_events: self.stats.unpin_events,
             pinned_skips: self.stats.pinned_skips,
             pin_underflows: self.stats.pin_underflows,
+            readahead_windows: self.stats.readahead_windows,
+            readahead_pages: self.stats.readahead_pages,
         }
     }
 
@@ -417,6 +500,24 @@ impl PageCache {
         }
         self.stats.hits += 1;
         Some(page)
+    }
+
+    /// Look up a key without touching the LRU order.
+    ///
+    /// Read-ahead windows probe dozens of consecutive pages under one lock;
+    /// updating the eviction index for every page dominated the batch cost.
+    /// The window's first page is still touched by [`Self::probe`].
+    fn probe_untouched(&mut self, key: Key) -> Option<Arc<PageBuf>> {
+        match self.entries.get(&key) {
+            Some(entry) => {
+                self.stats.hits += 1;
+                Some(Arc::clone(&entry.page))
+            }
+            None => {
+                self.stats.misses += 1;
+                None
+            }
+        }
     }
 
     /// Look up a key, stamp it and add one pin. Records a hit or miss like
@@ -458,10 +559,11 @@ impl PageCache {
                 return Arc::clone(&entry.page);
             }
             let previous = entry.last_used;
-            entry.page = Arc::clone(&page);
+            let old_page = core::mem::replace(&mut entry.page, Arc::clone(&page));
             entry.pins = pins;
             entry.last_used = stamp;
             self.evictable.remove(&(previous, key));
+            drop(old_page);
             if pins == 0 {
                 self.evictable.insert((stamp, key));
             }
@@ -501,8 +603,9 @@ impl PageCache {
             self.stats.pinned_skips += 1;
             return false;
         };
-        if self.entries.remove(&oldest).is_some() {
+        if let Some(entry) = self.entries.remove(&oldest) {
             self.stats.evictions += 1;
+            drop(entry);
             true
         } else {
             false
@@ -521,17 +624,17 @@ impl Default for PageCache {
     }
 }
 
-/// Build one page by reading `[offset, offset + want)` from the inode.
+/// Fill one page buffer by reading `[offset, offset + want)` from the inode.
 ///
 /// The buffer starts zeroed, so a page beyond EOF, a short read or `Ok(0)`
 /// naturally pads the tail with zeros. `page_index * PAGE` is checked so a
 /// bogus index cannot wrap into a valid file offset.
-fn fill_page(inode: &InodeRef, page_index: u64) -> KernelResult<Arc<PageBuf>> {
+fn fill_page(inode: &InodeRef, page_index: u64, mut buffer: PageBuf) -> KernelResult<Arc<PageBuf>> {
     let offset = page_index
         .checked_mul(PAGE as u64)
         .ok_or(KernelError::InvalidArgument)?;
     let size = inode.size();
-    let mut buffer = PageBuf::new_zeroed().ok_or(KernelError::NoMemory)?;
+    buffer.as_mut_slice().fill(0);
     if offset < size {
         let want = core::cmp::min(PAGE as u64, size - offset) as usize;
         inode.read(offset, &mut buffer.as_mut_slice()[..want])?;
@@ -539,11 +642,71 @@ fn fill_page(inode: &InodeRef, page_index: u64) -> KernelResult<Arc<PageBuf>> {
     Ok(Arc::new(buffer))
 }
 
+/// Fill `count` consecutive pages starting at `first_page` with one inode read.
+///
+/// The multi-page read is a single call into the filesystem so ext4 can map
+/// the range once and the block cache/device layer can issue one large DMA
+/// request per prefetch window. The tail of a short read stays zeroed, and an
+/// I/O error propagates without inserting any page.
+fn fill_window(
+    inode: &InodeRef,
+    first_page: u64,
+    count: usize,
+    buffers: &mut Vec<PageBuf>,
+    scratch: &mut Vec<u8>,
+) -> KernelResult<Vec<Arc<PageBuf>>> {
+    if count == 0 || buffers.len() != count {
+        return Err(KernelError::InvalidArgument);
+    }
+    let offset = first_page
+        .checked_mul(PAGE as u64)
+        .ok_or(KernelError::InvalidArgument)?;
+    let total = count.checked_mul(PAGE).ok_or(KernelError::NoMemory)?;
+    let size = inode.size();
+    if scratch.len() < total {
+        scratch
+            .try_reserve_exact(total - scratch.len())
+            .map_err(|_| KernelError::NoMemory)?;
+        scratch.resize(total, 0);
+    }
+    if offset < size {
+        let available = size - offset;
+        let want = usize::try_from(core::cmp::min(total as u64, available))
+            .map_err(|_| KernelError::InvalidArgument)?;
+        let read = inode.read(offset, &mut scratch[..want])?;
+        let written = read.min(total);
+        // Pad a short read or the byte range past EOF with zeros. A full
+        // window overwrites every scratch byte, so avoid zeroing 1 MiB per
+        // window on the common streaming path.
+        if written < total {
+            scratch[written..total].fill(0);
+        }
+    } else {
+        scratch[..total].fill(0);
+    }
+    let mut pages = Vec::new();
+    pages
+        .try_reserve_exact(count)
+        .map_err(|_| KernelError::NoMemory)?;
+    for (index, mut buffer) in buffers.drain(..).enumerate() {
+        let start = index * PAGE;
+        let end = start + PAGE;
+        let Some(source) = scratch.get(start..end) else {
+            return Err(KernelError::Corrupted);
+        };
+        buffer.as_mut_slice().copy_from_slice(source);
+        pages.push(Arc::new(buffer));
+    }
+    Ok(pages)
+}
+
 mod global;
 
+pub(crate) use global::read_pages_window_with;
 pub use global::{
-    inode, invalidate, invalidate_all, pin_existing, pin_page, read_page, register_inode,
-    resident_page, stats, unpin, unpin_range,
+    inode, invalidate, invalidate_all, pin_existing, pin_page, read_page, read_page_limited,
+    read_pages_window, reclaim, register_inode, resident_page, set_capacity, stats, unpin,
+    unpin_range,
 };
 
 #[cfg(test)]

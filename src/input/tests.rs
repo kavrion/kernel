@@ -1,14 +1,18 @@
 //! Host tests for evdev conversion, metadata, ioctl wrappers and routing.
 
 use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::Mode;
 use kernel_core::KernelError;
+use kernel_drivers::virtio_input;
 use kernel_drivers::virtio_input::VirtioInputDevIds;
-use kernel_gfx::input::InputEvent;
+use kernel_gfx::input::{InputEvent, PushOutcome};
 
+use super::evdev::observe_event;
 use super::*;
 
 use crate::fd::{
@@ -34,9 +38,12 @@ fn info() -> InputInfo {
 
 fn install() {
     let info = info();
-    *INPUT.lock() = Some(Input {
+    let mut guard = INPUTS.lock();
+    guard.clear();
+    guard.push(Input {
         backend: None,
         queue: EventQueue::with_who(INPUT_WHO),
+        clients: Vec::new(),
         info,
         state: EvdevState::new(),
         grab: None,
@@ -44,13 +51,30 @@ fn install() {
 }
 
 fn clear() {
-    *INPUT.lock() = None;
+    INPUTS.lock().clear();
 }
 
 fn push(event: InputEvent, sec: i64, usec: i64) {
-    let mut guard = INPUT.lock();
-    let input = guard.as_mut().expect("input installed");
+    let mut guard = INPUTS.lock();
+    let input = guard.first_mut().expect("input installed");
     assert_eq!(input.queue.push_at(sec, usec, event), PushOutcome::Queued);
+}
+
+fn broadcast_to_clients(input: &mut Input, event: InputEvent, sec: i64, usec: i64) {
+    let Input {
+        queue,
+        clients,
+        grab,
+        ..
+    } = input;
+    let mut broadcast = EventBroadcast {
+        legacy: queue,
+        clients,
+        grab: *grab,
+        sec,
+        usec,
+    };
+    assert_eq!(broadcast.push(event), PushOutcome::Queued);
 }
 
 #[test]
@@ -324,4 +348,242 @@ impl kernel_fs::char::CharDevice for WouldBlockChar {
     fn poll(&self, _events: i16) -> i16 {
         0
     }
+}
+
+fn keyboard_info() -> InputInfo {
+    let mut info = InputInfo::new();
+    info.set_name(b"Keyboard");
+    info.key_bits[3] = 0x40; // KEY_A (30)
+    info.rebuild_ev_bits();
+    info
+}
+
+fn pointer_info() -> InputInfo {
+    let mut info = InputInfo::new();
+    info.set_name(b"Pointer");
+    // BTN_LEFT (0x110) lives in key word 4, bit 16.
+    info.key_bits[0x110 / 8] = 1 << (0x110 % 8);
+    info.rel_bits[0] = 0x03; // REL_X | REL_Y
+    info.rebuild_ev_bits();
+    info
+}
+
+#[test]
+fn capabilities_classify_keyboard_pointer_and_other() {
+    assert_eq!(keyboard_info().classify(), InputClass::Keyboard);
+    assert_eq!(pointer_info().classify(), InputClass::Pointer);
+    let mut plain = InputInfo::new();
+    plain.rebuild_ev_bits();
+    assert_eq!(plain.classify(), InputClass::Other);
+    // A combined keyboard with pointer axes still counts as a keyboard so the
+    // pointer slot is reserved for a dedicated pointer.
+    let mut combined = keyboard_info();
+    combined.rel_bits[0] = 0x01;
+    combined.rebuild_ev_bits();
+    assert_eq!(combined.classify(), InputClass::Keyboard);
+}
+
+#[test]
+fn device_selection_prefers_keyboard_then_pointer_and_keeps_single_event0() {
+    let selected = select_devices(vec![(10u32, pointer_info()), (20u32, keyboard_info())]);
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[0].0, 20);
+    assert_eq!(selected[1].0, 10);
+
+    let single = select_devices(vec![(7u32, pointer_info())]);
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].0, 7);
+
+    let remaining = select_devices(vec![
+        (1u32, pointer_info()),
+        (2u32, keyboard_info()),
+        (3u32, keyboard_info()),
+    ]);
+    assert_eq!(
+        remaining.iter().map(|item| item.0).collect::<Vec<_>>(),
+        vec![2, 1, 3]
+    );
+}
+
+#[test]
+fn independent_devices_keep_separate_queues_and_grabs() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    {
+        let mut guard = INPUTS.lock();
+        guard.clear();
+        guard.push(Input {
+            backend: None,
+            queue: EventQueue::with_who(INPUT_WHO),
+            clients: Vec::new(),
+            info: keyboard_info(),
+            state: EvdevState::new(),
+            grab: None,
+        });
+        guard.push(Input {
+            backend: None,
+            queue: EventQueue::with_who(INPUT_WHO),
+            clients: Vec::new(),
+            info: pointer_info(),
+            state: EvdevState::new(),
+            grab: None,
+        });
+        assert_eq!(
+            guard[0].queue.push_at(1, 1, InputEvent::raw(1, 30, 1)),
+            PushOutcome::Queued
+        );
+        assert_eq!(
+            guard[1].queue.push_at(1, 2, InputEvent::raw(2, 0, 5)),
+            PushOutcome::Queued
+        );
+    }
+    let mut clock = DEFAULT_CLOCK;
+    assert_eq!(
+        ioctl::dispatch(0, 1, &mut clock, ioctl::EVIOCGRAB, 1),
+        Ok(0)
+    );
+    assert_eq!(
+        ioctl::dispatch(1, 2, &mut clock, ioctl::EVIOCGRAB, 1),
+        Ok(0)
+    );
+    let mut keyboard = [0u8; INPUT_EVENT_BYTES];
+    let mut pointer = [0u8; INPUT_EVENT_BYTES];
+    assert_eq!(
+        read_events_for(0, Some(1), DEFAULT_CLOCK, &mut keyboard).unwrap(),
+        INPUT_EVENT_BYTES
+    );
+    assert_eq!(
+        read_events_for(1, Some(2), DEFAULT_CLOCK, &mut pointer).unwrap(),
+        INPUT_EVENT_BYTES
+    );
+    assert_eq!(u16::from_le_bytes([keyboard[16], keyboard[17]]), 1);
+    assert_eq!(u16::from_le_bytes([keyboard[18], keyboard[19]]), 30);
+    assert_eq!(u16::from_le_bytes([pointer[16], pointer[17]]), 2);
+    assert_eq!(i32::from_le_bytes(pointer[20..24].try_into().unwrap()), 5);
+    // Grabs are per device: file 2 is blocked on device 0 but owns device 1.
+    assert_eq!(
+        read_events_for(0, Some(2), DEFAULT_CLOCK, &mut keyboard),
+        Err(KernelError::WouldBlock)
+    );
+    assert_eq!(poll_ready_for(1, Some(2), POLLIN), 0);
+    assert_eq!(
+        ioctl::dispatch(0, 1, &mut clock, ioctl::EVIOCGRAB, 0),
+        Ok(0)
+    );
+    assert_eq!(
+        ioctl::dispatch(1, 2, &mut clock, ioctl::EVIOCGRAB, 0),
+        Ok(0)
+    );
+    clear();
+}
+#[test]
+fn registered_event0_and_event1_nodes_bind_files_to_their_devices() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    clear();
+    {
+        let mut guard = INPUTS.lock();
+        for info in [keyboard_info(), pointer_info()] {
+            guard.push(Input {
+                backend: None,
+                queue: EventQueue::with_who(INPUT_WHO),
+                clients: Vec::new(),
+                info,
+                state: EvdevState::new(),
+                grab: None,
+            });
+        }
+    }
+    kernel_fs::devfs::reset_char_devices();
+    kernel_fs::devfs::register_char_device(
+        "input/event0",
+        INPUT_MAJOR,
+        INPUT_MINOR,
+        Arc::new(InputNode { device: 0 }),
+    )
+    .unwrap();
+    kernel_fs::devfs::register_char_device(
+        "input/event1",
+        INPUT_MAJOR,
+        INPUT_MINOR + 1,
+        Arc::new(InputNode { device: 1 }),
+    )
+    .unwrap();
+    let node0 = kernel_fs::devfs::char_device("input/event0").unwrap();
+    let node1 = kernel_fs::devfs::char_device("input/event1").unwrap();
+    let file0 = node0.open().unwrap().unwrap();
+    let file1 = node1.open().unwrap().unwrap();
+    {
+        let mut guard = INPUTS.lock();
+        broadcast_to_clients(&mut guard[0], InputEvent::raw(1, 30, 1), 1, 1);
+        broadcast_to_clients(&mut guard[1], InputEvent::raw(2, 0, 7), 1, 2);
+    }
+    let mut keyboard = [0u8; INPUT_EVENT_BYTES];
+    let mut pointer = [0u8; INPUT_EVENT_BYTES];
+    assert_eq!(file0.read(0, &mut keyboard).unwrap(), INPUT_EVENT_BYTES);
+    assert_eq!(file1.read(0, &mut pointer).unwrap(), INPUT_EVENT_BYTES);
+    assert_eq!(u16::from_le_bytes([keyboard[16], keyboard[17]]), 1);
+    assert_eq!(u16::from_le_bytes([pointer[16], pointer[17]]), 2);
+    assert_eq!(file0.poll(POLLIN), 0);
+    assert_eq!(file1.poll(POLLIN), 0);
+    drop(file0);
+    drop(file1);
+    kernel_fs::devfs::unregister_char_device("input/event0").unwrap();
+    kernel_fs::devfs::unregister_char_device("input/event1").unwrap();
+    assert_eq!(
+        kernel_fs::devfs::char_device("input/event0").err(),
+        Some(KernelError::NotFound)
+    );
+    kernel_fs::devfs::reset_char_devices();
+    clear();
+}
+
+#[test]
+fn multiple_open_files_receive_independent_event_copies() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    clear();
+    {
+        let mut guard = INPUTS.lock();
+        guard.push(Input {
+            backend: None,
+            queue: EventQueue::with_who(INPUT_WHO),
+            clients: Vec::new(),
+            info: keyboard_info(),
+            state: EvdevState::new(),
+            grab: None,
+        });
+    }
+    kernel_fs::devfs::reset_char_devices();
+    kernel_fs::devfs::register_char_device(
+        "input/event0",
+        INPUT_MAJOR,
+        INPUT_MINOR,
+        Arc::new(InputNode { device: 0 }),
+    )
+    .unwrap();
+    let node = kernel_fs::devfs::char_device("input/event0").unwrap();
+    let first = node.open().unwrap().unwrap();
+    let second = node.open().unwrap().unwrap();
+
+    broadcast_to_clients(&mut INPUTS.lock()[0], InputEvent::raw(1, 30, 1), 4, 5);
+
+    let mut one = [0u8; INPUT_EVENT_BYTES];
+    let mut two = [0u8; INPUT_EVENT_BYTES];
+    assert_eq!(first.read(0, &mut one).unwrap(), INPUT_EVENT_BYTES);
+    // Reading one open file must not remove the event from another client.
+    assert_eq!(second.poll(POLLIN), POLLIN);
+    assert_eq!(second.read(0, &mut two).unwrap(), INPUT_EVENT_BYTES);
+    assert_eq!(one, two);
+    assert_eq!(u16::from_le_bytes([one[16], one[17]]), 1);
+    assert_eq!(u16::from_le_bytes([one[18], one[19]]), 30);
+    assert_eq!(i32::from_le_bytes(one[20..24].try_into().unwrap()), 1);
+
+    // Closing one client keeps the other registered and receiving events.
+    drop(first);
+    broadcast_to_clients(&mut INPUTS.lock()[0], InputEvent::raw(1, 31, 0), 4, 6);
+    assert_eq!(second.read(0, &mut two).unwrap(), INPUT_EVENT_BYTES);
+    assert_eq!(u16::from_le_bytes([two[18], two[19]]), 31);
+
+    drop(second);
+    kernel_fs::devfs::unregister_char_device("input/event0").unwrap();
+    kernel_fs::devfs::reset_char_devices();
+    clear();
 }

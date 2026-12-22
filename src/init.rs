@@ -39,6 +39,9 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     // returns to the loader).
     let boot_cmdline = unsafe { boot.cmdline.as_slice() };
     crate::proc_backend::set_boot_cmdline(boot_cmdline);
+    // Mix the boot command line as zero-credit entropy; hardware and device
+    // seeding below adds the credited randomness.
+    crate::crypto::random::mix_entropy(boot_cmdline, 0);
     console.write_str("kernel: cmdline len=");
     console.write_u64(boot_cmdline.len() as u64);
     console.write_str("\n");
@@ -214,12 +217,14 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
         crate::kma::run_demo(console, setup.root);
         // Legacy virtio-blk: read-only probe and sector-0 self-test. A missing
         // or unsupported device never blocks the boot path.
-        match crate::virtio_blk::init() {
-            Ok((_bus, _device, capacity)) => {
-                console.write_str("kernel: virtio-blk capacity=");
-                console.write_u64(capacity);
-                console.write_str("\n");
-                match crate::virtio_blk::register_block_devices(capacity) {
+        match crate::virtio_blk::init_all() {
+            Ok(devices) => {
+                for (_bus, _device, capacity) in &devices {
+                    console.write_str("kernel: virtio-blk capacity=");
+                    console.write_u64(*capacity);
+                    console.write_str("\n");
+                }
+                match crate::virtio_blk::register_block_devices() {
                     Ok(names) => {
                         console.write_str("kernel: block devices");
                         for name in &names {
@@ -261,13 +266,75 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
             }
             Err(_) => console.write_str("kernel: nvme error\n"),
         }
+        // AHCI/SATA: probe the first controller, map ABAR and publish
+        // /dev/sda plus primary partitions. Missing hardware is logged and
+        // never blocks the boot path.
+        match crate::ahci::init() {
+            Ok(capacity) => {
+                console.write_str("kernel: ahci capacity=");
+                console.write_u64(capacity);
+                console.write_str("\n");
+                match crate::ahci::register_block_devices(capacity) {
+                    Ok(names) => {
+                        console.write_str("kernel: ahci block devices");
+                        for name in &names {
+                            console.write_str(" ");
+                            console.write_str(name.as_str());
+                        }
+                        console.write_str("\n");
+                    }
+                    Err(_) => console.write_str("kernel: ahci block devices error\n"),
+                }
+            }
+            Err(kernel_core::KernelError::NotFound) => {
+                console.write_str("kernel: ahci none\n");
+            }
+            Err(_) => console.write_str("kernel: ahci error\n"),
+        }
+        // Loop devices and /dev/loop-control for the live medium.
+        match crate::loop_device::init() {
+            Ok(()) => console.write_str("kernel: loop ok\n"),
+            Err(_) => console.write_str("kernel: loop error\n"),
+        }
+        // AHCI ATAPI CD-ROM/DVD: publish /dev/sr0 for live media.
+        match crate::ahci::init_cd() {
+            Ok((blocks, block_size)) => {
+                console.write_str("kernel: ahci cd blocks=");
+                console.write_u64(blocks);
+                console.write_str(" block=");
+                console.write_u64(u64::from(block_size));
+                console.write_str("\n");
+                match crate::ahci::register_cd_device(blocks, block_size) {
+                    Ok(names) => {
+                        console.write_str("kernel: ahci cd devices");
+                        for name in &names {
+                            console.write_str(" ");
+                            console.write_str(name.as_str());
+                        }
+                        console.write_str("\n");
+                    }
+                    Err(_) => console.write_str("kernel: ahci cd devices error\n"),
+                }
+            }
+            Err(kernel_core::KernelError::NotFound) => {
+                console.write_str("kernel: ahci cd none\n");
+            }
+            Err(_) => console.write_str("kernel: ahci cd error\n"),
+        }
         // Read-only ext4 on the virtio-blk disk, mounted at /mnt. A missing
         // disk or a non-ext4 image is logged and never blocks the boot path.
         mount_ext4(console);
         // Legacy virtio-rng: feeds getrandom when present. A missing or failed
         // device is logged and getrandom falls back to the in-kernel PRNG.
         match crate::virtio_rng::init() {
-            Ok(()) => console.write_str("kernel: virtio-rng ok\n"),
+            Ok(()) => {
+                console.write_str("kernel: virtio-rng ok\n");
+                let mut seed = [0u8; 32];
+                if crate::virtio_rng::fill_random(&mut seed).is_ok() {
+                    crate::crypto::random::mix_entropy(&seed, kernel_core::rand::READY_BITS);
+                }
+                seed.fill(0);
+            }
             Err(kernel_core::KernelError::NotFound) => {
                 console.write_str("kernel: virtio-rng none\n");
             }
@@ -369,8 +436,10 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
         // `kernel_core::time`. Port I/O runs through the safe `X86PortIo`
         // contract in `kernel-core`.
         let mut rtc = kernel_drivers::rtc::CmosRtc::new(kernel_drivers::X86PortIo);
+        let mut rtc_epoch: Option<u64> = None;
         match rtc.read_unix() {
             Ok(seconds) => {
+                rtc_epoch = Some(seconds);
                 kernel_core::time::set_realtime_epoch(seconds);
                 console.write_str("kernel: rtc epoch=");
                 console.write_u64(seconds);
@@ -378,6 +447,16 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
             }
             Err(_) => console.write_str("kernel: rtc error fallback epoch\n"),
         }
+        // Last-resort boot entropy before entering userland. Hardware RNG or
+        // virtio-rng normally already credited the DRBG; without either device
+        // boot metadata, RTC time and TSC samples are mixed so getrandom() and
+        // AT_RANDOM still have a per-boot key.
+        let fallback_credit = if kernel_core::rand::is_ready() {
+            0
+        } else {
+            kernel_core::rand::READY_BITS
+        };
+        seed_boot_entropy(boot, regions, rtc_epoch, fallback_credit);
         if let Some(user) = setup.user {
             match crate::process::init(setup.root, kernel_core::arch::syscall_stack_top(), user.brk)
             {
@@ -394,6 +473,49 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     }
 
     idle();
+}
+
+/// Mix boot metadata, RTC time and timing samples into the CSPRNG.
+fn seed_boot_entropy(
+    boot: &BootInfo,
+    regions: &[kernel_boot::MemoryRegion],
+    rtc: Option<u64>,
+    credit_bits: u32,
+) {
+    let mut sample = [0u8; 128];
+    let mut cursor = 0usize;
+    let mut push_u64 = |value: u64| {
+        if cursor + 8 <= sample.len() {
+            sample[cursor..cursor + 8].copy_from_slice(&value.to_le_bytes());
+            cursor += 8;
+        }
+    };
+    push_u64(rtc.unwrap_or(0));
+    push_u64(kernel_core::cpu::read_rsp());
+    push_u64(kernel_core::cpu::rdtsc());
+    push_u64(boot.memory_map.len as u64);
+    if let Some(range) = boot.initrd {
+        push_u64(range.start);
+        push_u64(range.len);
+    }
+    if let Some(range) = boot.kernel_image {
+        push_u64(range.start);
+        push_u64(range.len);
+    }
+    if let Some(fb) = boot.framebuffer {
+        push_u64(fb.base);
+        push_u64(fb.size);
+        push_u64(u64::from(fb.width) << 32 | u64::from(fb.height));
+        push_u64(u64::from(fb.stride));
+    }
+    for region in regions.iter().take(4) {
+        push_u64(region.start ^ region.len.rotate_left(17));
+    }
+    for slot in sample.chunks_mut(8).take(6) {
+        slot.copy_from_slice(&kernel_core::cpu::rdtsc().to_le_bytes());
+    }
+    crate::crypto::random::mix_entropy(&sample, credit_bits);
+    sample.fill(0);
 }
 
 /// Run `f` with exclusive access to the global physical frame allocator.
@@ -603,12 +725,12 @@ fn page_flags(
 /// valid ext4 superblock. I/O, timeout and memory failures are reported as
 /// `kernel: ext4 error`; none of them stop the boot.
 fn mount_ext4(console: &impl Console) {
-    let Ok(capacity) = crate::virtio_blk::capacity_sectors() else {
+    let Ok(capacity) = crate::virtio_blk::capacity_sectors(0) else {
         console.write_str("kernel: ext4 none\n");
         return;
     };
     let device: alloc::sync::Arc<dyn kernel_fs::block::BlockDevice> =
-        alloc::sync::Arc::new(crate::virtio_blk::VirtioBlockDevice);
+        alloc::sync::Arc::new(crate::virtio_blk::VirtioBlockDevice::new(0));
     match crate::vfs::mount_ext4_disk(device, capacity) {
         Ok(()) => {}
         Err(

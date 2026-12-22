@@ -359,8 +359,11 @@ fn syscall_filters_allow_deny_errno_log_and_kill_actions() {
     install_filter(alloc::vec![load_nr(), ret(SECCOMP_RET_ALLOW)], false).unwrap();
     assert!(dispatch(nr::GETTID, 0, 0, 0, 0, 0, 0) > 0);
 
-    // KILL_THREAD queues SIGSYS only on the calling slot.
-    reset(0);
+    let sigsys_bit = 1u64 << (SIGSYS - 1);
+
+    // KILL_THREAD terminates the calling slot immediately and does not rely
+    // on a deliverable SIGSYS.
+    setup();
     test_support::install_thread(1, 101, 100, 0, TaskState::Runnable);
     test_support::set_current(0);
     install_filter(
@@ -372,14 +375,13 @@ fn syscall_filters_allow_deny_errno_log_and_kill_actions() {
         dispatch(nr::GETPID, 0, 0, 0, 0, 0, 0),
         Errno::ENOSYS.as_i64()
     );
-    let sigsys_bit = 1u64 << (SIGSYS - 1);
-    assert_ne!(test_support::sig_pending(0) & sigsys_bit, 0);
-    assert_eq!(test_support::sig_pending(1) & sigsys_bit, 0);
+    assert_eq!(test_support::state(0), Some(TaskState::Zombie));
+    assert_eq!(test_support::state(1), Some(TaskState::Runnable));
+    assert_eq!(test_support::sig_pending(0) & sigsys_bit, 0);
 
-    // KILL_PROCESS queues SIGSYS on every thread of the group.
-    test_support::set_sig_pending(0, 0);
-    test_support::set_sig_pending(1, 0);
-    reset(0);
+    // KILL_PROCESS terminates every thread of the group immediately.
+    setup();
+    test_support::install_thread(1, 101, 100, 0, TaskState::Runnable);
     install_filter(
         deny_nr_filter(nr::GETPID as u32, SECCOMP_RET_KILL_PROCESS),
         false,
@@ -389,19 +391,21 @@ fn syscall_filters_allow_deny_errno_log_and_kill_actions() {
         dispatch(nr::GETPID, 0, 0, 0, 0, 0, 0),
         Errno::ENOSYS.as_i64()
     );
-    assert_ne!(test_support::sig_pending(0) & sigsys_bit, 0);
-    assert_ne!(test_support::sig_pending(1) & sigsys_bit, 0);
+    assert_eq!(test_support::state(0), Some(TaskState::Zombie));
+    assert_eq!(test_support::state(1), None);
+    assert_eq!(test_support::sig_pending(0) & sigsys_bit, 0);
 
-    // TRAP also delivers SIGSYS through the pending signal machinery.
-    test_support::set_sig_pending(0, 0);
-    test_support::set_sig_pending(1, 0);
-    reset(0);
+    // TRAP forces SIGSYS pending even when the caller blocked SIGSYS, so a
+    // blocked signal can never swallow the seccomp verdict.
+    setup();
+    test_support::set_sig_blocked(0, sigsys_bit);
     install_filter(deny_nr_filter(nr::GETPID as u32, SECCOMP_RET_TRAP), false).unwrap();
     assert_eq!(
         dispatch(nr::GETPID, 0, 0, 0, 0, 0, 0),
         Errno::ENOSYS.as_i64()
     );
     assert_ne!(test_support::sig_pending(0) & sigsys_bit, 0);
+    assert_ne!(test_support::state(0), Some(TaskState::Zombie));
 
     cleanup();
 }
@@ -780,6 +784,7 @@ fn strict_mode_only_allows_the_four_classic_syscalls() {
         Errno::ENOSYS.as_i64()
     );
     let sigsys_bit = 1u64 << (SIGSYS - 1);
-    assert_ne!(test_support::sig_pending(0) & sigsys_bit, 0);
+    assert_eq!(test_support::sig_pending(0) & sigsys_bit, 0);
+    assert_eq!(test_support::state(0), Some(TaskState::Zombie));
     cleanup();
 }

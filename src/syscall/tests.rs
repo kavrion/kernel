@@ -185,7 +185,10 @@ fn prctl_value(option: u64, arg2: u64, arg3: u64, creds: &mut Credentials) -> Re
 
 #[test]
 fn prctl_accepts_only_the_noop_subset() {
-    assert_eq!(dispatch(nr::PRCTL, PR_SET_NAME, 0, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(nr::PRCTL, PR_SET_NAME, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
     assert_eq!(dispatch(nr::PRCTL, PR_SET_DUMPABLE, 0, 0, 0, 0, 0), 0);
     assert_eq!(dispatch(nr::PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0), 0);
     assert_eq!(dispatch(nr::PRCTL, PR_SET_PDEATHSIG, 0, 0, 0, 0, 0), 0);
@@ -590,7 +593,7 @@ fn string_array_limits_accept_more_than_32_entries_and_return_e2big() {
     const {
         assert!(MAX_EXEC_ARGS > 32);
         assert!(MAX_EXEC_ENVP >= MAX_EXEC_ARGS);
-        assert!(MAX_EXEC_STRING == 4096);
+        assert!(MAX_EXEC_STRING == 128 * 1024);
     }
     assert_eq!(exec_string_error(Errno::ENAMETOOLONG), Errno::E2BIG);
     assert_eq!(exec_string_error(Errno::EFAULT), Errno::EFAULT);
@@ -629,7 +632,7 @@ fn string_array_limits_accept_more_than_32_entries_and_return_e2big() {
     )
     .expect("envp up to MAX_EXEC_ENVP");
     assert_eq!(parsed_envp.len(), MAX_EXEC_ENVP);
-    assert!(parsed_envp.len() > MAX_EXEC_ARGS);
+    assert_eq!(MAX_EXEC_ENVP, MAX_EXEC_ARGS);
 
     // Both exact limits reject the overflowing entry before decoding it.
     for limit in [MAX_EXEC_ARGS, MAX_EXEC_ENVP] {
@@ -653,21 +656,46 @@ fn string_array_limits_accept_more_than_32_entries_and_return_e2big() {
 }
 
 #[test]
+fn long_argument_strings_up_to_linux_max_are_accepted() {
+    assert_eq!(MAX_EXEC_STRING, 128 * 1024);
+    let long = String::from_utf8(alloc::vec![b'a'; MAX_EXEC_STRING]).unwrap();
+    let mut served = false;
+    let parsed = read_string_array(
+        1,
+        || {
+            let item = (!served).then_some(1);
+            served = true;
+            Ok(item)
+        },
+        |_| Ok(long.clone()),
+    )
+    .unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].len(), MAX_EXEC_STRING);
+
+    let overflow = read_string_array(
+        1,
+        || Ok(Some(1)),
+        |_| Err(exec_string_error(Errno::ENAMETOOLONG)),
+    );
+    assert_eq!(overflow, Err(Errno::E2BIG));
+}
+
+#[test]
 fn exec_stack_layout_accepts_many_args_and_env_vars() {
-    let mut argv = Vec::new();
-    for _ in 0..MAX_EXEC_ARGS {
-        argv.push(String::from("arg"));
-    }
-    let mut envp = Vec::new();
-    for _ in 0..MAX_EXEC_ENVP {
-        envp.push(String::from("ENV=1"));
-    }
+    let argv: Vec<String> = (0..64).map(|_| String::from("arg")).collect();
+    let envp: Vec<String> = (0..64).map(|_| String::from("ENV=1")).collect();
 
     let static_size = crate::user::initial_stack_size(&argv, &envp)
-        .expect("128 argv and 256 envp entries fit the static 16 KiB stack");
+        .expect("64 argv and 64 envp entries fit the static 16 KiB stack");
     assert!(static_size <= crate::user::USER_STACK_SIZE);
     assert_eq!(static_size % 16, 0);
-    assert!(crate::dynamic::stack_size(&argv, &envp, "/bin/program").is_some());
+
+    let big_argv: Vec<String> = (0..MAX_EXEC_ARGS).map(|_| String::from("arg")).collect();
+    let big_envp: Vec<String> = (0..MAX_EXEC_ENVP).map(|_| String::from("ENV=1")).collect();
+    let dynamic_size = crate::dynamic::stack_size(&big_argv, &big_envp, "/bin/program")
+        .expect("Linux-sized argv and envp fit the dynamic high stack");
+    assert!(dynamic_size <= crate::user::USER_HIGH_STACK_SIZE);
 
     // Combined byte payloads beyond the 16 KiB static stack are rejected by
     // the stack builder; `execve` maps that `None` to `E2BIG`.
@@ -920,7 +948,9 @@ fn utimensat_null_path_updates_an_open_file_descriptor() {
     assert_eq!(crate::fd::fd_stat(0, fd).unwrap().mtime, stamp);
 
     assert_eq!(dispatch(nr::UTIMENSAT, fd, 0, 0, 0, 0, 0), 0);
-    assert_eq!(crate::fd::fd_stat(0, fd).unwrap().mtime, Timespec::ZERO);
+    let updated = crate::fd::fd_stat(0, fd).unwrap().mtime;
+    assert!(updated.tv_sec >= kernel_core::time::FALLBACK_REALTIME_EPOCH);
+    assert_ne!(updated, stamp);
     assert_eq!(
         dispatch(nr::UTIMENSAT, fd, 0, 0, 1, 0, 0),
         Errno::EINVAL.as_i64()
@@ -1654,7 +1684,10 @@ fn fcntl_models_descriptor_flags_and_duplication() {
     assert_eq!(dispatch(nr::FCNTL, 0, F_GETFD, 0, 0, 0, 0), 1);
     assert_eq!(dispatch(nr::FCNTL, 0, F_SETFD, 0, 0, 0, 0), 0);
     assert_eq!(dispatch(nr::FCNTL, 0, F_GETFD, 0, 0, 0, 0), 0);
-    assert_eq!(dispatch(nr::FCNTL, 1, F_GETFL, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(nr::FCNTL, 1, F_GETFL, 0, 0, 0, 0),
+        i64::from(OpenFlags::WRONLY.bits())
+    );
     assert_eq!(dispatch(nr::FCNTL, 1, F_SETFL, 0, 0, 0, 0), 0);
 
     let dup = dispatch(nr::FCNTL, 0, F_DUPFD, 0, 0, 0, 0);
@@ -2473,16 +2506,16 @@ fn rlimit_defaults_cover_the_dynamic_fixture() {
         assert_eq!(limit.rlim_cur, u64::MAX);
         assert_eq!(limit.rlim_max, u64::MAX);
     }
-    // Core dumps and file size are disabled; unknown resources are EINVAL.
-    for resource in [1u64, 4] {
-        assert_eq!(
-            rlimit_for(resource).unwrap(),
-            Rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            }
-        );
-    }
+    // File size is unlimited by default; core dumps are disabled. Unknown
+    // resources are EINVAL.
+    assert_eq!(rlimit_for(1).unwrap().rlim_cur, u64::MAX);
+    assert_eq!(
+        rlimit_for(4).unwrap(),
+        Rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        }
+    );
     for resource in [16u64, u64::MAX] {
         assert_eq!(rlimit_for(resource).unwrap_err(), Errno::EINVAL);
     }
@@ -2605,7 +2638,7 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
     assert!(unix >= 0, "AF_UNIX datagram socket: {unix}");
     dispatch(nr::CLOSE, unix as u64, 0, 0, 0, 0, 0);
     assert_eq!(
-        dispatch(nr::SOCKET, 2, 2, 1, 0, 0, 0),
+        dispatch(nr::SOCKET, 2, 2, 253, 0, 0, 0),
         Errno::EPROTONOSUPPORT.as_i64()
     );
     assert_eq!(
@@ -2632,7 +2665,7 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
     );
     assert_eq!(
         dispatch(nr::SENDTO, udp, 0, 0, 0, 0, 16),
-        Errno::ENOTCONN.as_i64()
+        Errno::EDESTADDRREQ.as_i64()
     );
     assert_eq!(
         dispatch(nr::RECVFROM, udp, 0, 0, 1, 0, 0),
@@ -2709,16 +2742,17 @@ fn socket_syscalls_validate_arguments_and_report_no_stack() {
         Errno::ENOTSOCK.as_i64()
     );
 
-    // Sin pila de red, leer/escribir los sockets es ENETDOWN y no bloquea.
+    // Sin pila de red, leer es ENETDOWN y no bloquea; escribir un UDP sin
+    // peer es EDESTADDRREQ y un TCP sin pila es ENETDOWN.
     let mut buffer = [0u8; 4];
-    for fd in [udp, tcp] {
+    for (fd, write_errno) in [(udp, Errno::EDESTADDRREQ), (tcp, Errno::ENETDOWN)] {
         assert_eq!(
             crate::fd::fd_read(0, fd, &mut buffer).unwrap_err(),
             KernelError::Abi(Errno::ENETDOWN)
         );
         assert_eq!(
             crate::fd::fd_write(0, fd, b"x").unwrap_err(),
-            KernelError::Abi(Errno::ENETDOWN)
+            KernelError::Abi(write_errno)
         );
         dispatch(nr::CLOSE, fd, 0, 0, 0, 0, 0);
     }
@@ -3632,4 +3666,22 @@ fn inotify_init_and_watch_dispatch_validate_flags() {
         dispatch(nr::INOTIFY_INIT1, 0x8000_0000, 0, 0, 0, 0, 0),
         Errno::EINVAL.as_i64()
     );
+}
+
+#[test]
+fn sysfs_dev_link_o_path_nofollow_stays_a_symlink() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup_vfs();
+    crate::vfs::mount("/sys", "sysfs", "sysfs", 0).unwrap();
+    let fd = crate::vfs::open(
+        "/sys/dev/char/226:0",
+        OpenFlags::PATH | OpenFlags::NOFOLLOW,
+        Mode::new(0),
+    )
+    .unwrap();
+    let meta = crate::vfs::stat_fd(fd).unwrap();
+    println!("META {:o}", meta.mode);
+    assert_eq!(meta.mode & 0o170000, 0o120000, "mode {:o}", meta.mode);
+    crate::vfs::close(fd).unwrap();
+    crate::vfs::umount("/sys").unwrap();
 }

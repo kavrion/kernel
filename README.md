@@ -13,16 +13,20 @@ y [`docs/tecnica/`](docs/tecnica/) mantiene el detalle canónico por dominio.
 ejecutan binarios dinámicos del rootfs Arch; `systemd` arranca como PID 1,
 monta los sistemas de archivos, lanza generadores, `systemd-executor`, journald
 y udev, y **alcanza Multi-User System** en QEMU/OVMF (KVM, imagen release:
-~41 s de pared, 0 unidades fallidas, sin crash GLib y solo `kernel: enosys 467`
-benigno; imagen `cache/live-test/target.qcow2` y log
-`cache/live-test/final3-serial.log`). El instalador habilita `getty@tty1`, el
+~28 s de pared, identidad Kavrion `0.1.0-kavrion`, validación post-instalación
+superada, sin crash GLib y solo `kernel: enosys 467` benigno; `polkit.service`
+falla en el perfil `core` mínimo por falta de `polkitd`, limitación conocida;
+imagen `cache/live-test/install-target.qcow2` y log
+`cache/live-test/final4-serial.log`). El instalador habilita `getty@tty1`, el
 login de x/kavrion usa `zsh`, genera `/etc/udev/hwdb.bin` y enmascara
 `systemd-hwdb-update.service`, y el branding Kavrion queda en
 `os-release`/`issue`/systemd. La oleada de red/arranque añade netlink `ROUTE`
 con provider de la NIC activa (dumps, ACK/DONE con `nlmsg_pid` del emisor,
 mutaciones, grupos, opciones y `NETLINK_GENERIC`), `lo`/`eth0` en sysfs con
 `IFINDEX` en `/sys/class/net/*/uevent` y en el snapshot `KOBJECT_UEVENT`,
-tolerancia al padding de ceros de iproute2, y la corrección del slot de
+tolerancia al padding de ceros de iproute2, sockets ICMP `SOCK_DGRAM`/`SOCK_RAW`
+(`ping -c 1` verificado con usuario `x` y root) y `SO_PEERGROUPS` en `AF_UNIX`
+(dbús sin fallback NSS), además de la corrección del slot de
 recursos (`resource_slot_for`) en el completion de `poll`/`epoll` en hilos.
 El initramfs copia `/etc/resolv.conf` al root y el `argv` de `init.c` termina
 en NULL (el defecto anterior daba `execve rc=-14`). Detalle en
@@ -36,14 +40,17 @@ shootdown, y KMA-M0..M3 con firma Ed25519, keyring, revocación, imports y
 `KmaManager` integrado en el arranque); F6, sandbox real
 (namespaces de montaje/UTS, `open_tree`/`mount_setattr`, seccomp, file
 capabilities), cgroup2/inotify/netlink `ROUTE`, TPM 2.0 CRB, Secure Boot/TPM
-y Mesa/Wayland de laboratorio cerrados. Quedan como pendientes obligatorios del
-propietario: (1) mostrar identidad Kavrion en `uname`/`hostnamectl` sin romper
-la compatibilidad Linux (systemd/glibc/NetworkManager/iproute2); (2) reducir el
-tiempo de arranque del kernel (~41 s totales, userspace dominante, kernel
-~0.2-0.25 s); (3) garantizar que `xinstall` instale todo (paquetes, servicios,
-bootloader, usuario, NetworkManager, perfiles/autoinstall) sin fallos
-silenciosos y con validación post-instalación. También siguen pendientes
-hardware físico, scheduler SMP por CPU, aislamiento DMA estricto y CI.
+y Mesa/Wayland de laboratorio cerrados. Cierre 2026-12-17 de los pendientes
+obligatorios del propietario: (1) identidad Kavrion en `uname`/`hostnamectl`
+(`0.1.0-kavrion`, `#1 Kavrion 0.1.0`) con sysname `Linux` por compatibilidad
+(systemd mantiene el aviso benigno `old-kernel` por el número 0.1.0); (2)
+arranque reducido de ~41 s a ~28 s de pared (~25 s de usuarios, ~0.25 s de
+kernel) con la caché de directorios ext4; (3) `xinstall` completo con
+validación post-instalación y autoinstalación `cidata` (E2E `core` superada).
+Siguen pendientes hardware físico, scheduler SMP por CPU, aislamiento DMA
+estricto, ISO9660/SquashFS/dispositivos loop para una live Kavrion completa (la
+ISO live actual usa el kernel de compatibilidad Arch enmascarado con `quiet`;
+el sistema instalado arranca con Kavrion) y CI local/remota.
 
 ## Documentación
 

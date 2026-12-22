@@ -32,7 +32,7 @@ use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_drivers::nvme::{DATA_PAGES, MAX_IO_BYTES, NvmeController, NvmeError, NvmeInfo};
 use kernel_drivers::pci::{
-    Bar, CAP_ID_MSIX, LegacyPciConfig, MAX_DEVICE, MsixCapability, PciAddress, PciConfig,
+    Bar, CAP_ID_MSIX, MsixCapability, PciAddress, PciConfig, PciEnumerator, PciScanConfig,
     find_capability, read_bars,
 };
 use kernel_fs::block::{BlockDevice, PartitionDevice, SECTOR_SIZE as BLOCK_SECTOR_SIZE};
@@ -47,10 +47,6 @@ const PCI_COMMAND: u16 = 0x04;
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 /// PCI command: become a bus master (needed for DMA).
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
-/// `0xffff` is the "no device" vendor ID.
-const PCI_NO_VENDOR: u16 = 0xffff;
-/// The driver only scans bus 0 (q35 root bus).
-const PCI_BUS: u8 = 0;
 /// PCI class base: mass storage.
 const PCI_CLASS_STORAGE: u8 = 0x01;
 /// PCI subclass: NVM express.
@@ -200,37 +196,17 @@ fn check_capacity(capacity_sectors: u64, offset: u64, len: usize) -> KernelResul
     Ok(())
 }
 
-/// Locate the NVMe function on bus 0 by class code.
-fn find_nvme(config: &LegacyPciConfig) -> KernelResult<PciAddress> {
-    for device in 0..=MAX_DEVICE {
-        let first = PciAddress::new(PCI_BUS, device, 0)?;
-        if config.vendor_id(first)? == PCI_NO_VENDOR {
-            continue;
-        }
-        let functions = if config.header_type(first)? & 0x80 != 0 {
-            8
-        } else {
-            1
-        };
-        for function in 0..functions {
-            let address = PciAddress::new(PCI_BUS, device, function)?;
-            if config.vendor_id(address)? == PCI_NO_VENDOR {
-                continue;
-            }
-            let class = config.class(address)?;
-            if class.base == PCI_CLASS_STORAGE
-                && class.subclass == PCI_CLASS_NVM
-                && class.interface == PCI_CLASS_NVME_INTERFACE
-            {
-                return Ok(address);
-            }
-        }
-    }
-    Err(KernelError::NotFound)
+/// Locate the first NVMe function across the enumerated PCI hierarchy.
+fn find_nvme(config: &mut crate::acpi::PciAccess) -> KernelResult<PciAddress> {
+    let inventory = PciEnumerator::new(PciScanConfig::full()).scan(config)?;
+    inventory
+        .find_class(PCI_CLASS_STORAGE, PCI_CLASS_NVM, PCI_CLASS_NVME_INTERFACE)
+        .map(|device| device.address)
+        .ok_or(KernelError::NotFound)
 }
 
 /// Enable memory-space decoding and bus mastering.
-fn enable_pci(config: &mut LegacyPciConfig, address: PciAddress) -> KernelResult<()> {
+fn enable_pci(config: &mut crate::acpi::PciAccess, address: PciAddress) -> KernelResult<()> {
     let command = config.read16(address, PCI_COMMAND)?;
     config.write16(
         address,
@@ -307,7 +283,7 @@ fn log_nvme_error(operation: &str, error: NvmeError) {
 /// vector is already claimed. Registration happens before `start_with_irq`,
 /// which programs the table and enables the capability with the CQ still
 /// absent, so the only `CREATE_IO_CQ` call carries `IEN=1`.
-fn prepare_msix(config: &LegacyPciConfig, address: PciAddress) -> Option<MsixCapability> {
+fn prepare_msix(config: &crate::acpi::PciAccess, address: PciAddress) -> Option<MsixCapability> {
     let capability = find_capability(config, address, CAP_ID_MSIX)
         .ok()
         .flatten()?;
@@ -328,7 +304,7 @@ fn start_controller(
     admin: DmaBuffer,
     io: DmaBuffer,
     data: DmaBuffer,
-    config: &mut LegacyPciConfig,
+    config: &mut crate::acpi::PciAccess,
     address: PciAddress,
     bars: &[Bar; 6],
     mapper: &mut ActivePageTablesMapper,
@@ -394,32 +370,24 @@ pub fn init() -> KernelResult<(u16, u16, u64)> {
         ));
     }
 
-    let mut config = LegacyPciConfig;
-    let address = find_nvme(&config)?;
-    let bars = read_bars(&mut config, address)?;
-    let (bar, bar_size) = bar0(&bars)?;
-    enable_pci(&mut config, address)?;
-
     let mut mapper = ActivePageTablesMapper::new()?;
-    let region = MmioRegion::map(&mut mapper, bar, bar_size)?;
-
-    let admin = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, ADMIN_FRAMES))
-        .ok_or(KernelError::NoMemory)?;
-    let io = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, IO_FRAMES))
-        .ok_or(KernelError::NoMemory)?;
-    let data = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DATA_FRAMES))
-        .ok_or(KernelError::NoMemory)?;
-
-    let controller = start_controller(
-        region,
-        admin,
-        io,
-        data,
-        &mut config,
-        address,
-        &bars,
-        &mut mapper,
-    )?;
+    let (address, bar, controller) = crate::acpi::with_pci_config(|config| {
+        let address = find_nvme(config)?;
+        let bars = read_bars(config, address)?;
+        let (bar, bar_size) = bar0(&bars)?;
+        enable_pci(config, address)?;
+        let region = MmioRegion::map(&mut mapper, bar, bar_size)?;
+        let admin = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, ADMIN_FRAMES))
+            .ok_or(KernelError::NoMemory)?;
+        let io = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, IO_FRAMES))
+            .ok_or(KernelError::NoMemory)?;
+        let data = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DATA_FRAMES))
+            .ok_or(KernelError::NoMemory)?;
+        let controller =
+            start_controller(region, admin, io, data, config, address, &bars, &mut mapper)?;
+        let _ = (admin, io, data);
+        Ok::<_, KernelError>((address, bar, controller))
+    })?;
     if let Some(error) = controller.msix_error() {
         log("kernel: nvme msix error=");
         log(crate::acpi::error_tag(KernelError::from(error)));

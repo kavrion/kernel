@@ -10,16 +10,32 @@ red/arranque/integración (2026-12-17) cerró además netlink con ACK/DONE y
 `poll`/`epoll` en hilos con `resource_slot_for`, la copia de `resolv.conf` y el
 `argv` con NULL en `init.c`, la consola canónica con `/dev/tty0`/`getty@tty1`,
 `getrusage`(98), `openat2` con `RESOLVE_*`, `fsopen` de `sysfs` y el branding
-Kavrion; la validación local (tests/formato/clippy/packaging y QEMU/OVMF
-~41 s hasta Multi-User) está registrada en `02-estado-y-hitos.md` y
-`10-build-y-testing.md`. Quedan virtio-fs, journal replay/consistencia de ext4
-RW, el AUR real/builds en chroot, la deuda de red (renovación DHCP, DNS
-runtime, varias interfaces, retransmisión/ventana TCP), hardware físico,
-scheduler SMP real, aislamiento DMA estricto y CI. Límites vigentes: `ping`
-falla por falta de sockets ICMP `SOCK_DGRAM`/`SOCK_RAW`, el DNS externo no se
-puede verificar en el entorno, LUKS/btrfs quedan fuera del MVP, `uname` 0.1.0
-provoca taint old-kernel y polkit/ACL de journal tienen limitaciones. Los
-límites por dominio están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
+Kavrion. El cierre del 2026-12-17 añadió la identidad propia
+(`kernel-abi/src/identity.rs`: `SYSNAME="Linux"`, `PRODUCT="Kavrion"`, release
+`0.1.0-kavrion`, `VERSION_LINE` de Kavrion, usada por `uname`, `lib.rs` y
+procfs) y la caché de directorios por montaje de ext4
+(`kernel-fs/src/ext4_fs/dir_cache.rs`, LRU de 16384 entradas, invalidación en
+mutaciones, tabla de inodos con `Weak<InodeSlot>`, `readdir_inode`), que baja el
+arranque QEMU/OVMF/KVM de ~41 s a ~28 s de pared (kernel ~0.25 s, userspace
+dominante) y mejora `os.stat /usr/bin/ls` de 1.004 ms a 0.068 ms. La validación
+local (tests/formato/clippy/packaging y QEMU/OVMF ~28 s hasta Multi-User) está
+registrada en `02-estado-y-hitos.md` y `10-build-y-testing.md`. El flujo
+instalado de `xinstall` quedó cerrado el 2026-12-17 con validación
+post-instalación y autoinstalación `cidata`, confirmado en la ISO online final
+del 2026-12-20. Quedan virtio-fs, journal replay/consistencia de ext4 RW, el AUR
+real/builds en chroot, la deuda de red (checksum UDP de salida, reensamblado de
+fragmentos IPv4, FIB mutable, TLVs de ACK extendido, DNS/TLS/HTTP en userland,
+IPv6 y varias interfaces), hardware físico, scheduler SMP real, aislamiento DMA
+estricto, ISO9660/SquashFS/loop para la live Kavrion completa (la ISO live actual
+usa el kernel de compatibilidad Arch enmascarado con `quiet`; el sistema
+instalado arranca con Kavrion) y CI local/remota. Límites vigentes: los sockets
+ICMP `SOCK_DGRAM`/`SOCK_RAW` funcionan y `ping_group_range` se expone en
+`/proc/sys/net/ipv4/ping_group_range`; faltan los errores ICMP completos, el DNS
+externo no se puede verificar en el entorno, LUKS/btrfs quedan fuera del MVP,
+systemd mantiene el Warning/taint old-kernel benigno por la versión numérica
+`0.1.0` (< 5.14) aunque la identidad sea Kavrion y `sysname` siga `Linux` por
+compatibilidad, y polkit/ACL de journal tienen limitaciones. Los límites por
+dominio están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
 
 ## Syscalls y userland
 
@@ -95,22 +111,25 @@ límites por dominio están en los archivos 01 a 07 y en `11-deuda-y-limites.md`
 
 ## Red (deuda de F3.2)
 
-- TCP completo: retransmisión con RTO/backoff, temporizadores, ventana
-  dinámica y reensamblado de segmentos fuera de orden. Hoy un segmento futuro
-  solo provoca un ACK con `rcv_nxt` y no se reensambla.
-- Servidor TCP: `listen`/`accept` con backlog y sockets pasivos ya existen;
-  faltan retransmisión/RTO, temporizadores y ventana dinámica.
-- `O_NONBLOCK` y `MSG_DONTWAIT` generales por descriptor de socket en UDP/TCP;
-  `socketpair`, `sendmsg` AF_UNIX/netlink y `recvmsg` con `SCM_CREDENTIALS`,
-  `SCM_RIGHTS` (incluida la entrega cross-slot con el mismo `FdObject`
-  compartido) y timestamps ya están cableados. Quedan `SCM_PIDFD` (solo
+- TCP fiable ya cubre retransmisión/RTO con backoff, temporizadores, ventana
+  del peer y `window scale`, reensamblado OOO, congestión mínima, keepalive,
+  `TIME_WAIT`, servidor `listen`/`accept`/`accept4` y DHCP con renovación y
+  rebinding en runtime. Quedan SACK selectivo, SYN cookies, PMTU y el envío de
+  más de un MSS por llamada.
+- `O_NONBLOCK`/`SOCK_NONBLOCK` y `MSG_DONTWAIT` ya se modelan en sockets
+  UDP/TCP e ICMP; `socketpair`, `sendmsg` IPv4/AF_UNIX/netlink y `recvmsg` con
+  `SCM_CREDENTIALS`, `SCM_RIGHTS` (incluida la entrega cross-slot con el mismo
+  `FdObject` compartido) y timestamps están cableados. Quedan `SCM_PIDFD` (solo
   `SO_PASSPIDFD` almacenado) y los filtros BPF reales.
-- Checksum UDP de salida, reensamblado de fragmentos IPv4 y errores ICMP.
-- IPv6, renovación DHCP, resolución DNS en kernel, rutas múltiples y varias
-  interfaces. `setsockopt`/`getsockopt` ya cubren `SOL_SOCKET` (timestamps,
-  `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_PEERCRED`, buffers duplicados y
-  `*BUFFORCE`, filtros estructurales) y `SOL_NETLINK`; la pila actual tiene una
-  sola interfaz (virtio-net o e1000e) y configuración de arranque.
+- Checksum UDP de salida, reensamblado de fragmentos IPv4 y errores ICMP
+  completos (los sockets ping/raw, `ping_group_range` y el loopback local ya
+  están implementados).
+- IPv6, resolución DNS en kernel, rutas múltiples y varias interfaces; el DNS,
+  TLS y HTTP quedan en userland fuera del v1. `setsockopt`/`getsockopt` ya
+  cubren `SOL_SOCKET` (timestamps, `SO_PASSRIGHTS`, `SO_PASSPIDFD`,
+  `SO_PEERCRED`, `SO_PEERGROUPS`, buffers duplicados y `*BUFFORCE`, filtros
+  estructurales) y `SOL_NETLINK`; la pila actual tiene una sola interfaz
+  (virtio-net o e1000e).
 - netlink `KOBJECT_UEVENT` (cola, grupos 1/2/3, envío usuario-usuario
   unicast/multicast, snapshot de inventario con `IFINDEX`, membresía
   ADD/DROP/LIST y hook de `/sys/.../uevent`) y `recvmsg` con
@@ -124,20 +143,26 @@ límites por dominio están en los archivos 01 a 07 y en `11-deuda-y-limites.md`
   iproute2 y Ethernet físico sin `IFLA_INFO_KIND=ether`; `IFINDEX` en
   `/sys/class/net/*/uevent`; `GENERIC` cubre el controlador mínimo para
   NetworkManager. Faltan FIB mutable/rutas multipath, TLVs de ACK extendido,
-  rings RX/TX, uevent escribible general, sockets ICMP `SOCK_DGRAM`/`SOCK_RAW`
-  y el fuzzing de los parsers ARP/IPv4/TCP/pila.
+  rings RX/TX, uevent escribible general, errores ICMP completos y el
+  fuzzing de los parsers ARP/IPv4/TCP/pila; `ping_group_range` ya está
+  expuesto por procfs.
 
 ## Memoria y page cache
 
-- Región alta de 1 GiB (`USER_HIGH_SIZE`): 8 MiB de intérprete, 16 MiB de
-  main `ET_DYN` grande,
-  `mmap` desde `USER_HIGH_MMAP_FLOOR` (el límite del main) hasta
-  `USER_HIGH_MMAP_TOP` (~984 MiB menos una guard page) y 8 MiB de pila
-  dinámica; la tabla es de 1024 VMAs (`MAX_VMAS`). Un main alto conserva
+- Ventana baja de 128 MiB (`0x0040_0000..0x0800_0000`) para `ET_EXEC` fijos
+  grandes y `brk`; región alta de 4 GiB (`USER_HIGH_SIZE`) con 8 MiB de
+  intérprete, 256 MiB de main `ET_DYN` grande, `mmap` desde
+  `USER_HIGH_MMAP_FLOOR` (el límite del main) hasta `USER_HIGH_MMAP_TOP`
+  (~3816 MiB menos una guard page) y 8 MiB de pila dinámica; la tabla es de
+  hasta 8192 VMAs (`MAX_VMAS`, crece bajo demanda). Un main alto conserva
   `brk = USER_BASE`; la colocación y la inserción de la VMA comparten lock para
   que dos `mmap` concurrentes no reserven el mismo hueco.
-- Contabilidad del heap: arena fija de 128 MiB (`HEAP_SIZE` del stub) con
-  free-list (sin crecimiento ni compactación de fragmentos).
+- Contabilidad del heap: arena fija de 512 MiB (`HEAP_SIZE` del stub) con
+  free-list (sin crecimiento ni compactación de fragmentos); las cargas ELF y
+  las tablas de usuario usan reservas fallibles (`ENOMEM`), el page cache está
+  acotado a 160 MiB en slabs con pool de ranuras libres y reclaim desde el
+  allocator, sus páginas pinned pueden superar ese presupuesto y tmpfs mantiene
+  ficheros dispersos (`ftruncate` no materializa heap hasta escribir).
 - Page cache: writeback básico para `MAP_SHARED` escribible de tmpfs
   (`shared_writable`) al desmapear/`exit`/`msync`; faltan páginas sucias por
   página y coherencia fuerte con `write(2)`/`truncate(2)` concurrentes; la
@@ -214,8 +239,8 @@ resuelve `\_S5`/`_CRS`/`_PRT`/`_DSM`. Límites y siguiente trabajo:
    de `xpm` está cerrado con el main `ET_DYN` alto, `fsync`/`futimens`,
    `getrandom` y el lock de VMAs; también la sincronización/búsqueda HTTP, la
    descarga/instalación de paquetes por HTTP, TLS/GPG y `xpm-aur` tier 0. Quedan
-   el AUR real/builds en chroot, virtio-fs, IPv6 y la deuda de red
-   (retransmisión y ventana TCP).
+   el AUR real/builds en chroot, virtio-fs, IPv6 y la deuda de red pendiente
+   (checksum UDP de salida, fragmentos IPv4, FIB mutable, TLVs de ACK extendido).
 3. El overlay actual soporta whiteouts, copy-up de datos/metadatos/xattrs,
    symlink, hard links, rename de ficheros y `chmod`/`chown`/`utimensat`; no
    tiene ACLs, opaque dirs, redirect, rename de directorios ni workdir
@@ -298,11 +323,29 @@ Estado posterior (2026-12-15):
 
 ## Pendientes obligatorios del propietario
 
-1. Identidad del kernel: `uname`/`hostnamectl` muestran Linux 0.1.0; debe
-   mostrarse Kavrion sin romper la compatibilidad Linux (systemd/glibc/
-   NetworkManager/iproute2).
-2. Reducir el tiempo de arranque del kernel: medir fases (~41 s totales,
-   userspace dominante, kernel ~0.2-0.25 s).
-3. Garantizar la instalación completa de todo lo que contempla `xinstall`
-   (paquetes, servicios, bootloader, usuario, NetworkManager, perfiles/
-   autoinstall) sin fallos silenciosos y con validación post-instalación.
+1. Identidad del kernel: **cerrada** el 2026-12-17 con
+   `repos/kernel-abi/src/identity.rs` (`SYSNAME="Linux"`,
+   `PRODUCT="Kavrion"`, `PRODUCT_VERSION="0.1.0"`, `RELEASE="0.1.0-kavrion"`,
+   `VERSION="#1 Kavrion 0.1.0"`, `MACHINE="x86_64"`, `VERSION_LINE="Kavrion
+   version 0.1.0-kavrion (Kavrion) #1 Kavrion 0.1.0"`, `OS_RELEASE=RELEASE`,
+   `VERSION_SYSCTL=VERSION`). Verificado en VM: `uname -a` ->
+   `Linux kavrion 0.1.0-kavrion #1 Kavrion 0.1.0 x86_64 GNU/Linux`;
+   `hostnamectl` -> `Operating System: Kavrion`, `Kernel: Linux 0.1.0-kavrion`;
+   `/proc/sys/kernel/osrelease` -> `0.1.0-kavrion`. El Warning/taint old-kernel
+   de systemd sigue apareciendo por la versión numérica `0.1.0` < 5.14 (benigno).
+2. Tiempo de arranque: **cerrado** el 2026-12-17 con la caché de directorios de
+   ext4 (`kernel-fs/src/ext4_fs/dir_cache.rs`, 16384 entradas LRU, invalidación
+   en mutaciones; `inode_cache.rs` con `Weak<InodeSlot>`; `readdir_inode` en
+   `ext4-ro`); QEMU/OVMF/KVM instalado pasa de ~41 s a ~28 s de pared y la línea
+   final de systemd es `Startup finished in 250ms (kernel) + 24.897s
+   (userspace) = 25.148s` (kernel ~0.25 s, userspace dominante). Evidencia:
+   `cache/live-test/install-target.qcow2` y `cache/live-test/final4-serial.log`
+   (ignorados por git).
+3. Instalación completa de `xinstall`: **cerrada** el 2026-12-17 con
+   validación post-instalación, fallos fatales, NetworkManager por defecto y
+   E2E `core` + autoinstalación `cidata` superadas, confirmada en la ISO online
+   final del 2026-12-20. Próximo hito: live Kavrion completa con
+   ISO9660/SquashFS/dispositivos loop (la ISO live actual usa el kernel de
+   compatibilidad Arch enmascarado con `quiet`; el sistema instalado arranca con
+   Kavrion). Siguen abiertos hardware físico, scheduler SMP por CPU,
+   aislamiento DMA estricto y CI local/remota.

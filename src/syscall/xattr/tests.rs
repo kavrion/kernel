@@ -238,3 +238,154 @@ fn set_get_list_remove_security_capability_and_cap_setfcap_check() {
     );
     cleanup();
 }
+
+struct Ext4TestDevice {
+    data: std::sync::Mutex<alloc::vec::Vec<u8>>,
+}
+
+impl kernel_fs::block::BlockDevice for Ext4TestDevice {
+    fn block_size(&self) -> u32 {
+        512
+    }
+
+    fn read_blocks(&self, first: u64, buf: &mut [u8]) -> kernel_core::KernelResult<()> {
+        let guard = self.data.lock().map_err(|_| kernel_core::KernelError::Io)?;
+        let start = usize::try_from(first)
+            .ok()
+            .and_then(|block| block.checked_mul(512))
+            .ok_or(kernel_core::KernelError::InvalidArgument)?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or(kernel_core::KernelError::InvalidArgument)?;
+        let source = guard.get(start..end).ok_or(kernel_core::KernelError::Io)?;
+        buf.copy_from_slice(source);
+        Ok(())
+    }
+
+    fn is_writable(&self) -> bool {
+        true
+    }
+
+    fn write_blocks(&self, first: u64, buf: &[u8]) -> kernel_core::KernelResult<()> {
+        let mut guard = self.data.lock().map_err(|_| kernel_core::KernelError::Io)?;
+        let start = usize::try_from(first)
+            .ok()
+            .and_then(|block| block.checked_mul(512))
+            .ok_or(kernel_core::KernelError::InvalidArgument)?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or(kernel_core::KernelError::InvalidArgument)?;
+        let target = guard
+            .get_mut(start..end)
+            .ok_or(kernel_core::KernelError::Io)?;
+        target.copy_from_slice(buf);
+        Ok(())
+    }
+
+    fn flush(&self) -> kernel_core::KernelResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn security_capability_persists_on_ext4_across_remount() {
+    let _vfs_lock = TEST_LOCK.lock();
+    let _table_lock = test_support::TABLE_TEST_LOCK.lock();
+    setup();
+    if std::process::Command::new("mkfs.ext4")
+        .arg("-V")
+        .output()
+        .is_err()
+    {
+        cleanup();
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("kfs-kernel-xattr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let image = dir.join("fs.ext4");
+    let status = std::process::Command::new("mkfs.ext4")
+        .args(["-q", "-F", "-b", "4096", "-I", "256"])
+        .arg(&image)
+        .arg("8M")
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let bytes = std::fs::read(&image).unwrap();
+    let device = std::sync::Arc::new(Ext4TestDevice {
+        data: std::sync::Mutex::new(bytes.clone()),
+    });
+    kernel_fs::devfs::reset_block_devices();
+    kernel_fs::devfs::register_block_device("vdxattr", device.clone(), bytes.len() as u64, false)
+        .unwrap();
+    let _ = vfs::umount("/tmp/xattr-mount");
+    vfs::mkdir("/tmp/xattr-mount", Mode::new(0o755)).unwrap();
+    vfs::mount("/tmp/xattr-mount", "/dev/vdxattr", "ext4", 0).unwrap();
+    let fd = vfs::open(
+        "/tmp/xattr-mount/capfile",
+        OpenFlags::CREAT | OpenFlags::RDWR | OpenFlags::TRUNC,
+        Mode::new(0o755),
+    )
+    .unwrap();
+    vfs::close(fd).unwrap();
+    // chmod/chown/utimens persist as ordinary inode metadata.
+    vfs::chmod("/tmp/xattr-mount/capfile", Mode::new(0o600)).unwrap();
+    vfs::chown("/tmp/xattr-mount/capfile", 1000, 1000).unwrap();
+    let stamp = kernel_abi::structs::Timespec::new(1_700_000_000, 0);
+    vfs::set_times("/tmp/xattr-mount/capfile", Some(stamp), Some(stamp)).unwrap();
+
+    let page = scratch_page();
+    write_bytes(page, 0x000, b"/tmp/xattr-mount/capfile\0");
+    write_bytes(page, 0x040, b"security.capability\0");
+    let value = v2_value(1 << CAP_SYS_ADMIN, 0, true);
+    write_bytes(page, 0x080, &value);
+    assert_eq!(
+        dispatch(
+            nr::SETXATTR,
+            page,
+            page + 0x040,
+            page + 0x080,
+            value.len() as u64,
+            0,
+            0
+        ),
+        0
+    );
+    vfs::umount("/tmp/xattr-mount").unwrap();
+    kernel_fs::devfs::reset_block_devices();
+    let _ = vfs::rmdir("/tmp/xattr-mount");
+
+    // Remount a fresh device over the written image bytes.
+    let written = device.data.lock().unwrap().clone();
+    let device2 = std::sync::Arc::new(Ext4TestDevice {
+        data: std::sync::Mutex::new(written.clone()),
+    });
+    kernel_fs::devfs::register_block_device("vdxattr2", device2, written.len() as u64, false)
+        .unwrap();
+    vfs::mkdir("/tmp/xattr-mount", Mode::new(0o755)).unwrap();
+    vfs::mount("/tmp/xattr-mount", "/dev/vdxattr2", "ext4", 0).unwrap();
+    let metadata = vfs::stat_path("/tmp/xattr-mount/capfile").unwrap();
+    assert_eq!(metadata.mode & 0o777, 0o600);
+    assert_eq!(metadata.uid, 1000);
+    assert_eq!(metadata.gid, 1000);
+    assert_eq!(metadata.mtime, stamp);
+    assert_eq!(metadata.atime, stamp);
+    assert_eq!(
+        dispatch(
+            nr::GETXATTR,
+            page,
+            page + 0x040,
+            page + 0x100,
+            value.len() as u64,
+            0,
+            0
+        ),
+        value.len() as i64
+    );
+    assert_eq!(read_bytes(page, 0x100, value.len()), value);
+    vfs::umount("/tmp/xattr-mount").unwrap();
+    kernel_fs::devfs::reset_block_devices();
+    let _ = vfs::rmdir("/tmp/xattr-mount");
+    let _ = std::fs::remove_dir_all(&dir);
+    cleanup();
+}

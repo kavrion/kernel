@@ -40,7 +40,11 @@ pub(crate) const MMIO_WINDOW_BASE: u64 = 0xffff_a000_0000_0000;
 /// Size of the reserved MMIO virtual window (64 MiB).
 pub(crate) const MMIO_WINDOW_SIZE: u64 = 64 * 1024 * 1024;
 /// Maximum number of live virtual ranges tracked in the window.
-pub(crate) const MAX_MMIO_RANGES: usize = 16;
+///
+/// Each modern virtio function maps up to four capability windows and the
+/// live VM has several (gpu, net, rng, blk), plus xHCI, NVMe, AHCI and
+/// virtio-input, so the table must cover every device simultaneously.
+pub(crate) const MAX_MMIO_RANGES: usize = 64;
 /// Page flags used for every device register mapping.
 pub(crate) const MMIO_MAP_FLAGS: PageFlags = PageFlags::READ
     .union(PageFlags::WRITE)
