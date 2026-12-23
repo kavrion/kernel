@@ -14,6 +14,7 @@ impl core::fmt::Write for ConsoleWriter {
 }
 
 #[panic_handler]
+#[allow(clippy::write_with_newline)]
 fn panic(info: &PanicInfo<'_>) -> ! {
     use core::fmt::Write;
     let mut out = ConsoleWriter;
