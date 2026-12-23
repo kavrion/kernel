@@ -149,7 +149,16 @@ fn notify_parent(table: &mut ProcessTable, ppid: u64, child_pid: u64, child_pgid
         if let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) {
             process.sig_pending |= SIGCHLD_BIT;
             let action = action_for_slot(index, SIGCHLD);
-            wake_for_sigchld(process, action);
+            let woke = wake_for_sigchld(process, action);
+            if !woke
+                && process.state == TaskState::Blocked
+                && super::pending::signal_wait_matches(index, SIGCHLD_BIT)
+            {
+                // `rt_sigtimedwait`/`sigwaitinfo` callers block SIGCHLD and
+                // sleep in `Pending::SignalWait`; the normal handler wake path
+                // does not apply to them.
+                process.state = TaskState::Runnable;
+            }
         }
         // A parent waiting through a signalfd (systemd's signal dispatcher, for
         // example) only sees the readiness cache updated by this notification.

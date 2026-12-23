@@ -238,9 +238,18 @@ fn resolve_dirfd_with(dirfd: i64, path: &str, follow_final: bool) -> Result<Stri
 }
 
 /// `getcwd(buf, size)`: copy the absolute cwd plus a NUL into `buf`.
+///
+/// The cwd is stored internally as a canonical global path including the
+/// process root prefix; `getcwd` exposes it relative to the logical root so a
+/// chroot sees `/` instead of the host mount path. On success returns the
+/// pathname length including the terminating NUL, matching the Linux ABI
+/// (glibc stores that return value in an `int` and rejects truncation).
 pub(crate) fn sys_getcwd(ptr: u64, size: u64) -> i64 {
     let cwd = crate::process::current_cwd();
-    let bytes = cwd.as_str().as_bytes();
+    let root = crate::process::current_fs_root();
+    let logical = crate::vfs::root_relative_global(root.as_str(), cwd.as_str())
+        .unwrap_or_else(|_| alloc::string::String::from("/"));
+    let bytes = logical.as_bytes();
     let needed = match bytes.len().checked_add(1) {
         Some(needed) => needed,
         None => return Errno::ERANGE.as_i64(),
@@ -256,7 +265,7 @@ pub(crate) fn sys_getcwd(ptr: u64, size: u64) -> i64 {
     };
     buffer[..bytes.len()].copy_from_slice(bytes);
     buffer[bytes.len()] = 0;
-    ptr as i64
+    i64::try_from(needed).unwrap_or(i64::MAX)
 }
 
 /// `chdir(path)`: resolve against the cwd, require a directory and store it.

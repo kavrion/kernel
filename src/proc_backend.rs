@@ -735,6 +735,7 @@ pub use commands::{
 };
 use support::*;
 pub use support::{current_comm, set_current_comm, set_task_comm};
+pub use text::set_heap_stats_hook;
 use text::*;
 
 #[cfg(test)]

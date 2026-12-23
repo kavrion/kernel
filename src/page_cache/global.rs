@@ -300,6 +300,13 @@ pub fn inode(id: CacheId) -> Option<InodeRef> {
     PAGE_CACHE.lock().inode(id)
 }
 
+/// Drop a file-mapping inode reference after its last VMA is gone.
+pub fn unregister_inode(id: CacheId) {
+    let mut cache = PAGE_CACHE.lock();
+    cache.unregister_inode(id);
+    cache.invalidate(id);
+}
+
 /// Drop every globally cached page of one inode.
 pub fn invalidate(id: CacheId) {
     PAGE_CACHE.lock().invalidate(id);

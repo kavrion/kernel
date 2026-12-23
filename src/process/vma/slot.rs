@@ -50,6 +50,11 @@ pub(crate) fn release_vma(vma: &Vma) {
         }
         VmaKind::Anon | VmaKind::File => {}
     }
+    if vma.kind == VmaKind::File
+        && let Some(id) = vma.file
+    {
+        super::release_file_inode_if_unmapped(id);
+    }
 }
 
 /// Clear the table of `slot`, releasing its page-cache pins and device

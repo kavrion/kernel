@@ -39,12 +39,12 @@ Huella estática con `MAX_PROCESSES = 256` (medida con Rust 1.100.0, x86_64):
 |---|---|---|
 | `PROCESSES` (`Option<Process>` = 1 632 B) | 1 632 B | 417 792 B en BSS |
 | `FD_TABLES` (`FD_MAX = 512`, `Option<FdSlot>` = 16 B) | índice de 8 B apuntando a una tabla de 8 192 B en heap | 2 048 B en BSS; 8 KiB de heap por slot con tabla asignada |
-| `VMA_TABLES` (`MAX_VMAS = 8192`, cabecera `Option<VmaTable>` = 24 B) | 24 B en BSS + heap perezoso | 6 144 B en BSS |
+| `VMA_TABLES` (`MAX_VMAS = 65536`, cabecera `Option<VmaTable>` = 24 B) | 24 B en BSS + heap perezoso | 6 144 B en BSS |
 | `PENDING` (`Option<Pending>` = 48 B) | 48 B | 12 288 B en BSS |
 | `SIG_ACTIONS` (`64 × SigAction` de 32 B) | 2 048 B | 524 288 B = 512 KiB en BSS |
 | `KERNEL_STACKS` (índice de `Option<Box<[u128]>>`) | 16 B | 4 096 B en BSS |
 | `CHILD_STACKS` + `SYSCALL_STACK` (`kernel-core`) | 31 × 16 KiB + 16 KiB | 512 KiB en BSS (pool temprano fijo) |
-| pilas de kernel del scheduler | 128 KiB asignadas perezosamente por slot usado | hasta 32 MiB en la arena de 512 MiB (no BSS) |
+| pilas de kernel del scheduler | 128 KiB asignadas perezosamente por slot usado | hasta 32 MiB en la arena de 1 GiB (no BSS) |
 
 La suma de las tablas estáticas listadas es 1 490 944 B (≈ 1.42 MiB, sin
 contar los bytes de los spinlocks ni las tablas de descriptores del heap),
@@ -64,7 +64,7 @@ VMAs se asignan bajo demanda.
   devuelven `ENOMEM` sin abortar. Al cosechar un hijo o liberar un hilo no
   actual, `release_kernel_stack(slot)` devuelve la pila al heap, de modo que
   una ráfaga de hijos cortos no deja 128 KiB retenidos por cada slot tocado.
-  PID 1 y los hijos usan esas pilas. La pila estática de 16 KiB y el pool fijo
+  PID 1 y los hijos usan esas pilas. La pila estática de 64 KiB y el pool fijo
   de 31 pilas hijas de 16 KiB de `kernel-core` (`CHILD_STACK_COUNT = 31`,
   `CHILD_STACK_PROCESS_LIMIT = 256`) quedan como respaldo de la entrada
   temprana; el assert de compilación exige que `MAX_PROCESSES` coincida con
@@ -373,7 +373,7 @@ ruta absoluta, sin NUL y de longitud `<= CWD_MAX` (`ENAMETOOLONG` si no cabe) y
   tenga `S_IFMT == S_IFDIR` y guarda la ruta normalizada; `ENOTDIR`, `ENOENT`,
   `EFAULT` y `ENAMETOOLONG` se propagan.
 - `getcwd` exige `size >= len + 1` (`ERANGE`), valida el buffer (`EFAULT`) y
-  escribe el cwd y un NUL; devuelve el puntero `buf` como Linux.
+  escribe el cwd y un NUL; devuelve la longitud incluido el NUL como Linux.
 - `fchdir` (81) resuelve un `dirfd` real (directorio obligatorio, `EBADF`/`ENOTDIR`/`EINVAL`, prefijo de chroot validado con `ENOENT`) y fija el cwd canónico; ver `05-vfs-y-descriptores.md`.
 
 ## Señales, umask y grupos
@@ -690,7 +690,9 @@ La validación ELF, la carga W^X, el mapeo out-of-line y el loader dinámico
 `exit(status)` marca el proceso actual como `Zombie`, guarda el wait status
 POSIX `(status & 0xff) << 8`, limpia su `Pending` y pone `SIGCHLD` pendiente en
 el padre (por PPID). Si el padre está `Blocked` en `rt_sigsuspend`, tiene
-handler real y `SIGCHLD` no está bloqueado, pasa a `Runnable`. Además, si el
+handler real y `SIGCHLD` no está bloqueado, pasa a `Runnable`; también despierta
+un `Pending::SignalWait` de `rt_sigtimedwait` cuyo `mask` incluye `SIGCHLD`.
+Además, si el
 padre tiene `Pending::Wait` y su filtro de PID acepta al hijo que salió, también
 se despierta. El zombie no se cosecha aquí. La muerte por señal hace lo mismo,
 guarda `señal` en los 7 bits bajos (`+0x80` si core), limpia pending/acciones,

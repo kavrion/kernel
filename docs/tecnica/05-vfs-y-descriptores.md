@@ -822,7 +822,7 @@ wrappers creados antes de un rename queda obsoleta. `faccessat2` y
 `RESOLVE_*` best-effort (sin dentry cache). Los límites
 de pipes, terminal e IPC están en `04-ipc-terminal-proc.md`.
 
-El heap es una arena estática de 512 MiB gestionada por el crate
+El heap es una arena estática de 1 GiB gestionada por el crate
 `libs/free-list-alloc`: lista libre ordenada por dirección, first-fit, split del
 sobrante y coalescing con los vecinos; `dealloc` devuelve los bloques a la
 lista. Está dimensionado para leer el initramfs completo con el fixture opcional

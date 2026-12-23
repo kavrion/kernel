@@ -307,11 +307,36 @@ pub(crate) fn reset_console_state() {
 /// Serial console (COM1) on x86_64 bare metal; no-op on the host.
 pub struct SerialConsole;
 
+#[cfg(all(target_arch = "x86_64", not(test)))]
+static SERIAL_LOCK: SpinLock<()> = SpinLock::new(());
+
 impl Console for SerialConsole {
     fn write(&self, bytes: &[u8]) {
         #[cfg(all(target_arch = "x86_64", not(test)))]
         {
+            let _guard = SERIAL_LOCK.try_lock();
             for &byte in bytes {
+                let mut ready = false;
+                for _ in 0..100_000 {
+                    let status: u8;
+                    // SAFETY: COM1 line status register is reserved for the
+                    // kernel console.
+                    unsafe {
+                        core::arch::asm!(
+                            "in al, dx",
+                            out("al") status,
+                            in("dx") 0x3fdu16,
+                            options(nomem, nostack, preserves_flags)
+                        );
+                    }
+                    if status & 0x20 != 0 {
+                        ready = true;
+                        break;
+                    }
+                }
+                if !ready {
+                    continue;
+                }
                 // SAFETY: COM1 is reserved for the kernel console. The port is
                 // only written before/while the serial device is initialized.
                 unsafe {

@@ -54,14 +54,25 @@ fn insert_keeps_entries_sorted() {
 }
 
 #[test]
-fn insert_does_not_merge_adjacent_entries() {
+fn insert_merges_compatible_adjacent_entries() {
     let mut table = VmaTable::new();
     assert_eq!(table.insert(anon(0x1000, 0x2000, READ)), Ok(()));
     assert_eq!(table.insert(anon(0x2000, 0x3000, READ)), Ok(()));
-
+    assert_eq!(table.insert(anon(0x3000, 0x4000, READ)), Ok(()));
+    assert_eq!(table.insert(anon(0x4000, 0x5000, WRITE)), Ok(()));
     assert_eq!(table.len(), 2);
-    assert_eq!(table.get(0), Some(anon(0x1000, 0x2000, READ)));
-    assert_eq!(table.get(1), Some(anon(0x2000, 0x3000, READ)));
+    assert_eq!(table.get(0), Some(anon(0x1000, 0x4000, READ)));
+    assert_eq!(table.get(1), Some(anon(0x4000, 0x5000, WRITE)));
+
+    let mut files = VmaTable::new();
+    assert_eq!(files.insert(file(0x2000, 0x3000, READ, 0x1000)), Ok(()));
+    assert_eq!(files.insert(file(0x1000, 0x2000, READ, 0)), Ok(()));
+    assert_eq!(files.insert(file(0x3000, 0x4000, READ, 0x2000)), Ok(()));
+    assert_eq!(files.len(), 1);
+    assert_eq!(files.get(0), Some(file(0x1000, 0x4000, READ, 0)));
+
+    assert_eq!(files.insert(file(0x5000, 0x6000, READ, 0x1000)), Ok(()));
+    assert_eq!(files.len(), 2);
 }
 
 #[test]
@@ -82,8 +93,8 @@ fn insert_rejects_overlaps_and_duplicates() {
     }
     assert_eq!(table.len(), 1);
 
-    assert_eq!(table.insert(anon(0x4000, 0x5000, READ)), Ok(()));
-    assert_eq!(table.insert(anon(0x1000, 0x2000, READ)), Ok(()));
+    assert_eq!(table.insert(anon(0x4000, 0x5000, EXEC)), Ok(()));
+    assert_eq!(table.insert(anon(0x1000, 0x2000, WRITE)), Ok(()));
     assert_eq!(table.len(), 3);
 }
 
@@ -399,17 +410,16 @@ fn protect_split_preserves_file_metadata() {
 }
 
 #[test]
-fn protect_across_multiple_entries_does_not_merge() {
+fn protect_across_multiple_entries_merges_covered_pieces() {
     let mut table = VmaTable::new();
     assert_eq!(table.insert(anon(0x1000, 0x3000, READ)), Ok(()));
     assert_eq!(table.insert(anon(0x3000, 0x5000, READ | WRITE)), Ok(()));
 
     assert_eq!(table.protect_range(0x2000, 0x4000, EXEC), Ok(()));
-    assert_eq!(table.len(), 4);
+    assert_eq!(table.len(), 3);
     assert_eq!(table.get(0), Some(anon(0x1000, 0x2000, READ)));
-    assert_eq!(table.get(1), Some(anon(0x2000, 0x3000, EXEC)));
-    assert_eq!(table.get(2), Some(anon(0x3000, 0x4000, EXEC)));
-    assert_eq!(table.get(3), Some(anon(0x4000, 0x5000, READ | WRITE)));
+    assert_eq!(table.get(1), Some(anon(0x2000, 0x4000, EXEC)));
+    assert_eq!(table.get(2), Some(anon(0x4000, 0x5000, READ | WRITE)));
 }
 
 #[test]

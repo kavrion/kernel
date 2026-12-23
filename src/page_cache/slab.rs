@@ -10,7 +10,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ops::Deref;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kernel_core::sync::SpinLock;
 
@@ -22,16 +22,19 @@ struct PageData([u8; PAGE]);
 /// Maximum pages carved from one page-aligned slab allocation.
 ///
 /// A slab pays the bootstrap allocator's 4 KiB alignment padding once and
-/// then hands out 4 KiB pages from one contiguous `Vec<PageData>`. Slots are
-/// handed to at most one live `PageBuf` at a time; a slot is written before
-/// its `Arc<PageBuf>` is published, and returned to the slab's free bitmap only
-/// when the last handle drops, so concurrent readers never observe a mutation.
-/// Free slots are reused across the cache so the heap holds only the slabs
-/// that actually back live buffers.
-const SLAB_MAX_PAGES: usize = 128;
+/// then hands out 4 KiB pages from one contiguous `Vec<PageData>`. Keeping the
+/// allocation small (16 KiB) avoids depending on a large contiguous block in
+/// a long-lived fragmented kernel heap while still amortizing the alignment
+/// padding and slab metadata over several pages. Slots are handed to at most
+/// one live `PageBuf` at a time; a slot is written before its `Arc<PageBuf>`
+/// is published, and returned to the slab's free bitmap only when the last
+/// handle drops, so concurrent readers never observe a mutation. Free slots
+/// are reused across the cache so the heap holds only the slabs that actually
+/// back live buffers.
+pub(super) const SLAB_MAX_PAGES: usize = 4;
 
-/// `u64` words needed for the per-slab free bitmap.
-const SLAB_WORDS: usize = SLAB_MAX_PAGES.div_ceil(64);
+/// `u64` words in the per-slab free bitmap (two words cover up to 128 pages).
+const SLAB_WORDS: usize = 2;
 
 /// A run of page-aligned cache buffers carved from one allocation.
 ///
@@ -46,6 +49,10 @@ struct PageSlab {
     /// The pool lock serializes claim/release; reads of the page contents do
     /// not touch this bitmap.
     free: [AtomicU64; SLAB_WORDS],
+    /// Whether this slab is currently present in its pool's partial list.
+    /// Checked and updated under the pool lock to keep push/remove O(1) for
+    /// the common full-slab release path.
+    pooled: AtomicBool,
     /// Pool that owns this slab's free slots. Empty for slabs created outside
     /// a cache (host tests construct a single-page buffer directly).
     pool: Weak<SlabPool>,
@@ -90,6 +97,7 @@ impl PageSlab {
         Some(Arc::new(Self {
             pages,
             free: [AtomicU64::new(first), AtomicU64::new(second)],
+            pooled: AtomicBool::new(false),
             pool,
         }))
     }
@@ -171,20 +179,19 @@ impl SlabPool {
     /// 128-page slab.
     pub(super) fn take(self: &Arc<Self>) -> Option<PageBuf> {
         let mut slabs = self.slabs.lock();
-        let index = 0;
-        while index < slabs.len() {
-            let slab = Arc::clone(&slabs[index]);
-            if let Some(slot) = slab.claim() {
-                if !slab.has_free() {
-                    slabs.swap_remove(index);
-                }
-                return Some(PageBuf { slab, index: slot });
+        if let Some(slab) = slabs.first().cloned()
+            && let Some(slot) = slab.claim()
+        {
+            if !slab.has_free() {
+                slab.pooled.store(false, Ordering::Relaxed);
+                slabs.swap_remove(0);
             }
-            slabs.swap_remove(index);
+            return Some(PageBuf { slab, index: slot });
         }
         let slab = PageSlab::zeroed(SLAB_MAX_PAGES, Arc::downgrade(self))?;
         let slot = slab.claim()?;
         if slab.has_free() {
+            slab.pooled.store(true, Ordering::Relaxed);
             slabs.push(Arc::clone(&slab));
         }
         Some(PageBuf { slab, index: slot })
@@ -209,10 +216,12 @@ impl Drop for PageBuf {
         };
         let mut slabs = pool.slabs.lock();
         if self.slab.release(self.index) {
-            if let Some(position) = slabs.iter().position(|slab| Arc::ptr_eq(slab, &self.slab)) {
+            if self.slab.pooled.swap(false, Ordering::Relaxed)
+                && let Some(position) = slabs.iter().position(|slab| Arc::ptr_eq(slab, &self.slab))
+            {
                 slabs.swap_remove(position);
             }
-        } else if !slabs.iter().any(|slab| Arc::ptr_eq(slab, &self.slab)) {
+        } else if !self.slab.pooled.swap(true, Ordering::Relaxed) {
             // The slab was full and now has a hole: make it reusable.
             slabs.push(Arc::clone(&self.slab));
         }

@@ -740,6 +740,32 @@ fn child_exit_marks_the_parent_pending_without_reaping() {
 }
 
 #[test]
+fn sigchld_wakes_a_blocked_sigtimedwait() {
+    let _guard = SIGNAL_TEST_LOCK.lock();
+    let _pending = super::pending::PENDING_TEST_LOCK.lock();
+    let mut table = ProcessTable::new();
+    let mut parent = fake_process(1, 0, TaskState::Blocked, 0);
+    parent.sig_blocked = SIGCHLD_BIT;
+    table.slots[0] = Some(parent);
+    table.slots[1] = Some(fake_process(2, 1, TaskState::Zombie, 0));
+    assert!(super::pending::set_pending(
+        0,
+        super::pending::Pending::SignalWait {
+            mask: SIGCHLD_BIT,
+            info_ptr: 0,
+            deadline_ns: None,
+        }
+    ));
+
+    note_child_exit(&mut table, 1, 2, 2);
+
+    let parent = table.slots[0].as_ref().expect("parent slot");
+    assert_ne!(parent.sig_pending & SIGCHLD_BIT, 0);
+    assert_eq!(parent.state, TaskState::Runnable);
+    super::pending::clear_pending(0);
+}
+
+#[test]
 fn signal_actions_are_per_slot_and_survive_fork() {
     let _guard = SIGNAL_TEST_LOCK.lock();
     let action = SigAction {
@@ -813,6 +839,74 @@ fn parent_auto_reap_honours_explicit_sig_ign_and_nocldwait() {
     assert!(!parent_auto_reaps(&table, 1));
     assert!(!parent_auto_reaps(&table, 0));
     assert!(!parent_auto_reaps(&table, 99));
+}
+
+#[test]
+fn wait_sigmask_swaps_the_mask_and_reports_a_deliverable_signal() {
+    let _signal = SIGNAL_TEST_LOCK.lock();
+    let _table = super::test_support::TABLE_TEST_LOCK.lock();
+    let _pending = super::pending::PENDING_TEST_LOCK.lock();
+    super::test_support::clear();
+    super::test_support::install(0, 1, TaskState::Running);
+    super::test_support::set_current(0);
+    super::test_support::set_sig_blocked(0, SIGCHLD_BIT);
+    super::test_support::set_sig_pending(0, SIGCHLD_BIT);
+    set_action_for_slot(
+        0,
+        SIGCHLD,
+        SigAction {
+            handler: 0x0040_1000,
+            ..SigAction::default()
+        },
+    );
+
+    assert_eq!(begin_wait_sigmask(0), Ok(true));
+    {
+        let table = PROCESSES.lock();
+        let parent = table.slots[0].as_ref().expect("process slot");
+        assert_eq!(parent.sig_blocked, 0);
+        assert!(parent.in_sigsuspend);
+        assert_eq!(parent.sigsuspend_old_mask, SIGCHLD_BIT);
+    }
+    assert_eq!(end_wait_sigmask(), Ok(()));
+    {
+        let table = PROCESSES.lock();
+        let parent = table.slots[0].as_ref().expect("process slot");
+        assert_eq!(parent.sig_blocked, SIGCHLD_BIT);
+        assert!(!parent.in_sigsuspend);
+        assert_eq!(parent.sigsuspend_old_mask, 0);
+    }
+    clear_actions_for_slot(0);
+    super::test_support::clear();
+}
+
+#[test]
+fn poll_timeout_restores_the_temporary_wait_sigmask() {
+    let _table = super::test_support::TABLE_TEST_LOCK.lock();
+    let _pending = super::pending::PENDING_TEST_LOCK.lock();
+    super::test_support::clear();
+    super::test_support::install(0, 1, TaskState::Blocked);
+    super::test_support::set_current(0);
+    super::test_support::set_sig_blocked(0, SIGCHLD_BIT);
+    assert_eq!(begin_wait_sigmask(0), Ok(false));
+    assert!(set_pending(
+        0,
+        Pending::Poll {
+            fds_ptr: 0,
+            nfds: 0,
+            deadline: Some(0),
+        }
+    ));
+    let mut frame = InterruptFrame::zeroed();
+    assert!(super::test_support::complete(0, &mut frame));
+    assert_eq!(frame.rax, 0);
+    {
+        let table = PROCESSES.lock();
+        let process = table.slots[0].as_ref().expect("process slot");
+        assert_eq!(process.sig_blocked, SIGCHLD_BIT);
+        assert!(!process.in_sigsuspend);
+    }
+    super::test_support::clear();
 }
 
 #[test]

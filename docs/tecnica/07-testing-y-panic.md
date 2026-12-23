@@ -65,7 +65,10 @@ crate.
   ignoradas/terminantes (incluido `SIGKILL` bloqueado) y wait status raw de
   exit/señal. Para `SIGCHLD`: `wake_for_sigchld` (solo `Blocked` + handler real
   + bit libre), `note_child_exit` (pending en el padre, sin cosechar el zombie)
-  y `begin_sigsuspend` sin tabla (no bloquea). Para memoria: `brk(0)`/`mmap(0)`
+  y `begin_sigsuspend` sin tabla (no bloquea); `sigchld_wakes_a_blocked_sigtimedwait`
+  cubre el despertar de `Pending::SignalWait` por `SIGCHLD`; `wait_sigmask_*` y
+  `poll_timeout_restores_the_temporary_wait_sigmask` cubren la máscara temporal
+  de `ppoll`. Para memoria: `brk(0)`/`mmap(0)`
   antes de `init`, `brk_limit` (guard page), `mmap_placement` (redondeo,
   colisión con el break y `USER_BASE`, overflow), helpers
   `process_brk`/`set_brk` y `process_mmap_base`/`set_mmap_base` sobre una tabla
@@ -174,9 +177,10 @@ crate.
 - Tests de `process/vma`: insert/remove/protect, place top-down, splits,
   pinned/shared y política W^X: `wx_tests.rs` cubre `mmap` anónimo privado RWX,
   `mprotect` RW/RWX/RX y `PROT_NONE`->RWX, rechazo `-EINVAL` en fichero
-  (`mmap` y `mprotect`) y en `MAP_SHARED|MAP_ANONYMOUS`. La tabla crece bajo demanda hasta `MAX_VMAS = 8192` y los
-  tests derivan el límite de esa constante; el tope cubre los mappings de Mesa
-  llvmpipe y sus huecos de guard page sin reservar 8 KiB por slot en reposo.
+  (`mmap` y `mprotect`) y en `MAP_SHARED|MAP_ANONYMOUS`. La tabla crece bajo demanda hasta `MAX_VMAS = 65536` y los
+  tests derivan el límite de esa constante; la fusión de adyacentes compatibles
+  (en `insert` y tras `mprotect`/`munmap`) cubre los mappings de rustc y Mesa
+  llvmpipe sin reservar el tope completo en reposo.
 
 ### VFS y descriptores
 
@@ -495,8 +499,9 @@ crate.
   calibrar, sin `EPOLLEXCLUSIVE` ni anidamiento (`epoll_create` sí está);
   `EPOLLET` y
   `EPOLLONESHOT` están cubiertos por tests host (`fd/epoll.rs`,
-  `syscall/f6_tests.rs`, `syscall/f6_epoll_tests.rs`), y `ppoll` ignora la
-  máscara de señales (las señales cancelan con `EINTR`). Eventfd tiene tests de
+  `syscall/f6_tests.rs`, `syscall/f6_epoll_tests.rs`); `ppoll` aplica la
+  máscara temporal y la restaura, con tests unitarios de cambio/restauración y
+  de `complete_poll` (las señales cancelan con `EINTR`). Eventfd tiene tests de
   host propios y no se añade al fixture `polltest`.
 - Smoke `filemap` en QEMU/OVMF (`filemap-smoke.py`): mapea `/hello.txt`
   (tmpfs) y `/usr/bin/hello-dyn` (`CpioFs`) con `mmap` file-backed; exige

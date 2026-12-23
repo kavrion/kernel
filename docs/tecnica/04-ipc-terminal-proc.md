@@ -34,7 +34,7 @@ de eventfd) que `epoll` usa para detectar actividad nueva sin una época global;
 el resto de descriptores usa `None` y se apoya en transiciones de readiness.
 Un `poll`/`ppoll` sin descriptores listos valida el deadline y bloquea el proceso
 con
-`Pending::Poll`; `ppoll` ignora la máscara de señales. `epoll_create(size)`
+`Pending::Poll`; `ppoll` reemplaza temporalmente la máscara de señales si el puntero no es nulo y la restaura al volver o tras la entrega del handler (`Pending::Poll` completado con `restore_wait_sigmask_locked`). `epoll_create(size)`
 (213) exige `size > 0` y delega en `epoll_create1(0)`, que crea un
 `FdObject::Epoll` con una lista de intereses `(fd, events, data, token)`; el
 token es el de vida del slot (`fd_slot_token`), de modo que un fd cerrado y
@@ -166,7 +166,7 @@ enlace/address/route/neighbor. Se invoca desde:
 TCP de datos/EOF y de `Established`. La consulta de readiness drena la NIC fuera del completion,
 de modo que un `poll` del usuario ve los paquetes ya recibidos. Un
 `Pending::NetRead` no tiene deadline propio: espera hasta datos, EOF o señal.
-`ppoll`/`epoll_pwait` siguen ignorando la máscara de señales.
+`epoll_pwait`/`epoll_pwait2` siguen ignorando la máscara de señales; `ppoll` la aplica temporalmente.
 
 Limitaciones: la configuración de arranque es `10.0.2.15/24`, gw `10.0.2.2`, DNS
 `10.0.2.3` (DHCP o fallback), mutable por DHCP runtime/rtnetlink; el fichero
@@ -431,7 +431,7 @@ externo modifica el framebuffer.
   ticks del LAPIC sin calibrar (redondeo hacia arriba y hasta un tick de
   retraso); los `timerfd` usan el reloj monótono calibrado para sus
   expiraciones y convierten el restante a ticks para despertar. No hay `poll`
-  con `POLLPRI`; `ppoll`/`epoll_pwait` ignoran la máscara de señales. La
+  con `POLLPRI`; `ppoll` aplica la máscara de señales temporalmente; `epoll_pwait`/`epoll_pwait2` y `pselect6` la ignoran. La
   familia `epoll` soporta `EPOLLET` (estado por registro y contador de
   pipe/eventfd) y `EPOLLONESHOT` (rearme por `EPOLL_CTL_MOD`); faltan
   `EPOLLEXCLUSIVE` y anidamiento; `eventfd`, `timerfd`, sockets, `pidfd` e

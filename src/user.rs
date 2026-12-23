@@ -2,9 +2,10 @@
 //!
 //! The initramfs contains the static ELF programs (`init` and `bin/echo`).
 //! Images are mapped at their linked addresses inside the low user window
-//! `0x0040_0000..USER_LIMIT` (128 MiB, enough for fixed-address `ET_EXEC`
-//! binaries such as GCC's `cc1`), a four-page initial stack is placed at the
-//! top of the window, and execution enters ring 3 through the native `syscall`
+//! `0x0040_0000..USER_LIMIT` (1 GiB, enough for fixed-address `ET_EXEC`
+//! binaries such as GCC's `cc1` and the large `malloc`/`brk` arenas of rustc
+//! and C++ compilers), a 64 KiB initial stack is placed at the top of the
+//! window, and execution enters ring 3 through the native `syscall`
 //! instruction.
 //!
 //! The loader also builds the SysV x86_64 initial stack (argc/argv/envp/auxv
@@ -53,16 +54,16 @@ pub const USER_HIGH_STACK_BOTTOM: u64 = USER_HIGH_LIMIT - USER_HIGH_STACK_SIZE;
 /// The dynamic interpreter (`ld.so`) is biased to [`USER_HIGH_BASE`] and must
 /// stay below this limit, which is also the maximum interpreter file size.
 pub const USER_HIGH_INTERP_LIMIT: u64 = USER_HIGH_BASE + 8 * 1024 * 1024;
-/// End of the original 4 MiB low window used to place `ET_DYN` images.
+/// End of the small PIE window used to place `ET_DYN` images low.
 ///
 /// Retaining this threshold keeps large PIE images (for example Hyprland,
 /// `xpm` and `xwww`) in the high main window while fixed-address `ET_EXEC`
-/// images may use the full 128 MiB low window.
+/// images and `brk` may use the full 1 GiB low window.
 pub const USER_LOW_DYN_LIMIT: u64 = 0x0080_0000 - USER_STACK_SIZE;
 
 /// Base of the high main-image window.
 ///
-/// A large `ET_DYN` image that does not fit in the 4 MiB PIE low window is
+/// A large `ET_DYN` image that does not fit in the ~8 MiB PIE low window is
 /// biased here so its lowest `PT_LOAD` starts at this page. The low brk (and
 /// therefore `malloc`) stays at [`USER_BASE`].
 pub const USER_HIGH_MAIN_BASE: u64 = USER_HIGH_BASE + 16 * 1024 * 1024;
