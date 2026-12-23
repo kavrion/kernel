@@ -1,6 +1,20 @@
 //! Text formatters for /proc mounts, devices, partitions and meminfo.
 
 use super::*;
+use kernel_core::sync::SpinLock;
+
+type HeapStatsHook = fn() -> (u64, u64);
+static HEAP_STATS_HOOK: SpinLock<Option<HeapStatsHook>> = SpinLock::new(None);
+
+/// Register the bootstrap allocator's heap statistics provider.
+pub fn set_heap_stats_hook(hook: fn() -> (u64, u64)) {
+    *HEAP_STATS_HOOK.lock() = Some(hook);
+}
+
+fn heap_stats() -> (u64, u64) {
+    let hook = *HEAP_STATS_HOOK.lock();
+    hook.map_or((0, 0), |provider| provider())
+}
 
 pub(super) fn maps_for(slot: usize) -> (Vec<u8>, u64) {
     let mut vm_size = 0u64;
@@ -59,7 +73,10 @@ pub(super) fn meminfo_text() -> Vec<u8> {
         )
     });
     let cache = crate::page_cache::stats();
+    let (heap_free, heap_largest) = heap_stats();
     let page_kb = PAGE_SIZE as u64 / 1024;
+    let heap_free_kb = heap_free / 1024;
+    let heap_largest_kb = heap_largest / 1024;
     // The allocator does not expose the boot-time free count, so MemTotal is
     // the tracked free plus net allocations since init.
     let managed = free.saturating_add(allocated.saturating_sub(freed));
@@ -79,7 +96,9 @@ Cached:          {cached_kb} kB\n\
 PageTables:          0 kB\n\
 PageCachePages:  {pages}\n\
 PageCachePinned: {pinned_pages}\n\
-PageCacheRefs:   {refs}\n"
+PageCacheRefs:   {refs}\n\
+HeapFree:        {heap_free_kb} kB\n\
+HeapLargest:     {heap_largest_kb} kB\n"
     )
     .into_bytes()
 }

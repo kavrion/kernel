@@ -58,6 +58,64 @@ pub(super) const PAGE: u64 = PAGE_SIZE as u64;
 /// materializing frames for a range that another thread just removed.
 pub(crate) static MEM_LOCK: SpinLock<()> = SpinLock::new(());
 
+#[cfg(not(test))]
+static MMAP_DIAG_LOGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(not(test))]
+#[allow(clippy::too_many_arguments)]
+fn mmap_diag_failure(
+    stage: &str,
+    address: u64,
+    length: u64,
+    protection: u64,
+    flags: u64,
+    vmas: usize,
+    mapped: Option<u64>,
+    limit: u64,
+) {
+    use kernel_core::console::Console;
+
+    if MMAP_DIAG_LOGS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 16 {
+        return;
+    }
+    let console = &crate::console::EARLY_CONSOLE;
+    console.write_str("kernel: mmap fail stage=");
+    console.write_str(stage);
+    console.write_str(" pid=");
+    console.write_u64(crate::process::current_pid());
+    console.write_str(" addr=");
+    console.write_hex(address);
+    console.write_str(" len=");
+    console.write_hex(length);
+    console.write_str(" prot=");
+    console.write_hex(protection);
+    console.write_str(" flags=");
+    console.write_hex(flags);
+    console.write_str(" vmas=");
+    console.write_u64(vmas as u64);
+    if let Some(mapped) = mapped {
+        console.write_str(" mapped=");
+        console.write_hex(mapped);
+    }
+    console.write_str(" limit=");
+    console.write_hex(limit);
+    console.write_str("\n");
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn mmap_diag_failure(
+    _stage: &str,
+    _address: u64,
+    _length: u64,
+    _protection: u64,
+    _flags: u64,
+    _vmas: usize,
+    _mapped: Option<u64>,
+    _limit: u64,
+) {
+}
+
 /// Drop cached user translations; host tests have no installed user CR3.
 fn flush_user_tlb(start: u64, end: u64) {
     #[cfg(not(test))]
@@ -402,20 +460,59 @@ fn mmap_request(
         // Placement and insertion must share one table lock: two concurrent
         // `mmap` calls would otherwise reserve the same gap and overlap.
         with_table(index, |vmas| -> KernelResult<(u64, u64)> {
+            let mapped = mapped_bytes_excluding(vmas, None);
             if address_limit != u64::MAX {
-                let total = mapped_bytes_excluding(vmas, None).ok_or(KernelError::NoMemory)?;
+                let total = mapped.ok_or(KernelError::NoMemory)?;
                 let total = total.checked_add(length).ok_or(KernelError::NoMemory)?;
                 if total > address_limit {
+                    mmap_diag_failure(
+                        "rlimit",
+                        address,
+                        length,
+                        protection,
+                        flags,
+                        vmas.len(),
+                        mapped,
+                        address_limit,
+                    );
                     return Err(KernelError::NoMemory);
                 }
             }
-            let start = vmas
-                .place_top_down(USER_HIGH_MMAP_TOP, USER_HIGH_MMAP_FLOOR, length, PAGE)
-                .ok_or(KernelError::NoMemory)?;
+            let start =
+                match vmas.place_top_down(USER_HIGH_MMAP_TOP, USER_HIGH_MMAP_FLOOR, length, 0) {
+                    Some(start) => start,
+                    None => {
+                        mmap_diag_failure(
+                            "place",
+                            address,
+                            length,
+                            protection,
+                            flags,
+                            vmas.len(),
+                            mapped,
+                            address_limit,
+                        );
+                        return Err(KernelError::NoMemory);
+                    }
+                };
             let end = start
                 .checked_add(length)
                 .ok_or(KernelError::InvalidArgument)?;
-            vmas.insert(make_vma(start, end))?;
+            if let Err(error) = vmas.insert(make_vma(start, end)) {
+                if matches!(error, KernelError::NoMemory) {
+                    mmap_diag_failure(
+                        "insert",
+                        address,
+                        length,
+                        protection,
+                        flags,
+                        vmas.len(),
+                        mapped,
+                        address_limit,
+                    );
+                }
+                return Err(error);
+            }
             Ok((start, end))
         })
         .ok_or(KernelError::WouldBlock)??

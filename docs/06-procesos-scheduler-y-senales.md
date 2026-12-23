@@ -27,7 +27,7 @@ las comparten `fork` (copia), `execve` (handlers capturados a `SIG_DFL`,
 PID 1 se crea en `process::init` con el root de arranque y una pila de kernel
 de 128 KiB asignada en el heap; cada slot reserva su pila de 128 KiB de forma
 perezosa la primera vez que la usa (`KERNEL_STACKS` guarda la caja; hasta
-32 MiB en la arena de 512 MiB) y la devuelve al heap al cosechar el slot. Las
+32 MiB en la arena de 1 GiB) y la devuelve al heap al cosechar el slot. Las
 pilas estáticas de 16 KiB de `kernel-core`
 (una pila de syscall y un pool fijo de 31 pilas hijas,
 `CHILD_STACK_PROCESS_LIMIT = 256`) quedan como respaldo de la entrada
@@ -215,7 +215,8 @@ la acción es core), despierta al padre con `SIGCHLD` y vuelve a elegir otro
 `Runnable` antes de devolver el frame; nunca devuelve el contexto del muerto.
 Si no queda nadie runnable, la CPU se detiene en `hlt`. El padre recibe
 `SIGCHLD` pendiente tanto con handler como con `SIG_IGN`; solo se despierta de
-`rt_sigsuspend` cuando tiene un handler real y el bit no está bloqueado, lo que
+`rt_sigsuspend` cuando tiene un handler real y el bit no está bloqueado (y un
+`Pending::SignalWait` de `rt_sigtimedwait` cuyo `mask` incluye `SIGCHLD`), lo que
 conserva el ciclo actual de ash.
 
 La consola aplica la disciplina canónica (`ICANON`/`ECHO`/`ECHOE`/`ECHOK`/

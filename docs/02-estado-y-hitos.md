@@ -283,7 +283,7 @@ Oleadas posteriores (2026-12-15): `unshare`/`setns` de montaje por proceso,
 `cgroup.events` con `IN_MODIFY`, inotify real sin shim; netlink `ROUTE` con
 provider del kernel; `KmaManager` integrado en el arranque; TPM 2.0 CRB con
 PCR 16, `/dev/tpm0` y `/sys/class/tpm/tpm0`; y región alta de 4 GiB con
-`MAX_VMAS = 8192` (tabla bajo demanda). Mesa/Wayland y los smokes de laboratorio
+`MAX_VMAS = 65536` (tabla bajo demanda con fusión de adyacentes compatibles). Mesa/Wayland y los smokes de laboratorio
 `mesa-smoke.py`/`wayland-smoke.py` pasan sin shim (`F6_SYSTEMD_SHIM=0`,
 `WAYLAND_SMOKE_SHIM=0`), igual que `sandbox-smoke.py`, `tpm-smoke.py` y
 `secureboot-smoke.py`; no están cableados en `matrix-smoke.sh` (salvo `KMA=1`

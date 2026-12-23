@@ -522,7 +522,7 @@ fn move_mapping(index: usize, root: Frame, req: &Request, source: Vma) -> Kernel
         req.new_start
     } else {
         with_table(index, |vmas| {
-            vmas.place_top_down(USER_HIGH_MMAP_TOP, USER_HIGH_MMAP_FLOOR, req.new_len, PAGE)
+            vmas.place_top_down(USER_HIGH_MMAP_TOP, USER_HIGH_MMAP_FLOOR, req.new_len, 0)
         })
         .ok_or(KernelError::WouldBlock)?
         .ok_or(KernelError::NoMemory)?
@@ -598,7 +598,7 @@ fn dontunmap(index: usize, root: Frame, req: &Request, source: Vma) -> KernelRes
         return Err(abi(Errno::EINVAL));
     }
     let new_start = with_table(index, |vmas| {
-        vmas.place_top_down(USER_HIGH_MMAP_TOP, USER_HIGH_MMAP_FLOOR, req.new_len, PAGE)
+        vmas.place_top_down(USER_HIGH_MMAP_TOP, USER_HIGH_MMAP_FLOOR, req.new_len, 0)
     })
     .ok_or(KernelError::WouldBlock)?
     .ok_or(KernelError::NoMemory)?;

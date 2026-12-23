@@ -29,6 +29,7 @@
 //! descriptor is closed while the task sleeps.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use kernel_core::sync::SpinLock;
@@ -39,6 +40,7 @@ use crate::fd::{EpollState, Eventfd, Inotify, Pipe, PipeReadEnd, PipeWriteEnd, S
 use crate::net::NetSocket;
 use crate::pty::{PtyPair, PtySide};
 use crate::syscall::select::SelectState;
+use crate::syscall::sysvipc::Sembuf;
 use kernel_fs::vfs::CacheId;
 
 use super::MAX_PROCESSES;
@@ -202,6 +204,16 @@ pub enum Pending {
         start: u64,
         end: u64,
     },
+    /// `msgrcv` blocked until a matching message is enqueued.
+    MsgRecv {
+        msqid: i32,
+        msgp: u64,
+        msgsz: u64,
+        msgtyp: i64,
+        msgflg: i32,
+    },
+    /// `semop` blocked until its operation array can proceed.
+    SemOp { semid: i32, ops: Vec<Sembuf> },
 }
 
 impl PartialEq for Pending {
@@ -499,6 +511,38 @@ impl PartialEq for Pending {
             (Self::Select { state: left }, Self::Select { state: right }) => {
                 Arc::ptr_eq(left, right)
             }
+            (
+                Self::MsgRecv {
+                    msqid: left_id,
+                    msgp: left_ptr,
+                    msgsz: left_size,
+                    msgtyp: left_type,
+                    msgflg: left_flags,
+                },
+                Self::MsgRecv {
+                    msqid: right_id,
+                    msgp: right_ptr,
+                    msgsz: right_size,
+                    msgtyp: right_type,
+                    msgflg: right_flags,
+                },
+            ) => {
+                left_id == right_id
+                    && left_ptr == right_ptr
+                    && left_size == right_size
+                    && left_type == right_type
+                    && left_flags == right_flags
+            }
+            (
+                Self::SemOp {
+                    semid: left_id,
+                    ops: left_ops,
+                },
+                Self::SemOp {
+                    semid: right_id,
+                    ops: right_ops,
+                },
+            ) => left_id == right_id && left_ops == right_ops,
             _ => false,
         }
     }
@@ -586,7 +630,9 @@ impl PendingClass {
             | Pending::PtyRead { .. }
             | Pending::PtyWrite { .. }
             | Pending::Flock { .. }
-            | Pending::RecordLock { .. } => Self::NONE,
+            | Pending::RecordLock { .. }
+            | Pending::MsgRecv { .. }
+            | Pending::SemOp { .. } => Self::NONE,
         }
     }
 }
@@ -1072,6 +1118,66 @@ pub(super) fn wake_vfork_waiters_locked(table: &mut ProcessTable, child: u64) {
             continue;
         }
         *released = true;
+        if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
+            && process.state == TaskState::Blocked
+        {
+            process.state = TaskState::Runnable;
+        }
+    }
+}
+
+pub(crate) fn block_on_msg_recv(
+    msqid: i32,
+    msgp: u64,
+    msgsz: u64,
+    msgtyp: i64,
+    msgflg: i32,
+) -> KernelResult<()> {
+    block_on_io(Pending::MsgRecv {
+        msqid,
+        msgp,
+        msgsz,
+        msgtyp,
+        msgflg,
+    })
+}
+
+pub(crate) fn block_on_semop(semid: i32, ops: Vec<Sembuf>) -> KernelResult<()> {
+    block_on_io(Pending::SemOp { semid, ops })
+}
+
+pub(crate) fn wake_msg_waiters(msqid: i32) {
+    let mut table = PROCESSES.lock();
+    let pending = PENDING.lock();
+    for (slot, entry) in pending.iter().enumerate() {
+        if !matches!(
+            entry,
+            Some(Pending::MsgRecv { msqid: entry_id, .. }) if *entry_id == msqid
+        ) {
+            continue;
+        }
+        if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
+            && process.state == TaskState::Blocked
+        {
+            process.state = TaskState::Runnable;
+        }
+    }
+}
+
+pub(crate) fn wake_sem_waiters(semid: i32) {
+    let mut table = PROCESSES.lock();
+    wake_sem_waiters_locked(&mut table, semid);
+}
+
+pub(super) fn wake_sem_waiters_locked(table: &mut ProcessTable, semid: i32) {
+    let pending = PENDING.lock();
+    for (slot, entry) in pending.iter().enumerate() {
+        if !matches!(
+            entry,
+            Some(Pending::SemOp { semid: entry_id, .. }) if *entry_id == semid
+        ) {
+            continue;
+        }
         if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
             && process.state == TaskState::Blocked
         {

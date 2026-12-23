@@ -405,6 +405,14 @@ impl PageCache {
         self.inodes.entry(id).or_insert_with(|| Arc::clone(inode));
     }
 
+    /// Drop the inode-registry reference once no VMA maps `id` anymore.
+    ///
+    /// Page-cache data pages are independent of the registry and remain
+    /// available to read-through users until normal eviction.
+    pub fn unregister_inode(&mut self, id: CacheId) {
+        self.inodes.remove(&id);
+    }
+
     /// Resolve a registered cache id back to its inode.
     pub fn inode(&self, id: CacheId) -> Option<InodeRef> {
         self.inodes.get(&id).cloned()
@@ -416,19 +424,31 @@ impl PageCache {
     /// the mutation hook that calls this only runs for filesystems that do not
     /// advertise sharable inodes.
     pub fn invalidate(&mut self, id: CacheId) {
-        let mut removed = Vec::new();
-        self.evictable.retain(|(_, key)| {
-            if key.id == id {
-                removed.push(*key);
-                false
-            } else {
-                true
+        let mut skipped = 0usize;
+        let mut page_cursor = 0u64;
+        loop {
+            let start = Key {
+                id,
+                page: page_cursor,
+            };
+            let Some((&key, entry)) = self.entries.range(start..).next() else {
+                break;
+            };
+            if key.id != id {
+                break;
             }
-        });
-        for key in removed {
-            let _ = self.entries.remove(&key);
+            if entry.pins > 0 {
+                skipped += 1;
+                if key.page == u64::MAX {
+                    break;
+                }
+                page_cursor = key.page + 1;
+                continue;
+            }
+            let stamp = entry.last_used;
+            self.evictable.remove(&(stamp, key));
+            self.entries.remove(&key);
         }
-        let skipped = self.entries.keys().filter(|key| key.id == id).count();
         self.stats.pinned_skips += skipped as u64;
     }
 
@@ -706,7 +726,7 @@ pub(crate) use global::read_pages_window_with;
 pub use global::{
     inode, invalidate, invalidate_all, pin_existing, pin_page, read_page, read_page_limited,
     read_pages_window, reclaim, register_inode, resident_page, set_capacity, stats, unpin,
-    unpin_range,
+    unpin_range, unregister_inode,
 };
 
 #[cfg(test)]

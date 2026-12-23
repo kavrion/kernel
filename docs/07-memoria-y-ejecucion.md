@@ -45,8 +45,8 @@ Flujo de una ejecución con éxito:
 5. El dispatcher devuelve 0 e `iretq` entra en la nueva imagen. Cualquier
    fallo anterior deja el root viejo intacto y devuelve `-errno`.
 
-El stack inicial x86_64 que construye `load_elf` (16 KiB en
-`USER_LIMIT - 16 KiB..USER_LIMIT`, RW|USER) es:
+El stack inicial x86_64 que construye `load_elf` (64 KiB en
+`USER_LIMIT - 64 KiB..USER_LIMIT`, RW|USER) es:
 
 ```text
 rsp + 0                    argc (u64)
@@ -70,10 +70,10 @@ dinámicas grandes:
 ```text
 0x0040_0000  USER_BASE
              imagen ELF fija (ET_EXEC) / ET_DYN pequeña y brk -> crece hacia arriba
-             (ventana baja de 128 MiB; hasta 0x07FF_C000)
-0x007F_C000  USER_LOW_DYN_LIMIT (umbral de 4 MiB para colocar ET_DYN)
-0x07FF_C000  USER_STACK_BOTTOM / pila SysV estática de 16 KiB
-0x0800_0000  USER_LIMIT
+             (ventana baja de 1 GiB; hasta 0x3FFF_0000)
+0x007F_0000  USER_LOW_DYN_LIMIT (umbral de ~8 MiB para colocar ET_DYN)
+0x3FFF_0000  USER_STACK_BOTTOM / pila SysV estática de 64 KiB
+0x4000_0000  USER_LIMIT
 
 0x0010_0000_0000  USER_HIGH_BASE (región de 4 GiB; intérprete de 8 MiB)
 0x0010_0080_0000  USER_HIGH_INTERP_LIMIT
@@ -85,15 +85,15 @@ dinámicas grandes:
 0x0011_0000_0000  USER_HIGH_LIMIT
 ```
 
-Un `ET_DYN` que no cabe en la ventana PIE de 4 MiB (`USER_LOW_DYN_LIMIT`) se
+Un `ET_DYN` que no cabe en la ventana PIE de ~8 MiB (`USER_LOW_DYN_LIMIT`) se
 coloca con bias `USER_HIGH_MAIN_BASE - align_down(min_vaddr)` y todos sus
 `PT_LOAD` deben quedar en la ventana de main de 256 MiB; es el caso de `xpm`
 0.1.1 (8.5 MiB), Hyprland (~16.5 MiB), `xwww` (~42 MiB) o un PIE de prueba con
 64 MiB de `.bss`. Un `ET_EXEC` fijo (con o sin `PT_INTERP`, como `cc1` de GCC
 de ~54 MiB) se mapea en sus direcciones enlazadas dentro de la ventana baja de
-128 MiB; `USER_STACK_BOTTOM` deja sitio para su `brk`. El main alto conserva
+1 GiB; `USER_STACK_BOTTOM` deja sitio para su `brk`. El main alto conserva
 `brk = USER_BASE` para que `malloc`/`brk` sigan creciendo en la ventana baja
-(ahora hasta ~128 MiB); un `ET_DYN` pequeño mantiene el camino bajo. Un static
+(ahora hasta ~1 GiB); un `ET_DYN` pequeño mantiene el camino bajo. Un static
 PIE (`ET_DYN` sin `PT_INTERP`, como `/usr/bin/ldconfig`) usa la misma política
 de bias/ventana, W^X y stack alto, pero sin intérprete: `AT_BASE = 0`,
 `AT_PHDR`/`AT_ENTRY` describen la imagen principal y `execve` entra por
@@ -118,7 +118,10 @@ rechaza con `-EINVAL` en mapeos de fichero y de dispositivo (y los mapeos de
 kernel siguen siendo W^X). La colocación top-down y la inserción de la VMA ocurren bajo el
 mismo lock de la tabla (`with_table`), así que dos `mmap` concurrentes no
 reservan el mismo hueco; la materialización posterior queda fuera del lock y
-revierte la VMA si falla.
+revierte la VMA si falla. Las VMAs adyacentes compatibles (anónimas con la misma
+protección o de fichero con el mismo inodo y offsets contiguos) se fusionan al
+insertar y tras `mprotect`/`munmap`, como en Linux; así rustc y otros
+allocadores con miles de `mmap` pequeños no agotan la tabla.
 
 Para ficheros, `CpioFs` y ext4 read-only declaran `Inode::cache_sharable`:
 los mapeos RO/RX comparten la página física del page cache y la fijan con un pin
@@ -133,9 +136,10 @@ página a un frame privado y suelta el pin, mientras que sobre un `MAP_SHARED`
 de tmpfs conserva el pin y el PTE `SHARED`. No hay COW; los mapeos anónimos y los privados de fichero son bajo demanda con ventana secuencial adaptativa.
 
 La page cache (`src/page_cache.rs`) indexa `PageBuf` de 4 KiB alineados por
-`(fs_id, ino, página)` en slabs alineados de hasta 128 páginas con mapa de bits
-de ranuras libres y un pool por cache que reutiliza huecos antes de crear otro
-slab y libera los slabs vacíos; la capacidad por defecto es de 40960 páginas
+`(fs_id, ino, página)` en slabs alineados de 4 páginas (16 KiB) con mapa de
+bits de ranuras libres y un pool por cache que reutiliza huecos antes de crear
+otro slab y libera los slabs vacíos; el tamaño pequeño evita exigir bloques
+contiguos grandes cuando el heap del kernel está fragmentado tras LTO/rustc; la capacidad por defecto es de 40960 páginas
 (160 MiB, `DEFAULT_CAPACITY`, ajustable por RAM con
 `capacity_for_memory`/`set_capacity`) y la LRU es O(log n) mediante un
 `BTreeSet` de entradas sin pin ordenadas por uso; solo desaloja entradas sin
@@ -160,13 +164,14 @@ en el registro de `CacheId -> InodeRef`, que `mmap` registra explícitamente con
 Límites: sin COW, sin páginas sucias por página y sin coherencia fuerte de
 `write(2)`/`truncate(2)` concurrentes con páginas pinneadas; el writeback de
 `MAP_SHARED` escribible existe para tmpfs vía `shared_writable` y se hace al
-desmapear/`exit` o en `msync`. La ventana baja es de 128 MiB (4 MiB para
-colocar `ET_DYN`, 128 MiB para `ET_EXEC` y `brk`), la región alta de 4 GiB, el
+desmapear/`exit` o en `msync`. La ventana baja es de 1 GiB (~8 MiB para
+colocar `ET_DYN`, 1 GiB para `ET_EXEC` y `brk`), la región alta de 4 GiB, el
 intérprete tiene 8 MiB, el main alto 256 MiB y `mmap` crece desde
 `USER_HIGH_MMAP_FLOOR` hasta `USER_HIGH_MMAP_TOP` (~3816 MiB menos una guard
 page), con una guard page bajo la pila dinámica. La tabla de VMAs es de hasta
-8192 entradas (`MAX_VMAS`, crece bajo demanda): los tests usan esa constante y
-el tope cubre los mappings de Mesa llvmpipe (`libLLVM`, `libgallium` y su
-clausura). El crecimiento de `brk` sigue limitado a la ventana baja; las
+65536 entradas (`MAX_VMAS`, crece bajo demanda y fusiona adyacentes compatibles
+al insertar y tras `mprotect`/`munmap`; cubre rustc y Mesa llvmpipe). El
+crecimiento de `brk` llega hasta la ventana baja de 1 GiB, suficiente para las
+arenas de `malloc` de rustc-LLVM y compiladores C++; las
 entradas pinned del page cache pueden superar la capacidad de 160 MiB y viven en
-la arena de heap de 512 MiB.
+la arena de heap de 1 GiB.

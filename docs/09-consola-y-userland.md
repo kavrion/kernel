@@ -66,7 +66,7 @@ ignorado). La shell lo lanza con el builtin `bb` (`fork` +
 `execve("/bin/busybox", ["busybox", NULL], NULL)`) y espera con
 `wait4(WNOHANG)` + `sched_yield`; busybox sin argumentos imprime
 `BusyBox v1.35.0 ...`, el marcador que exige `interactive-smoke.py` con
-`BUSYBOX=1`. El heap real de 512 MiB del stub cubre el cpio resultante (~1.2 MiB
+`BUSYBOX=1`. El heap real de 1 GiB del stub cubre el cpio resultante (~1.2 MiB
 frente a los ~35 KiB del fixture base).
 
 Con `arch_prctl`, `brk`, `mmap`, los metadatos VFS, los relojes, `ioctl`,

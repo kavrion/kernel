@@ -77,12 +77,12 @@ pub(crate) use pending::signal_wait_siginfo;
 pub use pending::{Pending, clear_pending, has_pending, pending, set_pending, take_pending};
 pub(crate) use pending::{
     PipeWaiter, block_on_console_read, block_on_epoll, block_on_eventfd_read, block_on_flock,
-    block_on_inotify_read, block_on_net_accept, block_on_net_read, block_on_pipe_read,
-    block_on_pipe_write, block_on_poll, block_on_pty_read, block_on_pty_write,
-    block_on_record_lock, block_on_select, block_on_signalfd_read, block_on_timerfd_read,
-    block_on_vfork, completion_active, wake_eventfd_waiters, wake_flock_waiters,
-    wake_inotify_waiters, wake_net_waiters, wake_pipe_waiters, wake_poll_waiters, wake_pty_waiters,
-    wake_vfork_waiters,
+    block_on_inotify_read, block_on_msg_recv, block_on_net_accept, block_on_net_read,
+    block_on_pipe_read, block_on_pipe_write, block_on_poll, block_on_pty_read, block_on_pty_write,
+    block_on_record_lock, block_on_select, block_on_semop, block_on_signalfd_read,
+    block_on_timerfd_read, block_on_vfork, completion_active, wake_eventfd_waiters,
+    wake_flock_waiters, wake_inotify_waiters, wake_msg_waiters, wake_net_waiters,
+    wake_pipe_waiters, wake_poll_waiters, wake_pty_waiters, wake_sem_waiters, wake_vfork_waiters,
 };
 pub use robust::{ROBUST_LIST_HEAD_SIZE, RobustList, current_robust_list, set_current_robust_list};
 pub use sched::{on_page_fault, on_syscall_exit, on_timer, preemptions, yield_current};
@@ -96,11 +96,11 @@ pub(crate) use seccomp::{
 };
 pub use session::{current_pgid, current_sid, pgid_of, setpgid, setsid, sid_of};
 pub use signal::{
-    SigTimedWaitOutcome, SignalStatus, begin_sigsuspend, begin_sigtimedwait, current_sig_blocked,
-    current_sig_pending, pending_signal_for_slot, pid_exists, reset_signals_for_exec,
-    send_console_signal, send_signal, set_current_sig_blocked, set_signal_action, signal_action,
-    signal_blocked_or_ignored, signal_mask_after, signal_status_for_pid,
-    take_pending_signal_for_slot, tgkill, try_pending_signal_for_slot,
+    SigTimedWaitOutcome, SignalStatus, begin_sigsuspend, begin_sigtimedwait, begin_wait_sigmask,
+    current_sig_blocked, current_sig_pending, end_wait_sigmask, pending_signal_for_slot,
+    pid_exists, reset_signals_for_exec, send_console_signal, send_signal, set_current_sig_blocked,
+    set_signal_action, signal_action, signal_blocked_or_ignored, signal_mask_after,
+    signal_status_for_pid, take_pending_signal_for_slot, tgkill, try_pending_signal_for_slot,
 };
 pub use signal::{current_altstack, set_current_altstack};
 pub(crate) use table::rlimit_cur_for_slot;

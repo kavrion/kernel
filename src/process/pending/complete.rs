@@ -21,7 +21,7 @@ use crate::pty::{PtyPair, PtySide};
 use crate::signals::SIGPIPE;
 
 use super::{Pending, PendingOutcome, set_pending, take_pending};
-use crate::process::signal::{pending_deliverable, send_signal_in};
+use crate::process::signal::{pending_deliverable, restore_wait_sigmask_locked, send_signal_in};
 use crate::process::table::ProcessTable;
 
 /// Finish the pending operation of `slot` against the live user frame.
@@ -139,6 +139,14 @@ pub(crate) fn complete_pending(
             start,
             end,
         } => complete_record_lock(table, slot, frame, key, owner, pid, exclusive, start, end),
+        Pending::MsgRecv {
+            msqid,
+            msgp,
+            msgsz,
+            msgtyp,
+            msgflg,
+        } => complete_msg_recv(table, slot, frame, (msqid, msgp, msgsz, msgtyp, msgflg)),
+        Pending::SemOp { semid, ops } => complete_semop(table, slot, frame, semid, &ops),
     };
     let outcome = if outcome == PendingOutcome::Blocked && !set_pending(slot, pending) {
         // The slot vanished while blocked; nothing can wait for it anymore.
@@ -205,6 +213,85 @@ fn complete_console_read(
                 let _ = send_signal_in(table, pid, signal);
             }
             set_frame_result(frame, Errno::EINTR.as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+    }
+}
+
+fn complete_msg_recv(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    args: (i32, u64, u64, i64, i32),
+) -> PendingOutcome {
+    let (msqid, msgp, msgsz, msgtyp, msgflg) = args;
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let (root, caller) = table.slots.get(slot).and_then(|slot| slot.as_ref()).map_or(
+        (Frame::default(), crate::syscall::sysvipc::Caller::default()),
+        |process| {
+            (
+                process.root,
+                crate::syscall::sysvipc::Caller {
+                    uid: process.cred.euid,
+                    gid: process.cred.egid,
+                    pid: i32::try_from(process.tgid).unwrap_or(i32::MAX),
+                },
+            )
+        },
+    );
+    match crate::syscall::sysvipc::try_msg_recv(msqid, msgp, msgsz, msgtyp, msgflg, root, caller) {
+        Ok(Some(length)) => {
+            set_frame_result(frame, length as i64);
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+        Ok(None) => {
+            set_slot_state(table, slot, TaskState::Blocked);
+            PendingOutcome::Blocked
+        }
+        Err(errno) => {
+            set_frame_result(frame, errno.as_i64());
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+    }
+}
+
+fn complete_semop(
+    table: &mut ProcessTable,
+    slot: usize,
+    frame: *mut InterruptFrame,
+    semid: i32,
+    ops: &[crate::syscall::sysvipc::Sembuf],
+) -> PendingOutcome {
+    if pending_deliverable(table, slot) {
+        set_frame_result(frame, Errno::EINTR.as_i64());
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
+    let pid = table
+        .slots
+        .get(slot)
+        .and_then(|slot| slot.as_ref())
+        .map_or(0, |process| i32::try_from(process.tgid).unwrap_or(i32::MAX));
+    match crate::syscall::sysvipc::try_semop(semid, ops, pid) {
+        Ok(()) => {
+            super::wake_sem_waiters_locked(table, semid);
+            set_frame_result(frame, 0);
+            set_slot_state(table, slot, TaskState::Running);
+            PendingOutcome::Ready
+        }
+        Err(Errno::EAGAIN) => {
+            set_slot_state(table, slot, TaskState::Blocked);
+            PendingOutcome::Blocked
+        }
+        Err(errno) => {
+            set_frame_result(frame, errno.as_i64());
             set_slot_state(table, slot, TaskState::Running);
             PendingOutcome::Ready
         }
@@ -1091,6 +1178,7 @@ fn complete_poll(
         .map_or(Frame::default(), |process| process.root);
     let Ok(nfds) = usize::try_from(nfds) else {
         set_frame_result(frame, Errno::EINVAL.as_i64());
+        restore_wait_sigmask_locked(table, slot);
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
@@ -1098,11 +1186,13 @@ fn complete_poll(
     match crate::syscall::poll_scan_for(root, fd_slot, fds_ptr, nfds) {
         Ok(ready) if ready > 0 => {
             set_frame_result(frame, ready);
+            restore_wait_sigmask_locked(table, slot);
             set_slot_state(table, slot, TaskState::Running);
             PendingOutcome::Ready
         }
         Ok(_) if deadline_expired(deadline) => {
             set_frame_result(frame, 0);
+            restore_wait_sigmask_locked(table, slot);
             set_slot_state(table, slot, TaskState::Running);
             PendingOutcome::Ready
         }
@@ -1112,6 +1202,7 @@ fn complete_poll(
         }
         Err(errno) => {
             set_frame_result(frame, errno.as_i64());
+            restore_wait_sigmask_locked(table, slot);
             set_slot_state(table, slot, TaskState::Running);
             PendingOutcome::Ready
         }

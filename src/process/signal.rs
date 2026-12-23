@@ -161,6 +161,42 @@ pub fn set_current_sig_blocked(mask: u64) -> KernelResult<()> {
     set_sig_blocked(&mut table, signals::sanitize_blocked(mask))
 }
 
+/// Temporarily replace the blocked mask for `ppoll`/`pselect`/`epoll_pwait`.
+///
+/// Saves the caller's mask in the same bookkeeping used by `rt_sigsuspend` so
+/// signal delivery restores it after running the handler. Returns whether a
+/// deliverable signal is already pending under the temporary mask; caller
+/// returns `EINTR` and leaves the mask installed for the syscall-exit signal
+/// delivery path.
+pub fn begin_wait_sigmask(mask: u64) -> KernelResult<bool> {
+    let mut table = PROCESSES.lock();
+    let slot = table.current;
+    let process = current_process_mut(&mut table).ok_or(KernelError::WouldBlock)?;
+    process.sigsuspend_old_mask = process.sig_blocked;
+    process.sig_blocked = signals::sanitize_blocked(mask);
+    process.in_sigsuspend = true;
+    Ok(pending_deliverable(&table, slot))
+}
+
+/// Restore the mask saved by [`begin_wait_sigmask`] on a normal return.
+pub fn end_wait_sigmask() -> KernelResult<()> {
+    let mut table = PROCESSES.lock();
+    let slot = table.current;
+    restore_wait_sigmask_locked(&mut table, slot);
+    Ok(())
+}
+
+/// Restore a temporary wait mask when completion returns without a signal.
+pub(super) fn restore_wait_sigmask_locked(table: &mut ProcessTable, slot: usize) {
+    if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())
+        && process.in_sigsuspend
+    {
+        process.sig_blocked = signals::sanitize_blocked(process.sigsuspend_old_mask);
+        process.in_sigsuspend = false;
+        process.sigsuspend_old_mask = 0;
+    }
+}
+
 /// Signal masks exposed by `/proc/<pid>/status` (`SigBlk`/`SigPnd`/`SigIgn`/`SigCgt`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SignalStatus {

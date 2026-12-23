@@ -446,8 +446,9 @@ fn pi_futex_probe_lock_trylock_and_unlock() {
         ) -> *mut c_void;
     }
 
-    let _guards = lock_tests();
+    // Keep the suite-wide test lock order: VFS -> process table -> pending.
     let _vfs = crate::vfs::TEST_LOCK.lock();
+    let _guards = lock_tests();
     const PAGE_BASE: usize = 0x006D_0000;
     static PAGE: AtomicU64 = AtomicU64::new(0);
     let current = PAGE.load(Ordering::Relaxed);

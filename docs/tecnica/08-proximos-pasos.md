@@ -149,15 +149,16 @@ dominio están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
 
 ## Memoria y page cache
 
-- Ventana baja de 128 MiB (`0x0040_0000..0x0800_0000`) para `ET_EXEC` fijos
+- Ventana baja de 1 GiB (`0x0040_0000..0x4000_0000`) para `ET_EXEC` fijos
   grandes y `brk`; región alta de 4 GiB (`USER_HIGH_SIZE`) con 8 MiB de
   intérprete, 256 MiB de main `ET_DYN` grande, `mmap` desde
   `USER_HIGH_MMAP_FLOOR` (el límite del main) hasta `USER_HIGH_MMAP_TOP`
   (~3816 MiB menos una guard page) y 8 MiB de pila dinámica; la tabla es de
-  hasta 8192 VMAs (`MAX_VMAS`, crece bajo demanda). Un main alto conserva
+  hasta 65536 VMAs (`MAX_VMAS`, crece bajo demanda y fusiona adyacentes
+  compatibles). Un main alto conserva
   `brk = USER_BASE`; la colocación y la inserción de la VMA comparten lock para
   que dos `mmap` concurrentes no reserven el mismo hueco.
-- Contabilidad del heap: arena fija de 512 MiB (`HEAP_SIZE` del stub) con
+- Contabilidad del heap: arena fija de 1 GiB (`HEAP_SIZE` del stub) con
   free-list (sin crecimiento ni compactación de fragmentos); las cargas ELF y
   las tablas de usuario usan reservas fallibles (`ENOMEM`), el page cache está
   acotado a 160 MiB en slabs con pool de ranuras libres y reclaim desde el

@@ -60,7 +60,7 @@ allocación: PID 1 arranca en `/`, `fork` lo copia y `execve` lo conserva, como
 Linux. `chdir` resuelve la ruta contra el cwd con
 `kernel_fs::path::resolve_at`, normaliza `.`/`..` sin escapar de `/`, exige que
 `vfs::stat_path` la vea como directorio (`S_IFMT == S_IFDIR`) y la guarda;
-`getcwd` escribe el cwd absoluto más NUL, devuelve el puntero y falla con
+`getcwd` escribe el cwd absoluto más NUL, devuelve la longitud incluido el NUL y falla con
 `-ERANGE` si `size < len+1` o `-EFAULT` si el buffer no es válido. `fchdir`
 (81) está implementado: exige un descriptor de directorio (`EBADF`/`ENOTDIR`/
 `EINVAL`), valida que la ruta caiga dentro del `chroot` (`ENOENT` fuera) y fija
@@ -180,7 +180,7 @@ inodo (`cache_id`, `filesystem_id + ino` o dominio de montaje sintético); el
 owner se libera en el `Drop` del último objeto de descriptor (`FileObject` o
 `FdObject`).
 
-El heap es una arena estática de 512 MiB gestionada por `libs/free-list-alloc`
+El heap es una arena estática de 1 GiB gestionada por `libs/free-list-alloc`
 (lista libre ordenada, first-fit, split y coalescing; `alloc`/`dealloc` reales).
 Debe caber el initramfs completo (~1.2 MiB), las pilas de kernel asignadas
 perezosamente y liberadas al cosechar (128 KiB por slot vivo, hasta 32 MiB con

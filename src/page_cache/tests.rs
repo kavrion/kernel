@@ -575,9 +575,11 @@ fn slab_pool_reuses_slots_across_eviction_churn() {
     for entry in cache.entries.values() {
         slabs.insert(entry.page.slab_id());
     }
+    let max_slabs = 128usize.div_ceil(super::slab::SLAB_MAX_PAGES) + 2;
     assert!(
-        slabs.len() <= 3,
-        "128 live pages should occupy at most 2 slabs, got {}",
+        slabs.len() <= max_slabs,
+        "128 live pages should occupy at most {} slabs, got {}",
+        max_slabs,
         slabs.len()
     );
 }

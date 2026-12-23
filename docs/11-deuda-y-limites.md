@@ -33,7 +33,7 @@ estado verificado, en [docs/README.md](README.md).
   llamada se mide en ticks del LAPIC sin calibrar (precisión de un tick,
   redondeo hacia arriba); `timerfd` e `ITIMER_REAL` calculan el vencimiento con
   el reloj monótono calibrado y solo convierten el restante a ticks para
-  despertar. `ppoll`/`epoll_pwait`/`epoll_pwait2` ignoran la máscara de señales. La
+  despertar. `ppoll` aplica la máscara temporalmente (`begin_wait_sigmask`/`end_wait_sigmask`) y la restaura al completar o al entregar el handler; `epoll_pwait`/`epoll_pwait2` y `pselect6` aún ignoran la máscara de señales. La
   familia `epoll` soporta `EPOLLET` (estado por registro con contador de
   pipe/eventfd), `EPOLLONESHOT` (rearme con `EPOLL_CTL_MOD`) y anidamiento
   (un fd epoll se puede sondear con `poll` o registrar en otro epoll sin
@@ -76,9 +76,9 @@ estado verificado, en [docs/README.md](README.md).
 - `execve` soporta ELF `ET_EXEC` estáticos, dinámicos (`PT_INTERP`) y static
   PIE (`ET_DYN` sin `PT_INTERP`, con bias, W^X, pila alta y auxv con
   `AT_BASE = 0`/`AT_PHDR`/`AT_ENTRY` para que glibc se auto-relocalice); un
-  `ET_DYN` que no cabe en la ventana PIE de 4 MiB usa la ventana alta de main de
+  `ET_DYN` que no cabe en la ventana PIE de ~8 MiB usa la ventana alta de main de
   256 MiB (`xpm`, `Hyprland`, `xwww`), un `ET_EXEC` fijo grande (`cc1`) usa la
-  ventana baja de 128 MiB, el intérprete dispone de 8 MiB y no hay COW/demand
+  ventana baja de 1 GiB, el intérprete dispone de 8 MiB y no hay COW/demand
   paging. Agotar heap o frames en el loader o en las tablas devuelve `ENOMEM`,
   nunca un panic. En la
   ventana baja `mprotect` sigue siendo no-op, por lo que el RELRO de un main o
@@ -168,10 +168,11 @@ estado verificado, en [docs/README.md](README.md).
   en `tecnica/03-memoria-y-page-cache.md`.
 - `munmap`/`mprotect` son reales en la región alta y `brk` al decrecer
   desmapea y libera las páginas completamente por encima del nuevo break. La
-  ventana baja es de 128 MiB (4 MiB para la colocación de `ET_DYN`), la región
+  ventana baja es de 1 GiB (~8 MiB para la colocación de `ET_DYN`), la región
   alta de 4 GiB, el intérprete de 8 MiB, el main alto de 256 MiB y `mmap` cubre
   el tramo hasta `USER_HIGH_MMAP_TOP` (~3816 MiB menos una guard page); la tabla de VMAs es de hasta
-  8192 entradas (`MAX_VMAS`, crece bajo demanda y se libera al reapear). Los mapeos anónimos y los privados de fichero son bajo demanda (fallo de página y `MADV_DONTNEED`/`MADV_FREE` reales para páginas privadas); no hay COW. `execve` desde un hilo no líder termina los hilos hermanos y promueve al llamante al slot líder. Los mapeos
+  65536 entradas (`MAX_VMAS`, crece bajo demanda, fusiona adyacentes compatibles
+  y se libera al reapear; rustc y Mesa llvmpipe caben sin agotarla). Los mapeos anónimos y los privados de fichero son bajo demanda (fallo de página y `MADV_DONTNEED`/`MADV_FREE` reales para páginas privadas); no hay COW. `execve` desde un hilo no líder termina los hilos hermanos y promueve al llamante al slot líder. Los mapeos
   `MAP_SHARED` escribibles existen solo para tmpfs (`shared_writable`) y hacen
   writeback al inodo al desmapear, al reapear o en `msync`, sin páginas sucias
   por página ni coherencia fuerte con `write(2)`/`truncate(2)` concurrentes.
@@ -229,7 +230,7 @@ estado verificado, en [docs/README.md](README.md).
   entrada nativa `syscall`.
 - La pila de kernel por proceso es de 128 KiB y vive en el heap: se reserva
   perezosamente la primera vez que cada slot se usa (`try_reserve_exact`, hasta
-  32 MiB con 256 slots en la arena de 512 MiB) y se devuelve al heap al cosechar
+  32 MiB con 256 slots en la arena de 1 GiB) y se devuelve al heap al cosechar
   el slot o liberar un hilo no actual (`release_kernel_stack`). El pool estático
   de `kernel-core` (pila de syscall de 16 KiB + 31 pilas hijas de 16 KiB =
   512 KiB de BSS) queda solo como respaldo temprano. El

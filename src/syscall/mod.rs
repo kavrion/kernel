@@ -36,6 +36,7 @@ pub(crate) mod select;
 mod signal;
 mod splice;
 mod syslog;
+pub(crate) mod sysvipc;
 mod time;
 pub(crate) mod user;
 mod vector;
@@ -134,6 +135,10 @@ use signal::{
 };
 use splice::sys_splice;
 use syslog::sys_syslog;
+use sysvipc::{
+    sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd, sys_semctl, sys_semget, sys_semop,
+    sys_semtimedop,
+};
 pub(crate) use time::{
     ALARM_SLOTS, calibrated_nanos_per_tick, next_alarm_deadline, take_expired_timers,
     tick_deadline_for, timespec_to_nanos,
@@ -306,8 +311,40 @@ pub fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
     if elapsed != 0 {
         crate::process::account_system_nanos(elapsed);
     }
+    if result == Errno::ENOMEM.as_i64() {
+        #[cfg(not(test))]
+        {
+            static LOG_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if LOG_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 96 {
+                log_enomem(number, a1, a2, a3, a4);
+            }
+        }
+        #[cfg(test)]
+        log_enomem(number, a1, a2, a3, a4);
+    }
     result
 }
+
+#[cfg(not(test))]
+fn log_enomem(number: u64, a1: u64, a2: u64, a3: u64, a4: u64) {
+    use kernel_core::console::Console;
+
+    let console = &crate::console::EARLY_CONSOLE;
+    console.write_str("kernel: ENOMEM nr=");
+    console.write_u64(number);
+    console.write_str(" a1=");
+    console.write_hex(a1);
+    console.write_str(" a2=");
+    console.write_hex(a2);
+    console.write_str(" a3=");
+    console.write_hex(a3);
+    console.write_str(" a4=");
+    console.write_hex(a4);
+    console.write_str("\n");
+}
+
+#[cfg(test)]
+fn log_enomem(_number: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) {}
 
 fn dispatch_inner(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
     if let Some(result) = seccomp_enforce(number, a1, a2, a3, a4, a5, a6) {
@@ -391,6 +428,14 @@ fn dispatch_inner(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: 
         nr::GETDENTS64 => sys_getdents64(a1, a2, a3),
         nr::IOCTL => sys_ioctl(a1, a2, a3),
         nr::FCNTL => sys_fcntl(a1, a2, a3),
+        nr::SEMGET => sys_semget(a1, a2, a3),
+        nr::SEMOP => sys_semop(a1, a2, a3),
+        nr::SEMCTL => sys_semctl(a1, a2, a3, a4),
+        nr::SEMTIMEDOP => sys_semtimedop(a1, a2, a3, a4),
+        nr::MSGGET => sys_msgget(a1, a2),
+        nr::MSGSND => sys_msgsnd(a1, a2, a3, a4),
+        nr::MSGRCV => sys_msgrcv(a1, a2, a3, a4, a5),
+        nr::MSGCTL => sys_msgctl(a1, a2, a3),
         nr::GETPID => crate::process::current_tgid() as i64,
         nr::GETTID => crate::process::current_pid() as i64,
         nr::GETPPID => crate::process::current_ppid() as i64,

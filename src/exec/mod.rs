@@ -53,6 +53,10 @@ const MAX_EXEC_SYMLINKS: usize = 8;
 /// loadable ELF prefix up to this bound (debug sections after the segments
 /// are never read).
 const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum nesting of `#!` script interpreters, matching Linux binfmt_script.
+const MAX_SCRIPT_DEPTH: u8 = 4;
+/// Maximum shebang line bytes considered (Linux BINPRM_BUF_SIZE is 256).
+const MAX_SHEBANG_BYTES: usize = 256;
 
 /// Execute `path` with `argv` and `envp`, replacing the current image.
 ///
@@ -80,6 +84,15 @@ fn mount_flags_for_path(path: &str) -> MountFlags {
 /// Like [`execve`] but returns the executable's credential metadata for the
 /// post-exec capabilities/setuid update.
 pub fn execve_with_meta(path: &str, argv: &[String], envp: &[String]) -> KernelResult<ExecImage> {
+    execve_with_meta_depth(path, argv, envp, 0)
+}
+
+fn execve_with_meta_depth(
+    path: &str,
+    argv: &[String],
+    envp: &[String],
+    depth: u8,
+) -> KernelResult<ExecImage> {
     let frame = current_frame().ok_or(KernelError::InvalidArgument)?;
     let old_root = crate::process::current_root().ok_or(KernelError::InvalidArgument)?;
     let fs_root = crate::process::current_fs_root();
@@ -110,12 +123,19 @@ pub fn execve_with_meta(path: &str, argv: &[String], envp: &[String]) -> KernelR
         None
     };
     let vfs_selected = vfs_image.as_deref().is_some_and(|data| !data.is_empty());
+    let data = select_executable_image(vfs_image.as_deref(), cpio_image)?;
+    if data.starts_with(b"#!") {
+        if depth >= MAX_SCRIPT_DEPTH {
+            return Err(KernelError::Abi(Errno::ELOOP));
+        }
+        let (interpreter_global, new_argv) = script_invocation(data, path, fs_root.as_str(), argv)?;
+        return execve_with_meta_depth(&interpreter_global, &new_argv, envp, depth + 1);
+    }
     let credential_source = if vfs_selected {
         load_exec_image(path)?
     } else {
         ExecImage::default()
     };
-    let data = select_executable_image(vfs_image.as_deref(), cpio_image)?;
 
     let header = Elf64Header::parse(data).map_err(|_| enoexec())?;
     let interpreter_path = dynamic::interpreter_path(&header, data).ok_or_else(enoexec)?;
@@ -378,6 +398,89 @@ fn normalize_path(path: &str) -> Option<&str> {
     } else {
         Some(normalized)
     }
+}
+
+/// Parse a `#!` script header and build the interpreter invocation.
+///
+/// Returns the interpreter's global VFS path and the Linux argv layout:
+/// `[interpreter, optional_arg?, script, original argv[1..]...]`.
+fn script_invocation(
+    data: &[u8],
+    script_global: &str,
+    fs_root: &str,
+    argv: &[String],
+) -> KernelResult<(String, Vec<String>)> {
+    if data.len() < 2 || &data[..2] != b"#!" {
+        return Err(enoexec());
+    }
+    let scan = &data[2..data.len().min(2 + MAX_SHEBANG_BYTES)];
+    let line_len = scan
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .unwrap_or(scan.len());
+    let mut line = &scan[..line_len];
+    if let Some(stripped) = line.strip_suffix(b"\r") {
+        line = stripped;
+    }
+    let mut index = 0usize;
+    while index < line.len() && matches!(line[index], b' ' | b'\t') {
+        index += 1;
+    }
+    let start = index;
+    while index < line.len() && !matches!(line[index], b' ' | b'\t') {
+        index += 1;
+    }
+    if index == start || line[start] != b'/' {
+        return Err(enoexec());
+    }
+    let interpreter = ascii_field(&line[start..index])?;
+    let interpreter_name = ascii_field(&line[start..index])?;
+    while index < line.len() && matches!(line[index], b' ' | b'\t') {
+        index += 1;
+    }
+    let optional = (index < line.len())
+        .then(|| ascii_field(&line[index..]))
+        .transpose()?;
+    let interpreter_global = if fs_root == "/" {
+        interpreter
+    } else {
+        let mut global = String::new();
+        global
+            .try_reserve_exact(fs_root.len() + interpreter.len())
+            .map_err(|_| KernelError::NoMemory)?;
+        global.push_str(fs_root.trim_end_matches('/'));
+        global.push_str(&interpreter);
+        global
+    };
+    let script_logical = crate::vfs::root_relative_global(fs_root, script_global)?;
+    let extra = usize::from(optional.is_some()) + 1 + argv.len().saturating_sub(1);
+    let mut new_argv = Vec::new();
+    new_argv
+        .try_reserve_exact(1 + extra)
+        .map_err(|_| KernelError::NoMemory)?;
+    new_argv.push(interpreter_name);
+    if let Some(optional) = optional {
+        new_argv.push(optional);
+    }
+    new_argv.push(script_logical);
+    for arg in argv.iter().skip(1) {
+        let mut copied = String::new();
+        copied
+            .try_reserve_exact(arg.len())
+            .map_err(|_| KernelError::NoMemory)?;
+        copied.push_str(arg);
+        new_argv.push(copied);
+    }
+    Ok((interpreter_global, new_argv))
+}
+
+fn ascii_field(bytes: &[u8]) -> KernelResult<String> {
+    let text = core::str::from_utf8(bytes).map_err(|_| enoexec())?;
+    let mut out = String::new();
+    out.try_reserve_exact(text.len())
+        .map_err(|_| KernelError::NoMemory)?;
+    out.push_str(text);
+    Ok(out)
 }
 
 /// Map every malformed-image or interpreter error to `ENOEXEC`.

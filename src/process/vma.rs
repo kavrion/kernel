@@ -29,7 +29,7 @@ mod slot;
 /// through many small `mmap` calls with guard gaps (the previous 256-entry
 /// table filled after ~251 mappings); Hyprland and Mesa llvmpipe exceed a
 /// thousand mappings during startup, so keep generous headroom here.
-pub const MAX_VMAS: usize = 8192;
+pub const MAX_VMAS: usize = 65536;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 const PROT_READ_BIT: u8 = 1 << 0;
@@ -318,27 +318,80 @@ impl VmaTable {
         false
     }
 
-    /// Insert a VMA, keeping the table sorted.
+    /// Insert a VMA, keeping the table sorted and merging compatible
+    /// neighbours.
     ///
     /// Rejects empty, misaligned or reversed ranges, inconsistent backing
     /// metadata, overlaps and a full table. A file-backed VMA needs an
     /// identity and a 4 KiB aligned offset; an anonymous VMA needs neither.
-    /// Adjacent ranges are allowed and are never merged.
+    /// Adjacent anonymous mappings with identical attributes and adjacent
+    /// file mappings with the same backing and contiguous offsets are folded
+    /// into one entry, matching Linux VMA merging and keeping long-lived
+    /// allocators (such as rustc) far below the map-count limit.
     pub fn insert(&mut self, vma: Vma) -> KernelResult<()> {
         Self::validate_range(vma.start, vma.end)?;
         Self::validate_backing(&vma)?;
         let len = self.slots.len();
-        let mut position = len;
-        for (index, slot) in self.slots.iter().enumerate() {
-            let Some(existing) = *slot else {
-                break;
-            };
-            if vma.start < existing.end && existing.start < vma.end {
-                return Err(KernelError::AlreadyExists);
+        let position = self
+            .slots
+            .partition_point(|slot| slot.is_some_and(|existing| existing.start < vma.start));
+        if let Some(left) = position
+            .checked_sub(1)
+            .and_then(|index| self.slots.get(index))
+            .and_then(|slot| *slot)
+            && left.end > vma.start
+        {
+            return Err(KernelError::AlreadyExists);
+        }
+        if let Some(right) = self.slots.get(position).and_then(|slot| *slot)
+            && right.start < vma.end
+        {
+            return Err(KernelError::AlreadyExists);
+        }
+        let left_index = position.checked_sub(1).filter(|&index| {
+            self.slots
+                .get(index)
+                .and_then(|slot| *slot)
+                .is_some_and(|left| mergeable(&left, &vma))
+        });
+        let right_index = if self
+            .slots
+            .get(position)
+            .and_then(|slot| *slot)
+            .is_some_and(|right| mergeable(&vma, &right))
+        {
+            Some(position)
+        } else {
+            None
+        };
+        match (left_index, right_index) {
+            (Some(left_index), Some(right_index)) => {
+                let left = self.slots[left_index].ok_or(KernelError::NoMemory)?;
+                let right = self.slots[right_index].ok_or(KernelError::NoMemory)?;
+                let mut merged = left;
+                merged.end = right.end;
+                self.slots[left_index] = Some(merged);
+                self.slots.remove(right_index);
+                return Ok(());
             }
-            if position == len && vma.start < existing.start {
-                position = index;
+            (Some(left_index), None) => {
+                let left = self.slots[left_index].ok_or(KernelError::NoMemory)?;
+                let mut merged = left;
+                merged.end = vma.end;
+                self.slots[left_index] = Some(merged);
+                return Ok(());
             }
+            (None, Some(right_index)) => {
+                let right = self.slots[right_index].ok_or(KernelError::NoMemory)?;
+                let mut merged = right;
+                merged.start = vma.start;
+                if merged.kind == VmaKind::File {
+                    merged.file_offset = vma.file_offset;
+                }
+                self.slots[right_index] = Some(merged);
+                return Ok(());
+            }
+            (None, None) => {}
         }
         if len == MAX_VMAS {
             return Err(KernelError::NoMemory);
@@ -381,26 +434,17 @@ impl VmaTable {
                 break;
             };
             if vma.end <= start || vma.start >= end {
-                if out.len() == MAX_VMAS {
-                    return Err(KernelError::NoMemory);
-                }
-                out.push(Some(vma));
+                append_merged(&mut out, vma)?;
                 continue;
             }
             let removed_start = vma.start.max(start);
             let removed_end = vma.end.min(end);
             removed.push(sliced(vma, removed_start, removed_end));
             if vma.start < start {
-                if out.len() == MAX_VMAS {
-                    return Err(KernelError::NoMemory);
-                }
-                out.push(Some(sliced(vma, vma.start, start)));
+                append_merged(&mut out, sliced(vma, vma.start, start))?;
             }
             if vma.end > end {
-                if out.len() == MAX_VMAS {
-                    return Err(KernelError::NoMemory);
-                }
-                out.push(Some(sliced(vma, end, vma.end)));
+                append_merged(&mut out, sliced(vma, end, vma.end))?;
             }
         }
         self.slots = out;
@@ -463,17 +507,11 @@ impl VmaTable {
                 break;
             };
             if vma.end <= start || vma.start >= end {
-                if out.len() == MAX_VMAS {
-                    return Err(KernelError::NoMemory);
-                }
-                out.push(Some(vma));
+                append_merged(&mut out, vma)?;
                 continue;
             }
             if vma.start < start {
-                if out.len() == MAX_VMAS {
-                    return Err(KernelError::NoMemory);
-                }
-                out.push(Some(sliced(vma, vma.start, start)));
+                append_merged(&mut out, sliced(vma, vma.start, start))?;
             }
             if write_exec && !allows_write_execute(&vma) {
                 return Err(KernelError::InvalidArgument);
@@ -484,15 +522,9 @@ impl VmaTable {
             covered.prot = prot;
             covered.pinned = pinned.unwrap_or(vma.pinned);
             covered.shared_dirty = shared_dirty.unwrap_or(vma.shared_dirty);
-            if out.len() == MAX_VMAS {
-                return Err(KernelError::NoMemory);
-            }
-            out.push(Some(covered));
+            append_merged(&mut out, covered)?;
             if vma.end > end {
-                if out.len() == MAX_VMAS {
-                    return Err(KernelError::NoMemory);
-                }
-                out.push(Some(sliced(vma, end, vma.end)));
+                append_merged(&mut out, sliced(vma, end, vma.end))?;
             }
         }
         self.slots = out;
@@ -574,6 +606,47 @@ impl Default for VmaTable {
     }
 }
 
+fn append_merged(out: &mut Vec<Option<Vma>>, vma: Vma) -> KernelResult<()> {
+    if let Some(last) = out.last_mut()
+        && let Some(existing) = *last
+        && mergeable(&existing, &vma)
+    {
+        let mut merged = existing;
+        merged.end = vma.end;
+        *last = Some(merged);
+        return Ok(());
+    }
+    if out.len() == MAX_VMAS {
+        return Err(KernelError::NoMemory);
+    }
+    out.push(Some(vma));
+    Ok(())
+}
+
+fn mergeable(left: &Vma, right: &Vma) -> bool {
+    if left.end != right.start
+        || left.kind != right.kind
+        || left.prot != right.prot
+        || left.pinned != right.pinned
+        || left.shared != right.shared
+        || left.shared_dirty != right.shared_dirty
+    {
+        return false;
+    }
+    match left.kind {
+        VmaKind::Anon => left.file.is_none() && right.file.is_none(),
+        VmaKind::File => {
+            left.file.is_some()
+                && left.file == right.file
+                && left
+                    .file_offset
+                    .checked_add(left.end - left.start)
+                    .is_some_and(|next| next == right.file_offset)
+        }
+        VmaKind::Device => false,
+    }
+}
+
 fn sliced(vma: Vma, start: u64, end: u64) -> Vma {
     let file_offset = if matches!(vma.kind, VmaKind::File | VmaKind::Device) {
         vma.file_offset
@@ -607,6 +680,27 @@ pub(super) static VMA_TABLES: SpinLock<[Option<VmaTable>; MAX_PROCESSES]> =
 
 pub(crate) use slot::release_vma;
 pub use slot::{copy_slot, register_root, reset_slot, root_slot, with_table};
+
+/// Drop a file mapping's inode reference when no live VMA references `id`.
+///
+/// Runs after the VMA has been removed from its table; scanning the other
+/// slots keeps fork/split/mprotect aliases correct without per-piece refcounts
+/// and lets tmpfs/temporary files be reclaimed after munmap/exit.
+pub(crate) fn release_file_inode_if_unmapped(id: crate::page_cache::CacheId) {
+    let referenced = {
+        let tables = VMA_TABLES.lock();
+        tables.iter().flatten().any(|table| {
+            table
+                .as_slice()
+                .iter()
+                .flatten()
+                .any(|vma| vma.file == Some(id))
+        })
+    };
+    if !referenced {
+        crate::page_cache::unregister_inode(id);
+    }
+}
 
 /// Whether a VMA may carry `PROT_WRITE | PROT_EXEC`.
 ///

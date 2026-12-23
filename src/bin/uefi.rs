@@ -42,10 +42,10 @@ const MAX_CMDLINE: usize = 512;
 /// and the kernel later allocates VFS/process/VMA structures, the page cache,
 /// transient executable images (large static binaries such as `xwww` are
 /// ~42 MiB) and 128 KiB kernel stacks. Unlike a bump allocator, freed blocks
-/// are reused; 512 MiB keeps the largest free block well above the biggest
-/// image even after a full desktop session and leaves ~3.5 GiB of free frames
-/// in a 4 GiB QEMU/OVMF guest.
-const HEAP_SIZE: usize = 512 * 1024 * 1024;
+/// are reused; 1 GiB keeps the largest free block well above the biggest
+/// image even after a full desktop session and still fits comfortably in the
+/// 14 GiB QEMU/OVMF guest used by the validation runs.
+const HEAP_SIZE: usize = 1024 * 1024 * 1024;
 
 #[repr(align(16))]
 struct HeapArena(UnsafeCell<[u8; HEAP_SIZE]>);
@@ -118,6 +118,23 @@ impl LockedHeap {
 /// Runs outside the heap lock so reading the free list cannot re-enter the
 /// allocator. Only the final failure path calls this; handled `ENOMEM`
 /// attempts keep retrying after reclaiming the page cache.
+fn heap_stats() -> (u64, u64) {
+    let guard = ALLOCATOR.lock();
+    // SAFETY: the lock is held; initialization only touches statics.
+    unsafe { ALLOCATOR.ensure_init() };
+    // SAFETY: the lock is held and `ensure_init` has run.
+    if unsafe { *ALLOCATOR.initialized.get() } {
+        // SAFETY: the lock is held and the allocator is initialized.
+        let allocator = unsafe { &*ALLOCATOR.allocator.get() };
+        return (
+            allocator.free_bytes() as u64,
+            allocator.largest_free() as u64,
+        );
+    }
+    drop(guard);
+    (0, 0)
+}
+
 fn log_alloc_failure(heap: &LockedHeap, layout: Layout) {
     serial_write(b"kernel-uefi: alloc failed size=");
     serial_write_u64(layout.size() as u64);
@@ -305,6 +322,7 @@ fn main() -> Status {
     };
 
     serial_write(b"kernel-uefi: handoff\n");
+    kernel::proc_backend::set_heap_stats_hook(heap_stats);
     kernel::kernel_main(&boot_info);
 }
 
@@ -541,6 +559,26 @@ fn serial_write_u64(mut value: u64) {
 
 fn serial_write(bytes: &[u8]) {
     for &byte in bytes {
+        let mut ready = false;
+        for _ in 0..100_000 {
+            let status: u8;
+            // SAFETY: COM1 line status register is reserved for the boot log.
+            unsafe {
+                core::arch::asm!(
+                    "in al, dx",
+                    out("al") status,
+                    in("dx") 0x3fdu16,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            if status & 0x20 != 0 {
+                ready = true;
+                break;
+            }
+        }
+        if !ready {
+            continue;
+        }
         // SAFETY: COM1 is reserved for the boot log in F0.
         unsafe {
             core::arch::asm!(

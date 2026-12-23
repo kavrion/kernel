@@ -23,7 +23,7 @@ use crate::fd::{
     fd_epoll_create, fd_epoll_ctl, fd_epoll_state, fd_poll,
 };
 
-use super::user::{read_user, user_slice_mut, user_slice_mut_for};
+use super::user::{read_user, read_user_u64, user_slice_mut, user_slice_mut_for};
 use super::{MAX_POLL_FDS, POLLFD_SIZE, TIMER_TICKS_PER_SEC};
 
 /// Size of `struct epoll_event` on x86_64 (packed: `events` + `data`).
@@ -194,43 +194,64 @@ fn poll_scan_buffer(slot: usize, buffer: &mut [u8]) -> Result<i64, Errno> {
 }
 
 /// Shared body of `poll` and `ppoll`.
-fn poll_common(fds: u64, nfds: u64, immediate: bool, deadline: Option<u64>) -> i64 {
+///
+/// Returns the syscall result and whether the caller actually blocked; the
+/// latter lets `ppoll` keep its temporary signal mask installed only when the
+/// scheduler will finish the operation later.
+fn poll_common(fds: u64, nfds: u64, immediate: bool, deadline: Option<u64>) -> (i64, bool) {
     if nfds > MAX_POLL_FDS {
-        return Errno::EINVAL.as_i64();
+        return (Errno::EINVAL.as_i64(), false);
     }
     let Ok(nfds) = usize::try_from(nfds) else {
-        return Errno::EINVAL.as_i64();
+        return (Errno::EINVAL.as_i64(), false);
     };
     let slot = active_slot();
     let ready = match poll_scan(slot, fds, nfds) {
         Ok(ready) => ready,
-        Err(errno) => return errno.as_i64(),
+        Err(errno) => return (errno.as_i64(), false),
     };
     if ready > 0 || immediate || deadline.is_some_and(|deadline| timer::ticks() >= deadline) {
-        return ready;
+        return (ready, false);
     }
     match crate::process::block_on_poll(fds, nfds as u64, deadline) {
-        Ok(()) => 0,
-        Err(error) => error.as_errno().as_i64(),
+        Ok(()) => (0, true),
+        Err(error) => (error.as_errno().as_i64(), false),
     }
 }
 
 /// `poll(fds, nfds, timeout)`: readiness with an optional tick deadline.
 pub(super) fn sys_poll(fds: u64, nfds: u64, timeout: u64) -> i64 {
     let (immediate, deadline) = timeout_deadline(timeout as u32 as i32);
-    poll_common(fds, nfds, immediate, deadline)
+    poll_common(fds, nfds, immediate, deadline).0
 }
 
 /// `ppoll(fds, nfds, timeout, sigmask)`: `poll` with a `timespec` timeout.
 ///
-/// The signal mask is ignored; signals still interrupt a blocked call with
-/// `EINTR` through the pending completion path.
-pub(super) fn sys_ppoll(fds: u64, nfds: u64, timespec: u64, _sigmask: u64) -> i64 {
+/// A non-null `sigmask` temporarily replaces the caller's blocked mask while
+/// waiting, matching Linux. This is how Ninja receives `SIGCHLD` while its
+/// ppoll-based event loop has the signal normally blocked.
+pub(super) fn sys_ppoll(fds: u64, nfds: u64, timespec: u64, sigmask: u64) -> i64 {
     let (immediate, deadline) = match timespec_deadline(timespec) {
         Ok(timeout) => timeout,
         Err(errno) => return errno.as_i64(),
     };
-    poll_common(fds, nfds, immediate, deadline)
+    if sigmask == 0 {
+        return poll_common(fds, nfds, immediate, deadline).0;
+    }
+    let mask = match read_user_u64(sigmask) {
+        Ok(mask) => mask,
+        Err(errno) => return errno.as_i64(),
+    };
+    match crate::process::begin_wait_sigmask(mask) {
+        Ok(true) => return Errno::EINTR.as_i64(),
+        Ok(false) => {}
+        Err(error) => return error.as_errno().as_i64(),
+    }
+    let (result, blocked) = poll_common(fds, nfds, immediate, deadline);
+    if !blocked {
+        let _ = crate::process::end_wait_sigmask();
+    }
+    result
 }
 
 /// `epoll_create(size)`: legacy form of `epoll_create1(0)`.

@@ -11,16 +11,16 @@ mayor segmento `LOAD` (`max(p_vaddr + p_memsz)`) redondeado a 4 KiB, o
 resultante supera `USER_STACK_BOTTOM`.
 
 Cada `Process` conserva `brk` y `mmap_base` para la ventana baja. El break
-sigue creciendo hacia arriba en `USER_BASE..USER_STACK_BOTTOM` (128 MiB); los
+sigue creciendo hacia arriba en `USER_BASE..USER_STACK_BOTTOM` (1 GiB); los
 mappings nuevos y los mains `ET_DYN` grandes viven en la región alta, cuyo
 tamaño fija `kernel-core::user_space::USER_HIGH_SIZE` en 4 GiB:
 
 ```text
 USER_BASE 0x0000_0000_0040_0000
-  imagen ET_EXEC fija / ET_DYN <= 4 MiB y brk -> crece hacia arriba
-USER_LOW_DYN_LIMIT 0x0000_0000_007F_C000
-USER_STACK_BOTTOM / pila SysV estática 0x0000_0000_07FF_C000
-USER_LIMIT 0x0000_0000_0800_0000
+  imagen ET_EXEC fija / ET_DYN <= ~8 MiB y brk -> crece hacia arriba
+USER_LOW_DYN_LIMIT 0x0000_0000_007F_0000
+USER_STACK_BOTTOM / pila SysV estática de 64 KiB 0x0000_0000_3FFF_0000
+USER_LIMIT 0x0000_0000_4000_0000
 
 USER_HIGH_BASE 0x0000_0010_0000_0000 (región de 4 GiB)
   ventana del intérprete dinámico (8 MiB)
@@ -28,22 +28,22 @@ USER_HIGH_INTERP_LIMIT 0x0000_0010_0080_0000
 USER_HIGH_MAIN_BASE 0x0000_0010_0100_0000
   ventana del main ET_DYN grande (256 MiB)
 USER_HIGH_MAIN_LIMIT / USER_HIGH_MMAP_FLOOR 0x0000_0010_1100_0000
-  mmap anónimo, de fichero y MAP_FIXED -> crece hacia abajo con guard page
+  mmap anónimo, de fichero y MAP_FIXED -> crece hacia abajo, fusionando adyacentes compatibles
 USER_HIGH_MMAP_TOP 0x0000_0010_FF7F_F000
 USER_HIGH_STACK_BOTTOM 0x0000_0010_FF80_0000 (pila dinámica de 8 MiB)
 USER_HIGH_LIMIT 0x0000_0011_0000_0000
 ```
 
-La ventana baja es de 128 MiB: acepta binarios fijos `ET_EXEC` (como `cc1` de
-GCC, ~54 MiB), su `brk` y la pila estática de 16 KiB; los `ET_DYN` de hasta
-4 MiB (`USER_LOW_DYN_LIMIT`) se colocan bajos para conservar el comportamiento
+La ventana baja es de 1 GiB: acepta binarios fijos `ET_EXEC` (como `cc1` de
+GCC, ~54 MiB), su `brk` y la pila estática de 64 KiB; los `ET_DYN` de hasta
+~8 MiB (`USER_LOW_DYN_LIMIT`) se colocan bajos para conservar el comportamiento
 histórico. La región alta de 4 GiB reparte 8 MiB de intérprete, un hueco de
 8 MiB, 256 MiB de main grande, el tramo de `mmap` desde `USER_HIGH_MMAP_FLOOR`
-hasta `USER_HIGH_MMAP_TOP` (~3816 MiB menos una guard page), una guard page y
+hasta `USER_HIGH_MMAP_TOP` (~3816 MiB menos una guard page), una guard page bajo la pila y
 8 MiB de pila dinámica. `mmap` anónimo crece hacia abajo y nunca baja del
-límite del main. Un `ET_DYN` que no cabe en la ventana PIE de 4 MiB se sesga a
+límite del main. Un `ET_DYN` que no cabe en la ventana PIE de ~8 MiB se sesga a
 `USER_HIGH_MAIN_BASE` y conserva `brk = USER_BASE` para que `malloc`/`brk`
-sigan creciendo abajo (hasta ~128 MiB). El loader estático y el dinámico usan
+sigan creciendo abajo (hasta ~1 GiB). El loader estático y el dinámico usan
 reservas fallibles: agotar heap o frames devuelve `ENOMEM` en lugar de provocar
 un panic, y el `.bss` del camino `ET_EXEC` se zeroa página a página sin un
 buffer intermedio del tamaño del segmento.
@@ -74,9 +74,13 @@ ABI de seis argumentos:
   `EINVAL`. La VMA guarda `(fs_id, ino)`, `file_offset`, `pinned`, `shared` y
   `shared_dirty`.
 - Sin `MAP_FIXED` busca el hueco más alto en
-  `[USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP]` con guard page y lo inserta en la
+  `[USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP]` y lo inserta en la
   misma sección crítica de `VMA_TABLES`, de modo que dos `mmap` concurrentes no
   reservan el mismo hueco; la materialización posterior ocurre fuera del lock.
+  Las VMAs anónimas contiguas con la misma protección (o de fichero con el
+  mismo inodo y offsets contiguos) se fusionan en una sola entrada, también al
+  aplicar `mprotect` o `munmap`, evitando la explosión de mappings que sufre
+  rustc al usar allocadores con miles de `mmap`.
   `MAP_FIXED` exige dirección alineada dentro de la región alta, desmapea lo
   anterior, suelta los pins de las VMAs retiradas y recorta las VMAs.
 - `PROT_NONE` crea la VMA sin frames (y sin pin). `mprotect` posterior
@@ -233,14 +237,14 @@ lote y no una vez por página; `physical_address()` sigue siendo la dirección
 física mapeable por el identity map. Cada cache mantiene un `SlabPool` propio
 con mapa de bits de ranuras libres por slab: al liberar el último `Arc<PageBuf>`
 de una ranura, esta vuelve al slab y se reutiliza antes de pedir un slab nuevo
-de 128 páginas; cuando el slab queda vacío sale del pool y su bloque vuelve al
+de 4 páginas (16 KiB); cuando el slab queda vacío sale del pool y su bloque vuelve al
 heap. Así el heap solo paga los slabs que respaldan buffers vivos y no crece
 con la rotación de la LRU. `PageFlags::SHARED` (bit 7) se traduce en
 el bit software `PageTableEntry::SOFTWARE_SHARED` (bit 9), que distingue una
 hoja compartida de una hoja privada o `PROT_NONE`. La capacidad por defecto es
 `DEFAULT_CAPACITY = 40960` páginas (160 MiB), presupuesto configurable con
 `capacity_for_memory()`/`set_capacity()` (1/16 de la RAM usable, entre 1024 y
-40960 páginas; con el heap de 512 MiB el coste real es ~4.1 KiB/página más el
+40960 páginas; con el heap de 1 GiB el coste real es ~5.1 KiB/página (slabs pequeños para no depender de bloques contiguos grandes en un heap fragmentado) más el
 `Arc<PageBuf>`), y la evicción LRU solo considera entradas con `pins == 0`; una
 entrada pinned nunca se desaloja ni se invalida, así que el mapa puede superar
 la capacidad. Los fallos de página y `mmap` rellenan ventanas alineadas de
@@ -282,8 +286,11 @@ API y contabilidad:
   pines; el writeback la usa para leer el `PageBuf` y llamar a `Inode::write`
   con el lock del page cache liberado.
 - `invalidate`/`invalidate_all` descartan solo entradas sin pin, las retiran
-  del índice `evictable` y cuentan los saltos; el hook de modificación de tmpfs
-  sigue invalidando su inodo.
+  del índice `evictable` y cuentan los saltos; `invalidate` recorre únicamente
+  el rango `Key { id, .. }` del `BTreeMap` (O(log n + k), sin `Vec` temporal ni
+  recorrido completo) para que las escrituras de ext4 no asignen memoria bajo
+  el lock del page cache; el hook de modificación de tmpfs sigue invalidando su
+  inodo.
 - `CacheStats` expone capacidad, páginas, bytes, páginas pinned, referencias,
   hits, misses, fills, evictions, pin/unpin, skips y contadores de read-ahead
   (`readahead_windows`/`readahead_pages`). `/proc/meminfo` publica
@@ -343,7 +350,7 @@ Ciclo de vida de una hoja `SHARED`:
 - Las hojas `PROT_NONE` altas que no son `SHARED` se copian y liberan como
   datos del proceso; las supervisoras de la ventana baja nunca se tocan.
 
-Límites: 8192 VMAs por proceso (`MAX_VMAS`), sin COW; los mapeos privados de
+Límites: 65536 VMAs por proceso (`MAX_VMAS`), sin COW; los mapeos privados de
 fichero son bajo demanda con ventana secuencial y los RO/RX de inodos
 `cache_sharable` comparten página; compartir páginas RO privadas sobre ext4
 escribible queda pendiente porque la invalidación actual no puede retirar
@@ -356,8 +363,10 @@ escribible existe solo para inodos `shared_writable` (tmpfs) y se ejecuta al
 desmapear, al reapear o en `msync`, sin páginas sucias por página ni coherencia
 fuerte con `write(2)`/`truncate(2)` concurrentes. La pila dinámica de la región
 alta llega con `PT_INTERP`/ld.so. Los tests usan `MAX_VMAS` en vez de un literal;
-el límite de 8192 entradas cubre los mappings de Mesa llvmpipe (`libLLVM`,
-`libgallium` y su clausura) con huecos de guard page.
+la tabla fusiona VMAs adyacentes compatibles en `insert` y tras
+`mprotect`/`munmap`, de modo que rustc (miles de `mmap` pequeños) y Mesa
+llvmpipe (`libLLVM`, `libgallium` y su clausura) caben con holgura en el tope de
+65536 entradas.
 
 ## Loader dinámico y static PIE
 
@@ -366,14 +375,14 @@ el loader con `PT_INTERP` y soporta static PIE (`ET_DYN` sin `PT_INTERP`). El
 ejecutable principal puede ser `ET_EXEC` (bias 0), `ET_DYN` dinámico o `ET_DYN`
 static PIE. Un `ET_DYN` intenta primero el sesgo bajo
 `USER_BASE - align_down(min_vaddr)`; si el rango no cabe bajo
-`USER_LOW_DYN_LIMIT` (4 MiB), usa `USER_HIGH_MAIN_BASE - align_down(min_vaddr)`, exige
+`USER_LOW_DYN_LIMIT` (~8 MiB), usa `USER_HIGH_MAIN_BASE - align_down(min_vaddr)`, exige
 que todos los `PT_LOAD` queden en
 `USER_HIGH_MAIN_BASE..USER_HIGH_MAIN_LIMIT` y marca `MainPlan.high`. Es la vía
 del binario `xpm` 0.1.1 de 8.5 MiB y de `/usr/bin/ldconfig` (static PIE de
 ~1.2 MiB que queda en la ventana baja); un `ET_DYN` pequeño mantiene el camino
 bajo. Los `PT_LOAD` se mapean con permisos finales W^X y el BSS se zeroa. Un
 main alto conserva `brk = USER_BASE` para que `malloc`/`brk` sigan creciendo en
-la ventana baja. Un `ET_EXEC` fijo con `PT_INTERP` (por ejemplo `cc1`) se mapea en la ventana baja de 128 MiB y usa la pila dinámica alta. El intérprete se resuelve por VFS
+la ventana baja. Un `ET_EXEC` fijo con `PT_INTERP` (por ejemplo `cc1`) se mapea en la ventana baja de 1 GiB y usa la pila dinámica alta. El intérprete se resuelve por VFS
 (`/lib64/ld-linux-x86-64.so.2`), debe ser `ET_DYN` sin `PT_INTERP` propio y se
 mapea en `USER_HIGH_BASE..USER_HIGH_INTERP_LIMIT` (8 MiB), por debajo del main
 y del área de mmap. La entrada es `interp_bias + e_entry`; un static PIE no
@@ -431,7 +440,7 @@ en el mismo frame la desbordaban.
   o en `msync`.
 - `execve` carga ELF `ET_EXEC` estáticos, dinámicos con `PT_INTERP` y static
   PIE (`ET_DYN` sin `PT_INTERP`, con bias y auxv `AT_BASE=0`); un `ET_DYN` que
-  no cabe en la ventana PIE de 4 MiB usa la ventana alta de main de 256 MiB (`xpm`, `Hyprland`, `xwww`), el
+  no cabe en la ventana PIE de ~8 MiB usa la ventana alta de main de 256 MiB (`xpm`, `Hyprland`, `xwww`), el
   intérprete dispone de 8 MiB y no hay COW. En la ventana baja `mprotect` sigue
   siendo no-op, así que el RELRO de un main o static PIE bajo no se aplica; sí
   se aplica en la ventana alta con las VMAs registradas.
