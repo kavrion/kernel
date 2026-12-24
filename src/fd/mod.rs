@@ -4,7 +4,7 @@
 //! stores [`FdSlot`] entries whose object is shared through an `Arc` so `fork`
 //! and the `dup` family can reference the same open file (and therefore the
 //! same offset), pipe end, eventfd counter, PTY endpoint or UDP/TCP socket
-//! without copying it. Cross-slot `SCM_RIGHTS` delivery uses [`fd_dup_from`] to
+//! without copying it. Cross-slot `SCM_RIGHTS` delivery uses [`fd_install_shared`] to
 //! install the same reference in the receiver table, preserving the shared open
 //! file description. `/dev/ptmx` and `/dev/pts/N` are intercepted in
 //! [`fd_open`] and become [`FdObject::PtyMaster`]/[`FdObject::PtySlave`]
@@ -119,8 +119,8 @@ pub use signalfd::{
 pub use socket::{fd_socket_install, fd_tcp_accepted, fd_tcp_accepted_with_limit};
 #[cfg(test)]
 pub(crate) use table::FD_TABLE_STATIC_BYTES;
-pub(crate) use table::same_open_file;
 pub use table::{CharObject, FD_MAX, FdObject, FdSlot, FileObject};
+pub(crate) use table::{fd_install_shared, fd_object, same_open_file};
 pub(crate) use timerfd::epoll_next_deadline as timerfd_epoll_next_deadline;
 pub use timerfd::{
     TFD_CLOEXEC, TFD_NONBLOCK, TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET, Timerfd,

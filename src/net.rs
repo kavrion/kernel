@@ -20,7 +20,7 @@
 //! el bucle acotado de `connect` hasta el handshake. [`NetSocket`] unifica los
 //! tres tipos detrás de [`crate::fd::FdObject::Socket`]; `AF_UNIX` cubre
 //! `socketpair(2)`, pathname/abstract, `listen`/`accept`, datagramas,
-//! credenciales y `SCM_RIGHTS` (los duplicados ocultos viven en el módulo
+//! credenciales y `SCM_RIGHTS` (las referencias compartidas viven en el módulo
 //! [`rights`]). Los
 //! bloqueos de lectura/aceptación usan `Pending::NetRead`/`NetAccept` y los
 //! `write`/`connect`/`shutdown` locales despiertan a los waiters. Los errores de una pila ausente se traducen
@@ -86,6 +86,33 @@ pub use kernel_net::stack::TCP_MAX_BACKLOG;
 /// path; remove every spelling that can match the canonical logical registry
 /// key so a symlinked parent (`/var/run -> ../run`) or a chroot prefix does
 /// not leave a stale entry behind.
+/// Update a bound pathname socket's registry key after `rename(2)`.
+pub(crate) fn rename_unix_path(old_path: &str, new_path: &str) {
+    kernel_net::unix::rename_registered_path(old_path, new_path);
+    let root = crate::process::current_fs_root();
+    let cwd = crate::process::current_cwd();
+    let resolved = (
+        crate::vfs::resolve_root_path(root.as_str(), cwd.as_str(), old_path, false),
+        crate::vfs::resolve_root_path(root.as_str(), cwd.as_str(), new_path, false),
+    );
+    if let (Ok(old_global), Ok(new_global)) = resolved
+        && let (Ok(old_logical), Ok(new_logical)) = (
+            crate::vfs::root_relative_global(root.as_str(), &old_global),
+            crate::vfs::root_relative_global(root.as_str(), &new_global),
+        )
+        && (old_logical != old_path || new_logical != new_path)
+    {
+        kernel_net::unix::rename_registered_path(&old_logical, &new_logical);
+    }
+    if let (Ok(old_logical), Ok(new_logical)) = (
+        crate::vfs::root_relative_global(root.as_str(), old_path),
+        crate::vfs::root_relative_global(root.as_str(), new_path),
+    ) && (old_logical != old_path || new_logical != new_path)
+    {
+        kernel_net::unix::rename_registered_path(&old_logical, &new_logical);
+    }
+}
+
 pub(crate) fn forget_unix_path(path: &str) {
     kernel_net::unix::remove_registered_path(path);
     let root = crate::process::current_fs_root();

@@ -1006,6 +1006,13 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         if crate::fd::fd_pipe_write(slot, fd).is_some() {
             return write_user(arg, 0i32);
         }
+        if let Ok(inotify) = crate::fd::fd_inotify_state(slot, fd) {
+            let bytes = match i32::try_from(inotify.queued_bytes()) {
+                Ok(bytes) => bytes,
+                Err(_) => return Errno::EOVERFLOW.as_i64(),
+            };
+            return write_user(arg, bytes);
+        }
     }
     if let Some((pair, side)) = crate::fd::fd_pty(slot, fd) {
         let result = if request == TIOCGPTPEER {
@@ -1827,6 +1834,25 @@ mod tests {
         assert_eq!(sys_ioctl(999, FIONREAD, page), Errno::EBADF.as_i64());
         crate::fd::fd_close(0, read_fd).unwrap();
         crate::fd::fd_close(0, write_fd).unwrap();
+    }
+
+    #[test]
+    fn fionread_reports_queued_inotify_event_bytes() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        setup_console();
+        let page = scratch_page();
+        let fd = crate::fd::fd_inotify_init(0, true, true).unwrap();
+        let wd = crate::fd::fd_inotify_add_watch(0, fd, "/", 0x100).unwrap();
+        // Removing a watch queues its 16-byte IN_IGNORED record.
+        crate::fd::fd_inotify_rm_watch(0, fd, wd).unwrap();
+        assert_eq!(sys_ioctl(fd, FIONREAD, page), 0);
+        // SAFETY: `page` is the mapped test page.
+        assert_eq!(
+            unsafe { (page as *const i32).read_unaligned() },
+            crate::fd::INOTIFY_EVENT_HEADER as i32
+        );
+        assert_eq!(sys_ioctl(fd, FIONREAD, 0), Errno::EFAULT.as_i64());
+        crate::fd::fd_close(0, fd).unwrap();
     }
 
     fn lock_request(l_type: i16, l_whence: i16) -> Flock {

@@ -70,7 +70,7 @@ pub fn create_socket_node(path: &str) -> KernelResult<()> {
         return Err(KernelError::InvalidArgument);
     }
     let mode = Mode::new(S_IFSOCK | (0o777 & !crate::process::current_umask()));
-    match mknod(path, mode, 0) {
+    match mknod_inner(path, mode, 0, false) {
         Ok(()) => Ok(()),
         Err(KernelError::AlreadyExists) => Err(KernelError::Abi(Errno::EADDRINUSE)),
         Err(error) => Err(error),
@@ -97,6 +97,13 @@ pub fn mkdir(path: &str, mode: Mode) -> KernelResult<()> {
 
 /// Create a special node or regular file at `path` with `mknod(2)`.
 pub fn mknod(path: &str, mode: Mode, dev: u64) -> KernelResult<()> {
+    mknod_inner(path, mode, dev, true)
+}
+
+/// Shared `mknod` implementation; `AF_UNIX` bind defers the inotify
+/// notification until `listen(2)` so watchers such as SDDM only react once
+/// the socket can actually accept connections.
+fn mknod_inner(path: &str, mode: Mode, dev: u64, notify: bool) -> KernelResult<()> {
     if path.is_empty() {
         return Err(KernelError::InvalidArgument);
     }
@@ -106,7 +113,9 @@ pub fn mknod(path: &str, mode: Mode, dev: u64) -> KernelResult<()> {
     permissions::check_create(parent.as_ref())?;
     let inode = parent.mknod(&name, mode, dev)?;
     permissions::assign_new_owner(inode.as_ref())?;
-    crate::fd::notify_create(&absolute, mode.get() & S_IFMT == S_IFDIR);
+    if notify {
+        crate::fd::notify_create(&absolute, mode.get() & S_IFMT == S_IFDIR);
+    }
     Ok(())
 }
 
@@ -229,6 +238,9 @@ pub fn rename(old_path: &str, new_path: &str) -> KernelResult<()> {
         replaced_victim.as_deref(),
     )?;
     old_parent_inode.rename(&old_driver_name, &new_parent_inode, &new_driver_name)?;
+    if old_target.mode & S_IFMT == S_IFSOCK {
+        crate::net::rename_unix_path(&old_absolute, &new_absolute);
+    }
     crate::fd::notify_move(
         old_parent_ident,
         new_parent_ident,

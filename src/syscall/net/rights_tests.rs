@@ -391,7 +391,7 @@ fn cross_slot_rights_pipe_and_file_share_flags_and_cursor() {
     put_msghdr(page, 1, space as u64);
     assert_eq!(sendmsg_page(transport_sender, page, 0), 3);
 
-    // Close the write end before receiving: the hidden duplicate must keep it
+    // Close the write end before receiving: the queued shared reference must keep it
     // alive until delivery, and the receiver must end up with the only copy.
     fd_close(0, pipe_write).unwrap();
 
@@ -454,6 +454,83 @@ fn cross_slot_rights_pipe_and_file_share_flags_and_cursor() {
     fd_close(1, received_read).unwrap();
     fd_close(1, received_write).unwrap();
     fd_close(1, received_file).unwrap();
+    fd_close(0, transport_sender).unwrap();
+    fd_close(1, transport_receiver).unwrap();
+    cleanup_slots();
+}
+
+#[test]
+fn scm_rights_send_does_not_depend_on_sender_nofile_limit() {
+    let _vfs_guard = crate::vfs::TEST_LOCK.lock();
+    let _table_guard = test_support::TABLE_TEST_LOCK.lock();
+    let _pending_guard = crate::process::PENDING_TEST_LOCK.lock();
+    let slots = TestSlot::enter();
+    let page = init_slots();
+    test_support::set_nofile_soft_limit(0, 64);
+    let (transport_sender, transport_receiver) = cross_slot_pair(page);
+
+    let file = fd_memfd_alloc(0, false, false).unwrap();
+    assert_eq!(fd_write(0, file, b"low-nofile").unwrap(), 10);
+
+    put(page, PAYLOAD, b"f");
+    put_iovec(page, page + PAYLOAD as u64, 1);
+    let space = put_rights_cmsg(page, &[file as i32]);
+    put_msghdr(page, 1, space as u64);
+    assert_eq!(sendmsg_page(transport_sender, page, 0), 1);
+
+    slots.set(1);
+    put_iovec(page, page + RECV_PAYLOAD as u64, 16);
+    put_msghdr(page, 1, 64);
+    assert_eq!(recvmsg_page(transport_receiver, page, MSG_DONTWAIT), 1);
+    assert_eq!(get_u32(page, MSGHDR + MSGHDR_FLAGS), 0);
+    assert_eq!(get_u32(page, MSGHDR + MSGHDR_CONTROLLEN), 24);
+    let received = get_i32(page, MSG_CONTROL + 16) as u64;
+    assert_eq!(fd_lseek(1, received, 0, seek::SET).unwrap(), 0);
+    let mut buffer = [0u8; 16];
+    assert_eq!(fd_read(1, received, &mut buffer).unwrap(), 10);
+    assert_eq!(&buffer[..10], b"low-nofile");
+
+    fd_close(1, received).unwrap();
+    fd_close(0, file).unwrap();
+    fd_close(0, transport_sender).unwrap();
+    fd_close(1, transport_receiver).unwrap();
+    cleanup_slots();
+}
+
+#[test]
+fn scm_rights_receive_respects_receiver_nofile_limit() {
+    let _vfs_guard = crate::vfs::TEST_LOCK.lock();
+    let _table_guard = test_support::TABLE_TEST_LOCK.lock();
+    let _pending_guard = crate::process::PENDING_TEST_LOCK.lock();
+    let slots = TestSlot::enter();
+    let page = init_slots();
+    let (transport_sender, transport_receiver) = cross_slot_pair(page);
+    // Receiver slot 1 already holds fds 0..=3 (console + transport peer), so a
+    // soft limit of 5 leaves exactly slot 4 available for one passed fd.
+    test_support::set_nofile_soft_limit(1, 5);
+
+    let first = fd_memfd_alloc(0, false, false).unwrap();
+    let second = fd_memfd_alloc(0, false, false).unwrap();
+    put(page, PAYLOAD, b"r");
+    put_iovec(page, page + PAYLOAD as u64, 1);
+    let space = put_rights_cmsg(page, &[first as i32, second as i32]);
+    put_msghdr(page, 1, space as u64);
+    assert_eq!(sendmsg_page(transport_sender, page, 0), 1);
+
+    slots.set(1);
+    put_iovec(page, page + RECV_PAYLOAD as u64, 16);
+    put_msghdr(page, 1, 64);
+    assert_eq!(recvmsg_page(transport_receiver, page, MSG_DONTWAIT), 1);
+    assert_ne!(get_u32(page, MSGHDR + MSGHDR_FLAGS) & MSG_CTRUNC, 0);
+    assert_eq!(get_u32(page, MSGHDR + MSGHDR_CONTROLLEN), 24);
+    let received = get_i32(page, MSG_CONTROL + 16) as u64;
+    assert_eq!(received, 4);
+    assert!(fd_is_open(1, 4));
+    assert!(!fd_is_open(1, 5));
+
+    fd_close(1, received).unwrap();
+    fd_close(0, first).unwrap();
+    fd_close(0, second).unwrap();
     fd_close(0, transport_sender).unwrap();
     fd_close(1, transport_receiver).unwrap();
     cleanup_slots();

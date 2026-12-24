@@ -155,6 +155,14 @@ impl Inotify {
         (!self.queue.lock().events.is_empty(), false)
     }
 
+    /// Total serialized bytes currently queued for `read(2)`.
+    ///
+    /// `ioctl(FIONREAD)` on an inotify descriptor reports this value; Qt's
+    /// `QFileSystemWatcher` and `inotifywait` call it before reading events.
+    pub(crate) fn queued_bytes(&self) -> usize {
+        self.queue.lock().events.iter().map(event_wire_len).sum()
+    }
+
     fn allocate_wd(&self, watches: &BTreeMap<i32, InotifyWatch>) -> i32 {
         loop {
             let raw = self.next_wd.fetch_add(1, Ordering::Relaxed);
