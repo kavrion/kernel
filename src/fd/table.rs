@@ -408,7 +408,7 @@ pub(super) fn fd_index(fd: u64) -> KernelResult<usize> {
 }
 
 /// Clone the object behind `fd` and release the table lock.
-pub(super) fn fd_object(slot: usize, fd: u64) -> KernelResult<Arc<SpinLock<FdObject>>> {
+pub(crate) fn fd_object(slot: usize, fd: u64) -> KernelResult<Arc<SpinLock<FdObject>>> {
     let index = fd_index(fd)?;
     let tables = FD_TABLES.lock();
     let table = table_ref(&tables, slot)?;
@@ -444,6 +444,32 @@ pub(super) fn fd_insert(slot: usize, object: FdObject, cloexec: bool) -> KernelR
     // so the lock order remains PROCESSES -> FD_TABLES.
     let nofile = crate::process::rlimit_cur_for_slot(slot, 7);
     fd_insert_with_nofile(slot, object, cloexec, nofile)
+}
+
+/// Install an already-shared descriptor object in the lowest free slot of
+/// `slot`, respecting the process soft `RLIMIT_NOFILE`.
+///
+/// `SCM_RIGHTS` delivery uses this to install the sender's shared object
+/// reference directly without duplicating a user-visible descriptor in the
+/// sender table.
+pub(crate) fn fd_install_shared(
+    slot: usize,
+    object: Arc<SpinLock<FdObject>>,
+    cloexec: bool,
+) -> KernelResult<u64> {
+    let nofile = crate::process::rlimit_cur_for_slot(slot, 7);
+    let cap = usize::try_from(nofile.min(FD_MAX as u64)).unwrap_or(0);
+    let mut tables = FD_TABLES.lock();
+    let table = table_mut(&mut tables, slot)?;
+    let Some(index) = table.slots.iter().take(cap).position(Option::is_none) else {
+        return Err(KernelError::Abi(Errno::EMFILE));
+    };
+    table.slots[index] = Some(FdSlot {
+        object,
+        cloexec,
+        token: next_slot_token(),
+    });
+    Ok(index as u64)
 }
 
 /// Install `object` with an explicit per-process `RLIMIT_NOFILE` soft limit.

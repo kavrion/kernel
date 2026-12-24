@@ -139,7 +139,11 @@ impl UnixSocket {
 
     /// Put a bound stream socket in passive mode.
     pub fn listen(&self, backlog: usize) -> KernelResult<()> {
-        self.socket.listen(backlog)
+        self.socket.listen(backlog)?;
+        if let Some(UnixAddr::Path(path)) = self.socket.local_addr() {
+            crate::fd::notify_create(&path, false);
+        }
+        Ok(())
     }
 
     /// Connect to a bound address and wake waiting acceptors.

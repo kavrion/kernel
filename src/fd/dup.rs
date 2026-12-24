@@ -58,7 +58,7 @@ pub(super) fn fd_dup_min(slot: usize, old: u64, min: u64, cloexec: bool) -> Kern
 /// descriptors share the open file description: cursor, status flags, socket
 /// state, pipe ends and `flock` owner. `cloexec` is stored only on the new slot.
 /// The lookup and insertion happen under one `FD_TABLES` guard without taking
-/// the per-object lock, so cross-slot `SCM_RIGHTS` delivery can use it without
+/// the per-object lock, though cross-slot delivery now uses `fd_install_shared` directly without
 /// holding any lock across process slots. Invalid slots are `InvalidArgument`,
 /// a closed source is `EBADF` and a full destination is `EMFILE`.
 pub fn fd_dup_from(
@@ -68,6 +68,8 @@ pub fn fd_dup_from(
     cloexec: bool,
 ) -> KernelResult<u64> {
     let source_index = fd_index(source_fd)?;
+    let nofile = crate::process::rlimit_cur_for_slot(destination_slot, 7);
+    let cap = usize::try_from(nofile.min(FD_MAX as u64)).unwrap_or(0);
     let mut tables = FD_TABLES.lock();
     let object = {
         let source = table_ref(&tables, source_slot)?;
@@ -78,7 +80,7 @@ pub fn fd_dup_from(
             .ok_or(KernelError::Abi(Errno::EBADF))?
     };
     let destination = table_mut(&mut tables, destination_slot)?;
-    let Some(index) = destination.slots.iter().position(Option::is_none) else {
+    let Some(index) = destination.slots.iter().take(cap).position(Option::is_none) else {
         return Err(KernelError::Abi(Errno::EMFILE));
     };
     destination.slots[index] = Some(FdSlot {

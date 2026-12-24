@@ -386,6 +386,13 @@ pub(crate) mod test_support {
         }
     }
 
+    /// Lower the soft `RLIMIT_NOFILE` of a fake process slot.
+    pub(crate) fn set_nofile_soft_limit(slot: usize, limit: u64) {
+        if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
+            process.limits[super::table::RLIMIT_NOFILE as usize].rlim_cur = limit;
+        }
+    }
+
     /// Set the process group of a fake process.
     pub(crate) fn set_pgid(slot: usize, pgid: u64) {
         if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {

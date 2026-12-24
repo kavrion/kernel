@@ -3783,7 +3783,7 @@ mod unix_tests {
         fd_close(0, received).unwrap();
 
         // Rejecting the second fd because the control buffer is short must
-        // close that hidden duplicate too: the delivered read end sees EOF.
+        // drop that shared reference too: the delivered read end sees EOF.
         let (read_end, write_end) = crate::fd::fd_pipe(0, false, false).unwrap();
         put(page, PAYLOAD, b"x");
         put_iovec(page, 0, page + PAYLOAD as u64, 1);
@@ -3821,7 +3821,7 @@ mod unix_tests {
         fd_close(0, only_read).unwrap();
 
         // A control buffer below sizeof(cmsghdr) receives no fd and closes
-        // the hidden read end, so the surviving writer gets EPIPE.
+        // the undelivered read end, so the surviving writer gets EPIPE.
         let (read_end, write_end) = crate::fd::fd_pipe(0, false, false).unwrap();
         put(page, PAYLOAD, b"y");
         put_iovec(page, 0, page + PAYLOAD as u64, 1);

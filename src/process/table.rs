@@ -864,9 +864,6 @@ pub(crate) fn rlimit_cur_for_slot(slot: usize, resource: usize) -> u64 {
     if resource >= RLIMIT_COUNT {
         return RLIM_INFINITY;
     }
-    if !INIT_OK.load(Ordering::Acquire) {
-        return DEFAULT_RLIMITS[resource].rlim_cur;
-    }
     let table = PROCESSES.lock();
     rlimit_cur_for_table(&table, slot, resource)
 }
@@ -879,9 +876,6 @@ pub(crate) fn rlimit_cur_for_slot(slot: usize, resource: usize) -> u64 {
 pub(crate) fn rlimit_cur_for_table(table: &ProcessTable, slot: usize, resource: usize) -> u64 {
     if resource >= RLIMIT_COUNT {
         return RLIM_INFINITY;
-    }
-    if !INIT_OK.load(Ordering::Acquire) {
-        return DEFAULT_RLIMITS[resource].rlim_cur;
     }
     let leader = resource_slot_for(table, slot);
     let (own, pid) = match table.slots.get(leader).and_then(|slot| slot.as_ref()) {
