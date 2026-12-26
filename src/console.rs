@@ -164,13 +164,24 @@ pub fn clear_vt_switch_hook() {
 /// Returns `false` when the ring is full; the byte is dropped like a slow
 /// serial FIFO overrun and the caller may synthesize `SYN_DROPPED`.
 pub fn push_keyboard_input(byte: u8) -> bool {
+    push_keyboard_bytes(&[byte])
+}
+
+/// Queue translated keyboard bytes atomically for the foreground console/VT
+/// reader.
+///
+/// Returns `false` without queueing anything when the ring cannot hold the
+/// whole sequence, so multi-byte escape sequences are never split.
+pub fn push_keyboard_bytes(bytes: &[u8]) -> bool {
     let mut queue = KEYBOARD_INPUT.lock();
-    if queue.len >= KEYBOARD_INPUT_CAPACITY {
+    if bytes.len() > KEYBOARD_INPUT_CAPACITY - queue.len {
         return false;
     }
-    let tail = (queue.head + queue.len) % KEYBOARD_INPUT_CAPACITY;
-    queue.bytes[tail] = byte;
-    queue.len += 1;
+    for &byte in bytes {
+        let tail = (queue.head + queue.len) % KEYBOARD_INPUT_CAPACITY;
+        queue.bytes[tail] = byte;
+        queue.len += 1;
+    }
     true
 }
 
@@ -216,6 +227,20 @@ pub fn console_winsize() -> WinSize {
 /// Replace the window size of the console.
 pub fn set_console_winsize(winsize: WinSize) {
     CONSOLE_STATE.lock().winsize = winsize;
+}
+
+/// Publish the framebuffer text grid as the console window size.
+///
+/// Terminals such as the installer TUI query `TIOCGWINSZ` to lay out their
+/// screen; without this they would keep assuming the 24x80 serial default.
+pub fn set_console_framebuffer_size(columns: u32, rows: u32, width: u32, height: u32) {
+    let clamp = |value: u32| u16::try_from(value).unwrap_or(u16::MAX);
+    CONSOLE_STATE.lock().winsize = WinSize {
+        ws_row: clamp(rows),
+        ws_col: clamp(columns),
+        ws_xpixel: clamp(width),
+        ws_ypixel: clamp(height),
+    };
 }
 
 /// Foreground process group of the console.
@@ -504,6 +529,25 @@ mod tests {
             VT_LAST_ACTIVE.load(core::sync::atomic::Ordering::Relaxed),
             1
         );
+    }
+
+    #[test]
+    fn keyboard_sequences_are_queued_atomically() {
+        let _guard = crate::vfs::TEST_LOCK.lock();
+        reset_console_state();
+        assert!(push_keyboard_bytes(b"\x1b[A"));
+        assert_eq!(pop_keyboard_input(), Some(0x1b));
+        assert_eq!(pop_keyboard_input(), Some(b'['));
+        assert_eq!(pop_keyboard_input(), Some(b'A'));
+        assert_eq!(pop_keyboard_input(), None);
+
+        while push_keyboard_input(b'x') {}
+        assert!(!push_keyboard_bytes(b"\x1b[A"));
+        for _ in 0..KEYBOARD_INPUT_CAPACITY {
+            assert_eq!(pop_keyboard_input(), Some(b'x'));
+        }
+        assert_eq!(pop_keyboard_input(), None);
+        reset_console_state();
     }
 
     #[test]

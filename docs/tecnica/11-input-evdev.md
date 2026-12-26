@@ -76,10 +76,11 @@ simulada en `tests_ioctl.rs`).
   envían a hardware real y no hay `EVIOCGMASK`/`EVIOCSMASK`.
 - El fallback xHCI solo cubre un teclado boot en un puerto root, sin hubs ni
   hot-unplug (ver `10-xhci-input.md`).
-- Las teclas de un dispositivo de teclado sin grab se traducen con el keymap US
-  y se encolan en `console.rs` (`push_keyboard_input`) para el lector de
-  consola/VT; el empalme final con `syscall/io.rs` queda documentado como
-  deuda (ver `docs/11-deuda-y-limites.md`).
+- Las teclas de un dispositivo de teclado sin grab se traducen con `terminal_key`
+  (keymap US, CR para Enter/Enter numérico, DEL para Backspace, bytes de control
+  con Ctrl y secuencias de escape para flechas/navegación/funciones) y la
+  secuencia completa se encola de forma atómica en `console.rs`
+  (`push_keyboard_bytes`) para el lector de consola/VT (`syscall/io.rs`).
 - La cola de entrada es la `EventQueue` de `kernel-gfx` (capacidad 256, overflow
   con `SYN_DROPPED`); el nodo informa `POLLIN` cuando hay eventos.
 - `evdev.rs` y `ioctl.rs` están por debajo del límite blando; el módulo se

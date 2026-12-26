@@ -7,7 +7,7 @@
 
 use kernel_drivers::virtio_input::{VirtioInputDevIds, VirtioInputEvent};
 
-use kernel_gfx::input::InputEvent;
+use kernel_gfx::input::{InputEvent, KeySequence};
 
 /// Size of one Linux `input_event` on x86_64.
 pub(crate) const INPUT_EVENT_BYTES: usize = 24;
@@ -502,12 +502,16 @@ pub(crate) fn handle_output_event(event: &VirtioInputEvent, state: &mut EvdevSta
     }
 }
 
-/// Translate a key event into a byte for the foreground console/VT reader.
+/// Translate a key event into terminal bytes for the foreground console/VT
+/// reader.
 ///
 /// Modifier presses update the per-device modifier state; non-modifier key
-/// presses and repeats map through the US keymap. Returns `None` when the
-/// event does not produce text input.
-pub(crate) fn route_console_event(event: &VirtioInputEvent, state: &mut EvdevState) -> Option<u8> {
+/// presses and repeats map through the US keymap and terminal escape tables.
+/// Returns `None` when the event does not produce console input.
+pub(crate) fn route_console_event(
+    event: &VirtioInputEvent,
+    state: &mut EvdevState,
+) -> Option<KeySequence> {
     if event.type_ != EV_KEY {
         return None;
     }
@@ -527,7 +531,7 @@ pub(crate) fn route_console_event(event: &VirtioInputEvent, state: &mut EvdevSta
         return None;
     }
     let modifiers = kernel_gfx::input::Modifiers(state.console_modifiers);
-    kernel_gfx::input::ascii(event.code, modifiers)
+    kernel_gfx::input::terminal_key(event.code, modifiers)
 }
 
 /// Update state from an already-queued `InputEvent`.

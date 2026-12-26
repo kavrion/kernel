@@ -8,13 +8,14 @@ El detalle canónico de la consola de framebuffer está en
 
 ## Consola de framebuffer (F4.0 preview)
 
-`src/gfx/fbcon.rs` monta una consola de texto sobre el tercio superior del
+`src/gfx/fbcon.rs` monta una consola de texto sobre toda la pantalla del
 framebuffer GOP. `init(BootInfo.framebuffer, format)` valida 32 bpp RGB/BGR y
 la geometría (`stride >= width * 4`), reclama la ventana con `kernel_core::fb::FbMem`,
-calcula `band_height = height / 3`, `cols = min(width / 8, MAX_COLS)` y
-`rows = min(band_height / 16, MAX_ROWS)`, pinta solo el fondo de la banda y
-publica `kernel: fbcon ok width=<w> height=<h> cols=<c> rows=<r>`. Un formato,
-geometría o claim inválido deja la consola en serie y registra
+calcula `cols = min(width / 8, MAX_COLS)` y `rows = min(height / 16, MAX_ROWS)`,
+pinta el fondo completo y publica `kernel: fbcon ok width=<w> height=<h>
+cols=<c> rows=<r>`; también fija `TIOCGWINSZ` con esa geometría. El framebuffer
+se limpia a negro al arrancar (`clear_framebuffer`), sin patrón de bandas. Un
+formato, geometría o claim inválido deja la consola en serie y registra
 `kernel: fbcon off reason=<motivo>` (`unsupported-format`, `invalid-geometry`,
 `fbmem-claimed` o `no-framebuffer`).
 
@@ -23,13 +24,15 @@ El `KernelConsole` global escribe primero COM1 y después llama a
 descarta el espejo si el framebuffer está ocupado; la salida serie y su orden
 de bytes no cambian. El mismo camino hace que el `panic_handler` sea
 serie-primero y que no pueda bloquearse si el pánico ocurre con el lock de
-fbcon tomado. `TextGrid` interpreta `ESC[2J`/`ESC[H` y los saltos de línea,
-mientras que un shadow de celdas redibuja solo lo que cambia. El tercio
-superior no toca la línea media que muestrea `cargo xtask screenshot`.
+fbcon tomado. `TextGrid` interpreta `ESC[2J`/`ESC[J`/`ESC[H]`, movimiento de
+cursor, borrado de línea, cursor `?25h/?25l`, guardar/restaurar cursor,
+cadenas OSC/DCS y UTF-8 común, mientras que un shadow de celdas redibuja solo
+lo que cambia. La consola ocupa toda la pantalla y es monocroma; no quedan
+bandas de color y `cargo xtask screenshot` valida píxeles de texto sin color.
 
 Límites de esta vista previa: sin parpadeo de cursor, sin colores por celda ni
-SGR real, sin escalado de fuente, sin scrollback fuera de la banda y sin
-redibujado fuera de `write` (la banda se queda con el último estado impreso).
+SGR real, sin escalado de fuente, sin scrollback fuera de la pantalla y sin
+redibujado fuera de `write` (la pantalla se queda con el último estado impreso).
 
 ## Consola canónica, login y userland del rootfs
 
@@ -41,6 +44,15 @@ bytes al completar la línea y convierte `Ctrl-C`/`Ctrl-\`/`Ctrl-Z` en
 y los alias `/dev/tty0`, `/dev/tty1` y `/dev/ttyS0` comparten los mismos
 callbacks y estado de termios, por lo que `getty` puede abrir el alias que
 espere.
+
+El teclado local (virtio-input, xHCI o PS/2) entra en la misma cola de consola
+que la UART: `route_console_event` aplica modifiers y `terminal_key` traduce
+Enter y Enter numérico a CR (`\r`), Backspace a DEL (`0x7f`), Ctrl a bytes de
+control (incluido `Ctrl-C` `0x03`) y flechas/Home/End/PgUp/PgDn/Insert/Delete/
+Backtab/F1-F12 a secuencias xterm. La disciplina canónica conserva `ICRNL`
+(CR -> NL para shells), `ISIG`, eco y edición; las aplicaciones en modo raw
+reciben CR y las secuencias, y la cola inserta cada secuencia completa de forma
+atómica.
 
 `KernelConsole` captura en `console/klog.rs` las líneas completas con prefijo
 `kernel:` (ring de 256 registros × 256 B, sin asignaciones) y las publica en

@@ -1,6 +1,6 @@
 //! Kernel init and the idle loop.
 //!
-//! F0.1: validate the boot handoff, draw a framebuffer pattern, initialize the
+//! F0.1: validate the boot handoff, clear the framebuffer, initialize the
 //! physical frame allocator and parse the static ACPI tables. Userland and
 //! page-table switching arrive in F0.2/F1.
 
@@ -57,7 +57,7 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
 
     match boot.framebuffer {
         Some(fb) => {
-            draw_test_pattern(&fb);
+            clear_framebuffer(&fb);
             console.write_str("kernel: framebuffer ");
             console.write_u64(fb.width as u64);
             console.write_str("x");
@@ -770,7 +770,7 @@ fn idle() -> ! {
     }
 }
 
-fn draw_test_pattern(fb: &FramebufferInfo) {
+fn clear_framebuffer(fb: &FramebufferInfo) {
     let width = fb.width as u64;
     let height = fb.height as u64;
     let stride = fb.stride as u64;
@@ -782,27 +782,13 @@ fn draw_test_pattern(fb: &FramebufferInfo) {
     }
 
     let base = fb.base as *mut u8;
-    let (red, green, blue) = match fb.format {
-        PixelFormat::Rgb => (0x0000_00ffu32, 0x0000_ff00u32, 0x00ff_0000u32),
-        PixelFormat::Bgr | PixelFormat::BitMask | PixelFormat::Unknown => {
-            (0x00ff_0000u32, 0x0000_ff00u32, 0x0000_00ffu32)
-        }
-    };
-
     for y in 0..height {
         for x in 0..width {
-            let band = (x * 4 / width) as u32;
-            let color = match band {
-                0 => red,
-                1 => green,
-                2 => blue,
-                _ => 0x00ff_ffff,
-            };
             let offset = y * stride + x * 4;
             // SAFETY: `offset + 4 <= stride*height <= fb.size`, the framebuffer
             // is identity-mapped by the firmware, and writes are volatile.
             unsafe {
-                core::ptr::write_volatile(base.add(offset as usize) as *mut u32, color);
+                core::ptr::write_volatile(base.add(offset as usize) as *mut u32, 0);
             }
         }
     }

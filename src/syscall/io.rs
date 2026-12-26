@@ -1809,6 +1809,20 @@ mod tests {
         assert_eq!(sys_fcntl(file, F_SETFL, 0), 0);
         assert_eq!(sys_fcntl(file, F_GETFL, 0) as u32, OpenFlags::RDONLY.bits());
         crate::fd::fd_close(0, file).unwrap();
+        // Opening with O_NONBLOCK records the flag on the open file
+        // description; systemd 263 opens the tty read side this way.
+        let tty = crate::fd::fd_open(
+            0,
+            "/dev/console",
+            OpenFlags::RDONLY | OpenFlags::NONBLOCK,
+            kernel_abi::types::Mode::new(0),
+        )
+        .unwrap();
+        assert_eq!(
+            sys_fcntl(tty, F_GETFL, 0) as u32,
+            OpenFlags::RDONLY.bits() | OpenFlags::NONBLOCK.bits()
+        );
+        crate::fd::fd_close(0, tty).unwrap();
     }
 
     #[test]

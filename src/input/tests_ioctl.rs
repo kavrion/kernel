@@ -662,27 +662,26 @@ fn output_led_write_and_console_key_routing() {
         code,
         value,
     };
+    let routed = |event: &VirtioInputEvent, state: &mut evdev::EvdevState| {
+        evdev::route_console_event(event, state).map(|sequence| sequence.as_bytes().to_vec())
+    };
+    assert_eq!(routed(&press(30, 1), &mut state), Some(vec![b'a']));
+    assert_eq!(routed(&press(42, 1), &mut state), None);
+    assert_eq!(routed(&press(30, 1), &mut state), Some(vec![b'A']));
+    assert_eq!(routed(&press(30, 0), &mut state), None);
+    assert_eq!(routed(&press(42, 0), &mut state), None);
+    assert_eq!(routed(&press(30, 1), &mut state), Some(vec![b'a']));
+    assert_eq!(routed(&press(57, 1), &mut state), Some(vec![b' ']));
+    assert_eq!(routed(&press(28, 1), &mut state), Some(vec![b'\r']));
+    assert_eq!(routed(&press(96, 1), &mut state), Some(vec![b'\r']));
+    assert_eq!(routed(&press(103, 1), &mut state), Some(b"\x1b[A".to_vec()));
     assert_eq!(
-        evdev::route_console_event(&press(30, 1), &mut state),
-        Some(b'a')
+        routed(&press(111, 1), &mut state),
+        Some(b"\x1b[3~".to_vec())
     );
-    assert_eq!(evdev::route_console_event(&press(42, 1), &mut state), None);
-    assert_eq!(
-        evdev::route_console_event(&press(30, 1), &mut state),
-        Some(b'A')
-    );
-    assert_eq!(evdev::route_console_event(&press(30, 0), &mut state), None);
-    assert_eq!(evdev::route_console_event(&press(42, 0), &mut state), None);
-    assert_eq!(
-        evdev::route_console_event(&press(30, 1), &mut state),
-        Some(b'a')
-    );
-    assert_eq!(
-        evdev::route_console_event(&press(57, 1), &mut state),
-        Some(b' ')
-    );
-    assert_eq!(
-        evdev::route_console_event(&press(28, 1), &mut state),
-        Some(b'\n')
-    );
+    assert_eq!(routed(&press(14, 1), &mut state), Some(vec![0x7f]));
+    assert_eq!(routed(&press(103, 0), &mut state), None);
+    assert_eq!(routed(&press(29, 1), &mut state), None);
+    assert_eq!(routed(&press(46, 1), &mut state), Some(vec![0x03]));
+    assert_eq!(routed(&press(29, 0), &mut state), None);
 }
