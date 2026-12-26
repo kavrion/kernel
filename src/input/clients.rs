@@ -78,9 +78,9 @@ impl kernel_drivers::xhci::HostEventSink for XhciQueueSink<'_, '_> {
         let wire = virtio_input::VirtioInputEvent { type_, code, value };
         observe_event_at(&wire, self.state, self.abs_info, self.now_ns);
         if self.route_console
-            && let Some(byte) = route_console_event(&wire, self.state)
+            && let Some(sequence) = route_console_event(&wire, self.state)
         {
-            let _ = crate::console::push_keyboard_input(byte);
+            let _ = crate::console::push_keyboard_bytes(sequence.as_bytes());
         }
         let input = public_event(wire);
         match self.broadcast.push(input) {
@@ -106,9 +106,9 @@ impl virtio_input::EventSink for QueueSink<'_, '_> {
     fn push_event(&mut self, event: virtio_input::VirtioInputEvent) -> bool {
         observe_event_at(&event, self.state, self.abs_info, self.now_ns);
         if self.route_console
-            && let Some(byte) = route_console_event(&event, self.state)
+            && let Some(sequence) = route_console_event(&event, self.state)
         {
-            let _ = crate::console::push_keyboard_input(byte);
+            let _ = crate::console::push_keyboard_bytes(sequence.as_bytes());
         }
         let input = public_event(event);
         match self.broadcast.push(input) {

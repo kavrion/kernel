@@ -32,7 +32,7 @@ loader → kernel_main(BootInfo)
   → arch::early_init()
   → arch::init_syscall() + handler
   → console
-  → draw_test_pattern() + gfx::fbcon::init() (banda superior del GOP)
+  → clear_framebuffer() + gfx::fbcon::init() (pantalla completa del GOP)
   → mm (frames, page tables, heap)
   → irq/timers
   → smp::park() (INIT-SIPI-SIPI; APs en cli;hlt, solo tras CR3/timer)
@@ -52,9 +52,9 @@ loader → kernel_main(BootInfo)
 ```
 
 Hoy `kernel_main` valida el `BootInfo`, imprime `kernel: boot ok`, inicializa
-GDT/TSS/IDT y la entrada de syscalls, dibuja un patrón de bandas en el
-framebuffer GOP, publica `kernel: framebuffer ...`, inicializa la consola de
-texto del tercio superior (`gfx::fbcon`, que reclama la ventana con
+GDT/TSS/IDT y la entrada de syscalls, limpia el framebuffer GOP a negro,
+publica `kernel: framebuffer ...`, inicializa la consola de texto a pantalla
+completa (`gfx::fbcon`, que reclama la ventana con
 `kernel_core::fb::FbMem` y puede quedar en serie con `kernel: fbcon off`),
 inicializa el frame allocator bitmap, parsea la MADT/MCFG/FADT y el inventario
 ACPI/DMAR (ver más abajo),

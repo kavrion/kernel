@@ -137,11 +137,11 @@ mismo cambio.
   devuelven 0 sin enviar `Tfsync`, y los wrappers anteriores a un rename quedan
   obsoletos. La deuda de red (retransmisión/RTO/ventana, IPv6, `SCM_PIDFD`,
   filtros BPF reales y hotplug netlink) se detalla en [`tecnica/08-proximos-pasos.md`](tecnica/08-proximos-pasos.md).
-- **F4.0 preview**: consola de texto GOP en el tercio superior del framebuffer
+- **F4.0 preview**: consola de texto GOP a pantalla completa (sin patrón de bandas)
   (`src/gfx/fbcon.rs`), con `FbMem` como única ventana validada, `TextGrid` +
   `FbSurface` de `kernel-gfx`, espejo serie-primero best-effort y la línea
   `kernel: fbcon ok width=... height=... cols=... rows=...`. La línea media del
-  patrón de arranque sigue intacta para `cargo xtask screenshot`.
+  consola es monocroma y la validación de píxeles sigue en `cargo xtask screenshot`.
 - **F5 gate (ADR-0021)**: las APs se aparcan tras `ExitBootServices` con un
 trampoline real-mode/protected/long, `INIT`-`SIPI`-`SIPI` y `cli; hlt`; con
 `-smp 4` el arranque registra `kernel: ap parked=3` y sigue en userland. El

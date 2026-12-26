@@ -160,6 +160,7 @@ pub fn fd_open(slot: usize, path: &str, flags: OpenFlags, mode: Mode) -> KernelR
     } else {
         let key = super::super::flock::key_for_inode(&**file.inode_ref(), Some(&absolute));
         let mut object = FileObject::new_open(alloc::boxed::Box::new(file), Some(absolute), access);
+        object.set_nonblock(flags.contains(OpenFlags::NONBLOCK));
         object.set_flock_key(key);
         FdObject::File(object)
     };

@@ -395,8 +395,8 @@ VFS con `readlink` `mnt:[id]`/`uts:[id]`, `stat`/`lstat`,
 
 ## Consola de framebuffer (F4.0 preview)
 
-`src/gfx/fbcon.rs` espeja la salida del `KernelConsole` global en el tercio
-superior del framebuffer GOP. El `KernelConsole` de `src/console.rs` conserva
+`src/gfx/fbcon.rs` espeja la salida del `KernelConsole` global en toda la
+pantalla del framebuffer GOP. El `KernelConsole` de `src/console.rs` conserva
 `SerialConsole` como sumidero y escribe primero COM1; después llama a
 `fbcon::write`, que usa `try_lock` y descarta los bytes si el framebuffer está
 ocupado. Por eso la salida serie mantiene su orden y el `panic_handler` no puede
@@ -404,18 +404,20 @@ bloquearse en fbcon.
 
 `fbcon::init(info, format)` solo acepta 32 bpp RGB/BGR, valida
 `stride >= width * 4` y la ventana con `FbMem::from_info` (claim único del
-framebuffer), rechaza una banda sin celdas y calcula
-`band_height = height / 3`, `cols = min(width / 8, MAX_COLS)` y
-`rows = min(band_height / 16, MAX_ROWS)`. Solo pinta el fondo de esa banda y
+framebuffer), rechaza una pantalla sin celdas y calcula
+`cols = min(width / 8, MAX_COLS)` y
+`rows = min(height / 16, MAX_ROWS)`. Pinta todo el fondo y fija `TIOCGWINSZ`
+con esa geometría; el framebuffer se limpia a negro al arrancar y
 registra `kernel: fbcon ok width=<w> height=<h> cols=<c> rows=<r>`; los fallos
 quedan como `kernel: fbcon off reason=<unsupported-format|invalid-geometry|fbmem-claimed|no-framebuffer>`.
-`TextGrid` interpreta `ESC[2J`/`ESC[H` y los saltos de línea; un shadow de
-celdas evita redibujar lo que no cambió y el cursor se dibuja como subrayado.
-La banda nunca alcanza `height / 2`, que es la línea que muestrea
-`cargo xtask screenshot`.
+`TextGrid` interpreta `ESC[2J`/`ESC[J`/`ESC[H]`, movimiento de cursor,
+borrado, cursor `?25h/?25l`, OSC/DCS y UTF-8 común; un shadow de celdas evita
+redibujar lo que no cambió y el cursor se dibuja como subrayado. La consola
+ocupa toda la pantalla y no deja bandas de color; `cargo xtask screenshot`
+valida una pantalla monocroma con texto.
 
 Límites de la vista previa: sin parpadeo, sin colores por celda/SGR, sin
-escalado de fuente, sin scrollback fuera de la banda y sin repintado si algo
+escalado de fuente, sin scrollback fuera de la pantalla y sin repintado si algo
 externo modifica el framebuffer.
 
 ## Límites de IPC, red y terminal
@@ -511,7 +513,12 @@ externo modifica el framebuffer.
   (`possible/present/online/kernel_max`, `cpu0/online`). `/sys/class/drm`
   publica conectores con `status/modes/edid/enabled/dpms`; `/sys/class/input`
   admite hasta 32 nodos y añade `capabilities/ff`.
-- **Teclado local a consola:** `kernel/src/input` traduce EV_KEY con el keymap
-  US y modificadores por dispositivo a una cola en `console.rs`
-  (`push_keyboard_input`/`pop_keyboard_input`); falta conectar esa cola al
-  lector de `syscall/io.rs` (ver deuda).
+- **O_NONBLOCK al abrir:** `fd_open` conserva el bit `O_NONBLOCK` en el
+  `FileObject` también para nodos de consola de devtmpfs; `/dev/tty1` abierto
+  con `O_NONBLOCK` responde `EAGAIN` en vez de bloquear (systemd 263 consulta
+  el terminal por un descriptor así).
+- **Teclado local a consola:** `kernel/src/input` traduce EV_KEY con
+  `terminal_key` (keymap US, CR/DEL, Ctrl y secuencias de escape en modo raw;
+  `ICRNL` pasa CR a NL en modo canónico) y encola la secuencia completa de forma
+  atómica en `console.rs` (`push_keyboard_bytes`/`pop_keyboard_input`) para el
+  lector de `syscall/io.rs`.

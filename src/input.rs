@@ -197,9 +197,9 @@ impl Input {
                     for wire in events {
                         evdev::observe_event_at(&wire, state, &mut info.abs_info, now_ns);
                         if route_console
-                            && let Some(byte) = evdev::route_console_event(&wire, state)
+                            && let Some(sequence) = evdev::route_console_event(&wire, state)
                         {
-                            let _ = crate::console::push_keyboard_input(byte);
+                            let _ = crate::console::push_keyboard_bytes(sequence.as_bytes());
                         }
                         match broadcast.push(evdev::public_event(wire)) {
                             PushOutcome::Queued => any = true,
@@ -219,8 +219,8 @@ impl Input {
                 code,
                 value: 2,
             };
-            if route_console && let Some(byte) = evdev::route_console_event(&wire, state) {
-                let _ = crate::console::push_keyboard_input(byte);
+            if route_console && let Some(sequence) = evdev::route_console_event(&wire, state) {
+                let _ = crate::console::push_keyboard_bytes(sequence.as_bytes());
             }
             let mut broadcast = EventBroadcast {
                 legacy: queue,

@@ -1,9 +1,9 @@
 //! GOP text console mirrored from the serial byte stream (F4.0 preview).
 //!
 //! The console owns the firmware framebuffer through [`FbMem`] and renders the
-//! printable bytes into the top third of the screen with [`TextGrid`] and
-//! [`FbSurface`]. The band never reaches the middle scanline, so the boot test
-//! pattern and the `cargo xtask screenshot` contract stay valid.
+//! printable bytes over the whole screen with [`TextGrid`] and [`FbSurface`].
+//! The boot framebuffer is cleared to black before the console paints it, so
+//! no leftover firmware or test pattern is visible.
 //!
 //! Mirroring is best effort: [`write`] uses `try_lock` and silently drops the
 //! bytes when another CPU (or a panic in the same CPU) already holds the
@@ -63,7 +63,7 @@ static BOOT_SCANOUT: SpinLock<Option<BootScanout>> = SpinLock::new(None);
 struct Geometry {
     width: u32,
     height: u32,
-    band_height: u32,
+    screen_height: u32,
     columns: u32,
     rows: u32,
 }
@@ -119,6 +119,12 @@ pub fn init(info: FramebufferInfo, format: PixelFormat) {
             let mut guard = FBCON.lock();
             *guard = Some(state);
             drop(guard);
+            crate::console::set_console_framebuffer_size(
+                mode.columns,
+                mode.rows,
+                mode.width,
+                mode.height,
+            );
 
             let console = &crate::console::EARLY_CONSOLE;
             console.write_str("kernel: fbcon ok width=");
@@ -286,17 +292,17 @@ fn select_geometry(width: u32, height: u32, stride: u32) -> Result<Geometry, Mod
         return Err(ModeError::InvalidGeometry);
     }
 
-    let band_height = height / 3;
+    let screen_height = height;
     let columns = (width / GLYPH_WIDTH).min(MAX_COLS);
-    let rows = (band_height / GLYPH_HEIGHT).min(MAX_ROWS);
-    if band_height == 0 || columns == 0 || rows == 0 {
+    let rows = (screen_height / GLYPH_HEIGHT).min(MAX_ROWS);
+    if screen_height == 0 || columns == 0 || rows == 0 {
         return Err(ModeError::InvalidGeometry);
     }
 
     Ok(Geometry {
         width,
         height,
-        band_height,
+        screen_height,
         columns,
         rows,
     })
@@ -345,14 +351,14 @@ fn setup(
         cursor: (0, 0),
         cursor_shown: true,
     };
-    state.paint_band(mode.band_height)?;
+    state.paint_screen(mode.screen_height)?;
     state.render();
     Ok(state)
 }
 
 impl State {
-    /// Fill only the text band, leaving the rest of the boot pattern intact.
-    fn paint_band(&mut self, band_height: u32) -> Result<(), &'static str> {
+    /// Fill the whole console area with the background colour.
+    fn paint_screen(&mut self, screen_height: u32) -> Result<(), &'static str> {
         let len = self.memory.len();
         let framebuffer = &self.framebuffer;
         let width = self.framebuffer.width;
@@ -361,7 +367,7 @@ impl State {
             .with_mut(len, |bytes| {
                 let mut surface = FbSurface::new(framebuffer, bytes).map_err(|_| "surface")?;
                 surface
-                    .fill_rect(0, 0, width, band_height, background)
+                    .fill_rect(0, 0, width, screen_height, background)
                     .map_err(|_| "paint")
             })
             .map_err(|_| "fbmem")?
@@ -451,11 +457,11 @@ mod tests {
     }
 
     #[test]
-    fn selects_the_top_third_band() {
+    fn uses_the_full_screen() {
         let mode = check_mode(PixelFormat::Rgb, 1024, 768, 4096).expect("valid mode");
-        assert_eq!(mode.band_height, 256);
+        assert_eq!(mode.screen_height, 768);
         assert_eq!(mode.columns, 128);
-        assert_eq!(mode.rows, 16);
+        assert_eq!(mode.rows, 48);
         assert_eq!((mode.width, mode.height), (1024, 768));
     }
 
@@ -483,7 +489,7 @@ mod tests {
             (0, 768, 4096),
             (1024, 0, 4096),
             (4, 4, 16),
-            (1024, 32, 4096),
+            (1024, 8, 4096),
             (1024, 768, 4095),
         ] {
             assert_eq!(
