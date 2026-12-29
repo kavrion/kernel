@@ -3,7 +3,7 @@
 La cobertura detallada, la matriz de smokes y los criterios de aceptación están
 en [tecnica/07-testing-y-panic.md](tecnica/07-testing-y-panic.md); los
 requisitos de QEMU/OVMF y los fixtures, en
-[kernel-tests/qemu/README.md](../../tests/qemu/README.md).
+[repos/tests/qemu/README.md](../../tests/qemu/README.md).
 
 ## Build y test
 
@@ -11,8 +11,8 @@ requisitos de QEMU/OVMF y los fixtures, en
 source scripts/env.sh
 
 # Host (lib + tests; el recuento vigente se obtiene con cargo test)
-cargo test -p kernel                                  # native-only, 4 tests
-cargo test -p kernel --features abi-linux             # compat, 4 tests
+cargo test -p kernel                                  # native-only, 5 tests
+cargo test -p kernel --features abi-linux             # compat, 5 tests
 
 # Kernel bare-metal: native-only (default) y perfil Arch-compat
 cargo check -p kernel --target x86_64-unknown-none
@@ -73,8 +73,8 @@ sección `.kavrion` a su heap antes de `ExitBootServices` y el kernel registra
 `kernel: initrd len=<n>`. Sin sección embebida se mantiene el camino anterior
 (`EFI\BOOT\initramfs.cpio`, con `initrd: file size=<n>` en serie). El contrato
 completo y el comando `objcopy` con VMA ajustada están en
-[`kernel-libs/docs/tecnica.md`](../../libs/docs/tecnica.md) §6 y en
-[`kernel-tests/qemu/README.md`](../../tests/qemu/README.md).
+[`repos/libs/docs/tecnica.md`](../../libs/docs/tecnica.md) §6 y en
+[`repos/tests/qemu/README.md`](../../tests/qemu/README.md).
 
 El boot smoke está en `../../tests/qemu/boot-smoke.sh ../../../esp`; el de la
 consola de framebuffer, que exige `kernel: fbcon ok`, `kernel> ` y el eco de
@@ -132,7 +132,7 @@ cargo fmt --check
 cargo clippy -p kernel --target x86_64-unknown-none -- -D warnings
 # clippy de host sobre el workspace, además del target UEFI
 cargo clippy --workspace --offline -- -D warnings
-# tests de packaging (kernel-packaging/tests/run.sh y kernel-sync-test.sh)
+# tests de packaging (repos/packaging/tests/run.sh y kernel-sync-test.sh)
 ```
 
 Resultado: `cargo test --workspace --offline` OK (kernel 940 tests lib,
@@ -151,7 +151,7 @@ en el perfil `core` mínimo, limitación conocida), sin crash GLib y solo
 System: Kavrion`, `Kernel: Linux 0.1.0-kavrion`). Artefactos de laboratorio:
 imagen `cache/live-test/install-target.qcow2` y log
 `cache/live-test/final4-serial.log` (ignorados por git). La mejora de arranque
-viene de `kernel-fs/src/ext4_fs/dir_cache.rs` (16384 entradas LRU, invalidación
+viene de `repos/fs/src/ext4_fs/dir_cache.rs` (16384 entradas LRU, invalidación
 en mutaciones) y de `readdir_inode` en `ext4-ro`; en VM, `os.stat /usr/bin/ls`
 pasa de 1.004 ms a 0.068 ms y `scandir+stat` de `/usr/bin` de 1365.6 ms a 186.7
 ms. El Warning/taint old-kernel de systemd sigue apareciendo por la versión

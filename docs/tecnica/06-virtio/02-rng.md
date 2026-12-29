@@ -102,4 +102,4 @@ xorshift64* existente sin cambiar el valor de retorno (`len`) ni `EFAULT`.
 La guía de uso y los smokes están en
 [08 — drivers y red](../../08-drivers-y-red.md#virtio-rng-legacy); el contrato
 de `getrandom`, en
-[01 — arranque y ABI](../01-arranque-y-abi.md#tabla-de-syscalls).
+[01 — arranque y ABI](../01-arranque-y-abi/02-entrada-y-syscalls.md#tabla-de-syscalls).

@@ -102,8 +102,8 @@ y ambos coinciden, también tras remontar `/mnt`.
 
 ## Red y multiplexación
 
-Los sockets viven en `kernel/src/net.rs`, `kernel/src/net/tcp_socket.rs` y
-`kernel/src/net/icmp_socket.rs` (ICMP ping/raw); la pila (`kernel-net::NetStack`)
+Los sockets viven en `repos/services/src/net.rs`, `repos/services/src/net/tcp_socket.rs` y
+`repos/services/src/net/icmp_socket.rs` (ICMP ping/raw); la pila (`kernel_net::NetStack`)
 no conoce procesos. El puente es
 `Pending::NetRead`:
 
@@ -318,7 +318,7 @@ hasta que algún descriptor esté listo o venza el timeout; así lo usan
 Job control del esclavo:
 
 - `/dev/tty` se resuelve en `fd_open` contra `process::current_tty()`, que
-  consulta la tabla `CTTY` (`src/process/tty.rs`) indexada por el líder de la
+  consulta la tabla `CTTY` (`repos/services/src/process/tty.rs`) indexada por el líder de la
   sesión; sin PTY cae al nodo de consola.
 - Una lectura de fondo (sesión distinta o pgrp distinto del de primer plano)
   encola `SIGTTIN`; una escritura de fondo solo encola `SIGTTOU` si `TOSTOP`
@@ -402,8 +402,8 @@ VFS con `readlink` `mnt:[id]`/`uts:[id]`, `stat`/`lstat`,
 
 ## Consola de framebuffer (F4.0 preview)
 
-`src/gfx/fbcon.rs` espeja la salida del `KernelConsole` global en toda la
-pantalla del framebuffer GOP. El `KernelConsole` de `src/console.rs` conserva
+`repos/services/src/gfx/fbcon.rs` espeja la salida del `KernelConsole` global en toda la
+pantalla del framebuffer GOP. El `KernelConsole` de `repos/services/src/console.rs` conserva
 `SerialConsole` como sumidero y escribe primero COM1; después llama a
 `fbcon::write`, que usa `try_lock` y descarta los bytes si el framebuffer está
 ocupado. Por eso la salida serie mantiene su orden y el `panic_handler` no puede
@@ -479,7 +479,7 @@ externo modifica el framebuffer.
   `05-vfs-y-descriptores.md`.
 - La consola y cada PTY tienen `winsize`, `termios`/`termios2`, `ISIG` y pgrp
   de primer plano reales, y la sesión tiene terminal de control
-  (`src/process/tty.rs`). Ash/bash entran en job control sin el aviso
+  (`repos/services/src/process/tty.rs`). Ash/bash entran en job control sin el aviso
   `can't access tty`. `SIGTSTP` para el grupo y `SIGCONT` lo reanuda, así que
   `jobs`/`bg`/`fg` funcionan sobre `wait4(WUNTRACED|WCONTINUED)`. Las reglas de
   `setpgid` siguen simplificadas: no se comprueba que el hijo haya hecho
@@ -524,7 +524,7 @@ externo modifica el framebuffer.
   `FileObject` también para nodos de consola de devtmpfs; `/dev/tty1` abierto
   con `O_NONBLOCK` responde `EAGAIN` en vez de bloquear (systemd 263 consulta
   el terminal por un descriptor así).
-- **Teclado local a consola:** `kernel/src/input` traduce EV_KEY con
+- **Teclado local a consola:** `repos/services/src/input` traduce EV_KEY con
   `terminal_key` (keymap US, CR/DEL, Ctrl y secuencias de escape en modo raw;
   `ICRNL` pasa CR a NL en modo canónico) y encola la secuencia completa de forma
   atómica en `console.rs` (`push_keyboard_bytes`/`pop_keyboard_input`) para el

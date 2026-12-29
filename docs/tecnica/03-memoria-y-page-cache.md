@@ -19,7 +19,7 @@ resultante supera `USER_STACK_BOTTOM`.
 Cada `Process` conserva `brk` y `mmap_base` para la ventana baja. El break
 sigue creciendo hacia arriba en `USER_BASE..USER_STACK_BOTTOM` (1 GiB); los
 mappings nuevos y los mains `ET_DYN` grandes viven en la región alta, cuyo
-tamaño fija `kernel-core::user_space::USER_HIGH_SIZE` en 4 GiB:
+tamaño fija `kernel_core::user_space::USER_HIGH_SIZE` en 4 GiB:
 
 ```text
 USER_BASE 0x0000_0000_0040_0000
@@ -123,7 +123,7 @@ ABI de seis argumentos:
   se sueltan los pins tomados y se retira la VMA. Al terminar se ejecuta
   `flush_tlb_range`.
 - Las lecturas normales de ficheros regulares (`fd_read`/`fd_pread`/`preadv` en
-  `kernel/src/fd/ops/mod.rs`) usan el mismo page cache para inodos con `cache_id` y
+  `repos/services/src/fd/ops/mod.rs`) usan el mismo page cache para inodos con `cache_id` y
   `file_type == File` (tmpfs, ext4 y CpioFs) mientras la longitud solicitada sea
   menor que `LARGE_READ_BYPASS = 128 * 1024`: se leen páginas de 4 KiB con
   `page_cache::read_page_limited`, cuyo read-ahead se limita a las páginas que
@@ -194,7 +194,7 @@ kernel a llamadas Linux válidas.
 ## mremap
 
 `mremap` (25) opera sobre la región alta y la tabla de VMAs
-(`src/process/mm/mremap.rs`, entrada `VmaTable::mremap`) y mueve PTE hoja
+(`repos/services/src/process/mm/mremap.rs`, entrada `VmaTable::mremap`) y mueve PTE hoja
 reales, así que conserva contenido, permisos y pins del page cache sin copiar
 páginas:
 
@@ -376,7 +376,7 @@ llvmpipe (`libLLVM`, `libgallium` y su clausura) caben con holgura en el tope de
 
 ## Loader dinámico y static PIE
 
-`dynamic` (dividido en `src/dynamic/mod.rs` y `src/dynamic/stack.rs`) extiende
+`dynamic` (dividido en `repos/services/src/dynamic/mod.rs` y `repos/services/src/dynamic/stack.rs`) extiende
 el loader con `PT_INTERP` y soporta static PIE (`ET_DYN` sin `PT_INTERP`). El
 ejecutable principal puede ser `ET_EXEC` (bias 0), `ET_DYN` dinámico o `ET_DYN`
 static PIE. Un `ET_DYN` intenta primero el sesgo bajo
@@ -422,7 +422,7 @@ syscall (y los caminos de finalización con `PROCESSES` tomado) materializa las
 páginas perezosas antes de copiar; los mapeos compartidos/fijados siguen
 materializándose al crear la VMA.
 
-`execve` (`src/exec/mod.rs`) valida el ELF con `Elf64Header::validate_image`,
+`execve` (`repos/services/src/exec/mod.rs`) valida el ELF con `Elf64Header::validate_image`,
 clasifica `ET_DYN` sin `PT_INTERP` como static PIE y lo manda a
 `dynamic::plan_main`/`dynamic::load` con `interpreter = None`; `ET_EXEC` sin
 intérprete conserva `user::load_elf` y su pila baja de 16 KiB. En `dynamic`,

@@ -10,12 +10,13 @@ red/arranque/integración (2026-12-17) cerró además netlink con ACK/DONE y
 `poll`/`epoll` en hilos con `resource_slot_for`, la copia de `resolv.conf` y el
 `argv` con NULL en `init.c`, la consola canónica con `/dev/tty0`/`getty@tty1`,
 `getrusage`(98), `openat2` con `RESOLVE_*`, `fsopen` de `sysfs` y el branding
-Kavrion. El cierre del 2026-12-17 añadió la identidad propia (entonces en
-`kernel-abi/src/identity.rs`; hoy identidad de producto en
-`repos/abi/src/identity.rs` y `SYSNAME="Linux"` en `repos/abi-linux`:
+Kavrion. El cierre del 2026-12-17 añadió la identidad propia (histórico:
+entonces en `kernel-abi/src/identity.rs`; hoy identidad de producto en
+`repos/abi/src/identity.rs` y `SYSNAME="Linux"` en
+`repos/abi-linux/src/identity.rs`:
 `PRODUCT="Kavrion"`, release `0.1.0-kavrion`, `VERSION_LINE` de Kavrion,
 usada por `uname`, `lib.rs` y procfs) y la caché de directorios por montaje de ext4
-(`kernel-fs/src/ext4_fs/dir_cache.rs`, LRU de 16384 entradas, invalidación en
+(`repos/fs/src/ext4_fs/dir_cache.rs`, LRU de 16384 entradas, invalidación en
 mutaciones, tabla de inodos con `Weak<InodeSlot>`, `readdir_inode`), que baja el
 arranque QEMU/OVMF/KVM de ~41 s a ~28 s de pared (kernel ~0.25 s, userspace
 dominante) y mejora `os.stat /usr/bin/ls` de 1.004 ms a 0.068 ms. La validación
@@ -137,7 +138,7 @@ dominio están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
   unicast/multicast, snapshot de inventario con `IFINDEX`, membresía
   ADD/DROP/LIST y hook de `/sys/.../uevent`) y `recvmsg` con
   `SCM_CREDENTIALS`/`SCM_RIGHTS`/timestamps; `ROUTE` tiene provider conectado en
-  `kernel/src/net/route.rs` con inventario `lo` (ifindex 1) / interfaz activa
+  `repos/services/src/net/route.rs` con inventario `lo` (ifindex 1) / interfaz activa
   (`eth0`, ifindex 2), direcciones, rutas derivadas (subred/default) y vecinos
   ARP, GETLINK/GETADDR/GETROUTE/GETNEIGH con filtros, ACK/DONE y ACK con el
   `nlmsg_pid` del emisor, mutaciones NEW/SET/DEL con multicast a los grupos
@@ -198,7 +199,7 @@ dominio están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
 
 ## ACPI, DMAR e IOMMU (deuda F5)
 
-El inventario ACPI y la tabla TPM2 están integrados: `src/acpi.rs` conserva el
+El inventario ACPI y la tabla TPM2 están integrados: `repos/services/src/acpi.rs` conserva el
 recorrido MADT/MCFG/FACP del timer/APs, ejecuta `AcpiTables::parse` para
 publicar `kernel: acpi tables=N dsdt=yes|no ssdt=N`, la tabla `TPM2` y el DMAR
 (`kernel: iommu dmar units=N|none`). El IOMMU programa VT-d con dominio
@@ -334,7 +335,7 @@ Estado posterior (2026-12-15):
    (Kavrion) #1 Kavrion 0.1.0"`, `OS_RELEASE=RELEASE`,
    `VERSION_SYSCTL=VERSION`) y `SYSNAME="Linux"` en
    `repos/abi-linux/src/identity.rs`; la identidad de la vista `/proc` se
-   instala desde `abi-linux/src/linux_views/` con `ProcIdentity`/
+   instala desde `repos/abi-linux/src/linux_views/` con `ProcIdentity`/
    `set_proc_identity` (`ostype` `Kavrion` en nativo y `Linux` en compat).
    Verificado en VM: `uname -a` ->
    `Linux kavrion 0.1.0-kavrion #1 Kavrion 0.1.0 x86_64 GNU/Linux`;
@@ -342,7 +343,7 @@ Estado posterior (2026-12-15):
    `/proc/sys/kernel/osrelease` -> `0.1.0-kavrion`. El Warning/taint old-kernel
    de systemd sigue apareciendo por la versión numérica `0.1.0` < 5.14 (benigno).
 2. Tiempo de arranque: **cerrado** el 2026-12-17 con la caché de directorios de
-   ext4 (`kernel-fs/src/ext4_fs/dir_cache.rs`, 16384 entradas LRU, invalidación
+   ext4 (`repos/fs/src/ext4_fs/dir_cache.rs`, 16384 entradas LRU, invalidación
    en mutaciones; `inode_cache.rs` con `Weak<InodeSlot>`; `readdir_inode` en
    `ext4-ro`); QEMU/OVMF/KVM instalado pasa de ~41 s a ~28 s de pared y la línea
    final de systemd es `Startup finished in 250ms (kernel) + 24.897s

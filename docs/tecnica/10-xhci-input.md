@@ -20,7 +20,7 @@ Volver al [índice](../tecnica.md) · Superficie evdev común:
 La implementación del controlador vive en
 `kernel_drivers::xhci::controller` y el decodificador HID en
 `kernel_drivers::xhci::hid`. El adaptador del kernel
-(`kernel/src/input/xhci.rs`) construye la metadata evdev (`xhci-kbd`,
+(`repos/services/src/input/xhci.rs`) construye la metadata evdev (`xhci-kbd`,
 `EV_SYN|EV_KEY`, bitmap `KEY_*`, ids USB reales) y publica la misma cola
 `kernel_gfx::input::EventQueue` y el mismo `InputNode` que usa virtio-input.
 

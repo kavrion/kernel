@@ -32,8 +32,9 @@ kernel/
 │   ├── README.md           # portal de documentación
 │   ├── 01..12-*.md         # páginas de propósito, estado, arquitectura, arranque, deuda...
 │   ├── tecnica.md          # índice técnico
-│   ├── tecnica/            # detalle de dominio (01..11; 06 en subpáginas); los módulos
-│   │                       # de servicio citados viven en repos/services/src
+│   ├── tecnica/            # detalle de dominio (01..11; 01, 02, 05, 06 y 07 en subpáginas)
+│   │                       # los módulos de servicio citados viven en repos/services/src
+│   ├── 11-deuda-y-limites/ # subpáginas del índice de deuda y límites
 │   └── estructura.md       # este documento
 └── src/
     ├── lib.rs              # raíz: módulos propios, re-exports de kernel-services y constantes
@@ -159,7 +160,9 @@ Reglas:
 - La documentación de dominio en `docs/tecnica/` describe el comportamiento de
   los módulos; si cambia un mecanismo de servicio, actualiza el repo dueño
   (`repos/services`, `repos/abi-linux`, `repos/core`, etc.) y el documento de
-  dominio. Al crear o mover algo en este repo, actualiza el árbol de §1 y la
+  dominio o su subpágina. Los índices divididos (`01`, `02`, `05`, `06`, `07` en
+  `tecnica/` y `11-deuda-y-limites` en `docs/`) enlazan sus subpáginas con
+  navegación; al crear o mover algo en este repo, actualiza el árbol de §1 y la
   tabla de §2.
 - `InterruptFrame` (22 `u64`) es contrato compartido con `kernel-core`; si
   cambia, actualiza `kernel-core` y los documentos de dominio a la vez.

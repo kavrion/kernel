@@ -73,13 +73,14 @@ tareas, transferencia de handles IPC y red asíncrona) y portabilidad
 ARM/microkernel. Deuda restante honesta del refactor: `TASK_SPAWN`, transferencia
 de handles IPC, VM shared/reserve/guard/parcial y timers con wait-queue
 pendientes de servicios nativos; `abi-linux.toml` `signed=false`; tablas
-numéricas rtnetlink privadas en `kernel-net/src/netlink/route.rs` (API pública
+numéricas rtnetlink privadas en `repos/net/src/netlink/route.rs` (API pública
 neutral `kernel_net::network` separada); fallbacks mínimos en
-`kernel-fs/src/sysfs/fallback.rs` y `devfs/catalog.rs`; comentarios en
-`services/src/fd/mount.rs`; `repos/tests/userland/compositor.rs` con constantes
+`repos/fs/src/sysfs/fallback.rs` y `repos/fs/src/devfs/catalog.rs`; comentarios en
+`repos/services/src/fd/mount.rs`; `repos/tests/userland/compositor.rs` con constantes
 DRM antiguas (fuera de workspace tests); wrapper
 `dynamic::plan_main(&Elf64Header)`/`ElfError` en services usado por
-`abi-linux/dispatch/mm.rs`; default `AllowUser` en `core/policy.rs` (el kernel
+`repos/abi-linux/src/dispatch/mm.rs`; default `AllowUser` en
+`repos/core/src/policy.rs` (el kernel
 nativo instala `Strict`); reloj/timers KNA con polling/yield; `kavrion-abi`
 aún conserva `Timespec`, escalares y `CLOCK_*`. Las vistas Linux (`/proc`,
 `/sys`, cgroup2, `/dev`, `/dev/pts`, `/dev/kmsg`), DRM/input, red/netlink,
@@ -87,7 +88,7 @@ proceso/exec/señales/file caps, consola/termios, SysV IPC, poll/select y klog
 ya viven en `abi-linux`. Ver
 [`docs/11-deuda-y-limites.md`](docs/11-deuda-y-limites.md).
 
-**Validación del corte (2026-12-29, local, sin CI remota ni commits):**
+**Validación del corte (2026-12-29, local, sin CI remota; cambios ya commiteados y mergeados a `main` y `dev`, árbol de trabajo limpio):**
 `cargo test --workspace --offline --no-fail-fast -- --test-threads=1` =
 3006 passed, 0 failed, 1 ignored (`kavrion-abi` 33; `abi-native` 3;
 `abi-linux` 773 = 50 contrato + 723 adaptador y 50 standalone;
@@ -117,7 +118,7 @@ no hay VM ni build corriendo.
 | [08 — Drivers y red](docs/08-drivers-y-red.md) | ACPI/DMAR, virtio-blk, NVMe, ext4 RO/RW, 9p RW, virtio-rng, virtio-net/e1000e, pila IPv4 y netlink `ROUTE`/uevents. |
 | [09 — Consola y userland](docs/09-consola-y-userland.md) | Consola de framebuffer y fixture busybox. |
 | [10 — Build y testing](docs/10-build-y-testing.md) | Comandos de build nativo/compat, KBI y smokes de QEMU. |
-| [11 — Deuda y límites](docs/11-deuda-y-limites.md) | Limitaciones actuales del kernel y deuda transitoria. |
+| [11 — Deuda y límites](docs/11-deuda-y-limites.md) | Índice + subpáginas: deuda del refactor ABI, limitaciones actuales e histórico F6/login/red. |
 | [12 — Licencia y referencias](docs/12-licencia-y-referencias.md) | Enlaces de documentación y licencia. |
 | [docs/README.md](docs/README.md) | Índice maestro de la documentación. |
 | [docs/tecnica.md](docs/tecnica.md) | Índice técnico por dominio. |
