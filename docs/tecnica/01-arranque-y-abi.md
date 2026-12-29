@@ -3,16 +3,31 @@
 Propósito, flujo de arranque y contrato de syscalls Linux x86_64 del crate
 `kernel`.
 
+> **Ubicación tras el split y limpieza de deuda (2026-12-29):** el código físico
+> de los módulos de servicio citados aquí (`acpi`, `iommu`, `kma`,
+> `virtio_blk`, `virtio_rng`, `virtio_net`, `virtio_9p`, `net`, `console`,
+> `process`, `vfs`, `fd`, etc.) vive en `repos/services/src/`
+> (`kernel-services`, 779 tests) y se reexporta desde `kernel`; el dispatcher
+> Linux (`src/dispatch/`, 62 archivos), `src/seccomp/` y `src/signal_frame.rs`
+> viven en `repos/abi-linux` tras la feature `kernel-adapter` y solo se enlazan
+> en `kernel` con `--features abi-linux` (perfil Arch-compat), donde `init.rs`
+> llama a `install_kernel_hooks()` y `set_proc_ostype(SYSNAME)`. El build por
+> defecto es native-only: `init.rs` ejecuta `src/native.rs` (init nativo KNA-1
+> en contexto kernel). El dispatcher nativo KNA-1 está en
+> `repos/kernel/src/abi.rs` y usa la cache `CURRENT_ABI` (`current_abi_id()` sin
+> tomar `PROCESSES`).
+
 ## Propósito
 
 Ser el punto de composición: inicializa el core, conecta los servicios y expone
-la entrada de syscalls. Compone `kernel-fs` (VFS + tmpfs), `kernel-net` y
-`kernel-drivers`; no implementa el filesystem ni los protocolos de red. Como
-excepción histórica, este crate mantiene los drivers legacy virtio-blk,
-virtio-rng, virtio-net y virtio-9p que necesita el arranque, además de la
-consola serie y la pila global de red (`net`) que conecta los sockets con
-`kernel-net`. El
-estado del VFS del kernel
+la entrada de syscalls. Compone `kernel-services` (`repos/services`), que a su
+vez integra `kernel-fs` (VFS + tmpfs), `kernel-net` y `kernel-drivers`; no
+implementa el filesystem ni los protocolos de red. Los drivers legacy
+virtio-blk, virtio-rng, virtio-net y virtio-9p que necesita el arranque, la
+consola serie y la pila global de red (`net`) viven en `kernel-services`; el
+dispatcher Linux vive en `repos/abi-linux/src/dispatch/` (feature
+`kernel-adapter`, activada en `kernel` con la feature `abi-linux`). El estado
+del VFS del kernel
 (raíz montada y tabla de descriptores) vive en el módulo `vfs`; la tabla de
 procesos, `fork`/`exit`/`wait4` bloqueante sobre una tabla `Pending` por slot,
 el subconjunto POSIX de señales y el scheduler fair tipo CFS por `vruntime` con
@@ -106,9 +121,9 @@ Sin `--change-section-vma`, GNU objcopy deja la sección en una VMA inválida
 VMA al final de la imagen, objcopy reordena la sección, actualiza
 `SizeOfImage` y mantiene `Subsystem = EFI application`. Los detalles del
 parser y del contrato están en
-[`kernel-libs/docs/tecnica.md`](../../../kernel-libs/docs/tecnica.md) §6 y el
+[`kernel-libs/docs/tecnica.md`](../../../libs/docs/tecnica.md) §6 y el
 constructor reproducible en
-[`kernel-tests/qemu/build-kbi.sh`](../../../kernel-tests/qemu/build-kbi.sh).
+[`kernel-tests/qemu/build-kbi.sh`](../../../tests/qemu/build-kbi.sh).
 
 El initramfs oficial de `kernel-packaging` (`initramfs/init.c`) completa el
 arranque tras montar el root ext4: copia `/etc/resolv.conf` del initramfs a
@@ -170,7 +185,7 @@ dominios. El gate de QEMU es `qemu/iommu-smoke.py` (inventario/remap con y sin
 
 `kernel/src/kma.rs` embebe `demo.kmod`, `demo-imports.kmod` y `demo-bad.kmod`
 y usa `KmaManager` bajo `with_frames` justo después de `smp::park` y antes de
-virtio-blk. El cargador del TCB parsea el ELF con `repos/kernel-libs/kma`,
+virtio-blk. El cargador del TCB parsea el ELF con `repos/libs/kma`,
 verifica firma Ed25519/keyring/revocación y ABI/`vermagic`, planifica
 `.text`/`.rodata`/`.data`/`.bss`/`.kma.meta`, aplica las relocaciones locales y
 mapea la imagen en un slot de 1 GiB dentro del PML4 288 con W^X. El demo se
@@ -183,7 +198,7 @@ firma, `init` o descarga se registra como `kernel: kma error ...` y el kernel
 continúa. No hay descarga en caliente con SMP real ni exposición de stats por
 `/proc`/sysfs. El contrato completo está en
 `kernel-core/docs/tecnica/06-kma-m3.md`; el smoke es
-`repos/kernel-tests/qemu/kma-smoke.py`.
+`repos/tests/qemu/kma-smoke.py`.
 
 ## Entrada de syscalls
 
@@ -193,9 +208,11 @@ en bare metal, programa `EFER.SCE`, `STAR`, `LSTAR` y `FMASK`. El stub construye
 un `InterruptFrame` canónico de 22 palabras y comparte el camino de retorno con
 las excepciones/IRQ, de modo que `rcx` y `r11` quedan como registros reales
 (prerrequisito de la preempción por timer). `set_syscall_handler` registra
-el dispatcher del crate `kernel`. El gate `int 0x80` se conserva como puente de
-compatibilidad (registros i386), llama al mismo handler y también retorna por
-`iretq`.
+el dispatcher del crate `kernel`. El gate `int 0x80` se conserva como puente
+mínimo neutral: `set_int80_hook`/`clear_int80_hook` (`Int80Hook = fn(&mut
+InterruptFrame)`) delegan en la personalidad; sin hook ni handler, escribe
+`KernelError::NotSupported.as_status()` y también retorna por `iretq`. No hay
+constantes ni consola Linux en `kernel-core`.
 
 `dispatch(nr, a1..a6)` recibe los registros crudos y devuelve un `i64` (valor o
 `-errno`). La tabla siguiente resume el contrato implementado.
@@ -330,7 +347,7 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
 | `add_key` (248), `name_to_handle_at` (303), `bpf` (321), `rseq` (334) | validan punteros/tamaños/flags y devuelven `-EOPNOTSUPP` para operaciones válidas no soportadas (registro `rseq` incluido); el desregistro `rseq` válido devuelve 0; no usan el log genérico de `ENOSYS` |
 | `seccomp` (317) | `SET_MODE_STRICT`; `SET_MODE_FILTER` con BPF clásico verificado (`seccomp_data`, saltos forward, hasta 4096 instrucciones), acciones `KILL_PROCESS`/`KILL_THREAD`/`TRAP`/`ERRNO`/`LOG`/`ALLOW`, flags `TSYNC`/`LOG`/`SPEC_ALLOW`/`TSYNC_ESRCH` (el filtro se hereda en fork/exec y se evalúa antes del dispatcher); `GET_ACTION_AVAIL`; `NEW_LISTENER`/notificación de usuario y `GET_NOTIF_SIZES` devuelven `-EOPNOTSUPP`; exige `no_new_privs` o `CAP_SYS_ADMIN` |
 | `capget` (125), `capset` (126) | versiones 1 (`0x1998_0330`, 1 entrada de 12 bytes), 2 (`0x2007_1026`) y 3 (`0x2008_0522`, 2 entradas para bits 0..31/32..63); `capget` resuelve PID 0/actual al slot llamante y otro PID con `credentials_of` (sin mediación de permisos, documentado), rellena effective/permitted/inheritable y escribe 1 o 2 entradas según versión (v1 no toca la segunda), no reescribe el header en éxito, devuelve 0 con `data == NULL`, y con versión desconocida escribe de vuelta `LINUX_CAPABILITY_VERSION_3` en `version` (preservando `pid`; `EFAULT` si falla el writeback) antes de `-EINVAL`; `capset` lee 1 o 2 entradas (v1 deja la palabra alta a 0), exige effective ⊆ permitted, permitted ⊆ old.permitted y ⊆ bounding, restringe inheritable a `old.inheritable \| old.permitted` sin `CAP_SETPCAP` y a `old.inheritable \| old.bounding` siempre, permite activar en effective bits ya en permitted, escribe únicamente el llamante (`-EPERM`/`-ESRCH` para otro PID) y recorta el ambient a permitted ∩ inheritable; puntero inválido `-EFAULT`, bits > `CAP_LAST_CAP` truncados |
-| `uname` (63) | copia 390 bytes de `struct utsname` usando `kernel_abi::identity`: `SYSNAME="Linux"` (compatibilidad glibc/systemd/userland), nodename/domainname del namespace UTS actual (por defecto `kavrion` y `(none)`), `RELEASE="0.1.0-kavrion"`, `VERSION="#1 Kavrion 0.1.0"` y `MACHINE="x86_64"`; puntero inválido `-EFAULT`. `/proc/version` usa `VERSION_LINE` (`Kavrion version 0.1.0-kavrion (Kavrion) #1 Kavrion 0.1.0`) y `/proc/sys/kernel/{ostype,osrelease,version}` usan `SYSNAME`/`OS_RELEASE`/`VERSION_SYSCTL` |
+| `uname` (63) | copia 390 bytes de `struct utsname` usando `abi_linux::identity` (identidad de producto reexportada de `kavrion-abi` más `SYSNAME="Linux"`): `SYSNAME="Linux"` (compatibilidad glibc/systemd/userland), nodename/domainname del namespace UTS actual (por defecto `kavrion` y `(none)`), `RELEASE="0.1.0-kavrion"`, `VERSION="#1 Kavrion 0.1.0"` y `MACHINE="x86_64"`; puntero inválido `-EFAULT`. `/proc/version` usa `VERSION_LINE` (`Kavrion version 0.1.0-kavrion (Kavrion) #1 Kavrion 0.1.0`) y `/proc/sys/kernel/{osrelease,version}` usan `OS_RELEASE`/`VERSION_SYSCTL`, y `ostype` se configura con `set_proc_ostype`/`proc_ostype` (default `Kavrion` y `Linux` en el perfil compat) |
 | `sysinfo` (99) | `struct sysinfo` x86_64 de 112 bytes (`uptime`@0, `loads`@8, `totalram`@32, `freeram`@40, `sharedram`@48, `bufferram`@56, `totalswap`@64, `freeswap`@72, `procs`@80, `totalhigh`@88, `freehigh`@96, `mem_unit`@104); uptime en segundos del reloj monótono calibrado, memoria del frame allocator, `sharedram` del page cache, `procs` del snapshot y `mem_unit = 1`; loads/swap/high/buffer a 0; puntero nulo o corto `-EFAULT` |
 | `getrusage` (98) | `(who, usage)`: acepta `RUSAGE_SELF` (0), `RUSAGE_CHILDREN` (-1) y `RUSAGE_THREAD` (1); otro selector `-EINVAL`; escribe un `struct rusage` de 144 bytes con `ru_utime`/`ru_stime` en microsegundos desde la contabilidad por proceso (ticks de timer en modo usuario y nanosegundos de dispatch de syscalls en modo kernel); `RUSAGE_CHILDREN` queda a cero; puntero inválido `-EFAULT` |
 | `syslog` (103) | `(type, bufp, len)`: `OPEN`/`CLOSE` no-op; `READ_ALL` copia el texto del ring del kernel, `READ` devuelve una línea con cursor, `READ_CLEAR`/`CLEAR` vacían el ring con `CAP_SYSLOG`, `SIZE_UNREAD`/`SIZE_BUFFER` devuelven tamaños y `CONSOLE_OFF`/`ON`/`LEVEL` validan el nivel 1..=8 con `CAP_SYSLOG`; tipo desconocido `-EINVAL`, búfer inválido `-EFAULT` |
@@ -401,8 +418,9 @@ compatibilidad (registros i386), llama al mismo handler y también retorna por
   semilla de reserva no nula. Ninguno de los dos caminos usa `RDRAND`; el
   fallback es un generador de relleno, no un CSPRNG.
 - `uname` escribe campo a campo (`[u8; 65]` por nombre) en el buffer de
-  usuario desde `kernel_abi::identity` (`SYSNAME`, `RELEASE`, `VERSION`,
-  `MACHINE`), sin copiar la representación interna del struct; la identidad
+  usuario desde `abi_linux::identity` (`SYSNAME`, `RELEASE`, `VERSION`,
+  `MACHINE`; el producto viene reexportado de `kavrion-abi`), sin copiar la
+  representación interna del struct; la identidad
   verificada en VM es `Linux kavrion 0.1.0-kavrion #1 Kavrion 0.1.0 x86_64
   GNU/Linux` (`hostnamectl`: `Operating System: Kavrion`, `Kernel: Linux
   0.1.0-kavrion`). `arch_prctl` sólo implementa FS; GS no está soportado y
@@ -582,8 +600,8 @@ se detallan en `04-ipc-terminal-proc.md`.
 
 ## Metadatos VFS y `struct stat`
 
-`kernel-abi` define `Stat` con el layout Linux x86_64 exacto (144 bytes,
-alineación 8):
+`abi-linux` define `Stat` con el layout Linux x86_64 exacto (144 bytes,
+alineación 8), con `Timespec` reexportado del contrato neutral:
 
 ```text
 0   st_dev u64       8   st_ino u64       16  st_nlink u64

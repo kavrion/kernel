@@ -3,6 +3,12 @@
 Ventanas de usuario, `brk`, `mmap`/VMAs, `munmap`/`mprotect`, `PROT_NONE`,
 page cache compartida con pins por PTE, PTEs `SHARED` y loader dinámico.
 
+> **Ubicación tras el split (2026-12-28):** el código de `process/mm`,
+> `process/vma`, `page_cache`, `user`, `dynamic`, `exec` y el dispatcher de
+> memoria Linux vive en `repos/services/src/` (`kernel-services`, reexportado
+> por `kernel`), salvo el ABI Linux (`repos/abi-linux/src/dispatch/mm.rs` y
+> `process.rs`) que requiere la feature `abi-linux` en `kernel`.
+
 ## Ventanas de usuario
 
 `user::LoadedUser` incluye `brk`, calculado al cargar el ELF como el fin del
@@ -125,7 +131,7 @@ ABI de seis argumentos:
   solicitado y se respeta EOF (`offset >= size` devuelve 0 sin pedir páginas).
   Las lecturas de `>= 128 KiB` hacen bypass del page cache y llaman directamente
   a `Inode::read` sobre el rango recortado por EOF, sin insertar páginas
-  (aprovechan `read_inode_at` por runs, read-ahead y bulk DMA de hasta 1 MiB).
+  (aprovechan `read_inode_at` por runs, read-ahead y bulk DMA de hasta 16 MiB).
   En ambas rutas se respetan las lecturas
   parciales, el cursor y los límites `i64`; `fd_read` avanza el cursor del
   fichero y `fd_pread`/`preadv` no lo tocan. Los descriptores solo de escritura,

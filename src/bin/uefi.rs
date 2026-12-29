@@ -23,7 +23,7 @@ use kernel_boot::{
     BOOT_MAGIC, BOOT_VERSION, BootInfo, ByteSlice, FramebufferInfo, MemoryKind, MemoryMap,
     MemoryRegion, PixelFormat,
 };
-use kernel_libs::pe::{KAVRION_INITRD_SECTION, PeImage};
+use kernel_services::libs::pe::{KAVRION_INITRD_SECTION, PeImage};
 use uefi::cstr16;
 use uefi::fs::FileSystem;
 use uefi::mem::memory_map::{MemoryMap as _, MemoryType};

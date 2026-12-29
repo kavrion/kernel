@@ -4,8 +4,8 @@
 //! physical frame allocator and parse the static ACPI tables. Userland and
 //! page-table switching arrive in F0.2/F1.
 
-use kernel_abi::flags::OpenFlags;
-use kernel_abi::types::Mode;
+use kavrion_abi::flags::OpenFlags;
+use kavrion_abi::types::Mode;
 use kernel_boot::{BootInfo, FramebufferInfo, PhysRange, PixelFormat};
 use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT};
 use kernel_core::console::Console;
@@ -14,13 +14,8 @@ use kernel_core::frame::BitmapFrameAllocator;
 use kernel_core::mem::{Frame, PAGE_SIZE, PageFlags, PhysAddr, VirtAddr};
 use kernel_core::paging::{DIRECT_MAP_BASE, HUGE_PAGE_SIZE, IdentityPageMemory, PageTableBuilder};
 use kernel_core::pe::PeHeaders;
-use kernel_core::sync::SpinLock;
 
 use crate::acpi::phys_slice;
-
-static FRAME_ALLOCATOR: SpinLock<BitmapFrameAllocator> = SpinLock::new(BitmapFrameAllocator::new());
-static INITRAMFS: SpinLock<Option<&'static [u8]>> = SpinLock::new(None);
-static KERNEL_IMAGE: SpinLock<Option<&'static [u8]>> = SpinLock::new(None);
 
 const PAGE_BYTES: u64 = PAGE_SIZE as u64;
 
@@ -52,7 +47,8 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     // Native `syscall`/`iretq` entry plus the registered dispatcher. Must run
     // after the GDT/TSS and before any transition to ring 3.
     kernel_core::arch::init_syscall();
-    kernel_core::arch::set_syscall_handler(crate::syscall::dispatch);
+    kernel_core::arch::set_syscall_handler(crate::abi::dispatch_current);
+    kernel_services::process::set_result_encoder(crate::abi::encode_result);
     console.write_str("kernel: syscall ok\n");
 
     match boot.framebuffer {
@@ -86,22 +82,31 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     // SAFETY: `validate()` checked the map pointer, and the loader-owned map
     // outlives this call (the kernel never returns to the loader).
     let regions = unsafe { boot.memory_map.as_slice() };
-    let mut allocator = FRAME_ALLOCATOR.lock();
-    match allocator.init(regions) {
-        Ok(()) => {
-            console.write_str("kernel: memory free_mib=");
-            console.write_u64(allocator.usable_bytes() / (1024 * 1024));
-            console.write_str(" frames=");
-            console.write_u64(allocator.free_frames() as u64);
-            console.write_str("\n");
-            kernel_fs::tmpfs::set_total_memory_bytes(allocator.usable_bytes());
+    let memory = kernel_services::init::with_frames(|allocator| {
+        // The user virtual window is identity-mapped first, then replaced by
+        // user pages. Reserve its physical frames so page tables never land
+        // there.
+        match allocator.init(regions) {
+            Ok(()) => {
+                let usable = allocator.usable_bytes();
+                let frames = allocator.free_frames() as u64;
+                crate::fs::tmpfs::set_total_memory_bytes(usable);
+                allocator.reserve_range(USER_BASE, USER_LIMIT - USER_BASE);
+                Some((usable, frames))
+            }
+            Err(_) => None,
         }
-        Err(_) => console.write_str("kernel: memory error\n"),
+    });
+    match memory {
+        Some((usable, frames)) => {
+            console.write_str("kernel: memory free_mib=");
+            console.write_u64(usable / (1024 * 1024));
+            console.write_str(" frames=");
+            console.write_u64(frames);
+            console.write_str("\n");
+        }
+        None => console.write_str("kernel: memory error\n"),
     }
-
-    // The user virtual window is identity-mapped first, then replaced by
-    // user pages. Reserve its physical frames so page tables never land there.
-    allocator.reserve_range(USER_BASE, USER_LIMIT - USER_BASE);
 
     match boot.initrd {
         Some(range) => {
@@ -120,7 +125,7 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     if let Some(bytes) = initramfs {
         // Keep the image reachable after boot: `execve` resolves programs from
         // this same stable, identity-mapped copy.
-        *INITRAMFS.lock() = Some(bytes);
+        kernel_services::init::set_initramfs(bytes);
     }
     if let Some(range) = boot.kernel_image
         && range.len > 0
@@ -132,25 +137,27 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
         // SAFETY: the image range comes from UEFI LoadedImage and is
         // identity-mapped for the kernel lifetime.
         if let Some(bytes) = unsafe { phys_slice(range.start, len) } {
-            *KERNEL_IMAGE.lock() = Some(bytes);
+            kernel_services::init::set_kernel_image(bytes);
         }
     }
 
     // Build page tables, load `init` from the initramfs and prepare user pages.
-    let free_before = allocator.free_frames();
-    let paging = build_page_tables(boot, regions, &mut allocator, cpu::read_rsp(), initramfs);
+    let (paging, free_before, free_after) = kernel_services::init::with_frames(|allocator| {
+        let before = allocator.free_frames();
+        let paging = build_page_tables(boot, regions, allocator, cpu::read_rsp(), initramfs);
+        (paging, before, allocator.free_frames())
+    });
     if let Some(setup) = paging {
         console.write_str("kernel: paging root=");
         console.write_hex(setup.root.start().get());
         console.write_str(" pages=");
-        console.write_u64(free_before.saturating_sub(allocator.free_frames()) as u64);
+        console.write_u64(free_before.saturating_sub(free_after) as u64);
         console.write_str(" user=");
         console.write_u64(setup.user.is_some() as u64);
         console.write_str("\n");
     } else {
         console.write_str("kernel: paging skipped\n");
     }
-    drop(allocator);
 
     let acpi_info = match boot.rsdp {
         Some(rsdp) => crate::acpi::probe(rsdp),
@@ -348,7 +355,7 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
                 console.write_str("kernel: virtio-net mac=");
                 let mut mac = [0u8; 17];
                 crate::virtio_net::format_mac(
-                    kernel_net::NetDevice::mac(device.as_ref()),
+                    crate::net_api::NetDevice::mac(device.as_ref()),
                     &mut mac,
                 );
                 if let Ok(text) = core::str::from_utf8(&mac) {
@@ -435,7 +442,7 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
         // missing or invalid clock keeps the documented fallback epoch from
         // `kernel_core::time`. Port I/O runs through the safe `X86PortIo`
         // contract in `kernel-core`.
-        let mut rtc = kernel_drivers::rtc::CmosRtc::new(kernel_drivers::X86PortIo);
+        let mut rtc = crate::drivers::rtc::CmosRtc::new(crate::drivers::X86PortIo);
         let mut rtc_epoch: Option<u64> = None;
         match rtc.read_unix() {
             Ok(seconds) => {
@@ -457,18 +464,29 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
             kernel_core::rand::READY_BITS
         };
         seed_boot_entropy(boot, regions, rtc_epoch, fallback_credit);
+        #[cfg(feature = "abi-linux")]
         if let Some(user) = setup.user {
             match crate::process::init(setup.root, kernel_core::arch::syscall_stack_top(), user.brk)
             {
                 Ok(()) => console.write_str("kernel: processes ok\n"),
                 Err(_) => console.write_str("kernel: processes error\n"),
             }
+            // The Arch-compat profile explicitly selects the Linux personality
+            // for PID 1; the kernel default remains KNA-1.
+            abi_linux::dispatch::install_kernel_hooks();
+            kernel_services::proc_backend::set_proc_ostype(abi_linux::identity::SYSNAME);
+            let _ = crate::process::set_current_abi_id(kavrion_abi::AbiId::LINUX);
             console.write_str("kernel: entering userland\n");
             // SAFETY: user pages, GDT selectors, TSS and the int 0x80 gate are
             // installed; the root tables are active.
             unsafe {
                 kernel_core::arch::x86_64::user::enter(user.entry, user.stack_top);
             }
+        }
+        #[cfg(not(feature = "abi-linux"))]
+        {
+            let _ = &setup.user;
+            crate::native::run(console);
         }
     }
 
@@ -516,55 +534,6 @@ fn seed_boot_entropy(
     }
     crate::crypto::random::mix_entropy(&sample, credit_bits);
     sample.fill(0);
-}
-
-/// Run `f` with exclusive access to the global physical frame allocator.
-///
-/// The `FRAME_ALLOCATOR` spin lock is held for the whole call, so `f` must be
-/// short and must not call any function that locks it again (notably
-/// [`clone_address_space`], [`crate::exec::execve`] or the loader). This keeps
-/// page-table and frame allocation atomic without exposing the lock guard.
-pub(crate) fn with_frames<R>(f: impl FnOnce(&mut BitmapFrameAllocator) -> R) -> R {
-    let mut allocator = FRAME_ALLOCATOR.lock();
-    f(&mut allocator)
-}
-
-/// The boot initramfs image, once [`kernel_main`] has captured it.
-///
-/// The returned slice is the loader-owned, identity-mapped copy that stays
-/// valid for the whole kernel lifetime.
-pub(crate) fn initramfs() -> Option<&'static [u8]> {
-    *INITRAMFS.lock()
-}
-
-/// The loaded kernel image, once [`kernel_main`] has captured it.
-pub(crate) fn kernel_image() -> Option<&'static [u8]> {
-    *KERNEL_IMAGE.lock()
-}
-
-/// Clone both user regions of `parent_root` into a fresh address space.
-///
-/// The kernel mappings stay shared, supervisor leaves are shared and every user
-/// leaf is copied to a new frame. Used by `fork` and `execve`; the caller owns
-/// the returned root.
-pub(crate) fn clone_address_space(parent_root: Frame) -> kernel_core::KernelResult<Frame> {
-    with_frames(|allocator| {
-        let mut frames = &mut *allocator;
-        kernel_core::user_space::clone_user_space(&mut IdentityPageMemory, &mut frames, parent_root)
-    })
-}
-
-/// Release an address space that is no longer installed in CR3.
-///
-/// Frees the user leaves, the private user page tables and the root. Callers
-/// must switch away from `root` before calling this; the boot root and every
-/// cloned root follow the layout understood by
-/// [`kernel_core::user_space::destroy_user_space`].
-pub(crate) fn destroy_address_space(root: Frame) {
-    let _ = with_frames(|allocator| {
-        let mut frames = &mut *allocator;
-        kernel_core::user_space::destroy_user_space(&mut IdentityPageMemory, &mut frames, root)
-    });
 }
 
 #[derive(Clone, Copy)]
@@ -729,7 +698,7 @@ fn mount_ext4(console: &impl Console) {
         console.write_str("kernel: ext4 none\n");
         return;
     };
-    let device: alloc::sync::Arc<dyn kernel_fs::block::BlockDevice> =
+    let device: alloc::sync::Arc<dyn crate::fs::block::BlockDevice> =
         alloc::sync::Arc::new(crate::virtio_blk::VirtioBlockDevice::new(0));
     match crate::vfs::mount_ext4_disk(device, capacity) {
         Ok(()) => {}

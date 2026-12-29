@@ -1,5 +1,10 @@
 # 07 — Memoria y ejecución
 
+> Tras el split (2026-12-28), el loader, `process/mm`, `process/vma`,
+> `page_cache` y `user` viven en `repos/services/src/` (`kernel-services`,
+> reexportado por `kernel`); el ABI Linux de memoria está en
+> `repos/abi-linux/src/dispatch/{mm,process}.rs`.
+
 El detalle canónico del loader, la pila SysV y la memoria de usuario está en
 [tecnica/03-memoria-y-page-cache.md](tecnica/03-memoria-y-page-cache.md); el de
 `execve` y el stack inicial, en

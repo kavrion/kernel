@@ -1,5 +1,11 @@
 # 05 — VFS, descriptores y terminal
 
+> Tras el split (2026-12-28), el código físico de `vfs`, `fd`, `process`, `pty`,
+> `console` y `page_cache` vive en `repos/services/src/` (`kernel-services`,
+> reexportado por `kernel`); el dispatcher Linux de estas llamadas está en
+> `repos/abi-linux/src/dispatch/`. El build por defecto de `kernel` es
+> native-only.
+
 El detalle canónico del VFS y de los descriptores está en
 [tecnica/05-vfs-y-descriptores.md](tecnica/05-vfs-y-descriptores.md); el de la
 terminal, `poll`/`epoll` e IPC, en
@@ -9,8 +15,8 @@ terminal, `poll`/`epoll` e IPC, en
 
 ## Metadatos, cwd y relojes
 
-`kernel-abi` define `struct stat` con el layout x86_64 exacto (144 bytes,
-alineación 8):
+`abi-linux` define `struct stat` con el layout Linux x86_64 exacto (144 bytes,
+alineación 8), con `Timespec` reexportado del contrato neutral:
 
 ```text
 offset  campo       tipo          offset  campo       tipo
@@ -183,8 +189,8 @@ owner se libera en el `Drop` del último objeto de descriptor (`FileObject` o
 El heap es una arena estática de 1 GiB gestionada por `libs/free-list-alloc`
 (lista libre ordenada, first-fit, split y coalescing; `alloc`/`dealloc` reales).
 Debe caber el initramfs completo (~1.2 MiB), las pilas de kernel asignadas
-perezosamente y liberadas al cosechar (128 KiB por slot vivo, hasta 32 MiB con
-256 slots), las tablas de descriptores del heap (8 KiB por slot con tabla) y
+perezosamente y liberadas al cosechar (128 KiB por slot vivo, hasta 256 MiB con
+2048 slots), las tablas de descriptores del heap (8 KiB por slot con tabla) y
 las estructuras del VFS; los bloques liberados se reutilizan.
 
 ## I/O vectorizado y terminal

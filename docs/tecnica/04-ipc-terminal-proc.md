@@ -3,6 +3,13 @@
 Multiplexación de descriptores, wake de red, futex privado, pipes bloqueantes,
 PTY con job control, `/dev/tty` y `/proc` dinámico.
 
+> **Ubicación tras el split (2026-12-28):** `fd/`, `process/pending/`, `pty`,
+> `console`/`console_io`, `net/`, `proc_backend` y los helpers
+> `poll_support`/`select`/`sysvipc` viven en `repos/services/src/`
+> (`kernel-services`, reexportado por `kernel`); su ABI Linux
+> (`poll`/`epoll`/`select`, `ioctl` de terminal, `read`/`write` de fds) vive en
+> `repos/abi-linux/src/dispatch/` y se enlaza con `--features abi-linux`.
+
 ## poll, ppoll y epoll
 
 `poll` (7), `ppoll` (271) y la familia `epoll` básica comparten `fd_poll`. El

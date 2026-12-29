@@ -5,6 +5,42 @@ y la deuda viva en [tecnica/08-proximos-pasos.md](tecnica/08-proximos-pasos.md).
 
 ## Estado
 
+**Refactor ABI Fase 2/3 y limpieza de deuda (2026-12-29).** El contrato
+neutral KNA-1 vive en `repos/abi` (`kavrion-abi`, 22 tests) y conserva los
+tipos compartidos que siguen en servicios (`Timespec`, `Timeval`, `Rlimit`,
+`Termios`, `WinSize`, `Itimerval`, `Itimerspec`, escalares, `CLOCK_*`, `seek`,
+`PeerCredentials`); `UtsName`, `SockaddrIn`, `SigEvent` y `SignalfdSiginfo` se
+movieron a `repos/abi-linux/src/structs.rs`. Los servicios neutrales se
+extrajeron a `repos/services` (`kernel-services`, 779 tests), con hooks ABI
+neutrales (`process::result`, `process::policy`, señales, `waitid`/`wait4`,
+signalfd/inotify, timerfd, `CURRENT_ABI`) y feature `test-support`, sin
+constantes/structs Linux ni codificación numérica antigua de errores. La personalidad Linux opcional
+en `repos/abi-linux` (contrato + dispatcher `dispatch/` de 62 archivos + motor
+`src/seccomp/` + codec `src/signal_frame.rs`, 404 tests con `kernel-adapter` y
+49 standalone) y la nativa default en `repos/abi-native` (2 tests).
+`dispatch::install_kernel_hooks()` instala result encoder, política seccomp,
+`waitid`/`wait4`, signal-wait, signalfd, inotify y signal-frame; `init.rs` lo
+llama en compat junto con `set_result_encoder(crate::abi::encode_result)` y
+`set_proc_ostype(abi_linux::identity::SYSNAME)`. La composición `kernel` es
+delgada: registra `NativePersonality` siempre y `LinuxPersonality` solo con la
+feature `abi-linux`, enruta por `AbiId` con match directo sobre la cache
+`CURRENT_ABI` y conserva el dispatcher nativo KNA-1 (`VERSION`, `TASK_SELF`,
+`YIELD`, `EXIT`; resto `KvError::NotSupported`). `kernel-core` (225 tests + 5
+de arquitectura) usa `set_int80_hook`/`clear_int80_hook` con fallback neutral
+en lugar de lógica Linux. El build por defecto es native-only (`default =
+["abi-native"]`, sin `abi-linux`): `src/native.rs` ejecuta el init nativo de
+línea; el perfil Arch-compat activa `--features abi-linux` y fija PID 1 a
+`AbiId::LINUX`. `kernel-user` usa `abi-linux` con `default-features = false`.
+Validación del corte: workspace 2891 passed, 0 failed, 1 ignored (`kernel` 4
+por defecto y 4 con `abi-linux`; `abi-linux` 404/49; `kernel-services` 779;
+`kavrion-abi` 22; `kernel-core` 225 + 5 de arquitectura; `kernel-fs` 406;
+`kernel-net` 221; `kernel-drivers` 397; `kernel-user` 23; `kernel-tools` 6);
+`cargo fmt --check`, clippy host/bare-metal/UEFI OK; `repos/packaging/tests/run.sh`
+OK; `mkxiso` no re-ejecutado tras la última oleada (última ejecución: 785
+passed, 1 failed por caso 629 preexistente). No se ejecutaron smokes
+QEMU/libvirt/E2E, builds de ISO, `cargo xtask uefi` ni `xpm`/`xpkg`/`xpm-aur`.
+Los hitos y conteos siguientes son históricos de cortes anteriores.
+
 **F0 completo; F1 funcionalmente cerrado; F2 y F2.1 cerrados; F3.1-a/b/c,
 F3.2 (red virtual), F3.2-a/b (sincronización, búsqueda e instalación HTTP de
 `xpm`), F3.3-a/b/c y F3.4 (xpm local y `/persist`) cerrados. F4.1 en curso:
@@ -23,7 +59,7 @@ el gate F5 de entrada añade el fallback xHCI para `/dev/input/event0`
 está presente, y el fallback de red e1000e (`8086:10d3`, `NetStack<Nic>`,
 `e1000e-smoke` sin virtio-net) manteniendo virtio-net como primera opción;
 el inventario ACPI/DMAR integra `AcpiTables` (FACP/DSDT/SSDT), el parser
-`Dmar` (DRHD/RMRR/ATSR) y el remapping VT-d real: `kernel/src/iommu.rs` crea
+`Dmar` (DRHD/RMRR/ATSR) y el remapping VT-d real: `repos/services/src/iommu.rs` crea
 root/context tables y un SLPT identidad de 48 bits, habilita TE y registra
 faults; `iommu-smoke.py` exige `iommu remap ok` y `nvme-smoke.py` con
 `IOMMU_DEV=1` valida DMA traducido. Además, AML mínimo resuelve `\_S5` y el
@@ -209,8 +245,8 @@ básicos. `clone3` (435) cubre el subconjunto de systemd: `clone_args` de
 64/80/88 bytes, fork/hilo y `CLONE_PIDFD`. Quedan `epoll` avanzado,
 `rseq` real (`EOPNOTSUPP` tras validar), `pselect` completo, robust list sin
 procesar y los namespaces restantes/
-`CLONE_INTO_CGROUP` de `clone3`. Límites de hilos: máximo 256 slots (PID 1 y
-255 hijos), exec solo desde el líder. Higher-half y SMP siguen pendientes; el heap tiene
+`CLONE_INTO_CGROUP` de `clone3`. Límites de hilos: máximo 2048 slots (PID 1 y
+2047 hijos/hilos), exec solo desde el líder. Higher-half y SMP siguen pendientes; el heap tiene
 `alloc`/`free` reales y el reaping/exec liberan address spaces.
 
 
@@ -324,22 +360,27 @@ opcional). La deuda detallada está en
   post-instalación y autoinstalación `cidata`, confirmado en la ISO online final
   del 2026-12-20; deja `getty@tty1`, hwdb pregenerado y
   `systemd-hwdb-update.service` enmascarado, branding Kavrion en
-  `os-release`/`issue`/systemd y login x/kavrion con `zsh`. La ISO live sigue
-  usando el kernel de compatibilidad Arch enmascarado con `quiet` (Kavrion aún
-  no tiene ISO9660, SquashFS ni dispositivos loop); el sistema instalado arranca
-  con Kavrion sobre ext4.
+  `os-release`/`issue`/systemd y login x/kavrion con `zsh`. El live Kavrion
+  real (ISO9660 + SquashFS + loop + overlay, initramfs live y KBI UEFI) quedó
+  cerrado y validado en libvirt (`live`, `auto`, `installed`) con la ISO
+  reproducible `final69`/`final70`; el sistema instalado arranca con Kavrion
+  sobre ext4.
 
-**Identidad del kernel (2026-12-17).** `repos/kernel-abi/src/identity.rs`
-define `SYSNAME="Linux"` (compatibilidad glibc/systemd/userland),
-`PRODUCT="Kavrion"`, `PRODUCT_VERSION="0.1.0"`, `RELEASE="0.1.0-kavrion"`,
-`VERSION="#1 Kavrion 0.1.0"`, `MACHINE="x86_64"`, `VERSION_LINE="Kavrion
-version 0.1.0-kavrion (Kavrion) #1 Kavrion 0.1.0"`, `OS_RELEASE=RELEASE` y
-`VERSION_SYSCTL=VERSION`. `uname` en `syscall/misc.rs`, `KERNEL_NAME`/
-`KERNEL_RELEASE` en `lib.rs` y procfs (`/proc/version` y
-`/proc/sys/kernel/{ostype,osrelease,version}`) usan esas constantes. Verificado
-en VM instalada: `uname -a` -> `Linux kavrion 0.1.0-kavrion #1 Kavrion 0.1.0
-x86_64 GNU/Linux`; `hostnamectl` -> `Operating System: Kavrion`, `Kernel: Linux
-0.1.0-kavrion`; `/proc/sys/kernel/osrelease` -> `0.1.0-kavrion`.
+**Identidad del kernel (2026-12-17; ubicación tras el split 2026-12-28).**
+`repos/abi/src/identity.rs` (`kavrion-abi`) define `PRODUCT="Kavrion"`,
+`PRODUCT_VERSION="0.1.0"`, `RELEASE="0.1.0-kavrion"`, `VERSION="#1 Kavrion
+0.1.0"`, `MACHINE="x86_64"`, `VERSION_LINE="Kavrion version 0.1.0-kavrion
+(Kavrion) #1 Kavrion 0.1.0"`, `OS_RELEASE=RELEASE` y `VERSION_SYSCTL=VERSION`;
+`SYSNAME="Linux"` (compatibilidad glibc/systemd/userland) se aporta en
+`repos/abi-linux/src/identity.rs`. `uname` en `dispatch/misc.rs`,
+`KERNEL_NAME`/`KERNEL_RELEASE` en `lib.rs` y procfs (`/proc/version`,
+`/proc/sys/kernel/{osrelease,version}`) usan esas constantes; `ostype` es
+configurable con `set_proc_ostype`/`proc_ostype` (default
+`kavrion_abi::identity::PRODUCT`/`"Kavrion"`, y `"Linux"` en el perfil
+Arch-compat). Verificado en VM instalada: `uname -a` -> `Linux kavrion
+0.1.0-kavrion #1 Kavrion 0.1.0 x86_64 GNU/Linux`; `hostnamectl` -> `Operating
+System: Kavrion`, `Kernel: Linux 0.1.0-kavrion`; `/proc/sys/kernel/osrelease`
+-> `0.1.0-kavrion`.
 
 **Rendimiento de arranque (2026-12-17).** `kernel-fs/src/ext4_fs/dir_cache.rs`
 añade una caché de directorios por montaje (LRU acotada a 16384 entradas;
@@ -388,8 +429,9 @@ con `quiet`; Kavrion no tiene aún ISO9660, SquashFS ni loop devices.
 
 **Pendientes obligatorios del propietario.**
 
-1. Identidad del kernel: cerrada el 2026-12-17 con `kernel-abi::identity`
-   (`SYSNAME="Linux"`, `PRODUCT="Kavrion"`, release `0.1.0-kavrion`).
+1. Identidad del kernel: cerrada el 2026-12-17 con el antiguo
+   `kernel-abi::identity` (hoy identidad de producto en `kavrion-abi` y
+   `SYSNAME="Linux"` en `abi-linux`).
 2. Tiempo de arranque: cerrado el 2026-12-17 con la caché de directorios de
    ext4 (~28 s de pared, kernel ~0.25 s, userspace dominante).
 3. `xinstall`: cerrado el 2026-12-17 con validación post-instalación y

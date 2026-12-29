@@ -1,17 +1,24 @@
 # 08 — Drivers y red
 
+> Tras el split (2026-12-28), los adaptadores de drivers y red (`virtio_*`,
+> `e1000e`, `nvme`, `ahci`, `pci`, `acpi`, `iommu`, `net`, `mmio_mapper`) viven
+> en `repos/services/src/` (`kernel-services`, reexportado por `kernel`); los
+> protocolos puros en `repos/drivers/src/`, `repos/net/src/` y `repos/fs/src/`;
+> el ABI Linux de sockets/netlink en `repos/abi-linux/src/dispatch/`.
+
 El detalle canónico de los drivers virtio, del block layer y de la pila de red
 está en [tecnica/06-virtio.md](tecnica/06-virtio.md), con una subpágina por
 driver ([blk](tecnica/06-virtio/01-blk.md), [rng](tecnica/06-virtio/02-rng.md),
 [9p](tecnica/06-virtio/03-9p.md), [net](tecnica/06-virtio/04-net.md) y
 [gpu](tecnica/06-virtio/05-gpu.md)), en
-[kernel-fs/docs/README.md](../../kernel-fs/docs/README.md) y en
-[kernel-net/docs/README.md](../../kernel-net/docs/README.md). La deuda de red
+[kernel-fs/docs/README.md](../../fs/docs/README.md) y en
+[kernel-net/docs/README.md](../../net/docs/README.md). La deuda de red
 vive en [tecnica/08-proximos-pasos.md](tecnica/08-proximos-pasos.md).
 
 ## ACPI y DMAR (F5)
 
-`kernel/src/acpi.rs` sustituye el recorrido ACPI manual de `init.rs` sin cambiar
+`repos/services/src/acpi.rs` (reexportado por `kernel`) sustituye el recorrido
+ACPI manual de `init.rs` sin cambiar
 el contrato de timer/APs. Recibe el RSDP del `BootInfo`, lee 20 o 36 bytes
 según la revisión y valida cada tabla con `read_table` (cabecera, longitud
 ≤ 1 MiB y checksum) antes de usarla:
@@ -30,7 +37,7 @@ según la revisión y valida cada tabla con `read_table` (cabecera, longitud
 - **DMAR/VT-d**: el parser de `kernel-drivers` valida DRHD/RMRR/ATSR, segmentos,
   `include_pci_all` y device scopes. El arranque escribe
   `kernel: iommu dmar units=<DRHD>` o `kernel: iommu dmar none`.
-- **Remapping**: `kernel/src/iommu.rs` mapea cada DRHD, construye root/context
+- **Remapping**: `repos/services/src/iommu.rs` mapea cada DRHD, construye root/context
   tables y un SLPT identidad de 48 bits con hojas de 4 KiB/2 MiB, programa
   `RTADDR`/`SRTP`/`TE` y espera `TES`; los logs son `kernel: iommu remap ok
   unit=N domain=0 ranges=N faults=0` o `kernel: iommu remap error <tag>`.
@@ -43,7 +50,7 @@ según la revisión y valida cada tabla con `read_table` (cabecera, longitud
 Un fallo de parseo se registra como `kernel: acpi error tables <tag>` (más
 `kernel: iommu error dmar` si había una entrada DMAR) y nunca detiene el
 arranque; sin RSDP se escribe `kernel: acpi none` e `kernel: iommu dmar none`.
-La verificación es `repos/kernel-tests/qemu/iommu-smoke.py`, que arranca QEMU
+La verificación es `repos/tests/qemu/iommu-smoke.py`, que arranca QEMU
 q35 con y sin `-device intel-iommu` y exige el inventario, `remap ok` y
 `units>0` en el primer caso y `none`/ausencia en el segundo; `IOMMU=1` lo añade
 a la matriz. `nvme-smoke.py` acepta `IOMMU_DEV=1` y la matriz ejecuta el paso
@@ -87,7 +94,7 @@ El driver:
   existe en legacy);
 - selecciona la cola 0, lee su tamaño máximo y publica el PFN del `DmaBuffer`
   de 4 páginas (`phys >> 12`), reserva además un búfer bulk opcional de hasta 256
-  páginas (1 MiB, con fallback 128/64/32/16/8) para peticiones de hasta 1 MiB, lee la capacidad en sectores de 512
+  páginas (1 MiB, con fallback 2048/1024/512/256/128/64/32/16/8) para peticiones de hasta 16 MiB, lee la capacidad en sectores de 512
   bytes y escribe `DRIVER_OK`;
 - usa un layout de cola dimensionado con el `Queue Size` del dispositivo. QEMU
   reporta 256 entradas para virtio-blk legacy y el transporte legacy no permite
@@ -100,7 +107,7 @@ El driver:
   `{type, reserved=0, sector}`, copia los datos solo en escritura, publica
   `avail.idx`, hace fence, notifica la cola 0 y hace polling del `used.idx`
   con un límite de 200M iteraciones (`spin_loop`), sin IRQ; el descriptor de
-  datos apunta al área inline de 4 KiB o al búfer bulk de hasta 1 MiB;
+  datos apunta al área inline de 4 KiB o al búfer bulk de hasta 16 MiB;
 - interpreta el status `0=OK`, `1=IOERR`, `2=UNSUPP`;
 - `register_block_devices(capacity)` publica `vda` y las particiones primarias
   `vdaN` en devfs, con `vda` primero para que un disco sin tabla siga visible.
@@ -110,7 +117,7 @@ API pública: `init() -> KernelResult<(bus, device, capacity_sectors)>`
 `write_sectors(sector, &[u8])`, `capacity_sectors()` y
 `register_block_devices(capacity) -> KernelResult<Vec<String>>`, todas sobre
 `SpinLock<Option<VirtioBlk>>`. Las transferencias exigen múltiplos de 512 bytes
-y rango válido dentro de la capacidad; el máximo es 1 MiB (2048 sectores) con el
+y rango válido dentro de la capacidad; el máximo es 16 MiB (32768 sectores) con el
 búfer bulk completo (o el bulk menor conseguido) o 4 KiB (8 sectores) sin él, y `VirtioBlockDevice` trocea rangos
 mayores. El self-test de `init` lee el sector 0 y registra
 `kernel: virtio-blk sector0=<hex>` con sus primeros cuatro bytes; después el
@@ -155,7 +162,7 @@ F3 integra `libs/ext4-ro` como filesystem real de solo lectura:
   `ext4-ro` se compila como miembro del workspace raíz.
 - `VirtioBlockDevice` implementa `BlockDevice` sobre el driver global: 512
   bytes por bloque, valida múltiplo/overflow y trocea la lectura en peticiones
-  de hasta 1 MiB (2048 sectores); el driver las reduce al bulk disponible o a 4 KiB si no pudo
+  de hasta 16 MiB (32768 sectores); el driver las reduce al bulk disponible o a 4 KiB si no pudo
   reservar el búfer bulk.
 - El adaptador `Ext4Device` de `kernel-fs` mantiene una caché de bloques de
   4 KiB por montaje (512 entradas LRU, 2 MiB) con read-ahead de 8 bloques
@@ -188,7 +195,7 @@ mantiene slots de handles vivos, sin dentry cache. El auto-mount usa un solo
 dispositivo y una sola imagen, aunque `mount -t ext4` puede montar otra fuente
 registrada. El overlay es un driver aparte (`kernel-fs/src/overlay.rs` y
 `overlay/{copy,links,xattr}.rs`), no una capa sobre ext4. El smoke
-`repos/kernel-tests/qemu/ext4-smoke.py` crea una imagen real de 16 MiB con
+`repos/tests/qemu/ext4-smoke.py` crea una imagen real de 16 MiB con
 `mkfs.ext4 -d` y verifica `hello.txt`/`subdir` y `cat /mnt/hello.txt`.
 
 ## 9p read-write sobre virtio-9p
@@ -231,7 +238,7 @@ vacío), `mknod` solo REG/FIFO, un fid por operación (sin caché de fids),
 validan el fd y devuelven 0 sin enviar `Tfsync` al servidor (solo
 `NinePFs::sync` lo hace sobre la raíz), sin page cache (`cache_id = None`,
 `cache_sharable = false`) y sin virtio-fs. El smoke
-`repos/kernel-tests/qemu/9p-smoke.py` primero lista y lee el share y después
+`repos/tests/qemu/9p-smoke.py` primero lista y lee el share y después
 entra en ash para crear `rw.txt`, `rwdir`, un symlink, un hard link, una FIFO y
 `trunc.txt`, renombrar, aplicar `chmod 600` y `touch -d @1234567890`; al cerrar
 QEMU verifica en el host el contenido, modo, mtime, `nlink`, la FIFO, el
@@ -409,7 +416,7 @@ entrega los uevent del kernel **solo** al grupo 1 con `source_pid = 0`,
 `source_groups = 1` y credenciales 0/0/0; el grupo 2 transporta los eventos
 procesados que envían manager/worker y `libudev` (contrastado con systemd 262:
 manager en grupo 1, worker en grupo 0 para unicast, monitor libudev en grupo
-2). Al hacer bind con grupo 1, `kernel/src/net/uevent.rs` reproduce el
+2). Al hacer bind con grupo 1, `repos/services/src/net/uevent.rs` reproduce el
 inventario de devfs (block, char dinámicos, tty y red) como eventos `add` con
 DEVPATH `/devices/virtual/...`; `recvfrom`/`recvmsg` escriben el `sockaddr_nl`
 real de origen y `recvmsg` entrega `SCM_CREDENTIALS` (`struct ucred`

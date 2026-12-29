@@ -1,9 +1,14 @@
 # 09 — Consola y userland
 
+> Tras el split (2026-12-28), `console`, `console_io`, `gfx/fbcon`, `input` y
+> `drm` viven en `repos/services/src/` (`kernel-services`, reexportado por
+> `kernel`); el init nativo KNA-1 está en `repos/kernel/src/native.rs` y el
+> userland Linux/Arch solo se arranca con la feature `abi-linux`.
+
 El detalle canónico de la consola de framebuffer está en
 [tecnica/01-arranque-y-abi.md](tecnica/01-arranque-y-abi.md) y en
 [estructura.md](estructura.md); los fixtures y los smokes, en
-[kernel-tests/qemu/README.md](../../kernel-tests/qemu/README.md) y en
+[kernel-tests/qemu/README.md](../../tests/qemu/README.md) y en
 [tecnica/07-testing-y-panic.md](tecnica/07-testing-y-panic.md).
 
 ## Consola de framebuffer (F4.0 preview)
@@ -72,7 +77,7 @@ diagnóstico `kernel: enosys` es el 467 benigno.
 
 ## Fixture busybox opcional
 
-`repos/kernel-tests/userland/build.sh` empaqueta `build/busybox` como
+`repos/tests/userland/build.sh` empaqueta `build/busybox` como
 `bin/busybox` cuando el binario está presente (no se versiona: `build/` está
 ignorado). La shell lo lanza con el builtin `bb` (`fork` +
 `execve("/bin/busybox", ["busybox", NULL], NULL)`) y espera con

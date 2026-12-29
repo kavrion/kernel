@@ -96,9 +96,9 @@ cargo clippy --workspace --all-targets --offline -- -D warnings
 cargo clippy -p kernel-drivers -p kernel --target x86_64-unknown-none --offline -- -D warnings
 cargo clippy -p kernel --target x86_64-unknown-uefi --features uefi --offline -- -D warnings
 cargo xtask image
-python3 repos/kernel-tests/qemu/input-smoke.py esp          # virtio-input
-python3 repos/kernel-tests/qemu/xhci-input-smoke.py esp     # xHCI fallback
-XHCI=1 SMP=1 KMA=1 NVME=1 bash repos/kernel-tests/qemu/matrix-smoke.sh esp
+python3 repos/tests/qemu/input-smoke.py esp          # virtio-input
+python3 repos/tests/qemu/xhci-input-smoke.py esp     # xHCI fallback
+XHCI=1 SMP=1 KMA=1 NVME=1 bash repos/tests/qemu/matrix-smoke.sh esp
 ```
 
 `xhci-input-smoke.py` arranca `qemu-xhci` + `usb-kbd` (sin

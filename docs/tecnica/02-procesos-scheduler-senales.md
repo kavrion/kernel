@@ -3,16 +3,28 @@
 Tabla de procesos, planificación fair, FPU por tarea, `fork`/`clone`, señales,
 `execve`, TLS, stack SysV, `exit`/`wait4` e hilos.
 
+> **Ubicación tras el split y limpieza de deuda (2026-12-29):** este
+> comportamiento vive en `repos/services/src/process/` y
+> `repos/services/src/{signals,sched,exec,dynamic,user}.rs`
+> (`kernel-services`, 779 tests), reexportado por `kernel`; los servicios
+> exponen hooks ABI neutrales (`process::result`, `process::policy`, señales,
+> `waitid`/`wait4`), cache `CURRENT_ABI` y feature `test-support`. El ABI de
+> syscalls Linux, el motor seccomp (`src/seccomp/`), el codec de frame de señal
+> (`src/signal_frame.rs`) y el dispatcher (`src/dispatch/`) están en
+> `repos/abi-linux` (feature `kernel-adapter`) y solo se enlazan en
+> `kernel --features abi-linux`. El build por defecto es native-only
+> (`AbiId::NATIVE` en `kernel-services`).
+
 ## Tabla de procesos
 
 `process` es la capa de procesos del crate `kernel`:
 
 ```text
-MAX_PROCESSES = 256
+MAX_PROCESSES = 2048
 KERNEL_STACK_SIZE = 128 KiB
 CWD_MAX = 256
 PROCESSES: SpinLock<ProcessTable>
-  slots: [Option<Process>; 256]
+  slots: [Option<Process>; 2048]
   current: usize
   next_pid: u64
 Process { pid, ppid, pgid, sid, tgid, group_leader, is_thread,
@@ -25,32 +37,32 @@ Process { pid, ppid, pgid, sid, tgid, group_leader, is_thread,
           in_sigsuspend: bool, sigsuspend_old_mask: u64,
           umask: u32, cred: Credentials, robust_list: RobustList,
           exit_status: i32 }
-SIG_ACTIONS: SpinLock<[[SigAction; 64]; 256]>  // por slot y señal-1
-CTTY: SpinLock<[Option<Arc<PtyPair>>; 256]>    // por slot del líder de sesión
+SIG_ACTIONS: SpinLock<[[SigAction; 64]; 2048]>  // por slot y señal-1
+CTTY: SpinLock<[Option<Arc<PtyPair>>; 2048]>   // por slot del líder de sesión
 Cwd { bytes: [u8; CWD_MAX], len: usize }   // absoluto, sin NUL, Copy
 Credentials { uid/euid/suid, gid/egid/sgid, fsuid/fsgid, groups, ngroups,
               caps: CapabilitySets, keepcaps, securebits }
 CapabilitySets { effective, permitted, inheritable, ambient, bounding }
 ```
 
-Huella estática con `MAX_PROCESSES = 256` (medida con Rust 1.100.0, x86_64):
+Huella estática con `MAX_PROCESSES = 2048` (medida con Rust 1.100.0, x86_64):
 
 | Tabla | Tamaño por slot | Total |
 |---|---|---|
-| `PROCESSES` (`Option<Process>` = 1 632 B) | 1 632 B | 417 792 B en BSS |
-| `FD_TABLES` (`FD_MAX = 512`, `Option<FdSlot>` = 16 B) | índice de 8 B apuntando a una tabla de 8 192 B en heap | 2 048 B en BSS; 8 KiB de heap por slot con tabla asignada |
-| `VMA_TABLES` (`MAX_VMAS = 65536`, cabecera `Option<VmaTable>` = 24 B) | 24 B en BSS + heap perezoso | 6 144 B en BSS |
-| `PENDING` (`Option<Pending>` = 48 B) | 48 B | 12 288 B en BSS |
-| `SIG_ACTIONS` (`64 × SigAction` de 32 B) | 2 048 B | 524 288 B = 512 KiB en BSS |
-| `KERNEL_STACKS` (índice de `Option<Box<[u128]>>`) | 16 B | 4 096 B en BSS |
+| `PROCESSES` (`Option<Process>` = 1 632 B) | 1 632 B | 3 342 336 B en BSS |
+| `FD_TABLES` (`FD_MAX = 512`, `Option<FdSlot>` = 16 B) | índice de 8 B apuntando a una tabla de 8 192 B en heap | 16 384 B en BSS; 8 KiB de heap por slot con tabla asignada |
+| `VMA_TABLES` (`MAX_VMAS = 65536`, cabecera `Option<VmaTable>` = 24 B) | 24 B en BSS + heap perezoso | 49 152 B en BSS |
+| `PENDING` (`Option<Pending>` = 48 B) | 48 B | 98 304 B en BSS |
+| `SIG_ACTIONS` (`64 × SigAction` de 32 B) | 2 048 B | 4 194 304 B = 4 MiB en BSS |
+| `KERNEL_STACKS` (índice de `Option<Box<[u128]>>`) | 16 B | 32 768 B en BSS |
 | `CHILD_STACKS` + `SYSCALL_STACK` (`kernel-core`) | 31 × 16 KiB + 16 KiB | 512 KiB en BSS (pool temprano fijo) |
-| pilas de kernel del scheduler | 128 KiB asignadas perezosamente por slot usado | hasta 32 MiB en la arena de 1 GiB (no BSS) |
+| pilas de kernel del scheduler | 128 KiB asignadas perezosamente por slot usado | hasta 256 MiB en la arena de 1 GiB (no BSS) |
 
-La suma de las tablas estáticas listadas es 1 490 944 B (≈ 1.42 MiB, sin
+La suma de las tablas estáticas listadas es 8 257 536 B (≈ 7.88 MiB, sin
 contar los bytes de los spinlocks ni las tablas de descriptores del heap),
-frente a los ~2.6 MiB anteriores. Con 32 slots la sesión completa con systemd,
+frente a los ~2.6 MiB del corte con 256 slots. Con 32 slots la sesión completa con systemd,
 journald, udevd, NetworkManager, logind, hilos de dbus/wireplumber y Hyprland
-con su autostart agotaba la tabla; 256 slots (procesos e hilos comparten
+con su autostart agotaba la tabla; 2048 slots (procesos e hilos comparten
 límite, igual que las tareas de Linux) dejan margen para el escritorio y sus
 servicios auxiliares sin inflar el BSS: las pilas, las tablas de fds y los
 VMAs se asignan bajo demanda.
@@ -67,8 +79,8 @@ VMAs se asignan bajo demanda.
   PID 1 y los hijos usan esas pilas. La pila estática de 64 KiB y el pool fijo
   de 31 pilas hijas de 16 KiB de `kernel-core` (`CHILD_STACK_COUNT = 31`,
   `CHILD_STACK_PROCESS_LIMIT = 256`) quedan como respaldo de la entrada
-  temprana; el assert de compilación exige que `MAX_PROCESSES` coincida con
-  `CHILD_STACK_PROCESS_LIMIT`. `clone_address_space` es demasiado profundo
+  temprana; `kernel-core` limita ese pool fijo a 256 slots aunque
+  `MAX_PROCESSES` sea 2048. `clone_address_space` es demasiado profundo
   para las pilas estáticas y desbordaba el área GS adyacente.
 - `init` es idempotente (`Once`), no crea nada sin root, pila o `brk` válidos
   (`USER_BASE..=USER_STACK_BOTTOM`) y registra `on_syscall_exit` con
@@ -353,7 +365,7 @@ tabla con `current_resource_slot`, así que un hilo ve los mismos descriptores
 que su líder. `tgkill` puede dirigirse a cualquier `tid` del grupo y
 `exit_group` termina el grupo completo.
 Los detalles de `tgid`/`group_leader` viven en la tabla de procesos; el estado
-de señales se mantiene por slot. El máximo es de 256 slots (PID 1 más 255
+de señales se mantiene por slot. El máximo es de 2048 slots (PID 1 más 2047
 procesos/hilos; los hilos de un proceso consumen slots como en Linux) y `exec`
 solo se permite desde el líder.
 
@@ -732,7 +744,7 @@ Dos reglas POSIX evitan la acumulación de zombis:
   devuelve 0. El hook de salida guarda el frame y elige otro proceso.
 - Sin hijos devuelve `ECHILD`. `rusage` se ignora.
 
-La tabla `Pending` (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`, 256 × 48 B)
+La tabla `Pending` (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`, 2048 × 48 B)
 contiene `Wait`, `WaitId`, `Vfork`, `ConsoleRead`, `SignalWait`, `Futex`,
 `PipeRead`, `PipeWrite`, `EventfdRead`, `SignalfdRead`, `InotifyRead`,
 `TimerfdRead`, `PtyRead`, `PtyWrite`, `NetRead`, `NetAccept`, `Poll`, `Epoll`
@@ -784,7 +796,7 @@ Los namespaces user/pid/net/ipc/cgroup/time siguen sin soporte (`EINVAL`).
 
 Los límites del scheduler están al final de la sección de fórmulas CFS-like.
 
-- La tabla admite 256 procesos/hilos (PID 1 en el slot 0 y 255 hijos). No se
+- La tabla admite 2048 procesos/hilos (PID 1 en el slot 0 y 2047 hijos/hilos). No se
   aplica `RLIMIT_NPROC` (se informa `RLIM_INFINITY`); cuando la tabla está
   llena, `fork`/`clone` devuelven `-ENOMEM` y un slot cosechado se reutiliza.
 - El aviso de `SIGCHLD` al padre (`notify_parent` en `wait.rs`) actualiza la
