@@ -3,19 +3,24 @@
 Propósito, flujo de arranque y contrato de syscalls Linux x86_64 del crate
 `kernel`.
 
-> **Ubicación tras el split y limpieza de deuda (2026-12-29):** el código físico
-> de los módulos de servicio citados aquí (`acpi`, `iommu`, `kma`,
-> `virtio_blk`, `virtio_rng`, `virtio_net`, `virtio_9p`, `net`, `console`,
-> `process`, `vfs`, `fd`, etc.) vive en `repos/services/src/`
-> (`kernel-services`, 779 tests) y se reexporta desde `kernel`; el dispatcher
-> Linux (`src/dispatch/`, 62 archivos), `src/seccomp/` y `src/signal_frame.rs`
-> viven en `repos/abi-linux` tras la feature `kernel-adapter` y solo se enlazan
+> **Ubicación tras el split y la extracción de semántica Linux residual
+> (2026-12-29):** el código físico de los módulos de servicio citados aquí
+> (`acpi`, `iommu`, `kma`, `virtio_blk`, `virtio_rng`, `virtio_net`,
+> `virtio_9p`, `net`, `console`, `process`, `vfs`, `fd`, etc.) vive en
+> `repos/services/src/` (`kernel-services`, 705 tests) y se reexporta desde
+> `kernel`; el dispatcher Linux (`src/dispatch/`, más de 130 archivos `.rs`),
+> `src/seccomp/`, `src/signal_frame.rs`, `src/security_uapi/`,
+> `src/linux_views/` (`proc`, `sysfs`, `cgroup2`, `devfs`, `devpts`, `kmsg`,
+> `uapi`) y `src/user_runtime/` viven en `repos/abi-linux` (773 tests = 50
+> contrato + 723 adaptador) tras la feature `kernel-adapter` y solo se enlazan
 > en `kernel` con `--features abi-linux` (perfil Arch-compat), donde `init.rs`
-> llama a `install_kernel_hooks()` y `set_proc_ostype(SYSNAME)`. El build por
-> defecto es native-only: `init.rs` ejecuta `src/native.rs` (init nativo KNA-1
-> en contexto kernel). El dispatcher nativo KNA-1 está en
-> `repos/kernel/src/abi.rs` y usa la cache `CURRENT_ABI` (`current_abi_id()` sin
-> tomar `PROCESSES`).
+> llama a `linux_entry::install()`, `install_kernel_hooks()` y
+> `linux_views::install()`. El build por defecto es native-only: `init.rs`
+> ejecuta `src/native.rs` (init nativo KNA-1 en contexto kernel) e instala
+> `SyscallEntryLayout::NEUTRAL` y `WriteExecutePolicy::Strict`. El dispatcher
+> nativo KNA-1 está en `repos/kernel/src/abi.rs` (VERSION/EXIT/YIELD/TASK_SELF/
+> CONSOLE_WRITE/TIME_*/HANDLE_*/CHANNEL_*/EVENT_WAIT/VM_*/FS_*/TIMER_*; solo
+> `TASK_SPAWN` reservado `NotSupported`) y usa la cache `CURRENT_ABI`.
 
 ## Propósito
 
@@ -347,7 +352,7 @@ constantes ni consola Linux en `kernel-core`.
 | `add_key` (248), `name_to_handle_at` (303), `bpf` (321), `rseq` (334) | validan punteros/tamaños/flags y devuelven `-EOPNOTSUPP` para operaciones válidas no soportadas (registro `rseq` incluido); el desregistro `rseq` válido devuelve 0; no usan el log genérico de `ENOSYS` |
 | `seccomp` (317) | `SET_MODE_STRICT`; `SET_MODE_FILTER` con BPF clásico verificado (`seccomp_data`, saltos forward, hasta 4096 instrucciones), acciones `KILL_PROCESS`/`KILL_THREAD`/`TRAP`/`ERRNO`/`LOG`/`ALLOW`, flags `TSYNC`/`LOG`/`SPEC_ALLOW`/`TSYNC_ESRCH` (el filtro se hereda en fork/exec y se evalúa antes del dispatcher); `GET_ACTION_AVAIL`; `NEW_LISTENER`/notificación de usuario y `GET_NOTIF_SIZES` devuelven `-EOPNOTSUPP`; exige `no_new_privs` o `CAP_SYS_ADMIN` |
 | `capget` (125), `capset` (126) | versiones 1 (`0x1998_0330`, 1 entrada de 12 bytes), 2 (`0x2007_1026`) y 3 (`0x2008_0522`, 2 entradas para bits 0..31/32..63); `capget` resuelve PID 0/actual al slot llamante y otro PID con `credentials_of` (sin mediación de permisos, documentado), rellena effective/permitted/inheritable y escribe 1 o 2 entradas según versión (v1 no toca la segunda), no reescribe el header en éxito, devuelve 0 con `data == NULL`, y con versión desconocida escribe de vuelta `LINUX_CAPABILITY_VERSION_3` en `version` (preservando `pid`; `EFAULT` si falla el writeback) antes de `-EINVAL`; `capset` lee 1 o 2 entradas (v1 deja la palabra alta a 0), exige effective ⊆ permitted, permitted ⊆ old.permitted y ⊆ bounding, restringe inheritable a `old.inheritable \| old.permitted` sin `CAP_SETPCAP` y a `old.inheritable \| old.bounding` siempre, permite activar en effective bits ya en permitted, escribe únicamente el llamante (`-EPERM`/`-ESRCH` para otro PID) y recorta el ambient a permitted ∩ inheritable; puntero inválido `-EFAULT`, bits > `CAP_LAST_CAP` truncados |
-| `uname` (63) | copia 390 bytes de `struct utsname` usando `abi_linux::identity` (identidad de producto reexportada de `kavrion-abi` más `SYSNAME="Linux"`): `SYSNAME="Linux"` (compatibilidad glibc/systemd/userland), nodename/domainname del namespace UTS actual (por defecto `kavrion` y `(none)`), `RELEASE="0.1.0-kavrion"`, `VERSION="#1 Kavrion 0.1.0"` y `MACHINE="x86_64"`; puntero inválido `-EFAULT`. `/proc/version` usa `VERSION_LINE` (`Kavrion version 0.1.0-kavrion (Kavrion) #1 Kavrion 0.1.0`) y `/proc/sys/kernel/{osrelease,version}` usan `OS_RELEASE`/`VERSION_SYSCTL`, y `ostype` se configura con `set_proc_ostype`/`proc_ostype` (default `Kavrion` y `Linux` en el perfil compat) |
+| `uname` (63) | copia 390 bytes de `struct utsname` usando `abi_linux::identity` (identidad de producto reexportada de `kavrion-abi` más `SYSNAME="Linux"`): `SYSNAME="Linux"` (compatibilidad glibc/systemd/userland), nodename/domainname del namespace UTS actual (por defecto `kavrion` y `(none)`), `RELEASE="0.1.0-kavrion"`, `VERSION="#1 Kavrion 0.1.0"` y `MACHINE="x86_64"`; puntero inválido `-EFAULT`. `/proc/version` usa `VERSION_LINE` (`Kavrion version 0.1.0-kavrion (Kavrion) #1 Kavrion 0.1.0`) y `/proc/sys/kernel/{osrelease,version}` usan `OS_RELEASE`/`VERSION_SYSCTL`; la identidad de `/proc` se instala desde `abi-linux/src/linux_views/` con `ProcIdentity`/`set_proc_identity` (`ostype` `Kavrion` en nativo y `Linux` en compat) |
 | `sysinfo` (99) | `struct sysinfo` x86_64 de 112 bytes (`uptime`@0, `loads`@8, `totalram`@32, `freeram`@40, `sharedram`@48, `bufferram`@56, `totalswap`@64, `freeswap`@72, `procs`@80, `totalhigh`@88, `freehigh`@96, `mem_unit`@104); uptime en segundos del reloj monótono calibrado, memoria del frame allocator, `sharedram` del page cache, `procs` del snapshot y `mem_unit = 1`; loads/swap/high/buffer a 0; puntero nulo o corto `-EFAULT` |
 | `getrusage` (98) | `(who, usage)`: acepta `RUSAGE_SELF` (0), `RUSAGE_CHILDREN` (-1) y `RUSAGE_THREAD` (1); otro selector `-EINVAL`; escribe un `struct rusage` de 144 bytes con `ru_utime`/`ru_stime` en microsegundos desde la contabilidad por proceso (ticks de timer en modo usuario y nanosegundos de dispatch de syscalls en modo kernel); `RUSAGE_CHILDREN` queda a cero; puntero inválido `-EFAULT` |
 | `syslog` (103) | `(type, bufp, len)`: `OPEN`/`CLOSE` no-op; `READ_ALL` copia el texto del ring del kernel, `READ` devuelve una línea con cursor, `READ_CLEAR`/`CLEAR` vacían el ring con `CAP_SYSLOG`, `SIZE_UNREAD`/`SIZE_BUFFER` devuelven tamaños y `CONSOLE_OFF`/`ON`/`LEVEL` validan el nivel 1..=8 con `CAP_SYSLOG`; tipo desconocido `-EINVAL`, búfer inválido `-EFAULT` |

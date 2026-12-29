@@ -9,7 +9,7 @@ description = "kernel composition: init, ABI routing and syscall dispatch"
 [dependencies]
 kavrion-abi = { path = "../abi" }
 abi-native = { path = "../abi-native" }
-abi-linux = { path = "../abi-linux", optional = true }
+abi-linux = { path = "../abi-linux", optional = true, default-features = false, features = ["kernel-adapter"] }
 kernel-boot = { path = "../boot" }
 kernel-core = { path = "../core" }
 kernel-services = { path = "../services" }

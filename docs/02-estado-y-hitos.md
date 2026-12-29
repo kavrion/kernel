@@ -5,41 +5,56 @@ y la deuda viva en [tecnica/08-proximos-pasos.md](tecnica/08-proximos-pasos.md).
 
 ## Estado
 
-**Refactor ABI Fase 2/3 y limpieza de deuda (2026-12-29).** El contrato
-neutral KNA-1 vive en `repos/abi` (`kavrion-abi`, 22 tests) y conserva los
-tipos compartidos que siguen en servicios (`Timespec`, `Timeval`, `Rlimit`,
-`Termios`, `WinSize`, `Itimerval`, `Itimerspec`, escalares, `CLOCK_*`, `seek`,
-`PeerCredentials`); `UtsName`, `SockaddrIn`, `SigEvent` y `SignalfdSiginfo` se
-movieron a `repos/abi-linux/src/structs.rs`. Los servicios neutrales se
-extrajeron a `repos/services` (`kernel-services`, 779 tests), con hooks ABI
-neutrales (`process::result`, `process::policy`, señales, `waitid`/`wait4`,
-signalfd/inotify, timerfd, `CURRENT_ABI`) y feature `test-support`, sin
-constantes/structs Linux ni codificación numérica antigua de errores. La personalidad Linux opcional
-en `repos/abi-linux` (contrato + dispatcher `dispatch/` de 62 archivos + motor
-`src/seccomp/` + codec `src/signal_frame.rs`, 404 tests con `kernel-adapter` y
-49 standalone) y la nativa default en `repos/abi-native` (2 tests).
-`dispatch::install_kernel_hooks()` instala result encoder, política seccomp,
-`waitid`/`wait4`, signal-wait, signalfd, inotify y signal-frame; `init.rs` lo
-llama en compat junto con `set_result_encoder(crate::abi::encode_result)` y
-`set_proc_ostype(abi_linux::identity::SYSNAME)`. La composición `kernel` es
-delgada: registra `NativePersonality` siempre y `LinuxPersonality` solo con la
-feature `abi-linux`, enruta por `AbiId` con match directo sobre la cache
-`CURRENT_ABI` y conserva el dispatcher nativo KNA-1 (`VERSION`, `TASK_SELF`,
-`YIELD`, `EXIT`; resto `KvError::NotSupported`). `kernel-core` (225 tests + 5
-de arquitectura) usa `set_int80_hook`/`clear_int80_hook` con fallback neutral
-en lugar de lógica Linux. El build por defecto es native-only (`default =
-["abi-native"]`, sin `abi-linux`): `src/native.rs` ejecuta el init nativo de
-línea; el perfil Arch-compat activa `--features abi-linux` y fija PID 1 a
-`AbiId::LINUX`. `kernel-user` usa `abi-linux` con `default-features = false`.
-Validación del corte: workspace 2891 passed, 0 failed, 1 ignored (`kernel` 4
-por defecto y 4 con `abi-linux`; `abi-linux` 404/49; `kernel-services` 779;
-`kavrion-abi` 22; `kernel-core` 225 + 5 de arquitectura; `kernel-fs` 406;
-`kernel-net` 221; `kernel-drivers` 397; `kernel-user` 23; `kernel-tools` 6);
-`cargo fmt --check`, clippy host/bare-metal/UEFI OK; `repos/packaging/tests/run.sh`
-OK; `mkxiso` no re-ejecutado tras la última oleada (última ejecución: 785
-passed, 1 failed por caso 629 preexistente). No se ejecutaron smokes
-QEMU/libvirt/E2E, builds de ISO, `cargo xtask uefi` ni `xpm`/`xpkg`/`xpm-aur`.
-Los hitos y conteos siguientes son históricos de cortes anteriores.
+**Refactor ABI Fase 2/3, extracción de semántica Linux residual y KNA-1
+(2026-12-29).** El contrato neutral KNA-1 vive en `repos/abi` (`kavrion-abi`,
+33 tests) con `Timespec`, escalares, `CLOCK_*`, `PeerCredentials`, metadata FS
+(`FileKind`/`FileMetadata`/`FsDirEntry`), `seek`, flags/handles/IPC/syscall/VM
+(`IpcHub`, `VmMapRequest`, `TimerSpec`); todos los layouts POSIX/Linux
+(`Timeval`, `Itimerval`, `Itimerspec`, `Termios`, `WinSize`, `Rlimit`,
+`UtsName`, `SockaddrIn`, `SigEvent`, `SignalfdSiginfo`) están en
+`repos/abi-linux/src/structs.rs`. Los servicios neutrales se extrajeron a
+`repos/services` (`kernel-services`, 705 tests), con APIs/hooks neutrales de
+red (`kernel_net::network`, `SocketOption*`, `AuxData`/`SocketRights`,
+`MessageSocket`), DRM/input (`InputDeviceOps`/`InputEventCodec`/`DrmIoctlHook`/
+`DrmEventCodec`), proceso/exec/señales/file caps (`Resource`/`ResourceLimit`,
+`WaitSelector`/`WaitOptions`/`Wait4Options`/`ProcessExitStatus`, `SignalOrigin`,
+`ImageFormat`/`AuxvProfile`/`ScriptInvocationHook`, `ExecPolicyHook`/
+`FilePrivilegeReader`), terminal (`TerminalConfig`/`ControlChar(s)`/`WindowSize`/
+`FlushQueue`), poll/select (`Readiness`/`Interest`/`EpollOp`), SysV IPC solo
+tipos/hooks y klog ring (`LogRecord`), más `process::result`, `process::policy`,
+`signals`, signalfd/inotify, timerfd, `CURRENT_ABI` y feature `test-support`.
+La personalidad Linux opcional en `repos/abi-linux` (773 tests = 50 contrato +
+723 adaptador, 50 standalone) aloja contrato, `dispatch/` (más de 130 archivos
+`.rs` con uAPI de red/netlink, DRM/input, proceso/exec, montajes, consola,
+poll/select, SysV IPC y klog), `seccomp/`, `signal_frame.rs`, `security_uapi/`,
+`linux_views/` (`proc`, `sysfs`, `cgroup2`, `devfs`, `devpts`, `kmsg`, `uapi`)
+y `user_runtime/` (`user-runtime`). `dispatch::install_kernel_hooks()` y
+`linux_views::install()` instalan hooks/vistas; `linux_entry::install()` instala
+layout Linux/`LINUX_FMASK=0x257fd5`/hook int80/`AllowUser`; en nativo se
+instalan `SyscallEntryLayout::NEUTRAL` y `WriteExecutePolicy::Strict`. La
+composición `kernel` es delgada: registra `NativePersonality` siempre y
+`LinuxPersonality` solo con la feature `abi-linux`, enruta por `AbiId` con
+match directo sobre la cache `CURRENT_ABI` y su dispatcher nativo KNA-1
+implementa VERSION/EXIT/YIELD/TASK_SELF/CONSOLE_WRITE/TIME_*/HANDLE_*/
+CHANNEL_*/EVENT_WAIT/VM_*/FS_*/TIMER_* (solo `TASK_SPAWN` reservado). El build
+por defecto es native-only (`default = ["abi-native"]`, sin `abi-linux`):
+`src/native.rs` ejecuta el init nativo de línea; el perfil Arch-compat activa
+`--features abi-linux` y fija PID 1 a `AbiId::LINUX`. `repos/user`
+(`kernel-user`, 22 tests) es userland nativo KNA-1 sobre `kavrion-abi`; el
+runtime Linux se movió a `abi_linux::user_runtime`. `kernel-core` (230 tests + 5
+de arquitectura) tiene `WriteExecutePolicy::{Strict,AllowUser}` (default de
+librería `AllowUser`, nativo instala `Strict`), `SyscallEntryLayout` configurable
+y `int 0x80` neutral. Validación del corte: workspace 3006 passed, 0 failed, 1
+ignored (`kernel` 5 por defecto y 5 con `abi-linux`; `kavrion-abi` 33;
+`abi-native` 3; `abi-linux` 773 = 50 contrato + 723 adaptador; `kernel-services`
+705; `kernel-fs` 280; `kernel-net` 166; `kernel-gfx` 59 unit + 28 integración;
+`kernel-drivers` 404; `kernel-user` 22; `kernel-tools` 6); `cargo fmt --check`,
+clippy host/bare-metal/UEFI OK; `cargo xtask uefi --release --offline` y UEFI
+native-only OK; `repos/packaging/tests/run.sh` OK; `mkxiso` no re-ejecutado tras
+la última oleada (última ejecución: 785 passed, 1 failed por caso 629
+preexistente). No se ejecutaron smokes QEMU/libvirt/E2E, builds de ISO ni
+`xpm`/`xpkg`/`xpm-aur`. Los hitos y conteos siguientes son históricos de cortes
+anteriores.
 
 **F0 completo; F1 funcionalmente cerrado; F2 y F2.1 cerrados; F3.1-a/b/c,
 F3.2 (red virtual), F3.2-a/b (sincronización, búsqueda e instalación HTTP de
@@ -374,10 +389,10 @@ opcional). La deuda detallada está en
 `SYSNAME="Linux"` (compatibilidad glibc/systemd/userland) se aporta en
 `repos/abi-linux/src/identity.rs`. `uname` en `dispatch/misc.rs`,
 `KERNEL_NAME`/`KERNEL_RELEASE` en `lib.rs` y procfs (`/proc/version`,
-`/proc/sys/kernel/{osrelease,version}`) usan esas constantes; `ostype` es
-configurable con `set_proc_ostype`/`proc_ostype` (default
-`kavrion_abi::identity::PRODUCT`/`"Kavrion"`, y `"Linux"` en el perfil
-Arch-compat). Verificado en VM instalada: `uname -a` -> `Linux kavrion
+`/proc/sys/kernel/{osrelease,version}`) usan esas constantes; la identidad de
+la vista `/proc` la instala `abi-linux/src/linux_views/` con
+`ProcIdentity`/`set_proc_identity` (`ostype` `"Kavrion"` en nativo y `"Linux"`
+en el perfil Arch-compat). Verificado en VM instalada: `uname -a` -> `Linux kavrion
 0.1.0-kavrion #1 Kavrion 0.1.0 x86_64 GNU/Linux`; `hostnamectl` -> `Operating
 System: Kavrion`, `Kernel: Linux 0.1.0-kavrion`; `/proc/sys/kernel/osrelease`
 -> `0.1.0-kavrion`.

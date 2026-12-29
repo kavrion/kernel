@@ -19,9 +19,10 @@ nombre del package sigue siendo `kernel` en `repos/kernel`. El detalle está en
 `uefi = ["dep:uefi", "dep:free-list-alloc"]`. `src/abi.rs` registra
 `NATIVE_PERSONALITY` siempre y `LINUX_PERSONALITY` solo con
 `#[cfg(feature = "abi-linux")]`, apuntando a `abi_linux::dispatch::dispatch`
-(el dispatcher Linux, 62 archivos, vive ahora en `repos/abi-linux/src/dispatch`,
-junto a `src/seccomp/` y `src/signal_frame.rs`, y se activa en el crate
-`abi-linux` con la feature `kernel-adapter`, default del crate).
+(el dispatcher Linux, más de 130 archivos `.rs`, vive ahora en
+`repos/abi-linux/src/dispatch`, junto a `src/seccomp/`, `src/signal_frame.rs`,
+`src/security_uapi/`, `src/linux_views/` y `src/user_runtime/`, y se activa en
+el crate `abi-linux` con la feature `kernel-adapter`, default del crate).
 `dispatch_current` hace match directo por el `AbiId` cacheado en
 `CURRENT_ABI` (`kernel_services::process::current_abi_id`,
 `publish_current_abi` en `process/table.rs`), sin trait object;
@@ -29,12 +30,21 @@ junto a `src/seccomp/` y `src/signal_frame.rs`, y se activa en el crate
 `crate::abi::dispatch_current`, registra
 `set_result_encoder(crate::abi::encode_result)` —que traduce a `-errno` solo
 para `AbiId::LINUX` con feature `abi-linux`— y, en el bloque compat, llama a
+`abi_linux::linux_entry::install()`,
 `abi_linux::dispatch::install_kernel_hooks()` (result encoder, política seccomp,
-`waitid`/`wait4`, signal-wait, signalfd, inotify y signal-frame) y
-`set_proc_ostype(abi_linux::identity::SYSNAME)`. El dispatcher nativo KNA-1
-implementa `VERSION` (copia validada de `KnaVersion` con
-`kernel_services::user_mem::write_user`), `TASK_SELF`, `YIELD` y `EXIT`; el
-resto devuelve `KvError::NotSupported`.
+exec-formato, `security_uapi`, `waitid`/`wait4`, signal-wait, signalfd,
+inotify, poll/select, SysV IPC y signal-frame) y
+`abi_linux::linux_views::install()` (vistas `/proc`, `/sys`, cgroup2, `/dev`,
+`/dev/pts` y `/dev/kmsg`); en nativo instala `SyscallEntryLayout::NEUTRAL` y
+`WriteExecutePolicy::Strict`. El dispatcher nativo KNA-1
+implementa `VERSION`, `TASK_SELF`, `YIELD`, `EXIT`, `CONSOLE_WRITE`, `TIME_*`,
+handles (`HANDLE_CLOSE/DUP/INFO`), canales (`CHANNEL_*`), `EVENT_WAIT`, VM
+(`VM_CREATE/MAP/UNMAP/PROTECT` con W^X estricto y mappings exactos), FS por
+handles (`FS_OPEN/READ/WRITE/STAT/READDIR` sobre descriptores internos no
+expuestos) y timers (`TIMER_CREATE/SET`, caducidad en `EVENT_WAIT`).
+`TASK_SPAWN` sigue reservado con `KvError::NotSupported` porque falta un loader
+nativo validado y bootstrap de handles; los punteros de usuario se validan con
+`kernel_services::user_mem`.
 
 El build por defecto es **native-only**: `cargo tree -p kernel` no incluye
 `abi-linux`. Sin la feature, `init.rs` ejecuta `crate::native::run(console)`,
@@ -46,8 +56,8 @@ Arch-compat activa explícitamente la feature `abi-linux` (por ejemplo
 matriz de release para clippy UEFI): en `init.rs`, el bloque `#[cfg(feature =
 "abi-linux")]` inicializa procesos, fija PID 1 a `AbiId::LINUX` y entra en ring
 3 con el userland Linux/Arch (systemd 263, NetworkManager, Wayland genérico,
-Hyprland/Quickshell opcional). `kernel-user` usa `abi-linux` con
-`default-features = false` (solo contrato, sin `kernel-services`).
+Hyprland/Quickshell opcional). `repos/user` (`kernel-user`) es userland nativo
+KNA-1 sobre `kavrion-abi`; el runtime Linux está en `abi_linux::user_runtime`.
 
 **Estado:** F0-F6 y las oleadas de red/arranque/integración cerradas; el live
 Kavrion real (KBI UEFI, initramfs live, ISO9660 + SquashFS + loop + overlay,
@@ -58,31 +68,40 @@ compat lo activa por feature. La documentación histórica de subsistemas (fases
 F1-F6, smokes, límites) sigue en [`docs/`](docs/README.md). Pendientes
 principales: release firmado de producción, hardware físico UEFI (Secure
 Boot/TPM 2.0 reales), scheduler SMP por CPU con runqueues, aislamiento DMA
-estricto, userland/servicios KNA-1 completos (VM/IPC/FS por handles, shell
-ring3) y portabilidad ARM/microkernel. Deuda restante honesta del refactor:
-`/proc`, `/sys`, cgroup2 y sus backends en `kernel-fs`/servicios; netlink y
-`net/netlink_socket`; DRM/input/console termios e ioctls UAPI; structs
-POSIX/Linux compartidos (`Termios`, `WinSize`, `Timeval`, `Itimerval`,
-`Itimerspec`, `Rlimit`) en `kavrion-abi`; codecs wire 9P2002.L/netlink
-(`wire_error`, `linux_errno`); y loader ELF/auxv/platform Linux en servicios.
-Ya no viven aquí la codificación numérica antigua de errores, seccomp, señales
-Linux, inotify Linux, `waitid`/`wait4` Linux, `ostype` fijo, `int 0x80` con
-consola Linux ni el antiguo adaptador de tests de `abi-linux`. Ver
+estricto, userland KNA-1 ring 3 completo (shell/servicios nativos, spawn de
+tareas, transferencia de handles IPC y red asíncrona) y portabilidad
+ARM/microkernel. Deuda restante honesta del refactor: `TASK_SPAWN`, transferencia
+de handles IPC, VM shared/reserve/guard/parcial y timers con wait-queue
+pendientes de servicios nativos; `abi-linux.toml` `signed=false`; tablas
+numéricas rtnetlink privadas en `kernel-net/src/netlink/route.rs` (API pública
+neutral `kernel_net::network` separada); fallbacks mínimos en
+`kernel-fs/src/sysfs/fallback.rs` y `devfs/catalog.rs`; comentarios en
+`services/src/fd/mount.rs`; `repos/tests/userland/compositor.rs` con constantes
+DRM antiguas (fuera de workspace tests); wrapper
+`dynamic::plan_main(&Elf64Header)`/`ElfError` en services usado por
+`abi-linux/dispatch/mm.rs`; default `AllowUser` en `core/policy.rs` (el kernel
+nativo instala `Strict`); reloj/timers KNA con polling/yield; `kavrion-abi`
+aún conserva `Timespec`, escalares y `CLOCK_*`. Las vistas Linux (`/proc`,
+`/sys`, cgroup2, `/dev`, `/dev/pts`, `/dev/kmsg`), DRM/input, red/netlink,
+proceso/exec/señales/file caps, consola/termios, SysV IPC, poll/select y klog
+ya viven en `abi-linux`. Ver
 [`docs/11-deuda-y-limites.md`](docs/11-deuda-y-limites.md).
 
 **Validación del corte (2026-12-29, local, sin CI remota ni commits):**
 `cargo test --workspace --offline --no-fail-fast -- --test-threads=1` =
-2891 passed, 0 failed, 1 ignored (`kernel` 4 por defecto y 4 con
-`--features abi-linux`; `kernel-services` 779; `abi-linux` 404 con
-`kernel-adapter` y 49 standalone; `kavrion-abi` 22; `abi-native` 2;
-`kernel-core` 225 + 5 de arquitectura; `kernel-fs` 406; `kernel-net` 221;
-`kernel-drivers` 397; `kernel-user` 23; `kernel-tools` 6). `cargo fmt --check`,
-clippy host/bare-metal/UEFI (`--features uefi,abi-linux --bin kernel-uefi`) OK;
+3006 passed, 0 failed, 1 ignored (`kavrion-abi` 33; `abi-native` 3;
+`abi-linux` 773 = 50 contrato + 723 adaptador y 50 standalone;
+`kernel-core` 230 + 5 de arquitectura; `kernel-services` 705; `kernel-fs` 280;
+`kernel-net` 166; `kernel-gfx` 59 unit + 28 integración; `kernel-drivers` 404;
+`kernel-user` 22; `kernel-tools` 6; `kernel` 5 por defecto y 5 con
+`--features abi-linux`). `cargo fmt --check`, clippy host/bare-metal/UEFI
+(`--features uefi,abi-linux --bin kernel-uefi`) OK; `cargo xtask uefi --release
+--offline` OK; UEFI native-only `--features uefi` OK;
 `repos/packaging/tests/run.sh` OK (`kernel-packaging: ok`);
 `mkxiso/tests/test.sh` no se re-ejecutó tras la última oleada y su última
 ejecución dio 785 passed, 1 failed (caso 629 preexistente), 0 skipped. No se
-ejecutaron smokes QEMU/libvirt/E2E, builds de ISO, `cargo xtask uefi` ni
-`xpm`/`xpkg`/`xpm-aur`; no hay VM ni build corriendo.
+ejecutaron smokes QEMU/libvirt/E2E, builds de ISO ni `xpm`/`xpkg`/`xpm-aur`;
+no hay VM ni build corriendo.
 
 ## Documentación
 

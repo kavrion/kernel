@@ -49,8 +49,8 @@ kernel/
 | Archivo | Responsabilidad | Notas |
 |---|---|---|
 | `src/lib.rs` | Declara `abi`, `init`, `native` y (en bare-metal) `panic`; reexporta los módulos de `kernel-services` (`acpi`, `ahci`, `console`, `crypto`, `drm`, `dynamic`, `e1000e`, `exec`, `fd`, `gfx`, `input`, `iommu`, `kma`, `loop_device`, `mmio_mapper`, `net`, `nvme`, `page_cache`, `pci`, `proc_backend`, `process`, `pty`, `sched`, `signals`, `smp`, `tpm`, `user`, `user_mem`, `vfs`, `virtio_*`) y los alias `drivers`/`fs`/`gfx_api`/`net_api`; define `KERNEL_NAME`/`KERNEL_RELEASE` desde `kavrion_abi::identity`. | No contiene lógica de servicio; las reexportaciones mantienen las rutas de módulo que usan docs/adaptadores. |
-| `src/abi.rs` | Registra `NATIVE_PERSONALITY` siempre y `LINUX_PERSONALITY` solo con `#[cfg(feature = "abi-linux")]` (apuntando a `abi_linux::dispatch::dispatch`); implementa `personality`, `dispatch_for` y `dispatch_current` por `AbiId` de la tarea cacheado en `CURRENT_ABI` (`kernel_services::process::current_abi_id`), con match directo `NATIVE`/`LINUX` sin trait object; `encode_result` traduce estados neutrales a `-errno` solo en Linux con feature `abi-linux`; dispatcher nativo KNA-1 (`VERSION` con copia validada de `KnaVersion` usando `kernel_services::user_mem::write_user`, `TASK_SELF`, `YIELD`, `EXIT`; resto `KvError::NotSupported`). | Sin locks ni allocations; 4 tests de host (`registry_routes_known_personalities`, `unknown_personality_and_syscall_return_neutral_errors`, `native_matches_kna_numbers_and_status_range`, `result_encoder_keeps_native_neutral_and_maps_linux_errors`). |
-| `src/init.rs` | `kernel_main(BootInfo)`: valida handoff, inicializa arquitectura y handler de syscalls, instala `set_result_encoder(crate::abi::encode_result)`, framebuffer/fbcon, frame allocator/initramfs/kernel image/espacios con `kernel_services::init::{with_frames,set_initramfs,set_kernel_image,...}` (sin statics duplicados), ACPI/DMAR/TPM2, SMP, KMA, drivers, VFS/ext4/9p/overlay, DRM/input, RTC y entropía. Con `#[cfg(feature = "abi-linux")]` inicializa proceso/PID 1, llama `abi_linux::dispatch::install_kernel_hooks()` y `set_proc_ostype(abi_linux::identity::SYSNAME)`, fija `AbiId::LINUX` y entra en ring 3; sin la feature llama a `crate::native::run(console)`. | Contiene `unsafe` acotado de arranque (lectura de `BootInfo` y cambio de CR3/entrada a ring 3) con `// SAFETY:`; deuda documentada. |
+| `src/abi.rs` | Registra `NATIVE_PERSONALITY` siempre y `LINUX_PERSONALITY` solo con `#[cfg(feature = "abi-linux")]`; implementa `personality`, `dispatch_for`, `dispatch_current` y `encode_result`; dispatcher nativo KNA-1 con VERSION/EXIT/YIELD/TASK_SELF/CONSOLE_WRITE/TIME_*/HANDLE_*/CHANNEL_*/EVENT_WAIT/VM_*/FS_*/TIMER_* y solo `TASK_SPAWN` reservado `NotSupported`; límites 32 handles/4 canales/8 timers/16 mappings. | Hub KNA en `SpinLock` estático; los tests del dispatcher viven en `src/native.rs` (5 de host). |
+| `src/init.rs` | `kernel_main(BootInfo)`: valida handoff, inicializa arquitectura y handler de syscalls (`crate::abi::dispatch_current`), instala `set_result_encoder(crate::abi::encode_result)`, framebuffer/fbcon, frame allocator/initramfs/kernel image/espacios con `kernel_services::init::{with_frames,set_initramfs,set_kernel_image,...}` (sin statics duplicados), ACPI/DMAR/TPM2, SMP, KMA, drivers, VFS/ext4/9p/overlay, DRM/input, RTC y entropía. Con `#[cfg(feature = "abi-linux")]` llama `abi_linux::linux_entry::install()`, `abi_linux::dispatch::install_kernel_hooks()` y `abi_linux::linux_views::install()` antes de montar VFS/sondear drivers, inicializa proceso/PID 1, fija `AbiId::LINUX` y entra en ring 3; sin la feature instala `SyscallEntryLayout::NEUTRAL`/`WriteExecutePolicy::Strict` y llama a `crate::native::run(console)`. | Contiene `unsafe` acotado de arranque (lectura de `BootInfo` y cambio de CR3/entrada a ring 3) con `// SAFETY:`; deuda documentada. |
 | `src/native.rs` | Init nativo KNA-1 por defecto: imprime `kernel: abi=native`, banner `X (Kavrion): KNA-1 native init`, `PRODUCT`/`RELEASE`, versión KNA 1.0, features y consola de línea `help`/`version`/`info`/`echo` sobre `kernel_services::console_io::console_try_read`. | Corre en contexto kernel (todavía no es el userland ring 3 completo); en host/bare-metal sin shell compila una espera con `halt`. |
 | `src/panic.rs` | `#[panic_handler]` solo en `target_os = "none"`; salida serie primero y espejo fbcon best-effort. | No se compila en tests de host. |
 | `src/bin/uefi.rs` | Stub UEFI: lee initramfs embebido del KBI (`.kavrion`) o `EFI\BOOT\initramfs.cpio`, construye `BootInfo` y hace el handoff tras `ExitBootServices`; usa reexports de servicios y `uefi` vendorizado. | Requiere feature `uefi` (`required-features = ["uefi"]`); `xtask uefi` lo compila con `--features uefi,abi-linux`. |
@@ -60,9 +60,9 @@ kernel/
 | Dominio | Repo/crate | Módulos |
 |---|---|---|
 | Contrato neutral KNA-1 | `repos/abi` (`kavrion-abi`) | `abi`, `caps`, `error`, `flags`, `handle`, `identity`, `ipc`, `memory`, `mount`, `syscall`, `time`, `types` |
-| Servicios neutrales | `repos/services` (`kernel-services`) | `process` (incl. `policy`, `result`, `wait`/`waitid` neutrales), `fd` (incl. `notify_mask`, codecs signalfd/inotify/timerfd), `vfs`, `console`/`console_io`, `net`, `drm`, `input`, `page_cache`, `pci`, `iommu`, `smp`, `tpm`, `kma`, `loop_device`, `virtio_*`, `e1000e`, `ahci`, `nvme`, `acpi`, `crypto`, `exec`, `dynamic`, `user`/`user_mem`, `proc_backend` (`set_proc_ostype`), `signals`, `sched`, `init`, `timer`/`timer::posix`, `poll_support`, `select`, `sysvipc`; feature `test-support`; 779 tests |
-| Personalidad nativa | `repos/abi-native` (`abi-native`) | `NativePersonality` (`AbiId::NATIVE`, `kna-1`), 2 tests |
-| Personalidad Linux + dispatcher | `repos/abi-linux` (`abi-linux`) | contrato Linux (`errno`, syscall nr, structs locales `SignalfdSiginfo`/`UtsName`/`SigEvent`/`SockaddrIn`, flags, caps, señales, sockets, `statfs`, quota, time, identity), `convert`, `personality`, `seccomp/` (motor y contrato), `signal_frame.rs` y `dispatch/` (62 archivos) tras feature `kernel-adapter` (default del crate); `install_kernel_hooks()`; 404 tests (49 standalone); `kernel-user` usa `default-features = false` |
+| Servicios neutrales | `repos/services` (`kernel-services`) | `process` (incl. `policy`, `result`, `wait`/`waitid` neutrales, `file_caps`, `limits`), `fd` (incl. `notify_mask`, codecs signalfd/inotify/timerfd, `Readiness`/`Interest`/`EpollOp`), `vfs` (mount neutral, xattrs por nombre/hook), `console`/`console/terminal`/`console/klog`/`console_io`, `net` (sockets neutrales, `MessageSocket`), `drm`, `input`, `page_cache`, `pci`, `iommu`, `smp`, `tpm`, `kma`, `loop_device`, `virtio_*`, `e1000e`, `ahci`, `nvme`, `acpi`, `crypto`, `exec`, `dynamic`, `user`/`user_mem`, `proc_backend`, `signals`, `sched`, `init`, `timer`/`timer::posix`, `poll_support`, `select`, `sysvipc`; feature `test-support`; 705 tests |
+| Personalidad nativa | `repos/abi-native` (`abi-native`) | `NativePersonality` (`AbiId::NATIVE`, `kna-1`), 3 tests |
+| Personalidad Linux + dispatcher | `repos/abi-linux` (`abi-linux`) | contrato Linux (`errno`, syscall nr, todos los layouts POSIX/Linux locales en `structs.rs` incluidos `Timeval`/`Rlimit`/`Termios`/`WinSize`/`Itimerval`/`Itimerspec`/`SignalfdSiginfo`/`UtsName`/`SigEvent`/`SockaddrIn`, flags, caps, señales, sockets, `statfs`, quota, time, identity), `convert`, `personality`, `seccomp/`, `signal_frame.rs`, `security_uapi/`, `linux_views/` (`proc`, `sysfs`, `cgroup2`, `devfs`, `devpts`, `kmsg`, `uapi`), `user_runtime/` (feature `user-runtime`) y `dispatch/` (más de 130 archivos `.rs` con red/netlink, DRM/input, proceso/exec, montajes, consola, poll/select, SysV IPC y klog) tras feature `kernel-adapter` (default del crate); `install_kernel_hooks()`/`linux_views::install()`; 773 tests (50 contrato + 723 adaptador; 50 standalone) |
 | TCB, FS, red, drivers, gfx, libs | `repos/core`, `repos/fs`, `repos/net`, `repos/drivers`, `repos/gfx`, `repos/libs` | crates `kernel-core`, `kernel-fs`, `kernel-net`, `kernel-drivers`, `kernel-gfx`, `kernel-libs` |
 | Boot, stub y herramientas | `repos/boot`, `repos/tools`, `repos/packaging`, `repos/tests`, `repos/user` | `kernel-boot`, `kernel-tools` (`xtask`), packaging/initramfs/instalador, smokes, `kernel-user` |
 
@@ -112,9 +112,9 @@ Reglas:
 - `kernel-services` contiene los servicios neutrales y no incluye
   `abi_linux`, `abi_native`, `Errno` ni `KernelError::Abi`.
 - `abi-linux` solo depende hacia dentro (`kavrion-abi`, `kernel-core`,
-  `kernel-services`); `abi-native` solo de `kavrion-abi`; `kernel-user` de
-  `abi-linux` con `default-features = false` (solo contrato, sin
-  `kernel-services`).
+  `kernel-services`); `abi-native` solo de `kavrion-abi`; `repos/user`
+  (`kernel-user`) es userland nativo KNA-1 sobre `kavrion-abi`; el runtime
+  Linux está en `abi_linux::user_runtime` (feature `user-runtime`).
 - `repos/core/tests/architecture.rs` (5 tests) fija el grafo, incluye
   `kernel-services` entre los 7 servicios, comprueba que la dep `abi-linux` de
   `kernel` es `optional = true`, que `default` contiene `abi-native` y no
@@ -125,12 +125,12 @@ Reglas:
 
 ## 6. Tests y artefactos
 
-- Tests de host: `cargo test -p kernel --offline` da 4 tests en `src/abi.rs`;
-  con `--features abi-linux` también da 4 (incluye el registro de
-  `LINUX_PERSONALITY` y el result encoder). Los tests masivos de servicios
-  viven en `kernel-services` (779) y los de `abi-linux` en `repos/abi-linux`
-  (404 con `kernel-adapter`; 49 standalone). El workspace suma 2891 passed, 0
-  failed, 1 ignored (validación 2026-12-29).
+- Tests de host: `cargo test -p kernel --offline` da 5 tests en
+  `src/native.rs`/`src/abi.rs`; con `--features abi-linux` también da 5
+  (incluye el registro de `LINUX_PERSONALITY` y el result encoder). Los tests
+  masivos de servicios viven en `kernel-services` (705) y los de `abi-linux`
+  en `repos/abi-linux` (773 = 50 contrato + 723 adaptador; 50 standalone). El
+  workspace suma 3006 passed, 0 failed, 1 ignored (validación 2026-12-29).
 - Smokes de guest: en `repos/tests` (boot TCG/KVM, fbcon, virtio, net, tcp,
   ext4, partition, 9p, overlay, fsmeta, fsat, xattrflock, mknod, xpm, xpm-net,
   persist, interactive, ash, signal, poll, preempt, fpu, filemap, job, ptyjob,

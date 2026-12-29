@@ -44,6 +44,28 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     kernel_core::arch::init();
     console.write_str("kernel: cpu ok\n");
 
+    // Select the neutral entry/memory policy of the active profile before
+    // programming the hardware entry MSRs. The native profile keeps strict
+    // W^X and the neutral KNA-1 layout; the compatibility adapter installs its
+    // own entry layout, int 0x80 hook and user-W+X policy from `abi-linux`.
+    #[cfg(feature = "abi-linux")]
+    {
+        abi_linux::linux_entry::install();
+        // Exec/stack hooks must be registered before the boot init image is
+        // loaded from the initramfs below.
+        abi_linux::dispatch::install_kernel_hooks();
+        // Linux virtual view hooks must precede driver probes so device
+        // registration sees the Linux devtmpfs catalog and proc/sysfs roots
+        // are ready when the VFS mounts them.
+        abi_linux::linux_views::install();
+    }
+    #[cfg(not(feature = "abi-linux"))]
+    {
+        kernel_core::arch::set_syscall_entry_layout(kernel_core::arch::SyscallEntryLayout::NEUTRAL);
+        kernel_core::policy::set_write_execute_policy(
+            kernel_core::policy::WriteExecutePolicy::Strict,
+        );
+    }
     // Native `syscall`/`iretq` entry plus the registered dispatcher. Must run
     // after the GDT/TSS and before any transition to ring 3.
     kernel_core::arch::init_syscall();
@@ -472,9 +494,9 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
                 Err(_) => console.write_str("kernel: processes error\n"),
             }
             // The Arch-compat profile explicitly selects the Linux personality
-            // for PID 1; the kernel default remains KNA-1.
-            abi_linux::dispatch::install_kernel_hooks();
-            kernel_services::proc_backend::set_proc_ostype(abi_linux::identity::SYSNAME);
+            // for PID 1; the kernel default remains KNA-1. Linux virtual views
+            // were installed by the personality layer before VFS and driver
+            // initialization.
             let _ = crate::process::set_current_abi_id(kavrion_abi::AbiId::LINUX);
             console.write_str("kernel: entering userland\n");
             // SAFETY: user pages, GDT selectors, TSS and the int 0x80 gate are

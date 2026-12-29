@@ -144,3 +144,219 @@ fn handle_line(console: &KernelConsole, line: &[u8]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::abi::{dispatch_for, encode_result, personality};
+    use kavrion_abi::ABI_CAP_NATIVE;
+    use kavrion_abi::AbiId;
+    use kavrion_abi::KvError;
+    use kavrion_abi::syscall::nr;
+
+    #[test]
+    fn registry_routes_known_personalities() {
+        let native = personality(AbiId::NATIVE).expect("native");
+        assert_eq!(native.descriptor().id, AbiId::NATIVE);
+        assert!(native.descriptor().has_capability(ABI_CAP_NATIVE));
+        #[cfg(feature = "abi-linux")]
+        {
+            let linux = personality(AbiId::LINUX).expect("linux");
+            assert_eq!(linux.descriptor().id, AbiId::LINUX);
+        }
+        #[cfg(not(feature = "abi-linux"))]
+        {
+            assert!(personality(AbiId::LINUX).is_none());
+        }
+        assert!(personality(AbiId::UNKNOWN).is_none());
+        assert!(personality(AbiId::new(99)).is_none());
+    }
+
+    #[test]
+    fn unknown_personality_and_reserved_syscalls_return_neutral_errors() {
+        assert_eq!(
+            dispatch_for(AbiId::UNKNOWN, 0, [0; 6]),
+            KvError::NotSupported.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, 9999, [0; 6]),
+            KvError::NotSupported.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::VERSION, [0; 6]),
+            KvError::Fault.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::TASK_SPAWN, [0; 6]),
+            KvError::NotSupported.as_status()
+        );
+    }
+
+    #[test]
+    fn dispatch_validates_before_touching_user_or_state() {
+        let max_console_write = 16 * 1024;
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::CONSOLE_WRITE, [0, 1, 1, 0, 0, 0]),
+            KvError::InvalidArgument.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::CONSOLE_WRITE, [0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            dispatch_for(
+                AbiId::NATIVE,
+                nr::CONSOLE_WRITE,
+                [0, max_console_write + 1, 0, 0, 0, 0]
+            ),
+            KvError::InvalidArgument.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::CONSOLE_WRITE, [0x1000, 4, 0, 0, 0, 0]),
+            KvError::Fault.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::TIME_MONOTONIC, [0, 0, 0, 0, 0, 0]),
+            KvError::Fault.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::TIME_MONOTONIC, [0x1000, 1, 0, 0, 0, 0]),
+            KvError::InvalidArgument.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::HANDLE_CLOSE, [0, 0, 0, 0, 0, 0]),
+            KvError::BadHandle.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::HANDLE_INFO, [1, 0, 0, 0, 0, 0]),
+            KvError::Fault.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::CHANNEL_CREATE, [0, 0, 0, 0, 0, 0]),
+            KvError::Fault.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::CHANNEL_SEND, [1, 0, 0, 0, 0, 0]),
+            KvError::BadHandle.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::EVENT_WAIT, [1, 0, 1, 0, 0, 0]),
+            KvError::Fault.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::VM_CREATE, [4096, 0, 0, 0, 0, 0]),
+            KvError::Fault.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::VM_CREATE, [0, 0, 0x1000, 0, 0, 0]),
+            KvError::InvalidArgument.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::VM_CREATE, [4096, 0x2, 0, 0, 0, 0]),
+            KvError::NotSupported.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::VM_CREATE, [4096, 0x100, 0, 0, 0, 0]),
+            KvError::InvalidArgument.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::VM_MAP, [0, 0, 4096, 7, 0, 0]),
+            KvError::InvalidArgument.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::VM_MAP, [0, 0, 4096, 1, 0x2, 0]),
+            KvError::NotSupported.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::VM_MAP, [0, 0, 4096, 1, 0, 0]),
+            KvError::BadHandle.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::VM_PROTECT, [0x1000, 4096, 6, 0, 0, 0]),
+            KvError::InvalidArgument.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::VM_UNMAP, [0x1001, 4096, 0, 0, 0, 0]),
+            KvError::InvalidArgument.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::TIMER_CREATE, [0, 1, 0, 0, 0, 0]),
+            KvError::InvalidArgument.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::TIMER_CREATE, [0, 0, 0, 0, 0, 0]),
+            KvError::Fault.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::TIMER_SET, [0, 0, 1, 0, 0, 0]),
+            KvError::InvalidArgument.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::TIMER_SET, [0, 0, 0, 0, 0, 0]),
+            KvError::Fault.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::FS_OPEN, [0, 0, 0o2000000, 0, 0, 0]),
+            KvError::InvalidArgument.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::FS_OPEN, [0, 0, 0, 0, 0, 0]),
+            KvError::Fault.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::FS_OPEN, [1, 0, 0, 0, 0, 0]),
+            KvError::BadHandle.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::FS_READ, [0, 0, 0, 1, 0, 0]),
+            KvError::InvalidArgument.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::FS_READ, [0, 0, 0, 0, 0, 0]),
+            KvError::BadHandle.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::FS_STAT, [0, 0, 0, 0, 0, 0]),
+            KvError::Fault.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::FS_READDIR, [0, 0, 0, 0, 0, 0]),
+            KvError::RangeError.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::FS_READDIR, [0, 0, 24, 0, 0, 0]),
+            KvError::BadHandle.as_status()
+        );
+    }
+
+    #[test]
+    fn result_encoder_keeps_native_neutral_and_maps_linux_errors() {
+        let error = KvError::NotFound;
+        assert_eq!(
+            encode_result(AbiId::NATIVE, error.as_status()),
+            error.as_status()
+        );
+        assert_eq!(encode_result(AbiId::NATIVE, 42), 42);
+        #[cfg(feature = "abi-linux")]
+        assert_eq!(encode_result(AbiId::LINUX, error.as_status()), -2);
+        #[cfg(not(feature = "abi-linux"))]
+        assert_eq!(
+            encode_result(AbiId::LINUX, error.as_status()),
+            error.as_status()
+        );
+    }
+
+    #[test]
+    fn native_matches_kna_numbers_and_status_range() {
+        let native = personality(AbiId::NATIVE).expect("native");
+        assert!(native.matches(AbiId::NATIVE));
+        assert!(!native.matches(AbiId::LINUX));
+        assert_eq!(
+            native.error_value(KvError::NotFound),
+            KvError::NotFound.as_status()
+        );
+        assert_eq!(
+            dispatch_for(AbiId::NATIVE, nr::TASK_SELF, [0; 6]),
+            kernel_services::process::current_pid() as i64
+        );
+    }
+}

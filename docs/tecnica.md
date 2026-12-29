@@ -5,23 +5,29 @@
 lectura y enlaza cada bloque. El mapa de código está en
 [`estructura.md`](estructura.md) y el resumen rápido en [`04-arranque-y-abi.md`](04-arranque-y-abi.md).
 
-**Ubicación tras el refactor ABI y limpieza de deuda (2026-12-29):** el código
-físico de los módulos de servicio citados en estas páginas (`process`, `fd`,
-`vfs`, `net`, `drm`, `input`, `console`, `page_cache`, `exec`, `dynamic`,
-`user`, `kma`, `acpi`, `iommu`, `smp`, `tpm`, etc.) vive en
-`repos/services/src/` (`kernel-services`, 779 tests) y se reexporta desde
-`kernel`; el contrato neutral está en `repos/abi` (`kavrion-abi`, 22 tests), la
-personalidad nativa en `repos/abi-native` (2 tests) y el contrato Linux más el
-dispatcher (`dispatch/`, 62 archivos), `seccomp/` y `signal_frame.rs` en
-`repos/abi-linux` (404 tests con `kernel-adapter`, 49 standalone). El
-dispatcher nativo KNA-1 está en `repos/kernel/src/abi.rs` y el init nativo en
-`repos/kernel/src/native.rs`. El build por defecto de `kernel` es native-only
+**Ubicación tras el refactor ABI y la extracción de semántica Linux residual
+(2026-12-29):** el código físico de los módulos de servicio citados en estas
+páginas (`process`, `fd`, `vfs`, `net`, `drm`, `input`, `console`,
+`page_cache`, `exec`, `dynamic`, `user`, `kma`, `acpi`, `iommu`, `smp`, `tpm`,
+etc.) vive en `repos/services/src/` (`kernel-services`, 705 tests) y se
+reexporta desde `kernel`; el contrato neutral está en `repos/abi`
+(`kavrion-abi`, 33 tests), la personalidad nativa en `repos/abi-native` (3
+tests) y el contrato Linux más el dispatcher (`dispatch/`, más de 130 archivos
+`.rs`), `seccomp/`, `signal_frame.rs`, `security_uapi/`, `linux_views/` y
+`user_runtime/` en `repos/abi-linux` (773 tests = 50 contrato + 723 adaptador,
+50 standalone). El dispatcher nativo KNA-1 está en `repos/kernel/src/abi.rs`
+(implementa VERSION/EXIT/YIELD/TASK_SELF/CONSOLE_WRITE/TIME_*/HANDLE_*/
+CHANNEL_*/EVENT_WAIT/VM_*/FS_*/TIMER_*; solo `TASK_SPAWN` queda `NotSupported`)
+y el init nativo en `repos/kernel/src/native.rs`. `repos/user` (`kernel-user`,
+22 tests) es userland nativo KNA-1 sobre `kavrion-abi`; el runtime Linux está en
+`abi_linux::user_runtime`. El build por defecto de `kernel` es native-only
 (`default = ["abi-native"]`, sin `abi-linux`); las páginas que describen
 syscalls Linux y `/proc`/`/sys` aplican al perfil Arch-compat
-(`--features abi-linux`). Los servicios exponen hooks ABI neutrales y cache
-`CURRENT_ABI`; seccomp/signal-frame/waitid/wait4/signalfd/inotify/timerfd se
-traducen en `abi-linux`. Los smokes y conteos corresponden a cortes históricos;
-la validación vigente está en [`10-build-y-testing.md`](10-build-y-testing.md) y
+(`--features abi-linux`). Los servicios exponen hooks/APIs neutrales y cache
+`CURRENT_ABI`; red/netlink, DRM/input, proceso/exec/señales/file caps, vistas,
+console/termios, poll/select, SysV IPC y klog se traducen en `abi-linux`. Los
+smokes y conteos corresponden a cortes históricos; la validación vigente está
+en [`10-build-y-testing.md`](10-build-y-testing.md) y
 [`08-proximos-pasos.md`](tecnica/08-proximos-pasos.md) resume la deuda.
 
 ## Archivos

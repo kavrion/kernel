@@ -333,9 +333,10 @@ Estado posterior (2026-12-15):
    0.1.0"`, `MACHINE="x86_64"`, `VERSION_LINE="Kavrion version 0.1.0-kavrion
    (Kavrion) #1 Kavrion 0.1.0"`, `OS_RELEASE=RELEASE`,
    `VERSION_SYSCTL=VERSION`) y `SYSNAME="Linux"` en
-   `repos/abi-linux/src/identity.rs`; `ostype` de `/proc/sys/kernel/ostype` es
-   configurable (`set_proc_ostype`/`proc_ostype`, default `Kavrion` y `Linux`
-   en compat). Verificado en VM: `uname -a` ->
+   `repos/abi-linux/src/identity.rs`; la identidad de la vista `/proc` se
+   instala desde `abi-linux/src/linux_views/` con `ProcIdentity`/
+   `set_proc_identity` (`ostype` `Kavrion` en nativo y `Linux` en compat).
+   Verificado en VM: `uname -a` ->
    `Linux kavrion 0.1.0-kavrion #1 Kavrion 0.1.0 x86_64 GNU/Linux`;
    `hostnamectl` -> `Operating System: Kavrion`, `Kernel: Linux 0.1.0-kavrion`;
    `/proc/sys/kernel/osrelease` -> `0.1.0-kavrion`. El Warning/taint old-kernel
