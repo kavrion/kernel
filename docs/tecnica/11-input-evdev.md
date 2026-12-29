@@ -77,22 +77,31 @@ simulada en `tests_ioctl.rs`).
 - El fallback xHCI solo cubre un teclado boot en un puerto root, sin hubs ni
   hot-unplug (ver `10-xhci-input.md`).
 - Las teclas de un dispositivo de teclado sin grab se traducen con `terminal_key`
-  (keymap US, CR para Enter/Enter numérico, DEL para Backspace, bytes de control
-  con Ctrl y secuencias de escape para flechas/navegación/funciones) y la
-  secuencia completa se encola de forma atómica en `console.rs`
-  (`push_keyboard_bytes`) para el lector de consola/VT (`syscall/io.rs`).
+  de `repos/services/src/console/keymap.rs` (keymap US movido desde
+  `kernel-gfx` con tests: CR para Enter/Enter numérico, DEL para Backspace,
+  bytes de control con Ctrl y secuencias de escape para
+  flechas/navegación/funciones) y la secuencia completa se encola de forma
+  atómica en `console.rs` (`push_keyboard_bytes`) para el lector de consola/VT
+  (`abi-linux/src/dispatch/io.rs`). La uAPI Linux (`input_event`, `EVIOC*`,
+  `EV_*`, HID→evdev) vive en `abi-linux/src/dispatch/io/input/`; el
+  `services/src/input/evdev.rs` es solo un modelo interno neutral de
+  metadatos/capacidades y los drivers HID/virtio/PS2 emiten
+  `kernel_gfx::input::InputEvent` neutral.
 - La cola de entrada es la `EventQueue` de `kernel-gfx` (capacidad 256, overflow
   con `SYN_DROPPED`); el nodo informa `POLLIN` cuando hay eventos.
-- `evdev.rs` y `ioctl.rs` están por debajo del límite blando; el módulo se
-  mantiene dividido por responsabilidad (`evdev`, `ioctl`, `probe`, `queue`,
-  `xhci`, `tests`).
+- `services/src/input` mantiene módulos por responsabilidad (`evdev`, `ops`,
+  `probe`, `queue`, `xhci`, `ps2`, `clients`, `test_support`); los ioctls
+  Linux ya no viven en services.
 
 ## Publicación sysfs
 
 El driver registra `sysfs_input_devices` con
-`kernel_fs::sysfs::set_input_devices_hook` al inicializar: sysfs consulta el
-hook en cada `lookup`/`readdir` de la clase `input` y publica
+`kernel_fs::sysfs::set_input_devices_hook` al inicializar: el contenedor neutral
+sysfs consulta el hook en cada `lookup`/`readdir` de la clase `input`, y el
+perfil Linux implementa la vista completa en
+`repos/abi-linux/src/linux_views/sysfs/input.rs` publicando
 `/sys/class/input/event0..event31` con `dev`, `uevent`, `name`, `phys`, `uniq`,
 `properties`, `capabilities/{ev,key,rel,abs,msc,sw,led,snd,ff}` e
-`id/{bustype,vendor,product,version}` reales. Sin hook (tests host) queda el
-fallback de laboratorio `event0`/`event1`.
+`id/{bustype,vendor,product,version}` reales. El fallback `sysfs/fallback.rs`
+de `kernel-fs` es una raíz neutral vacía; los tests de vistas Linux viven en
+`abi-linux`.

@@ -100,8 +100,9 @@ dominio están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
    nombre, `flock`, la validación de `F_SETLK`/`F_SETLKW`/`F_GETLK` y los
    sockets ya están.
 5. Permisos POSIX DAC y resolución de symlinks (`MAX_SYMLINKS`) ya están
-   cableados en el VFS; queda el `umask` general (hoy solo en el inodo de
-   socket `AF_UNIX`), `siginfo`/`sigaltstack`, señales síncronas de hardware y
+   cableados en el VFS; el `umask` se aplica en el adaptador Linux
+   (`abi-linux/src/dispatch/fs`, modo socket por hook) y servicios parte de
+   `DEFAULT_UMASK = 0`; quedan `siginfo`/`sigaltstack`, señales síncronas de hardware y
    el rename de directorios en overlay, ACLs/opaque dirs/redirect y workdir
    transaccional. El sandbox de montaje ya tiene namespaces de montaje y UTS por
    proceso (`unshare`/`setns` de `CLONE_NEWNS`/`CLONE_NEWUTS`, paths mágicos
@@ -137,8 +138,10 @@ dominio están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
 - netlink `KOBJECT_UEVENT` (cola, grupos 1/2/3, envío usuario-usuario
   unicast/multicast, snapshot de inventario con `IFINDEX`, membresía
   ADD/DROP/LIST y hook de `/sys/.../uevent`) y `recvmsg` con
-  `SCM_CREDENTIALS`/`SCM_RIGHTS`/timestamps; `ROUTE` tiene provider conectado en
-  `repos/services/src/net/route.rs` con inventario `lo` (ifindex 1) / interfaz activa
+  `SCM_CREDENTIALS`/`SCM_RIGHTS`/timestamps; `ROUTE` tiene provider neutral
+  conectado en `repos/services/src/net/route.rs` sobre `kernel_net::network`
+  (sin wire rtnetlink ni `network/convert.rs`; traducción en
+  `abi-linux/src/dispatch/net/netlink/route/linux.rs`) con inventario `lo` (ifindex 1) / interfaz activa
   (`eth0`, ifindex 2), direcciones, rutas derivadas (subred/default) y vecinos
   ARP, GETLINK/GETADDR/GETROUTE/GETNEIGH con filtros, ACK/DONE y ACK con el
   `nlmsg_pid` del emisor, mutaciones NEW/SET/DEL con multicast a los grupos
@@ -189,8 +192,10 @@ dominio están en los archivos 01 a 07 y en `11-deuda-y-limites.md`.
 ## Scheduler
 
 - EEVDF real (deadline y slice objetivo) sobre el mismo `vruntime`.
-- Integrar `setpriority`/`getpriority` (ya aceptados con tabla lateral por PID)
-  con el peso del scheduler y la comprobación de `CAP_SYS_NICE`.
+- `getpriority`/`setpriority` ya traducen nice a nivel neutral en
+  `abi-linux/src/dispatch/process/priority.rs`, instalan la tabla CFS Linux con
+  `set_priority_weight_hook` y comprueban `CAP_SYS_NICE`; queda pulir
+  medición/herencia y prioridades reales de hilos.
 - Runqueue por CPU, balanceo SMP e IPI de reschedule.
 - Tickless y medición del tiempo real de CPU (no 1 tick = 1 unidad).
 - Quantum configurable; el bloqueo de `wait4`, pipes, PTY, futex privado y red

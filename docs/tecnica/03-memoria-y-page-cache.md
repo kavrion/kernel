@@ -165,20 +165,26 @@ llama a `release_vma`, de modo que el writeback y el unpin no corren con
 
 ### Política W^X de memoria de usuario
 
-El ABI Linux permite `PROT_WRITE|PROT_EXEC` en mapeos anónimos privados;
+`repos/core/src/policy.rs` usa `WriteExecutePolicy::Strict` por defecto;
+`AllowUser` solo lo instala `abi-linux/src/linux_entry.rs` en el perfil Linux.
+La regla por VMA es el hook neutral `process::vma::set_exec_map_policy`
+(`ExecMapPolicyHook = fn(VmaKind, bool) -> bool`, con
+`allows_write_execute_for`/`allows_write_execute`): por defecto rechaza todo
+W+X y `abi-linux/src/dispatch/process/exec/mod.rs` instala la política Linux,
+que permite `PROT_WRITE|PROT_EXEC` en mapeos anónimos privados;
 libffi/CPython `_ctypes` pide `mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC,
 MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)` y los JIT alternan RW/RX o usan RWX. El
-kernel aplica esta política compatible:
+perfil Linux aplica esta política compatible:
 
-- `mmap` con `PROT_WRITE|PROT_EXEC` se acepta solo si `MAP_ANONYMOUS` está
-  presente (y por tanto `MAP_PRIVATE`, único modo anónimo soportado).
-  Cualquier mapeo de fichero o de dispositivo con W+X devuelve `EINVAL`.
-- `mprotect` a `PROT_WRITE|PROT_EXEC` se acepta solo si todos los segmentos
-  cubiertos son VMAs anónimas privadas (`VmaKind::Anon`, `!shared`); si se
-  mezcla un VMA de fichero o de dispositivo devuelve `EINVAL` sin modificar
-  PTEs ni VMAs. Las transiciones RW->RWX, RX->RW, RX->RWX y `PROT_NONE`->RWX
-  sobre anónimo privado funcionan. Los mapeos de dispositivo siguen sin admitir
-  `PROT_EXEC`.
+- `mmap` con `PROT_WRITE|PROT_EXEC` se acepta solo si el hook lo permite
+  (anónimo privado). Cualquier mapeo de fichero o de dispositivo con W+X
+  devuelve `EINVAL`.
+- `mprotect` a `PROT_WRITE|PROT_EXEC` consulting el mismo hook; con la regla
+  Linux se acepta solo si todos los segmentos cubiertos son VMAs anónimas
+  privadas (`VmaKind::Anon`, `!shared`); si se mezcla un VMA de fichero o de
+  dispositivo devuelve `EINVAL` sin modificar PTEs ni VMAs. Las transiciones
+  RW->RWX, RX->RW, RX->RWX y `PROT_NONE`->RWX sobre anónimo privado funcionan.
+  Los mapeos de dispositivo siguen sin admitir `PROT_EXEC`.
 - Las páginas de kernel y los mapeos `MAP_SHARED` de fichero nunca admiten
   W+X: `PageFlags::is_wx()` se sigue rechazando en `paging` para mapeos sin
   `USER`, `mmio` y el cargador ELF mantienen su W^X, y el VMA compartido de
@@ -422,15 +428,19 @@ syscall (y los caminos de finalización con `PROCESSES` tomado) materializa las
 páginas perezosas antes de copiar; los mapeos compartidos/fijados siguen
 materializándose al crear la VMA.
 
-`execve` (`repos/services/src/exec/mod.rs`) valida el ELF con `Elf64Header::validate_image`,
-clasifica `ET_DYN` sin `PT_INTERP` como static PIE y lo manda a
-`dynamic::plan_main`/`dynamic::load` con `interpreter = None`; `ET_EXEC` sin
-intérprete conserva `user::load_elf` y su pila baja de 16 KiB. En `dynamic`,
+`execve` (`repos/services/src/exec/mod.rs`) es neutral: la imagen la parsea y
+valida el hook `ImageFormat` instalado por `abi-linux` (ELF64 en
+`repos/abi-linux/src/dispatch/process/exec/linux_elf.rs`, que clasifica
+`ET_DYN` sin `PT_INTERP` como static PIE); services la planifica con
+`dynamic::plan_main_image(&ImageInfo)`/`dynamic::load` y `ET_EXEC` sin
+intérprete conserva `user::load_elf` y su pila baja de 16 KiB. No hay wrapper
+`plan_main(&Elf64Header, ...)`/`image_info_from_elf` en producción. En `dynamic`,
 los segmentos deben quedar dentro de la ventana elegida (baja o main alta) y no
 solapar la pila: `load_image` agrupa páginas por dirección final, copia el
 contenido desde `p_offset + (vaddr - p_vaddr)` (soporta `p_vaddr - p_offset`
 distinto de cero, como el último `PT_LOAD` de `ldconfig`), zeroa el BSS, une
-permisos por página y rechaza W^X antes de mapear con `user::map_page`, una
+permisos por página y aplica la política W^X (strict para kernel; el hook VMA
+de services decide W+X de usuario) antes de mapear con `user::map_page`, una
 versión out-of-line de `PageTableBuilder::map` que recorre las tablas con
 `PageTableMemory`/`FrameSource` y zeroa las tablas nuevas entrada a entrada.
 `user::load_elf` mantiene su `UserSink` para los `ET_EXEC` fijos. La pila de

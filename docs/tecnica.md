@@ -9,12 +9,12 @@ lectura y enlaza cada bloque. El mapa de código está en
 (2026-12-29):** el código físico de los módulos de servicio citados en estas
 páginas (`process`, `fd`, `vfs`, `net`, `drm`, `input`, `console`,
 `page_cache`, `exec`, `dynamic`, `user`, `kma`, `acpi`, `iommu`, `smp`, `tpm`,
-etc.) vive en `repos/services/src/` (`kernel-services`, 705 tests) y se
+etc.) vive en `repos/services/src/` (`kernel-services`, 703 tests) y se
 reexporta desde `kernel`; el contrato neutral está en `repos/abi`
 (`kavrion-abi`, 33 tests), la personalidad nativa en `repos/abi-native` (3
 tests) y el contrato Linux más el dispatcher (`dispatch/`, más de 130 archivos
 `.rs`), `seccomp/`, `signal_frame.rs`, `security_uapi/`, `linux_views/` y
-`user_runtime/` en `repos/abi-linux` (773 tests = 50 contrato + 723 adaptador,
+`user_runtime/` en `repos/abi-linux` (811 tests = 50 contrato + 761 adaptador,
 50 standalone). El dispatcher nativo KNA-1 está en `repos/kernel/src/abi.rs`
 (implementa VERSION/EXIT/YIELD/TASK_SELF/CONSOLE_WRITE/TIME_*/HANDLE_*/
 CHANNEL_*/EVENT_WAIT/VM_*/FS_*/TIMER_*; solo `TASK_SPAWN` queda `NotSupported`)
@@ -24,18 +24,21 @@ y el init nativo en `repos/kernel/src/native.rs`. `repos/user` (`kernel-user`,
 (`default = ["abi-native"]`, sin `abi-linux`); las páginas que describen
 syscalls Linux y `/proc`/`/sys` aplican al perfil Arch-compat
 (`--features abi-linux`). Los servicios exponen hooks/APIs neutrales y cache
-`CURRENT_ABI`; red/netlink, DRM/input, proceso/exec/señales/file caps, vistas,
-console/termios, poll/select, SysV IPC y klog se traducen en `abi-linux`. Los
-smokes y conteos corresponden a cortes históricos; la validación vigente está
-en [`10-build-y-testing.md`](10-build-y-testing.md) y
-[`08-proximos-pasos.md`](tecnica/08-proximos-pasos.md) resume la deuda.
+`CURRENT_ABI`; red/netlink/rtnetlink, DRM/input/master-auth, proceso/exec/ELF64/
+CFS/nice/cred, señales/file caps, VFS/montajes/vistas, consola/termios/keymap,
+FD (`getdents`, seals, eventfd, namespaces, direcciones pendientes),
+poll/select, SysV IPC y klog se traducen en `abi-linux`; `core::policy` usa
+`Strict` por defecto y `AllowUser` solo lo instala `abi-linux`. Los smokes y
+conteos corresponden a cortes históricos; la validación vigente está en
+[`10-build-y-testing.md`](10-build-y-testing.md) y
+[`tecnica/08-proximos-pasos.md`](tecnica/08-proximos-pasos.md) resume la deuda.
 
 ## Archivos
 
 | Archivo | Contenido | Cuándo usarlo |
 |---|---|---|
 | [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md) | Índice + 3 subpáginas en `tecnica/01-arranque-y-abi/` (arranque/UEFI/ACPI/KMA, entrada y syscalls, I/O/terminal/metadatos/tiempo). Propósito, arranque UEFI/initramfs/ring 3 (copia de `resolv.conf` y `argv` con NULL en `init.c`), inventario ACPI/DMAR/TPM2, KMA-M0..M3, entrada nativa, tabla y semántica de syscalls (`*at` con `dirfd`, `mknod`/FIFOs, xattrs, `flock`, `fsync`/`fdatasync`, `futimens`, `getrandom` con flags, `getrusage`(98), `openat2` con `RESOLVE_*`, eventfd, sockets 41-55 con timestamps/credenciales/`SCM_RIGHTS` cross-slot compartido/netlink con ACK/DONE, `nlmsg_pid`, padding y opciones de buffer), `fsopen` de `tmpfs`/`proc`/`sysfs`, mutaciones locales, `ioctl`/`termios2`, consola canónica, `Metadata`/`stat`/`statx` y relojes | Arranque, ACPI/DMAR, ABI, flags, errores o relojes |
-| [`tecnica/02-procesos-scheduler-senales.md`](tecnica/02-procesos-scheduler-senales.md) | Índice + 4 subpáginas en `tecnica/02-procesos-scheduler-senales/` (tabla/scheduler/FPU, fork/cwd/señales/credenciales, execve/TLS/stack, exit/wait/namespaces/límites). Tabla de procesos, scheduler y preempción, CFS-like, FPU, `fork`/`clone`/hilos, `resource_slot_for` y completion de `poll`/`epoll` en hilos, cwd, señales y stop/continue, grupos y sesiones, namespaces UTS, `execve`, TLS, stack SysV y `exit`/`wait4` | Procesos, planificación, señales o `execve` |
+| [`tecnica/02-procesos-scheduler-senales.md`](tecnica/02-procesos-scheduler-senales.md) | Índice + 4 subpáginas en `tecnica/02-procesos-scheduler-senales/` (tabla/scheduler/FPU, fork/cwd/señales/credenciales, execve/TLS/stack, exit/wait/namespaces/límites). Tabla de procesos, scheduler y preempción, niveles/pesos neutrales + hook CFS Linux en `abi-linux`, FPU, `fork`/`clone`/hilos, `resource_slot_for` y completion de `poll`/`epoll` en hilos, cwd, señales y stop/continue, grupos y sesiones, namespaces UTS, `execve`/ELF64, TLS, stack SysV y `exit`/`wait4` | Procesos, planificación, señales o `execve` |
 | [`tecnica/03-memoria-y-page-cache.md`](tecnica/03-memoria-y-page-cache.md) | Ventanas de usuario (ventana baja de 1 GiB, región alta de 4 GiB, intérprete, main `ET_DYN` alto de 256 MiB, mmap y pila), `brk`, `mmap`/VMAs (65536 con fusión de adyacentes compatibles) con lock de colocación e inserción, `munmap`/`mprotect`, `mremap` (grow/shrink/move/`MREMAP_FIXED`/`DONTUNMAP`), `PROT_NONE`, page cache compartida de 40960 páginas (160 MiB, slabs alineados con pool de ranuras y reclaim, presupuesto dinámico por RAM) con LRU O(log n) y read-ahead de 1 MiB, pins y PTEs `SHARED`, bypass de lecturas `>= 128 KiB`, loader dinámico/ET_EXEC grande y static PIE (`ET_DYN` sin `PT_INTERP`) con errores `ENOMEM` | Memoria de usuario, mapeos, `mremap`, static PIE o page cache |
 | [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md) | `poll`/`ppoll`/`epoll` (`EPOLLET` por registro, `EPOLLONESHOT`, slot de recursos del líder con `resource_slot_for`), `PollState`, readiness de eventfd, `Pending::NetRead`, wake de red, futex privado, pipes (`splice` limitado, sin `tee`), PTY y job control, consola canónica y `/dev/tty0`, `/dev/tty`, `/proc` dinámico (incluidos `/proc/<pid>/ns/{mnt,uts}` y paths mágicos) y límites de IPC/terminal | Espera, red, IPC, terminal o `/proc` |
 | [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md) | Índice + 5 subpáginas en `tecnica/05-vfs-y-descriptores/` (VFS/montajes/nodos, mutaciones/dirfd/xattrs/flock, eventfd/timerfd/locks, descriptores/sockets/FIFOs, límites/deuda/F6). VFS, montajes (ext4 por fuente, 9p RW en `/host`, `fsopen` de `tmpfs`/`proc`/`sysfs` y overlay persistente `/persist`), nodos de bloque en `/dev`, nodos de carácter dinámicos y `/dev/dri/card0`/`renderD128`, alias `/dev/tty0`/`tty1`/`ttyS0`, inotify por identidad `(fs_key, ino)`, metadatos/`Metadata`, enlaces y mutaciones locales, `fchdir`, `dirfd` real, `openat2` con `RESOLVE_*` best-effort, paths mágicos de namespaces, FIFOs y capa de descriptores (`O_RDWR` con `PipeDual`), `FdObject::Socket`/`Eventfd`, `fd_install_shared`/`fd_dup_from` para compartir el mismo `FdObject` entre slots, xattrs, `flock` (clave por inodo, también nodos de carácter y FIFOs), overlay escribible (hard links, rename de ficheros y xattrs), tabla de descriptores, read-through con bypass `>= 128 KiB`, `fstat`/`getdents`, límites y deuda de modularización | VFS, nodos de bloque, montajes, enlaces, metadatos, inotify, FIFOs, sockets, eventfd, xattrs, locks o descriptores |

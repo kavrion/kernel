@@ -29,8 +29,15 @@ nativa en [`repos/abi-native/docs/README.md`](../../abi-native/docs/README.md).
   `init`, APIs/hooks neutrales de red/DRM/input/proceso/terminal/poll/SysV/
   klog y cache `CURRENT_ABI`), con errores neutrales
   `KernelError`/`KernelResult`, sin dependencia de `abi-linux`, `abi-native` ni
-  `kernel`; 705 tests. `kernel` los reexporta. La feature
-  `test-support = []` expone helpers de prueba para `abi-linux`.
+  `kernel`; 703 tests. `kernel` los reexporta. La feature
+  `test-support = []` expone helpers de prueba para `abi-linux`; los servicios
+  exponen hooks neutrales de scheduler/VMA/umask, VFS/montaje y FD
+  (`set_priority_weight_hook`, `set_exec_map_policy`, `set_default_umask`,
+  `set_root_layout_hook`, `set_virtual_mount_hook`, `set_unmount_hook`,
+  `set_mount_authorization_hook`, `set_mknod_authorization_hook`,
+  `set_capability_gate_hook`, `set_socket_node_mode_hook`, `SealCodec`,
+  `EventfdFlags`, `NamespaceKind`, `fd_block_device`,
+  `set_pending_address_writer`).
 - **`abi-linux` (`repos/abi-linux`)** es la personalidad Linux opcional no
   default: errno, números de syscall, structs (todos los layouts POSIX/Linux,
   incluidos `Timeval`/`Rlimit`/`Termios`/`WinSize`/`Itimerval`/`Itimerspec`,
@@ -49,13 +56,15 @@ nativa en [`repos/abi-native/docs/README.md`](../../abi-native/docs/README.md).
   de red/netlink, DRM/input, proceso/exec/rlimit, montajes, consola, poll/
   select, SysV IPC y klog). La feature `kernel-adapter` (default del crate)
   añade `kernel-core` y `kernel-services` (`pub use kernel_services`) y
-  compila `dispatch/`, `signal_frame.rs`, `security_uapi/`, `linux_views/` y el
+  compila   `dispatch/`, `signal_frame.rs`, `security_uapi/`, `linux_views/` y el
   motor seccomp; `--no-default-features` deja el contrato standalone (50 tests)
-  y con adaptador suma 773 tests (50 contrato + 723 adaptador).
+  y con adaptador suma 811 tests (50 contrato + 761 adaptador).
   `dispatch::install_kernel_hooks()` y `linux_views::install()` registran hooks
   y vistas; `linux_entry.rs` instala layout Linux/`LINUX_FMASK=0x257fd5`/hook
-  int80/`AllowUser`. Incluye manifiesto `abi-linux.toml` (`contract_tests=50`,
-  `adapter_tests=723`, `signed=false`) y `PKGBUILD` de `kavrion-abi-linux`.
+  int80/`AllowUser` (incluida la política W^X de VMA de servicios, instalada
+  desde `dispatch/process/exec/mod.rs`). Incluye manifiesto `abi-linux.toml`
+  (`contract_tests=50`, `adapter_tests=761`, `signed=false`) y `PKGBUILD` de
+  `kavrion-abi-linux`.
 - **`abi-native` (`repos/abi-native`)** es la personalidad KNA-1 default (3 tests):
   `NativePersonality` con descriptor `AbiDescriptor::NATIVE` (`id=NATIVE`,
   nombre `"kna-1"`, capacidades `NATIVE|HANDLE_TRANSFER|COEXISTENT`) y
@@ -101,19 +110,30 @@ nativa en [`repos/abi-native/docs/README.md`](../../abi-native/docs/README.md).
   ring 3 con el userland Linux/Arch. `repos/user` (`kernel-user`, 22 tests) es
   userland nativo KNA-1 sobre `kavrion-abi`; el runtime Linux vive en
   `abi_linux::user_runtime`.
-- **Deuda restante honesta:** `TASK_SPAWN`, transferencia de handles IPC, VM
-  shared/reserve/guard/parcial y timers con wait-queue pendientes de servicios
-  nativos; `abi-linux.toml` `signed=false`; tablas numéricas rtnetlink privadas
-  en `repos/net/src/netlink/route.rs` (API pública neutral `kernel_net::network`
-  separada); fallbacks mínimos en `repos/fs/src/sysfs/fallback.rs` y
-  `repos/fs/src/devfs/catalog.rs`; comentarios en `repos/services/src/fd/mount.rs`;
-  `repos/tests/userland/compositor.rs` con constantes DRM antiguas (fuera de
-  workspace tests); wrapper `dynamic::plan_main(&Elf64Header)`/`ElfError` en
-  services usado por `repos/abi-linux/src/dispatch/mm.rs`; default `AllowUser` en
-  `repos/core/src/policy.rs` (nativo instala `Strict`); reloj/timers KNA con polling/
-  yield; `kavrion-abi` aún conserva `Timespec`, escalares y `CLOCK_*`. Las
-  vistas Linux, DRM/input, red/netlink, proceso/exec/señales/file caps,
-  consola/termios, poll/select, SysV IPC y klog ya están en `abi-linux`. El
+- **Deuda restante honesta:** modelo POSIX de proceso en services
+  (`process/{session,tty,fork}.rs`), DAC chmod/chown en `vfs/permissions.rs`,
+  nombres de opciones tmpfs en `fd/mount.rs`, rutas/sysfs DRM, `ping_group_range`
+  en `net/icmp_socket.rs`, comentarios `CLONE_NEWUTS` y catálogo de nodos Linux
+  solo de test en `vfs/state/test_support.rs` (producción vacía); `TASK_SPAWN`,
+  transferencia de handles IPC, VM shared/reserve/guard/parcial y timers con
+  wait-queue pendientes de servicios nativos; `abi-linux.toml` `signed=false`;
+  reloj/timers KNA con polling/yield; `kavrion-abi` conserva `Timespec`,
+  escalares y `CLOCK_*`. `repos/core/src/policy.rs` usa
+  `WriteExecutePolicy::Strict` por defecto y `AllowUser` solo lo instala
+  `abi-linux/src/linux_entry.rs`; `kernel-net` conserva el modelo neutral
+  (`kernel_net::network`/`netlink::route` sin wire ni `network/convert.rs`, con
+  traducción rtnetlink en `abi-linux/src/dispatch/net/netlink/route/linux.rs`);
+  los fallbacks `fs/src/sysfs/fallback.rs` y `fs/src/devfs/catalog.rs` son
+  neutrales vacíos y las vistas Linux (`/proc`, `/sys`, cgroup2, `/dev`,
+  `/dev/pts`, `/dev/kmsg`) viven en `abi-linux/src/linux_views/`. El ELF64 se
+  parsea en `abi-linux/src/dispatch/process/exec/linux_elf.rs` (sin wrapper
+  `plan_main(&Elf64Header)`/`image_info_from_elf` en producción; queda
+  `dynamic::plan_main_image(&ImageInfo)`), la tabla CFS y nice/prioridad en
+  `abi-linux/src/dispatch/process/priority.rs`, las transiciones de
+  credenciales en `abi-linux/src/dispatch/cred.rs`, master/auth DRM en
+  `abi-linux/src/dispatch/io/drm/master.rs`, el keymap en
+  `services/src/console/keymap.rs` y los fixtures Linux en
+  `repos/tests/userland/linux/` con `build.sh` gateado (por defecto rc=2). El
   userland/servicios KNA-1 completos, el userland ring3 nativo y
   ARM/microkernel son trabajo posterior.
 
@@ -314,7 +334,7 @@ cambia el valor de retorno.
 | `fstat` | 5 | consola/PTY: caracter ficticio `S_IFCHR\|0o620` (ino `fd+1` o número de par, tamaño 0, metadata por defecto); pipe/epoll y FIFO abierta: FIFO `S_IFIFO\|0o600` (tamaño 0); fichero: inodo del descriptor con uid/gid/nlink/timestamps reales en tmpfs y overlay; fd cerrado `-EBADF` |
 | `access` | 21 | comprueba existencia y DAC POSIX (R/W/X con root/capabilities) de la ruta contra el cwd; `mode` se aplica con las credenciales del proceso |
 | `newfstatat` | 262 | `AT_FDCWD` resuelve contra el cwd; un `dirfd` de directorio real resuelve la ruta relativa contra su ruta absoluta y una ruta absoluta ignora el descriptor; path vacío + `AT_EMPTY_PATH` -> `fstat(dirfd)`; fd cerrado `-EBADF`, no directorio `-ENOTDIR`; `AT_SYMLINK_NOFOLLOW` usa `lstat_path` |
-| `statx` | 332 | misma resolución que `newfstatat`; escribe 256 bytes con `stx_mask = STATX_BASIC_STATS` (0x7ff), `stx_blksize = 4096`, `stx_nlink`/`stx_uid`/`stx_gid`/timestamps desde el inodo (tmpfs y overlay reales; cpio/ext4/devfs/procfs conservan los defaults 0/0/1/cero), modo/ino/tamaño/bloques reales y device 0. `stx_mnt_id` y los bits `STATX_MNT_ID`/`STATX_MNT_ID_UNIQUE` se rellenan cuando el `mask` los pide; ambos comparten el ID monotónico del `MountPoint` que cubre la ruta. `STATX_ATTR_MOUNT_ROOT` se reporta para el target del montaje. El primer campo de `/proc/self/mountinfo` y el `mnt_id:` de `fdinfo` usan el mismo `MountPoint::id()`. `AT_SYMLINK_NOFOLLOW` se respeta; buffer inválido `-EFAULT` |
+| `statx` | 332 | misma resolución que `newfstatat`; escribe 256 bytes con `stx_mask = STATX_BASIC_STATS` (0x7ff), `stx_blksize = 4096`, `stx_nlink`/`stx_uid`/`stx_gid`/timestamps desde el inodo (tmpfs y overlay reales; cpio/ext4/devfs/procfs conservan los defaults 0/0/1/cero), modo/ino/tamaño/bloques reales y `stx_dev_*`/`stx_rdev_*` traducidos desde `Metadata::dev`/`rdev` (`encode_linux_dev` de `abi-linux/src/dispatch/fs/meta.rs`). `stx_mnt_id` y los bits `STATX_MNT_ID`/`STATX_MNT_ID_UNIQUE` se rellenan cuando el `mask` los pide; ambos comparten el ID monotónico del `MountPoint` que cubre la ruta. `STATX_ATTR_MOUNT_ROOT` se reporta para el target del montaje. El primer campo de `/proc/self/mountinfo` y el `mnt_id:` de `fdinfo` usan el mismo `MountPoint::id()`. `AT_SYMLINK_NOFOLLOW` se respeta; buffer inválido `-EFAULT` |
 | `faccessat` | 269 | como `newfstatat` sin buffer de salida, con `dirfd` real; sin flags, path vacío `-ENOENT` |
 | `getcwd` | 79 | copia el cwd absoluto relativo a la raíz lógica del proceso (sin prefijo `chroot`) + NUL; `size < len+1` `-ERANGE`, buffer inválido `-EFAULT`; devuelve la longitud incluido el NUL |
 | `chdir` | 80 | resuelve contra el cwd, exige un directorio en el VFS y lo guarda; `-ENOTDIR`, `-ENOENT`, `-EFAULT`, `-ENAMETOOLONG` |
@@ -341,7 +361,7 @@ con array de `gid_t` y timestamps OLD/NEW) y `SOL_NETLINK` (`NETLINK_LIST_MEMBER
 | `setsockopt` | 54 | `SOL_SOCKET` (timestamps OLD/NEW, `SO_TIMESTAMPING` de 4/8 bytes, `SO_PASSRIGHTS`, `SO_PASSPIDFD`, `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`, `SO_RCVBUF`/`SO_SNDBUF` con entrada limitada a 4 MiB y almacenamiento `max(2*val, mínimo)` Linux, `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` con `CAP_NET_ADMIN` y sin tope de entrada), `IPPROTO_IP`/`IP_TOS`, `IPPROTO_TCP`/`TCP_NODELAY` y `SOL_NETLINK` (`NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP` y booleanas `PKTINFO`/`BROADCAST_ERROR`/`NO_ENOBUFS`/`LISTEN_ALL_NSID`/`CAP_ACK`/`EXT_ACK`/`GET_STRICT_CHK`); valida tamaños y punteros y devuelve `EPERM` en `*BUFFORCE` sin capacidad |
 | `socketpair` | 53 | crea un par `AF_UNIX` conectado `SOCK_STREAM`, `SOCK_DGRAM` o `SOCK_SEQPACKET` con `SOCK_CLOEXEC`/`SOCK_NONBLOCK`; escribe los dos fds en `sv`; dominio/tipo/protocolo inválidos `-EINVAL`/`-EPROTONOSUPPORT`, puntero nulo `-EFAULT` |
 | `fallocate` | 285 | ficheros regulares escribibles: `mode=0` extiende con ceros hasta `offset+len`, `FALLOC_FL_KEEP_SIZE=1` no-op validado; otros modos `-EOPNOTSUPP`; argumentos inválidos `-EINVAL`/`-EFBIG`, fd no regular o RO `-EBADF` |
-| `mount` | 165 | opera en el namespace de montaje del proceso llamante; `source` nulo -> `""`; `fstype` nulo habilita `MS_BIND`/`MS_REC` (fichero o directorio, tipos coincidentes), `MS_MOVE`, `MS_REMOUNT` (solo flags mutables) y propagación (`MS_SHARED`/`MS_SLAVE`/`MS_PRIVATE`/`MS_UNBINDABLE`, no-op con target existente); sin `fstype` ni operación `-EINVAL`; `data` se copia (máx 4096 bytes) y con `tmpfs` se aplica (`mode=`/`size=`); con `fstype`, `target` absoluto y directorio existente, drivers `proc` (fuerza `RDONLY`), `tmpfs`, `devtmpfs`, `devpts`, `sysfs`, `cgroup2`, `overlay` y `ext4` (fuente `/dev/vda1` o `vda1` en el registro de devfs, siempre `RDONLY`; fuente vacía/extra/no registrada `-ENODEV`); otro `fstype` `-ENODEV`; mapea `MS_RDONLY`/`MS_NOSUID`/`MS_NODEV`/`MS_NOEXEC`/`MS_RELATIME`/`MS_NOATIME`/`MS_NODIRATIME`/`MS_SYNCHRONOUS`/`MS_MANDLOCK`; target ya montado se sobremonta (último gana, sin `-EEXIST`) |
+| `mount` | 165 | opera en el namespace de montaje del proceso llamante; `source` nulo -> `""`; `fstype` nulo habilita `MS_BIND`/`MS_REC` (fichero o directorio, tipos coincidentes), `MS_MOVE`, `MS_REMOUNT` (solo flags mutables) y propagación (`MS_SHARED`/`MS_SLAVE`/`MS_PRIVATE`/`MS_UNBINDABLE`, no-op con target existente); sin `fstype` ni operación `-EINVAL`; `data` se copia (máx 4096 bytes) y con `tmpfs` se aplica (`mode=`/`size=`); el perfil Linux inyecta `mode=1777` cuando falta `mode=`; con `fstype`, `target` absoluto y directorio existente, drivers `proc` (fuerza `RDONLY`), `tmpfs`, `devtmpfs`, `devpts`, `sysfs`, `cgroup2`, `overlay` y `ext4` (fuente `/dev/vda1` o `vda1` en el registro de devfs, siempre `RDONLY`; fuente vacía/extra/no registrada `-ENODEV`); otro `fstype` `-ENODEV`; mapea `MS_RDONLY`/`MS_NOSUID`/`MS_NODEV`/`MS_NOEXEC`/`MS_RELATIME`/`MS_NOATIME`/`MS_NODIRATIME`/`MS_SYNCHRONOUS`/`MS_MANDLOCK`; target ya montado se sobremonta (último gana, sin `-EEXIST`) |
 | `umount2` | 166 | `MNT_DETACH` elimina el montaje y sus montajes hijos; `MNT_FORCE` se acepta como umount normal y `UMOUNT_NOFOLLOW` como no-op; flags desconocidos `-EINVAL`; `/` `-EBUSY`, target sin montaje `-ENOENT`, umount normal con hijos `-EBUSY` |
 | `open_tree` / `fspick` / `mount_setattr` | 428 / 433 / 442 | `open_tree` referencia o clona (`OPEN_TREE_CLONE`, requiere `CAP_SYS_ADMIN`) un árbol de montaje; `mount_setattr` aplica `MOUNT_ATTR_*` por ruta o fd de montaje (rechaza `propagation`/`IDMAP`/`userns_fd`); `fspick` devuelve `-EOPNOTSUPP` honesto |
 | `move_mount` | 429 | adjunta un montaje de `fsmount`/`open_tree` (fd + `MOVE_MOUNT_F_EMPTY_PATH=4`) o por ruta a un destino existente y directorio (`-ENOENT`/`-ENOTDIR`); soporta `AT_FDCWD`/dirfd y `MOVE_MOUNT_T_EMPTY_PATH=0x40`; consume el fd (segundo move `-EINVAL`); `MOVE_MOUNT_BENEATH`/flags desconocidos `-EINVAL` |
@@ -360,13 +380,13 @@ con array de `gid_t` y timestamps OLD/NEW) y `SOL_NETLINK` (`NETLINK_LIST_MEMBER
 | `mremap` | 25 | redimensiona, mueve o duplica un mapeo de la región alta (una única VMA); `MREMAP_MAYMOVE=1`, `MREMAP_FIXED=2` (exige `MAYMOVE` y destino no solapado), `MREMAP_DONTUNMAP=4` (solo anónimo privado, `new_size == old_size`, sin `FIXED`, copia a frames nuevos y conserva el origen sin userfaultfd); crece encoge en sitio o mueve PTE; errores `-EINVAL`/`-EFAULT`/`-ENOMEM` |
 | `splice` | 275 | mueve bytes entre `pipe -> fichero`, `fichero -> pipe` y `pipe -> pipe` en trozos de 4 KiB; dos ficheros `-EINVAL`; offsets explícitos solo en ficheros (`-ESPIPE` en pipes); flags `MOVE=1`/`NONBLOCK=2`/`MORE=4`/`GIFT=8` (hints), desconocidos `-EINVAL`; sin `Pending::Splice` un pipe bloqueante sin progreso devuelve `-EAGAIN`; EOF devuelve lo transferido; no hay `tee` |
 | `ioprio_set`/`ioprio_get` | 251/252 | `which` `WHO_PROCESS=1`/`WHO_PGRP=2`/`WHO_USER=3` (`who` con signo, `0` = actual); word `class << 13 \| data`: `NONE` (data 0), `BE`/`RT` niveles `0..=7`, `IDLE` ignora data; `RT` sin `CAP_SYS_ADMIN` `-EPERM`; cambiar otro proceso exige `CAP_SYS_NICE` o uid/euid/suid coincidente; clase/selector/word inválido `-EINVAL`, sin objetivo `-ESRCH`; tabla lateral por PID (por defecto 0) heredada por `fork`/`clone_thread` con `inherit_priority` |
-| `mmap` | 9 | región alta de 4 GiB con tabla de hasta 65536 VMAs bajo demanda y fusión de adyacentes compatibles; anónimo exige `MAP_PRIVATE\|MAP_ANONYMOUS`; fichero admite `MAP_PRIVATE` RO/RX/RW con copia privada y `MAP_SHARED` RO/RW cuando el inodo declara `shared_writable` (tmpfs); RO/RX de `CpioFs`/ext4 RO y `MAP_SHARED` de tmpfs comparten páginas del page cache con pin por PTE; `MAP_SHARED` escribible en otros inodos `-EINVAL`; `MAP_FIXED` reemplaza el rango; `len == 0`/offset no alineado o fuera del fichero `-EINVAL`; sin hueco/frames `-ENOMEM` |
-| `mprotect` | 10 | valida cobertura y PTEs, materializa `PROT_NONE` y admite W^X solo en VMAs anónimas privadas (transiciones RW/RX/RWX; rechaza W^X en fichero/dispositivo con `-EINVAL` sin cambios parciales); un mapeo privado pinned que pasa a RW se privatiza (copia desde el page cache y suelta los pins); un `MAP_SHARED` de tmpfs a RW conserva pin y PTE `SHARED` y marca `shared_dirty`; en otros inodos un `MAP_SHARED` a RW devuelve `-EINVAL`; el rango bajo sigue siendo no-op |
+| `mmap` | 9 | región alta de 4 GiB con tabla de hasta 65536 VMAs bajo demanda y fusión de adyacentes compatibles; anónimo exige `MAP_PRIVATE\|MAP_ANONYMOUS` y consulta el hook `set_exec_map_policy` para W+X; fichero admite `MAP_PRIVATE` RO/RX/RW con copia privada y `MAP_SHARED` RO/RW cuando el inodo declara `shared_writable` (tmpfs); RO/RX de `CpioFs`/ext4 RO y `MAP_SHARED` de tmpfs comparten páginas del page cache con pin por PTE; `MAP_SHARED` escribible en otros inodos `-EINVAL`; `MAP_FIXED` reemplaza el rango; `len == 0`/offset no alineado o fuera del fichero `-EINVAL`; sin hueco/frames `-ENOMEM` |
+| `mprotect` | 10 | valida cobertura y PTEs, materializa `PROT_NONE` y consulta el hook neutral `process::vma::set_exec_map_policy` para W^X (el perfil Linux instala la regla de VMAs anónimas privadas; en nativo el default rechaza W+X; rechaza W^X en fichero/dispositivo con `-EINVAL` sin cambios parciales); un mapeo privado pinned que pasa a RW se privatiza (copia desde el page cache y suelta los pins); un `MAP_SHARED` de tmpfs a RW conserva pin y PTE `SHARED` y marca `shared_dirty`; en otros inodos un `MAP_SHARED` a RW devuelve `-EINVAL`; el rango bajo sigue siendo no-op |
 | `munmap` | 11 | desmapea la región alta, libera frames privados, escribe de vuelta las páginas sucias de VMAs `MAP_SHARED` escribibles (tmpfs) antes de soltar los pins, recorta/divide VMAs; el rango bajo sigue siendo no-op |
 | `msync` | 26 | exige exactamente uno de `MS_SYNC`/`MS_ASYNC`, rechaza bits desconocidos y dirección no alineada, acepta `MS_INVALIDATE` sin invalidar páginas pinneadas y hace writeback síncrono de los rangos sucios `MAP_SHARED`; el rango bajo es no-op; rango alto no cubierto `-ENOMEM` |
 | `brk` | 12 | `0` devuelve el break actual; crece mapeando páginas zeroed; si no cabe devuelve el break actual sin error; decrecer desmapea y libera las páginas completamente por encima del nuevo break |
-| `getdents` | 78 | `struct linux_dirent` (cabecera 18 bytes, nombre NUL alineado a 8) desde el mismo offset que `getdents64` |
-| `getdents64` | 217 | `linux_dirent64` desde el offset del fichero |
+| `getdents` | 78 | `struct linux_dirent` (cabecera 18 bytes, nombre NUL alineado a 8) empaquetado en `abi-linux/src/dispatch/fs/io.rs` desde el mismo offset que `getdents64` |
+| `getdents64` | 217 | `linux_dirent64` empaquetado en `abi-linux/src/dispatch/fs/io.rs` desde el offset del fichero |
 | `fcntl` | 72 | `F_GETFD`/`F_SETFD` modelan `FD_CLOEXEC`; `F_DUPFD`/`F_DUPFD_CLOEXEC` duplican desde `arg`; `F_GETFL`/`F_SETFL` consultan y fijan `O_NONBLOCK` en pipes, PTY, eventfd, sockets de red, consola y ficheros regulares (el flag vive en la descripción abierta y se comparte por `dup`/`fork`); `F_SETLK`/`F_SETLKW`/`F_GETLK` (5/6/7) y `F_OFD_GETLK`/`F_OFD_SETLK`/`F_OFD_SETLKW` (36/37/38) validan fd y `struct flock` (32 bytes) y `*_GETLK` responde `F_UNLCK` (sin tabla de conflictos todavía); `systemd-sysusers` usa las variantes OFD para `/etc/.pwd.lock`; fd cerrado `-EBADF`; resto `-EINVAL` |
 | `flock` | 73 | advisory lock por open-file-description: `LOCK_SH`/`LOCK_EX`/`LOCK_UN` con `LOCK_NB` opcional; la clave es estable por inodo (`cache_id`, `filesystem_id + ino` en 9P o dominio sintético por montaje en devtmpfs/procfs/sysfs/overlay, sin colisiones entre filesystems) y el owner vive en el `FileObject`, `CharObject` o extremo de FIFO, así que `dup`/`fork` lo comparten y dos `open` separados compiten; un conflicto sin `LOCK_NB` duerme con `Pending::Flock` y se reintenta al liberar; `LOCK_UN` o el cierre del último duplicado libera; están soportados ficheros, nodos de carácter como `/dev/console` y FIFOs; pipes anónimos/sockets/eventfd/epoll/PTY devuelven `-EINVAL`; conflicto con `LOCK_NB` `-EAGAIN`; la conversión `SH`/`EX` del mismo owner actualiza el modo |
 | `poll` | 7 | `nfds <= 1024`; valida el array de `pollfd` (8 bytes) y consulta `fd_poll`: consola lista en la dirección permitida, ficheros en `POLLIN`/`POLLOUT`, pipes según datos/espacio/EOF/peer cerrado (`POLLIN`/`POLLOUT`/`POLLHUP`/`POLLERR`), eventfd con `POLLIN` si el contador no es cero y `POLLOUT` si no está lleno, fd epoll `POLLIN` mientras tenga intereses listos (anidamiento), fd cerrado `POLLNVAL`, fd negativo ignorado; `timeout` en ms redondeado a ticks nominales (`0` sondeo, negativo infinito); si no hay nadie listo duerme con `Pending::Poll`; `-EINVAL`/`-EFAULT`/`-EINTR` |
@@ -382,7 +402,7 @@ con array de `gid_t` y timestamps OLD/NEW) y `SOL_NETLINK` (`NETLINK_LIST_MEMBER
 | `timer_create`..`timer_delete` | 222-226 | timers POSIX por tgid (tabla de 64): `SIGEV_SIGNAL`/`SIGEV_NONE`/`SIGEV_THREAD_ID`, sigevent por defecto `SIGALRM`, `timer_t` de 32 bits, `TIMER_ABSTIME`, rearme periódico, overrun e `SI_TIMER`; `SIGEV_THREAD` `-EINVAL` |
 | `ioperm`/`get_mempolicy` | 173/239 | `ioperm` valida el rango y devuelve `-EPERM` (sin bitmap de E/S); `get_mempolicy` acepta `MPOL_F_NODE`/`MPOL_F_ADDR`/`MPOL_F_MEMS_ALLOWED` y publica `MPOL_DEFAULT` con máscara de un nodo |
 | `getitimer`/`setitimer`/`alarm` | 36/38/37 | `ITIMER_REAL` por PID con deadline en nanosegundos monótonos del reloj calibrado; `alarm` reutiliza el timer y devuelve segundos restantes redondeados hacia arriba; `setitimer`/`getitimer` usan `struct itimerval` con dos `timeval` en microsegundos (no `timespec`), validan punteros y soportan intervalo; `ITIMER_VIRTUAL`/`ITIMER_PROF` `-EINVAL`; al vencer se encola `SIGALRM` en el hook de timer y en el bucle idle; el periodo real de tick LAPIC se calibra una vez contra el TSC para convertir deadlines |
-| `getpriority`/`setpriority` | 140/141 | validan `which` (`PRIO_PROCESS`/`PRIO_PGRP`/`PRIO_USER`), `who` (`0` = llamador) y nice `-20..=19`; `getpriority` devuelve `20 - nice` (20 por defecto); el nice se guarda en una tabla lateral por PID que heredan `fork`/`clone_thread`; sin `CAP_SYS_NICE` ni integración aún en el peso del scheduler |
+| `getpriority`/`setpriority` | 140/141 | validan `which` (`PRIO_PROCESS`/`PRIO_PGRP`/`PRIO_USER`), `who` (`0` = llamador) y nice `-20..=19`; `getpriority` devuelve `20 - nice` (20 por defecto); el nice se traduce a nivel neutral por PID (`abi-linux/src/dispatch/process/priority.rs`) que heredan `fork`/`clone_thread`, y el hook `set_priority_weight_hook` instala la tabla CFS Linux en el scheduler de services; permisos Linux con `CAP_SYS_NICE` para otro usuario o bajar el nice (`-EPERM`/`-EACCES`) |
 | `vhangup` | 153 | devuelve 0 como no-op controlado (la consola serie no se cuelga; systemd usa `TIOCVHANGUP`) |
 | `keyctl` | 250 | stub de keyrings: `KEYCTL_GET_KEYRING_ID`/`JOIN_SESSION_KEYRING` y `REVOKE`/`LINK` devuelven 0 (sin keyring real) y el resto `-ENOSYS` |
 | `openat` | 257 | `AT_FDCWD` o un `dirfd` de directorio real; una ruta absoluta ignora el descriptor; fd cerrado `-EBADF`, no directorio `-ENOTDIR`; valida flags y modo antes de copiar la ruta |
@@ -406,7 +426,7 @@ con array de `gid_t` y timestamps OLD/NEW) y `SOL_NETLINK` (`NETLINK_LIST_MEMBER
 | `set_robust_list` | 273 | guarda `head`/`len` en el proceso; `len` debe ser 24 (si no `-EINVAL`), `head == 0` permitido y un `head` no nulo debe caber en la ventana de usuario (`-EFAULT`); no recorre la lista al salir |
 | `get_robust_list` | 274 | devuelve `head`/`len` del proceso actual (`pid == 0` o su PID); cualquier otro PID `-ESRCH`; escribe dos `u64` LE y valida ambos punteros antes de escribir (`-EFAULT`) |
 | `getrandom` | 318 | usa `virtio_rng::fill_random` si el dispositivo está disponible y, si no, xorshift64* sembrado con TSC/PID/puntero; `len == 0` 0; acepta `GRND_NONBLOCK` (1), `GRND_RANDOM` (2) y `GRND_INSECURE` (4) porque el PRNG de respaldo siempre tiene entropía; bits desconocidos `-EINVAL`; buffer inválido `-EFAULT` |
-| `umask` | 95 | guarda la máscara u32 del proceso (inicial `0o022`) y devuelve la anterior; se aplica a `open(O_CREAT)`/`creat`, `mkdir`/`mkdirat` y `mknod`/`mknodat` (solo bits rwx) y no a `chmod` |
+| `umask` | 95 | guarda la máscara u32 del proceso y devuelve la anterior; el servicio neutral arranca con `DEFAULT_UMASK = 0` y el perfil Linux instala `0o022` con `set_default_umask` en `abi-linux/src/dispatch/process/exec/mod.rs`; la creación de inodos aplica la máscara en `abi-linux/src/dispatch/fs/mod.rs` (`open(O_CREAT)`/`creat`, `mkdir`/`mkdirat`, `mknod`/`mknodat`, solo bits rwx) y no a `chmod` |
 | `rt_sigaction` | 13 | `sig` 1..=64 y `sigsetsize == 8`; lee el `struct sigaction` kernel de 32 bytes (`handler`@0, `flags`@8, `restorer`@16, `mask`@24), escribe el anterior en `oldact` y guarda la acción por proceso/slot; `SIGKILL`/`SIGSTOP` no capturables (`-EINVAL` si `handler > SIG_IGN`); `-EFAULT`/`-EAGAIN` |
 | `rt_sigprocmask` | 14 | `how` 0/1/2 (BLOCK/UNBLOCK/SETMASK) y `sigsetsize == 8`; aplica `set` u64, escribe `oldset` y devuelve la máscara anterior; `SIGKILL` no se puede bloquear (se limpia el bit); `-EINVAL`/`-EFAULT` |
 | `rt_sigpending` | 127 | escribe `pending & !blocked` (máscara u64 de señales 1..=64); puntero inválido `-EFAULT` |
@@ -437,8 +457,9 @@ con array de `gid_t` y timestamps OLD/NEW) y `SOL_NETLINK` (`NETLINK_LIST_MEMBER
 pasan por `KernelConsole` en un ring fijo de 256 registros de hasta 256 bytes
 (sin asignaciones en la ruta de consola) con timestamp monótono y secuencia.
 Expone el formato Linux `priority,seq,usec,flags;mensaje` en `/dev/kmsg`
-(`character device 1:11` registrado por `proc_backend::install`, con cursor y
-escritura `O_NONBLOCK` para journald); el payload omite el prefijo `kernel: `
+(`character device 1:11` registrado por `abi-linux/src/linux_views/kmsg.rs` al
+instalar las vistas Linux, con cursor y escritura `O_NONBLOCK` para journald;
+el payload omite el prefijo `kernel: `
 para que journald lo añada una sola vez como `SYSLOG_IDENTIFIER=kernel`, y
 `/proc/kmsg` (0400 root)/`syslog(2)` (103) restituyen ese prefijo en texto plano. `/proc/loadavg` existe con `0.00 0.00 0.00 running/total last_pid`
 derivado del snapshot de procesos; `/proc/<pid>/stat` publica `utime`/`stime` en

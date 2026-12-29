@@ -51,7 +51,8 @@ callbacks y estado de termios, por lo que `getty` puede abrir el alias que
 espere.
 
 El teclado local (virtio-input, xHCI o PS/2) entra en la misma cola de consola
-que la UART: `route_console_event` aplica modifiers y `terminal_key` traduce
+que la UART: `route_console_event` aplica modifiers y `terminal_key`
+(`repos/services/src/console/keymap.rs`, movido desde `kernel-gfx`) traduce
 Enter y Enter numérico a CR (`\r`), Backspace a DEL (`0x7f`), Ctrl a bytes de
 control (incluido `Ctrl-C` `0x03`) y flechas/Home/End/PgUp/PgDn/Insert/Delete/
 Backtab/F1-F12 a secuencias xterm. La disciplina canónica conserva `ICRNL`
@@ -61,7 +62,8 @@ atómica.
 
 `KernelConsole` captura en `console/klog.rs` las líneas completas con prefijo
 `kernel:` (ring de 256 registros × 256 B, sin asignaciones) y las publica en
-`/dev/kmsg` (character device 1:11 registrado al instalar procfs, formato
+`/dev/kmsg` (character device 1:11 registrado por
+`abi-linux/src/linux_views/kmsg.rs` al instalar las vistas Linux, formato
 `priority,seq,usec,flags;mensaje`), `/proc/kmsg` (texto plano 0400 root) y vía
 `syslog(2)` (103); así journald importa los `kernel: ...` del boot y
 `journalctl -k`/`dmesg` dejan de estar vacíos. Las líneas de usuario escritas en
@@ -77,9 +79,12 @@ diagnóstico `kernel: enosys` es el 467 benigno.
 
 ## Fixture busybox opcional
 
-`repos/tests/userland/build.sh` empaqueta `build/busybox` como
-`bin/busybox` cuando el binario está presente (no se versiona: `build/` está
-ignorado). La shell lo lanza con el builtin `bb` (`fork` +
+`repos/tests/userland/linux/` contiene los fixtures Linux x86_64 (incluido
+`compositor.rs` con su uAPI DRM local); `repos/tests/userland/build.sh` está
+gateado: por defecto sale rc=2 y solo compila/empaqueta con
+`KAVRION_ABI=linux` o `KAVRION_BUILD_LINUX_FIXTURES=1`. Al ejecutarse con el
+gate activo empaqueta `build/busybox` como `bin/busybox` cuando el binario está
+presente (no se versiona: `build/` está ignorado). La shell lo lanza con el builtin `bb` (`fork` +
 `execve("/bin/busybox", ["busybox", NULL], NULL)`) y espera con
 `wait4(WNOHANG)` + `sched_yield`; busybox sin argumentos imprime
 `BusyBox v1.35.0 ...`, el marcador que exige `interactive-smoke.py` con
@@ -122,8 +127,9 @@ el `SIGCHLD` pendiente, se despierta, ejecuta el handler de busybox, hace
 `sigreturn` y `wait4` cosecha el zombie. El flujo de `bb sh` ya no registra
 `sendfile` (40): `cat /hello.txt` copia con `sendfile`.
 
-`build.sh` instala además cada applet útil como symlink relativo a busybox
-(`bin/ls -> busybox`, `bin/cat -> busybox`, ...). `execve` resuelve esos
+Con el gate activo (`KAVRION_ABI=linux`), `build.sh` instala además cada applet
+útil como symlink relativo a busybox (`bin/ls -> busybox`, `bin/cat ->
+busybox`, ...). `execve` resuelve esos
 symlinks dentro del initramfs, así que `/bin/ls /` ejecuta de verdad el applet y
 busybox imprime el listado (`dev etc hello.txt motd tmp`). El camino corto
 `ls /` de ash sigue respondiendo `sh: ls: not found`: ash busca `ls` en el

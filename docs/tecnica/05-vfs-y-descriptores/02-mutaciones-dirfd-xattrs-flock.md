@@ -4,8 +4,11 @@
 
 ## Mutaciones, enlaces y metadatos
 
-`Metadata` (`repos/services/src/vfs/state.rs`) contiene `{ ino, mode, size, uid, gid, nlink, atime,
-mtime, ctime }`. `metadata_for(inode)` consulta los getters del trait
+`Metadata` (`repos/services/src/vfs/state.rs`) contiene `{ dev, rdev, ino, mode,
+size, uid, gid, nlink, atime, mtime, ctime }`; `dev`/`rdev` usan el
+empaquetado neutral `kernel_fs::vfs::device_number` y el perfil Linux los
+traduce a `st_dev`/`st_rdev` en `abi-linux/src/dispatch/fs/meta.rs`.
+`metadata_for(inode)` consulta los getters del trait
 `kernel_fs::vfs::Inode`; tmpfs los guarda en su `FileMeta` y overlay los delega
 en upper o lower, mientras que cpio, ext4, devfs y procfs conservan los
 defaults (`0/0/1/cero`).
@@ -14,7 +17,7 @@ El VFS expone las mutaciones locales que consume `xpm`:
 
 | Función | Comportamiento |
 |---|---|
-| `mkdir(path, mode)` | resuelve el padre y crea el directorio; `/` devuelve `-EEXIST` para que `mkdir -p /` funcione; `mode` se recorta a `0o7777` y no se aplica `umask` |
+| `mkdir(path, mode)` | resuelve el padre y crea el directorio; `/` devuelve `-EEXIST` para que `mkdir -p /` funcione; `mode` se recorta a `0o7777`; el `umask` lo aplica el adaptador Linux (`abi-linux/src/dispatch/fs/mod.rs`) antes de llamar al VFS |
 | `mknod(path, mode, dev)` | resuelve el padre y delega en `Inode::mknod`; tmpfs acepta `S_IFREG` (fichero vacío) y `S_IFIFO` y devuelve `-EOPNOTSUPP` para `S_IFCHR`/`S_IFBLK`/`S_IFSOCK`; overlay hereda `NotSupported` (`-ENOSYS`) y ext4 corta antes con `-EROFS`; el guard `RDONLY` se aplica en `mutable_parent` |
 | `rmdir(path)` / `unlink(path)` | delegan en `Vfs::rmdir`/`Vfs::unlink`; no pasan por el guard `RDONLY` del VFS y dependen del driver |
 | `symlink(target, link)` | crea un symlink en tmpfs; overlay lo crea en upper (y retira el whiteout) con copy-up del directorio padre; el target se copia tal cual (vacío, NUL o longitud > `MAX_PATH_LEN` -> `-EINVAL`) |

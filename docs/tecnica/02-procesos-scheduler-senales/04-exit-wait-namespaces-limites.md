@@ -4,9 +4,10 @@
 
 ## exit y wait4
 
-`exit(status)` marca el proceso actual como `Zombie`, guarda el wait status
-POSIX `(status & 0xff) << 8`, limpia su `Pending` y pone `SIGCHLD` pendiente en
-el padre (por PPID). Si el padre está `Blocked` en `rt_sigsuspend`, tiene
+`exit(status)` marca el proceso actual como `Zombie`, guarda el estado neutral
+`ProcessExitStatus::Exited { code }` (el truncado POSIX `(status & 0xff) << 8`
+se aplica en `abi-linux/src/dispatch/process.rs`), limpia su `Pending` y pone
+`SIGCHLD` pendiente en el padre (por PPID). Si el padre está `Blocked` en `rt_sigsuspend`, tiene
 handler real y `SIGCHLD` no está bloqueado, pasa a `Runnable`; también despierta
 un `Pending::SignalWait` de `rt_sigtimedwait` cuyo `mask` incluye `SIGCHLD`.
 Además, si el
@@ -56,7 +57,10 @@ contiene `Wait`, `WaitId`, `Vfork`, `ConsoleRead`, `SignalWait`, `Futex`,
 y `Flock`. Se vacía al reapear, en
 `exit`/muerte por señal y
 al reutilizar un
-slot en `fork`, para que un slot reutilizado no herede una espera.
+slot en `fork`, para que un slot reutilizado no herede una espera. Los servicios
+usan `ProcessExitStatus` neutral sin máscaras y hooks `WaitStatusWriter`/
+`WaitIdWriter`; la serialización POSIX/Linux del wait status y `siginfo_t` está
+en `abi-linux/src/dispatch/process.rs`.
 `complete_pending(slot, frame)` se llama después de `activate_target`
 (CR3/FS/GS del destino ya activos) y antes de `deliver_pending`. Para `Wait`:
 

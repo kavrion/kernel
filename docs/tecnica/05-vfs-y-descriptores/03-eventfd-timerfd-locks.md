@@ -5,10 +5,10 @@
 ## eventfd
 
 `eventfd` (284) y `eventfd2` (290) instalan un `FdObject::Eventfd(Arc<Eventfd>)`
-en el menor fd libre del slot del líder del grupo. `eventfd` equivale a
-`eventfd2` con `flags = 0`; `eventfd2` acepta `EFD_SEMAPHORE` (1),
-`EFD_NONBLOCK` (0o4000) y `EFD_CLOEXEC` (0o2000000), y cualquier otro bit
-devuelve `-EINVAL`. El descriptor es close-on-exec solo con `EFD_CLOEXEC`.
+en el menor fd libre del slot del líder del grupo. El servicio usa
+`EventfdFlags` neutral (`semaphore`/`nonblock`/`cloexec`); las constantes
+`EFD_*`, su validación y su traducción viven en `abi-linux/src/dispatch/misc.rs`.
+El descriptor es close-on-exec solo con `EFD_CLOEXEC`.
 
 El objeto guarda un contador `u64` bajo `SpinLock`, el flag `semaphore` y el
 flag `O_NONBLOCK` (mutable con `fcntl(F_SETFL)`). `dup`/`dup2`/`dup3`/`fork`

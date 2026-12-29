@@ -73,9 +73,12 @@ La mecánica de `poll`/`ppoll`/`epoll` y sus deadlines se detalla en
 ## ioctl, termios y terminal
 
 `ioctl` (16) atiende los descriptores de consola, los nodos devtmpfs
-`console`/`tty` y los PTY. El estado de la consola es global
-(`crate::console`); cada `PtyPair` guarda su propio `Termios`, `WinSize`, pgrp
-y sesión. Un fd de fichero normal devuelve `-ENOTTY` y uno cerrado `-EBADF`.
+`console`/`tty` clasificados con `Inode::is_terminal()` y los PTY. El modelo
+neutral de terminal (`TerminalConfig`, `WindowSize`, `ControlChar(s)`) vive
+en `repos/services/src/console/terminal.rs`; la traducción `termios`/`termios2`
+e ioctls Linux está en `repos/abi-linux/src/dispatch/io/console.rs`. El estado
+de la consola es global (`crate::console`); cada `PtyPair` guarda su propio
+`Termios`, `WinSize`, pgrp y sesión. Un fd de fichero normal devuelve `-ENOTTY` y uno cerrado `-EBADF`.
 
 `TIOCGWINSZ` (0x5413) escribe 8 bytes del `WinSize` real (24x80 por defecto) y
 `TIOCSWINSZ` (0x5414) lo reemplaza; si algún campo cambia, se encola `SIGWINCH`
@@ -152,8 +155,9 @@ alineación 8), con `Timespec` reexportado del contrato neutral:
 ```
 
 `vfs::Metadata` es el subconjunto portable
-`{ ino, mode, size, uid, gid, nlink, atime, mtime, ctime }` que produce
-`kernel-fs`. `stat_path(path)`:
+`{ dev, rdev, ino, mode, size, uid, gid, nlink, atime, mtime, ctime }` que
+produce `kernel-fs`; `dev`/`rdev` usan `kernel_fs::vfs::device_number`
+(`(major << 32) | minor`). `stat_path(path)`:
 
 1. rechaza el path vacío con `InvalidArgument` (`-EINVAL`);
 2. resuelve la ruta con `kernel_fs::path::resolve_at("/", path)` para las
@@ -192,8 +196,10 @@ rename de directorio o un cambio de montaje.
 `stat_to_abi(meta)` construye el `Stat`: `st_ino`, `st_mode` (tipo incluido),
 `st_size`, `st_nlink`/`st_uid`/`st_gid` y `st_atim`/`st_mtim`/`st_ctim` desde
 `Metadata`, `st_blksize = 4096`, `st_blocks = (size + 511) / 512`,
-`st_dev`/`st_rdev = 0` y `__unused` a cero. `statx_to_abi` aplica el mismo
-criterio a `stx_nlink`, `stx_uid`, `stx_gid` y los tres `stx_*time`. La
+`st_dev`/`st_rdev` traducidos desde `Metadata::dev`/`rdev` con
+`encode_linux_dev` (`abi-linux/src/dispatch/fs/meta.rs`) y `__unused` a cero.
+`statx_to_abi` aplica el mismo criterio a `stx_nlink`, `stx_uid`, `stx_gid` y
+los tres `stx_*time`. La
 escritura usa `user_slice_mut(size_of::<Stat>())` y
 `core::ptr::write_unaligned`, porque el buffer de usuario solo garantiza
 alineación a byte.

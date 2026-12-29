@@ -4,8 +4,8 @@
 
 ## Límites y heap
 
-Límites actuales: 512 descriptores por proceso, sin fds >= 512; los hilos usan
-la tabla del líder. `fcntl` modela `FD_CLOEXEC`, `F_DUPFD*` y `O_NONBLOCK` de
+Límites actuales: 4096 descriptores por proceso (`FD_MAX`), sin fds >= 4096;
+los hilos usan la tabla del líder. `fcntl` modela `FD_CLOEXEC`, `F_DUPFD*` y `O_NONBLOCK` de
 pipes, PTY, eventfd y sockets de red, y valida `F_GETLK`/`F_SETLK`/`F_SETLKW`
 como no-op sin conflictos POSIX; `flock` cubre `SH`/`EX`/`UN`/`NB` con bloqueo real, pero no
 hay leases ni flags avanzados.
@@ -24,7 +24,9 @@ también cross-slot: sockets, pipes y ficheros mantienen opciones, `accept`/
 aplican con las credenciales del proceso (puente en `repos/services/src/vfs/permissions.rs`),
 en `open(2)` y en mutaciones por ruta; los descriptores regulares ya abiertos
 conservan su modo de acceso tras un `fchmod(0)` (patrón SHM de Wayland:
-`fchmod(fd,0)` + `ftruncate`), aunque el `umask` sigue sin aplicarse; y el
+`fchmod(fd,0)` + `ftruncate`); el `umask` se aplica en el adaptador Linux
+(`abi-linux/src/dispatch/fs/mod.rs`; servicios parte de `DEFAULT_UMASK = 0` y
+el perfil Linux instala `0o022`); y el
 page cache se usa en mappings file-backed y en `fd_read`/`fd_pread` de ficheros
 regulares con `cache_id` (tmpfs, ext4, CpioFs) por debajo de 128 KiB; las
 lecturas de `>= LARGE_READ_BYPASS` (128 KiB) van directas a `Inode::read` sin
@@ -75,10 +77,13 @@ soportado. Los límites de terminal y de IPC están en
 ## Deuda de modularización
 
 `repos/services/src/fd/` está dividido en `table`, `mount`, `ops/`, `char`,
-`dirent`, `dup`, `wrappers`, `pipe`, `fifo`, `poll`, `epoll`, `eventfd`,
-`timerfd`, `flock`, `inotify` y `tests`; `repos/fs/src` dividió el overlay en
+`dup`, `wrappers`, `pipe`, `fifo`, `poll`, `epoll`, `eventfd`, `timerfd`,
+`flock`, `inotify`, `signalfd`, `namespace`, `pidfd`, `dma_buf`, `range` y
+`tests` (no existe `fd/dirent.rs`: el wire `getdents`/`dirent` está en
+`abi-linux/src/dispatch/fs/io.rs`); `repos/fs/src` dividió el overlay en
 `overlay/{copy,links,xattr}.rs` y devtmpfs en
-`devfs/{mod,block,nodes,links,catalog}.rs`. F4.1 añadió
+`devfs/{mod,block,nodes,links,catalog}.rs` con `catalog.rs` neutral vacío.
+F4.1 añadió
 `repos/services/src/drm/` y `repos/services/src/process/mm_device.rs`; el
 bloque F6 dividió DRM en
 `repos/services/src/drm/{backend,backend/*,file,file/*,props,events}.rs` con el
@@ -89,9 +94,12 @@ dispatcher Linux en `repos/abi-linux/src/dispatch/io/drm/`, la entrada en
 `repos/services/src/process/mm/mremap.rs` añade 702 líneas al dominio mm.
 `repos/services/src/fd/inotify.rs` tiene 786 líneas. El VFS de servicios quedó
 partido en `repos/services/src/vfs/{mod,state,mount,path,mutate,permissions,namespace,security,tests}.rs`
+con `state/test_support.rs` para el catálogo de nodos Linux solo de test
 (`namespace.rs` implementa namespaces de montaje por proceso y `security.rs`
-almacena `security.capability` y magics de namespace); `repos/fs/src` separa VFS/mount/tmpfs
-en carpetas. Los conteos de líneas son del corte en que se midió la deuda.
+gestiona xattrs gestionados por nombre/hook y magics de namespace, sin el
+literal `security.capability`, que vive en `abi-linux/src/security_uapi/`);
+`repos/fs/src` separa VFS/mount/tmpfs en carpetas. Los conteos de líneas son
+del corte en que se midió la deuda.
 Siguen por encima `repos/abi-linux/src/dispatch/io.rs` (~884),
 `repos/abi-linux/src/dispatch/fs/` (~918), `repos/services/src/fd/tests.rs`
 (~1.1k) y `repos/abi-linux/src/dispatch/tests.rs`;

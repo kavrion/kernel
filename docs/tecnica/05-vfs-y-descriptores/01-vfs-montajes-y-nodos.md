@@ -9,38 +9,47 @@ El módulo `vfs` mantiene el registro de mounts y delega los descriptores en
 
 ```text
 VFS: SpinLock<Vfs>                        registro de mounts (kernel-fs)
-FD_TABLES: SpinLock<[Option<Box<FdTable>>; 256]>  una tabla de 512 fds en heap por slot
-FdTable { slots: [Option<FdSlot>; 512] }
+FD_TABLES: SpinLock<[Option<Box<FdTable>>; MAX_PROCESSES=2048]>
+FdTable { slots: [Option<FdSlot>; FD_MAX=4096] }   tabla en heap por slot
 FdSlot { object: Arc<SpinLock<FdObject>>, cloexec: bool }
 FdObject = Console { read, write } | File(FileObject) | CharDevice(CharObject)
          | PipeRead(Arc<PipeReadEnd>) | PipeWrite(Arc<PipeWriteEnd>)
          | PipeDual(Arc<PipeDualEnd>)
          | PtyMaster(PtyEnd) | PtySlave(PtyEnd) | Epoll(Arc<EpollState>)
          | Eventfd(Arc<Eventfd>) | Timerfd(Arc<Timerfd>) | Socket(Arc<NetSocket>)
-         | FsContext(FsContext) | Mount(MountFd)
+         | FsContext(FsContext) | Mount(MountFd) | Namespace(NamespaceFd)
 FileObject { file: Box<dyn File>, path: Option<String>, flock_owner: Option<u64>,
              flock_key: Option<CacheId>, mountinfo_seen: u64 }
 ```
 
 La implementación de servicios vive en `repos/services/src/fd/`: `table.rs`
-(objetos, tabla y helpers), `ops/` (init/copy/close/open/read/write/lseek/
-getdents/stat/dup/cloexec, `fd_dir_path`, `fd_flock_target`), `mount.rs`
-(`FsContext`/`MountFd` y la API nueva de montaje), `pipe.rs` (buffer y
+(objetos, tabla, `SealSet`/`SealCodec` y helpers), `ops/` (init/copy/close/open/
+read/write/lseek/stat/dup/cloexec, `fd_dir_path`, `fd_flock_target`), `mount.rs`
+(`FsContext`/`MountFd` y la API nueva de montaje), `char.rs` (`fd_block_device`),
+`namespace.rs` (`NamespaceKind`, `fd_setns`), `pipe.rs` (buffer y
 extremos), `fifo.rs` (registro de FIFOs con nombre), `poll.rs` (readiness),
-`epoll.rs` (intereses y recogida), `eventfd.rs` (contador y wake), `timerfd.rs`
-(expiraciones monótonas), `flock.rs` (tabla global de advisory locks) y
-`tests.rs` (host). `mod.rs` solo declara, re-exporta y documenta el orden de
-locks. Las syscalls de xattrs y `flock` viven en el dispatcher Linux
-(`repos/abi-linux/src/dispatch/xattr.rs` y `dispatch/flock.rs`); la resolución
-`*at` en `repos/abi-linux/src/dispatch/fs/mod.rs`.
+`epoll.rs` (intereses y recogida), `eventfd.rs` (`EventfdFlags`, contador y
+wake), `timerfd.rs` (expiraciones monótonas), `flock.rs` (tabla global de
+advisory locks) y `tests.rs` (host). `mod.rs` solo declara, re-exporta y
+documenta el orden de locks. Las syscalls de xattrs y `flock` viven en el
+dispatcher Linux (`repos/abi-linux/src/dispatch/xattr.rs` y `dispatch/flock.rs`);
+la resolución `*at` en `repos/abi-linux/src/dispatch/fs/mod.rs`; el empaquetado
+`getdents`/`dirent` está en `abi-linux/src/dispatch/fs/io.rs` (no existe
+`fd/dirent.rs` en services).
 
 `vfs::init()` es idempotente (`kernel_core::sync::Once`): monta un `Tmpfs` en
-`/`, crea `/etc`, `/tmp`, `/bin`, `/overlay`, `/persist` y `/host`, monta el
-devtmpfs estático en `/dev`, deja `/proc` y `/mnt` como targets para los
-montajes bajo demanda y monta la demo overlay de `/overlay` (lower tmpfs con
-`hello.txt` y `dir/a`, upper/work tmpfs) con `OverlayFs::new`; el resultado se
-registra como
-`kernel: overlay ok` o `kernel: overlay error`. Antes del primer montaje
+`/` (modo raíz neutral `TMPFS_DEFAULT_ROOT_MODE = 0o755`), crea el layout
+neutral (`/etc`, `/tmp`, `/run`, `/bin`, `/overlay`, `/persist`, `/usr`, `/lib`,
+`/lib64`, `/host`), monta el devtmpfs estático en `/dev`, deja `/proc` y `/mnt`
+como targets para los montajes bajo demanda y monta la demo overlay de
+`/overlay` (lower tmpfs con `hello.txt` y `dir/a`, upper/work tmpfs) con
+`OverlayFs::new`; el resultado se registra como `kernel: overlay ok` o
+`kernel: overlay error`. El layout Linux de arranque (dirs `/proc`, `/sys/fs/cgroup`,
+applets, etc.), el montaje de FS virtuales y la inyección `mode=1777` en tmpfs
+se instalan con `vfs::set_root_layout_hook`/`set_virtual_mount_hook` desde
+`abi-linux/src/dispatch/fs/mount.rs`; el catálogo de nodos Linux de host de
+tests vive en `services/src/vfs/state/test_support.rs` (producción vacía).
+Antes del primer montaje
 instala los callbacks de consola de devtmpfs (`write` hacia
 `EARLY_CONSOLE`, `read` hacia `syscall::console_read`, que envuelve
 `serial_read`); si la instalación falla se registra
@@ -96,9 +105,13 @@ reenvía a `BlockDevice` mediante
 `truncate` devuelve `EROFS`. El nombre debe ser no vacío, de un solo
 componente, sin NUL y de como mucho 255 bytes (`NAME_MAX`); no puede coincidir
 con `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx` ni
-`pts`. No hay eventos hotplug ni `uevent`: el registro cambia el árbol de forma
-inmediata pero el kernel no notifica a userland. Tampoco hay números de
-dispositivo reales (`st_dev`/`st_rdev` siguen en 0).
+`pts`. No hay eventos hotplug ni `uevent` en el contenedor neutral: el registro
+cambia el árbol de forma inmediata y la vista Linux de `/sys`/devfs publica sus
+eventos. Los números de dispositivo fijos/dinámicos se consultan con
+`fixed_device_numbers`/`char_device_numbers`/`block_device_numbers`, y
+`stat`/`statx` de Linux codifican `st_dev`/`st_rdev` desde el empaquetado
+neutral `kernel_fs::vfs::device_number` mediante `encode_linux_dev` de
+`abi-linux/src/dispatch/fs/meta.rs`.
 
 ### Nodos de carácter dinámicos y `/dev/dri/card0`
 
@@ -130,11 +143,17 @@ nodo dinámico, el descriptor pasa a ser `FdObject::CharDevice(CharObject)` y
 por fichero. `fstat` conserva el inodo y el modo capturados al abrir.
 
 El arranque llama a `kernel::drm::init()` tras montar el VFS. Registra
-`dri/card0` (major 226, minor 0) y `dri/renderD128` (major 226, minor 128) con
-un backend DRM de memoria o virtio-gpu; los nodos sólo existen después de esa
-llamada y comparten el mismo backend. `renderD128` nunca es master (modeset,
-master y auth devuelven `EACCES`; solo core/GEM/dumb/ADDFB están en su
-allowlist). Varios fds y `dup`/`fork` comparten el backend. `repos/services/src/drm`
+`dri/card0` (major 226, minor 0 por defecto) y `dri/renderD128` (major 226,
+minor 128 por defecto) con un backend DRM de memoria o virtio-gpu; los nodos
+sólo existen después de esa llamada y comparten el mismo backend. Los números
+de nodo son configurables con `drm::set_node_numbers` y el perfil Linux los
+instala desde `abi-linux/src/dispatch/io/drm/mod.rs`; master/auth, permisos de
+render y revocación por VT viven en `abi-linux/src/dispatch/io/drm/master.rs`
+con hooks neutrales de open/close/VT de `DrmFile`. `renderD128` nunca es master
+(modeset, master y auth devuelven `EACCES`; solo core/GEM/dumb/ADDFB están en
+su allowlist). Varios fds y `dup`/`fork` comparten el backend. Las rutas
+`dri/card0`/`dri/renderD128` y el formateo sysfs de conectores/DPMS siguen en
+`repos/services/src/drm/` (residual documentado). `repos/services/src/drm`
 divide la implementación en backend (`backend.rs` + `backend/*`: dumb buffers
 en frames contiguos, handles GEM/FLINK/OPEN con refcounts, propiedades/blobs y
 validación atómica), estado por descriptor (`file.rs` + `file/{handles,modeset}.rs`),
@@ -251,9 +270,13 @@ devuelve `NotFound`. El adaptador `OverlayBackingInode` normaliza
 xattrs no soportado como lista vacía. Los logs son `kernel: persist overlay ok`,
 `kernel: persist overlay error` o `kernel: persist overlay none`.
 `vfs::umount(target)` delega en `Vfs::umount`; `vfs::umount_with_flags` aplica
-`MNT_DETACH`. El montaje de `proc` adjunta el backend real de `/proc` cuando
-está instalado y conserva el árbol estático de respaldo en caso contrario (ver
-documentación de `kernel-fs`).
+`MNT_DETACH` y `vfs::set_unmount_hook` permite al adaptador Linux limpiar
+cgroup/fscontext. El montaje de `proc`/`sysfs`/`cgroup2`/`devpts`/`devtmpfs`
+lo resuelven los hooks neutrales (`set_virtual_mount_hook`,
+`set_mount_authorization_hook`, `set_mknod_authorization_hook`,
+`set_capability_gate_hook`) implementados en `abi-linux/src/dispatch/fs/mount.rs`;
+las vistas Linux completas viven en `abi-linux/src/linux_views/` y los
+contenedores/fallbacks neutrales de `kernel-fs` quedan vacíos o mínimos.
 
 
 ### API nueva de montaje

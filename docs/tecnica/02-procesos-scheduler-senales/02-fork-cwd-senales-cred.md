@@ -155,11 +155,12 @@ estuviera bloqueado.
 - La consola y el esclavo PTY aplican `ISIG` y las reglas de job control; el
   detalle de bytes de control, `SIGTTIN`/`SIGTTOU`, `TOSTOP` y terminal de
   control está en `04-ipc-terminal-proc.md`.
-- `umask` (95) guarda `mask as u32` en el proceso (inicial `0o022`) y devuelve
-  la anterior. El valor se conserva en `fork` y `execve`, y `syscall/fs` lo
-  aplica a `open(O_CREAT)`/`creat`, `mkdir`/`mkdirat` y `mknod`/`mknodat`
-  (`mode & 0o7777 & !umask` salvo los bits de tipo de `mknod`, que se
-  conservan); `chmod` no lo aplica.
+- `umask` (95) guarda `mask as u32` en el proceso y devuelve la anterior; el
+  servicio neutral arranca con `DEFAULT_UMASK = 0` y el perfil Linux instala
+  `0o022` con `set_default_umask`. El valor se conserva en `fork` y `execve`,
+  y `abi-linux/src/dispatch/fs` lo aplica a `open(O_CREAT)`/`creat`,
+  `mkdir`/`mkdirat` y `mknod`/`mknodat` (`mode & 0o7777 & !umask` salvo los
+  bits de tipo de `mknod`, que se conservan); `chmod` no lo aplica.
 - Cada proceso guarda `pgid` y `sid`; PID 1 arranca en 1/1, `fork` los hereda
   y `execve` los conserva. `getpgrp`/`getpgid`/`getsid` consultan la tabla y
   `setpgid`/`setsid` los actualizan; `setpgid` repetido es no-op y `setsid`
@@ -179,11 +180,16 @@ ejecutar el handler o terminar; no hay `SA_RESTART`.
 
 ## Credenciales y capabilities
 
-`repos/services/src/process/cred.rs` modela la identidad POSIX y los capability sets Linux
-por slot. `Credentials` es `Copy` y sin asignación: IDs real/efectivo/salvado
-(`uid`/`euid`/`suid` y `gid`/`egid`/`sgid`), IDs de filesystem
+`repos/services/src/process/cred.rs` modela la identidad POSIX neutral y los
+capability sets por slot. `Credentials` es `Copy` y sin asignación: IDs
+real/efectivo/salvado (`uid`/`euid`/`suid` y `gid`/`egid`/`sgid`), IDs de filesystem
 (`fsuid`/`fsgid`), hasta `MAX_GROUPS = 32` grupos suplementarios con
-`ngroups`, el flag `keepcaps` y `securebits`. `CapabilitySets` guarda los
+`ngroups`, el flag `keepcaps` y `securebits`. Las transiciones Linux
+(`apply_setuid`/`apply_setgid`/`apply_setreuid`/`apply_setregid`/
+`apply_setresuid`/`apply_setresgid`/`apply_setfsuid`/`apply_setfsgid` y los
+fixups de capabilities) ya no viven en services: están en el trait
+`CredentialTransitions` de `repos/abi-linux/src/dispatch/cred.rs`.
+`CapabilitySets` guarda los
 cinco conjuntos de 64 bits (effective, permitted, inheritable, ambient y
 bounding); `ALL_KNOWN = (1 << 41) - 1` cubre `CAP_LAST_CAP = 40` y
 `root()` los llena en bounding/permitted/effective, dejando inheritable y
@@ -229,14 +235,16 @@ ambient vacíos.
   pueden limpiar y un cambio exige `CAP_SETPCAP`). En este modelo `keepcaps`
   y `SECBIT_KEEP_CAPS` son campos separados, a diferencia del único bit
   Linux. Los no-ops históricos se conservan.
-- Las transiciones viven en `Credentials`: `apply_setuid`/`apply_setgid`
+- Las transiciones Linux viven en `abi-linux/src/dispatch/cred.rs`
+  (`CredentialTransitions`): `apply_setuid`/`apply_setgid`
   (real/efectivo/salvado con privilegio; solo el efectivo si el ID coincide
   con real/efectivo/salvado), `apply_setreuid`/`apply_setregid` y
   `apply_setresuid`/`apply_setresgid` (sentinel `None` para `-1`, reglas
   Linux y actualización del salvado), `apply_setfsuid`/`apply_setfsgid`
-  (siempre devuelven el ID anterior y nunca fallan por permisos) y
-  `after_exec`. `syscall/cred.rs` solo decodifica los argumentos, copia la
-  lista de grupos con los helpers de usuario y guarda el resultado.
+  (siempre devuelven el ID anterior y nunca fallan por permisos); services
+  conserva el modelo neutral y los helpers de copies/capabilities.
+  El dispatch de credenciales decodifica los argumentos, copia la lista de
+  grupos con los helpers de usuario y guarda el resultado.
 - Fixup de capabilities en cambios de UID: se omite con
   `SECBIT_NO_SETUID_FIXUP`; si `uid` o `euid` dejan 0 se limpian permitted y
   effective salvo `keepcaps`/`SECBIT_KEEP_CAPS`; si `euid` deja 0 se limpia
@@ -250,9 +258,12 @@ ambient vacíos.
   conserva su propia copia, de modo que una actualización solo afecta al slot
   seleccionado, y la lista de grupos se limita a 32 para mantener el tipo
   `Copy`. Las syscalls de identidad actualizan solo al llamante.
-- En un `execve` correcto se leen `security.capability` y los bits
-  setuid/setgid del ejecutable (`process/file_caps.rs`) y se aplican las reglas
-  Linux: setuid/setgid ignoran file capabilities; una file capability que eleva
+- En un `execve` correcto, a través de los hooks neutrales
+  `FilePrivilegeReader`/`ExecPolicyHook`, se leen las marcas de privilegio del
+  ejecutable (`process/file_caps.rs`) y el adaptador Linux
+  (`abi-linux/src/security_uapi/`) aporta la lectura de `security.capability` y
+  los bits setuid/setgid aplicando las reglas Linux: setuid/setgid ignoran file
+  capabilities; una file capability que eleva
   `permitted` limpia ambient salvo que `no_new_privs` la suprima; sin file
   capabilities se conserva el atajo de root (`euid == 0` y no
   `SECBIT_NOROOT` deja permitted/effective = bounding | ambient). También se

@@ -7,17 +7,19 @@ Propósito, flujo de arranque y contrato de syscalls Linux x86_64 del crate
 > (2026-12-29):** el código físico de los módulos de servicio citados aquí
 > (`acpi`, `iommu`, `kma`, `virtio_blk`, `virtio_rng`, `virtio_net`,
 > `virtio_9p`, `net`, `console`, `process`, `vfs`, `fd`, etc.) vive en
-> `repos/services/src/` (`kernel-services`, 705 tests) y se reexporta desde
+> `repos/services/src/` (`kernel-services`, 703 tests) y se reexporta desde
 > `kernel`; el dispatcher Linux (`src/dispatch/`, más de 130 archivos `.rs`),
 > `src/seccomp/`, `src/signal_frame.rs`, `src/security_uapi/`,
 > `src/linux_views/` (`proc`, `sysfs`, `cgroup2`, `devfs`, `devpts`, `kmsg`,
-> `uapi`) y `src/user_runtime/` viven en `repos/abi-linux` (773 tests = 50
-> contrato + 723 adaptador) tras la feature `kernel-adapter` y solo se enlazan
+> `uapi`) y `src/user_runtime/` viven en `repos/abi-linux` (811 tests = 50
+> contrato + 761 adaptador) tras la feature `kernel-adapter` y solo se enlazan
 > en `kernel` con `--features abi-linux` (perfil Arch-compat), donde `init.rs`
-> llama a `linux_entry::install()`, `install_kernel_hooks()` y
+> llama a `linux_entry::install()`, `install_kernel_hooks()` (incluye
+> `io::install_device_policy()` y hooks de red/exec/FS/VFS) y
 > `linux_views::install()`. El build por defecto es native-only: `init.rs`
 > ejecuta `src/native.rs` (init nativo KNA-1 en contexto kernel) e instala
-> `SyscallEntryLayout::NEUTRAL` y `WriteExecutePolicy::Strict`. El dispatcher
+> `SyscallEntryLayout::NEUTRAL` y `WriteExecutePolicy::Strict`; `AllowUser`
+> solo lo instala `abi-linux/src/linux_entry.rs`. El dispatcher
 > nativo KNA-1 está en `repos/kernel/src/abi.rs` (VERSION/EXIT/YIELD/TASK_SELF/
 > CONSOLE_WRITE/TIME_*/HANDLE_*/CHANNEL_*/EVENT_WAIT/VM_*/FS_*/TIMER_*; solo
 > `TASK_SPAWN` reservado `NotSupported`) y usa la cache `CURRENT_ABI`.
