@@ -11,8 +11,8 @@ está en [tecnica/06-virtio.md](tecnica/06-virtio.md), con una subpágina por
 driver ([blk](tecnica/06-virtio/01-blk.md), [rng](tecnica/06-virtio/02-rng.md),
 [9p](tecnica/06-virtio/03-9p.md), [net](tecnica/06-virtio/04-net.md) y
 [gpu](tecnica/06-virtio/05-gpu.md)), en
-[kernel-fs/docs/README.md](../../fs/docs/README.md) y en
-[kernel-net/docs/README.md](../../net/docs/README.md). La deuda de red
+[repos/fs/docs/README.md](../../fs/docs/README.md) y en
+[repos/net/docs/README.md](../../net/docs/README.md). La deuda de red
 vive en [tecnica/08-proximos-pasos.md](tecnica/08-proximos-pasos.md).
 
 ## ACPI y DMAR (F5)
@@ -41,7 +41,7 @@ según la revisión y valida cada tabla con `read_table` (cabecera, longitud
   tables y un SLPT identidad de 48 bits con hojas de 4 KiB/2 MiB, programa
   `RTADDR`/`SRTP`/`TE` y espera `TES`; los logs son `kernel: iommu remap ok
   unit=N domain=0 ranges=N faults=0` o `kernel: iommu remap error <tag>`.
-  `kernel-drivers/src/vtd.rs` expone además fault records, `disable`,
+  `repos/drivers/src/vtd.rs` expone además fault records, `disable`,
   invalidación IOTLB por QI e interrupt remapping (IRTE/IRTA/IRE) cuando
   `CAP.CM` está activo (QEMU `caching-mode=on`); `iommu-ir-smoke.py` lo valida.
   e1000e/NVMe/xHCI reciben dominios por BDF con SLPT identidad; el aislamiento
@@ -58,15 +58,15 @@ a la matriz. `nvme-smoke.py` acepta `IOMMU_DEV=1` y la matriz ejecuta el paso
 
 ## AML, poweroff y MSI-X (cierre F5)
 
-`kernel-drivers/src/acpi/aml.rs` implementa el subconjunto AML usado por el
+`repos/drivers/src/acpi/aml.rs` implementa el subconjunto AML usado por el
 arranque: parser acotado, namespace, objetos y evaluador con `Return`,
 `If`/`Else`, `While`, locales, argumentos y aritmética/lógica. `\_S5` alimenta
-`kernel/src/acpi.rs::poweroff`, que escribe `SLP_TYP|SLP_EN` en PM1a/PM1b; el
+`repos/services/src/acpi.rs::poweroff`, que escribe `SLP_TYP|SLP_EN` en PM1a/PM1b; el
 `reboot(2)` de Linux (169) expone poweroff/restart/halt y el builtin
 `poweroff` del userland lo usa. `aml-poweroff-smoke.py` exige `s5=yes` y que
 QEMU termine.
 
-`kernel-drivers/src/pci/msix.rs` decodifica la capability, valida tabla/PBA
+`repos/drivers/src/pci/msix.rs` decodifica la capability, valida tabla/PBA
 contra los BARs y programa entradas con accesos de 32 bits. e1000e enciende
 MSI-X (tabla en BAR3, vector 0x50, IVAR/EIAC/IAME) y el kernel registra el
 handler en `arch/x86_64/msi.rs`; el smoke exige `kernel: e1000e msix=1` y
@@ -193,7 +193,7 @@ Limitaciones: el ext4 RW de `kernel-fs` no tiene journal replay; la caché de
 bloques es directa y acotada a 2 MiB (read-ahead de 32 KiB) y la de inodos solo
 mantiene slots de handles vivos, sin dentry cache. El auto-mount usa un solo
 dispositivo y una sola imagen, aunque `mount -t ext4` puede montar otra fuente
-registrada. El overlay es un driver aparte (`kernel-fs/src/overlay.rs` y
+registrada. El overlay es un driver aparte (`repos/fs/src/overlay.rs` y
 `overlay/{copy,links,xattr}.rs`), no una capa sobre ext4. El smoke
 `repos/tests/qemu/ext4-smoke.py` crea una imagen real de 16 MiB con
 `mkfs.ext4 -d` y verifica `hello.txt`/`subdir` y `cat /mnt/hello.txt`.
@@ -203,7 +203,7 @@ registrada. El overlay es un driver aparte (`kernel-fs/src/overlay.rs` y
 `virtio_9p::init()` busca el dispositivo legacy `1AF4:1009` (el moderno
 `1AF4:1049` se rechaza), negocia `F_MOUNT_TAG`, lee el tag del device config y
 publica una cola split de 7 páginas DMA con dos descriptores (request y
-response) en polling. `kernel-fs::NinePFs` implementa el cliente 9P2000.L
+response) en polling. `kernel_fs::NinePFs` implementa el cliente 9P2000.L
 read-write en `ninep.rs` (fachada), `ninep/proto.rs` (mensajes, reader/writer y
 fids temporales) y `ninep/inode.rs` (`NinePInode`). Cubre
 `Tversion`/`Tattach`/`Twalk`/`Tlopen`/`Tread`/`Treaddir`/`Tgetattr`/`Tclunk` y
@@ -295,7 +295,7 @@ registra `kernel: virtio-net mac=...`, `kernel: virtio-net none` o
 `kernel: virtio-net error`; nunca bloquea el arranque.
 
 El fallback F5 es Intel 82574L (`e1000e`, `8086:10d3/10f6/150c`).
-`e1000e::init()` (en `src/e1000e.rs`) solo se ejecuta cuando virtio-net
+`e1000e::init()` (en `repos/services/src/e1000e.rs`) solo se ejecuta cuando virtio-net
 devolvió `Ok(None)`: escanea el bus 0 con `LegacyPciConfig`, exige BAR0 de
 memoria de 128 KiB, activa `COMMAND.MEMORY|BUS_MASTER` antes de tocar el
 dispositivo, mapea la BAR con `ActivePageTablesMapper`/`MmioRegion`, reserva 17
@@ -333,7 +333,7 @@ identifica el driver activo; `kernel: net ok` indica pila publicada,
 falló. La pila (en `kernel-net`)
 resuelve ARP, responde ICMP echo y ofrece sockets ICMP ping/raw (id/checksum
 en ping, cabecera IP en raw, loopback local), mantiene colas UDP de 16 datagramas/64 KiB y
-conexiones TCP activas y pasivas; `kernel/src/net.rs` añade `UdpSocket`/
+conexiones TCP activas y pasivas; `repos/services/src/net.rs` añade `UdpSocket`/
 `TcpSocket`/`NetSocket`, puerto efímero, peer, listeners, handles aceptados y
 `Drop` que libera el puerto/handle.
 
@@ -405,7 +405,7 @@ está en `docs/tecnica/08-proximos-pasos.md`.
 
 ## F6: netlink de uevents y coherencia del used ring
 
-`kernel-net::netlink` mantiene una cola acotada por socket (64 mensajes/64 KiB),
+`kernel_net::netlink` mantiene una cola acotada por socket (64 mensajes/64 KiB),
 un registro global `Weak` por `(protocolo, pid)` con poda en `Drop`, autobind,
 `EADDRINUSE` y envío usuario-usuario no bloqueante (`send_message`): unicast por
 `nl_pid` (`-ECONNREFUSED` si el destino no existe o se cerró, `-EAGAIN` si su
@@ -416,7 +416,7 @@ entrega los uevent del kernel **solo** al grupo 1 con `source_pid = 0`,
 `source_groups = 1` y credenciales 0/0/0; el grupo 2 transporta los eventos
 procesados que envían manager/worker y `libudev` (contrastado con systemd 262:
 manager en grupo 1, worker en grupo 0 para unicast, monitor libudev en grupo
-2). Al hacer bind con grupo 1, `repos/services/src/net/uevent.rs` reproduce el
+2). Al hacer bind con grupo 1, `repos/abi-linux/src/dispatch/net/netlink/uevent.rs` reproduce el
 inventario de devfs (block, char dinámicos, tty y red) como eventos `add` con
 DEVPATH `/devices/virtual/...`; `recvfrom`/`recvmsg` escriben el `sockaddr_nl`
 real de origen y `recvmsg` entrega `SCM_CREDENTIALS` (`struct ucred`
@@ -436,7 +436,7 @@ misma referencia compartida del `FdObject` (también cross-slot) con
 `CAP_NET_ADMIN` y `SOL_NETLINK` ADD/DROP/LIST_MEMBERSHIPS, con `IFINDEX` también en el snapshot
 `KOBJECT_UEVENT` y en `/sys/class/net/*/uevent`.
 `ROUTE` comparte bind/cola/entrega usuario-usuario y el kernel instala un
-`RouteProvider` (`kernel/src/net/route.rs`) con inventario de `lo` (ifindex 1,
+`RouteProvider` (`repos/services/src/net/route.rs`) con inventario de `lo` (ifindex 1,
 `ARPHRD_LOOPBACK`), la interfaz activa (`eth0`, ifindex 2), direcciones, rutas
 derivadas de la configuración de arranque (subred y default) y vecinos de la
 caché ARP: `RTM_GETLINK`/`GETADDR`/`GETROUTE`/`GETNEIGH` responden con
@@ -464,7 +464,7 @@ En sysfs, `/sys/class/net/lo` y `/sys/class/net/eth0` publican `INTERFACE` e
 incluye también `IFINDEX` para `lo` y la interfaz activa.
 
 La lectura de `used.idx` del virtqueue legacy pasó a ser una carga de 16 bits
-alineada en `kernel-core::dma`; la lectura byte a byte se conserva solo para
+alineada en `kernel_core::dma`; la lectura byte a byte se conserva solo para
 offsets impares. La ruta alineada no emite fences por iteración: los llamadores
 ejecutan `fence(SeqCst)` al observar el cambio (o tras el bucle), de modo que el
 polling no paga dos `mfence` por vuelta. Esto elimina el tear que corrompía

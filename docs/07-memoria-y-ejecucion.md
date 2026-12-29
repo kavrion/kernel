@@ -140,7 +140,7 @@ cada hoja `SHARED`; un `mprotect` a RW sobre un mapeo privado pinned copia la
 página a un frame privado y suelta el pin, mientras que sobre un `MAP_SHARED`
 de tmpfs conserva el pin y el PTE `SHARED`. No hay COW; los mapeos anónimos y los privados de fichero son bajo demanda con ventana secuencial adaptativa.
 
-La page cache (`src/page_cache.rs`) indexa `PageBuf` de 4 KiB alineados por
+La page cache (`repos/services/src/page_cache.rs`) indexa `PageBuf` de 4 KiB alineados por
 `(fs_id, ino, página)` en slabs alineados de 4 páginas (16 KiB) con mapa de
 bits de ranuras libres y un pool por cache que reutiliza huecos antes de crear
 otro slab y libera los slabs vacíos; el tamaño pequeño evita exigir bloques

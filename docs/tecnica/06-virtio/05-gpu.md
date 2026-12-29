@@ -12,13 +12,13 @@ virtio-gpu y los ioctls, `mmap` y el ciclo de vida de `DrmFile` no cambian.
 
 Piezas nuevas:
 
-- `kernel/src/mmio_mapper.rs`: implementación de `MmioMapper` sobre las tablas
+- `repos/services/src/mmio_mapper.rs`: implementación de `MmioMapper` sobre las tablas
   de páginas activas.
-- `kernel/src/virtio_gpu.rs`: sondeo PCI/capabilities, layout DMA, adaptador
+- `repos/services/src/virtio_gpu.rs`: sondeo PCI/capabilities, layout DMA, adaptador
   `GpuQueue` y transporte moderno.
-- `kernel/src/drm/backend/ops.rs`: seam `DrmBackendOps` que implementan el
+- `repos/services/src/drm/backend/ops.rs`: seam `DrmBackendOps` que implementan el
   backend de memoria y el de virtio-gpu.
-- `kernel/src/drm/virtio.rs`: backend DRM sobre `VirtioGpu2D`.
+- `repos/services/src/drm/virtio.rs`: backend DRM sobre `VirtioGpu2D`.
 
 ## Mapeo MMIO
 
@@ -103,8 +103,10 @@ memoria.
 ## DRM/KMS extendido (2026-12-15)
 
 Sobre el contrato de F4.1 se añadieron los ioctls y la validación que usan
-libdrm/wlroots/Mesa (ver `kernel/src/drm/{events,props}.rs`, `backend/{gem,props,atomic}.rs`,
-`file/{handles,modeset}.rs` e `ioctl/*`):
+libdrm/wlroots/Mesa (ver `repos/services/src/drm/{events,props}.rs`,
+`repos/services/src/drm/backend/{gem,props,atomic}.rs`,
+`repos/services/src/drm/file/{handles,modeset}.rs` y el dispatcher Linux en
+`repos/abi-linux/src/dispatch/io/drm/`):
 
 - **Nodos:** `/dev/dri/card0` (226:0, master posible) y `/dev/dri/renderD128`
   (226:128, nunca master). Ambos comparten el backend; el render node solo
@@ -166,9 +168,9 @@ libdrm/wlroots/Mesa (ver `kernel/src/drm/{events,props}.rs`, `backend/{gem,props
 
 La integración con el nodo `/dev/dri/card0`, los ioctls DRM y los nodos de
 carácter están en
-[05 — VFS y descriptores](../05-vfs-y-descriptores.md#nodos-de-carácter-dinámicos-y-devdricard0);
+[05 — VFS y descriptores](../05-vfs-y-descriptores/01-vfs-montajes-y-nodos.md#nodos-de-carácter-dinámicos-y-devdricard0);
 la tabla de módulos del crate, en
-[03 — arquitectura](../../03-arquitectura.md#módulos).
+[03 — arquitectura](../../03-arquitectura.md#módulos-propios-de-kernel).
 
 ## Escritorio, VT y GOP (2026-12-19)
 

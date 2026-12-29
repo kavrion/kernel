@@ -173,7 +173,7 @@ xattrs; el rename de directorios sigue devolviendo `EXDEV`. F3.2 cerró la red:
 virtio-net legacy, `NetStack` con ARP/IPv4/ICMP echo/UDP/TCP cliente, la pila
 global con configuración fija de QEMU user-mode y los sockets 41-53 sobre
 `FdObject::Socket`, con smokes `net` y `tcp`. F3.3-a cerró los nodos de bloque:
-`kernel-fs::devfs` mantiene un registro global (`register_block_device`,
+`kernel_fs::devfs` mantiene un registro global (`register_block_device`,
 `unregister_block_device`, `block_device`, `block_device_names` y
 `reset_block_devices`), publica nodos `S_IFBLK | 0o660` en `/dev` con lectura
 alineada a 512 bytes y `EROFS` en escritura/truncado, y `virtio_blk` registra
@@ -360,7 +360,7 @@ opcional). La deuda detallada está en
   corregido con `resource_slot_for` en `process/table.rs` y usado en
   `process/pending/{complete.rs,deadline.rs}`. Eliminó el crash
   GLib/NetworkManager (`iks->is_bored`) y falsos `POLLNVAL`.
-- initramfs (`kernel-packaging/initramfs/init.c`): copia `/etc/resolv.conf`
+- initramfs (`repos/packaging/initramfs/init.c`): copia `/etc/resolv.conf`
   del initramfs a `/mnt/etc/resolv.conf`; el `argv` de `kavrion-init` lleva
   terminador NULL (el defecto anterior causaba `execve` rc=-14).
 
@@ -390,20 +390,20 @@ opcional). La deuda detallada está en
 `repos/abi-linux/src/identity.rs`. `uname` en `dispatch/misc.rs`,
 `KERNEL_NAME`/`KERNEL_RELEASE` en `lib.rs` y procfs (`/proc/version`,
 `/proc/sys/kernel/{osrelease,version}`) usan esas constantes; la identidad de
-la vista `/proc` la instala `abi-linux/src/linux_views/` con
+la vista `/proc` la instala `repos/abi-linux/src/linux_views/` con
 `ProcIdentity`/`set_proc_identity` (`ostype` `"Kavrion"` en nativo y `"Linux"`
 en el perfil Arch-compat). Verificado en VM instalada: `uname -a` -> `Linux kavrion
 0.1.0-kavrion #1 Kavrion 0.1.0 x86_64 GNU/Linux`; `hostnamectl` -> `Operating
 System: Kavrion`, `Kernel: Linux 0.1.0-kavrion`; `/proc/sys/kernel/osrelease`
 -> `0.1.0-kavrion`.
 
-**Rendimiento de arranque (2026-12-17).** `kernel-fs/src/ext4_fs/dir_cache.rs`
+**Rendimiento de arranque (2026-12-17).** `repos/fs/src/ext4_fs/dir_cache.rs`
 añade una caché de directorios por montaje (LRU acotada a 16384 entradas;
 `BTreeMap<String, Arc<InodeSlot>>` por inodo de directorio; se invalida en
 create/mkdir/unlink/rmdir/symlink/hard_link/rename). `inode_cache.rs` guarda
 `Weak<InodeSlot>` en la tabla; los slots los poseen handles vivos y entradas de
 la caché de directorios. `lookup` consulta/llena la caché con `readdir_inode`
-(`ext4-ro/src/path.rs`). Medido en VM: `os.stat /usr/bin/ls` 1.004 ms -> 0.068
+(`libs/ext4-ro/src/path.rs`). Medido en VM: `os.stat /usr/bin/ls` 1.004 ms -> 0.068
 ms; `scandir+stat` de todo `/usr/bin` 1365.6 ms -> 186.7 ms. QEMU/OVMF/KVM sobre
 imagen instalada baja de ~41 s de pared (37.3-37.7 s userspace) a ~28 s; línea
 final de systemd: `Startup finished in 250ms (kernel) + 24.897s (userspace) =
@@ -433,25 +433,29 @@ falla en el perfil `core` mínimo, limitación conocida), sin crash GLib y solo
 `kernel: enosys 467` benigno; imagen `cache/live-test/install-target.qcow2` y log
 `cache/live-test/final4-serial.log` (ignorados por git).
 
-**Limitaciones vigentes.** Los sockets ICMP `SOCK_DGRAM` y `SOCK_RAW` funcionan
+**Limitaciones vigentes en ese corte (histórico).** Los sockets ICMP `SOCK_DGRAM` y `SOCK_RAW` funcionan
 y `ping_group_range` se expone en `/proc/sys/net/ipv4/ping_group_range`; faltan
 los errores ICMP completos. El DNS externo no se puede verificar en el entorno;
 LUKS y btrfs quedan fuera del MVP; systemd mantiene el Warning/taint old-kernel
 benigno por la versión numérica `0.1.0` (< 5.14) aunque la identidad ya es
 Kavrion y `sysname` sigue `Linux` por compatibilidad; polkit y las ACL de
-journal tienen limitaciones. La ISO live usa el kernel de compatibilidad Arch
-con `quiet`; Kavrion no tiene aún ISO9660, SquashFS ni loop devices.
+journal tienen limitaciones. En este corte histórico la ISO live usaba el kernel
+de compatibilidad Arch con `quiet` y Kavrion aún no tenía ISO9660, SquashFS ni
+loop devices; el live Kavrion real (KBI UEFI, ISO9660 + SquashFS + loop +
+overlay) se cerró y validó después con las ISO reproducibles `final69`/`final70`.
 
 **Pendientes obligatorios del propietario.**
 
-1. Identidad del kernel: cerrada el 2026-12-17 con el antiguo
-   `kernel-abi::identity` (hoy identidad de producto en `kavrion-abi` y
-   `SYSNAME="Linux"` en `abi-linux`).
+1. Identidad del kernel: cerrada el 2026-12-17 (histórico: entonces en
+   `kernel-abi/src/identity.rs`; hoy identidad de producto en
+   `repos/abi/src/identity.rs` y `SYSNAME="Linux"` en
+   `repos/abi-linux/src/identity.rs`).
 2. Tiempo de arranque: cerrado el 2026-12-17 con la caché de directorios de
    ext4 (~28 s de pared, kernel ~0.25 s, userspace dominante).
 3. `xinstall`: cerrado el 2026-12-17 con validación post-instalación y
    autoinstalación `cidata`, confirmado en la ISO online final del 2026-12-20
    (paquetes, servicios, bootloader, usuario, NetworkManager y perfiles sin
-   fallos silenciosos). Próximo hito: live Kavrion completa con
-   ISO9660/SquashFS/dispositivos loop; siguen abiertos hardware físico,
-   scheduler SMP por CPU, aislamiento DMA estricto y CI local/remota.
+   fallos silenciosos). En ese corte el siguiente hito era el live Kavrion
+   completo con ISO9660/SquashFS/dispositivos loop, después cerrado y validado
+   con `final69`/`final70`; siguen abiertos hardware físico, scheduler SMP por
+   CPU, aislamiento DMA estricto y CI local/remota.

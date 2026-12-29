@@ -22,7 +22,7 @@ esos servicios; sus rutas lógicas `src/...` de servicio corresponden a
 |---|---|---|---|
 | [`../README.md`](../README.md) | Índice del repositorio | Composición, features, estado y build rápido | Primera lectura |
 | [`tecnica.md`](tecnica.md) | Índice técnico | Tabla archivo -> contenido, orden de lectura y enlaces a `tecnica/*.md` | Primera parada para localizar el detalle |
-| [`tecnica/`](tecnica/) | Detalle por dominio | Arranque/ABI, procesos/scheduler/señales, memoria/page cache, IPC/terminal/red/`/proc`, VFS/fds, virtio, testing y próximos pasos | Para entender o cambiar un mecanismo concreto |
+| [`tecnica/`](tecnica/) | Detalle por dominio | Arranque/ABI, procesos/scheduler/señales, memoria/page cache, IPC/terminal/red/`/proc`, VFS/fds, virtio, testing y próximos pasos; los dominios extensos (`01`, `02`, `05`, `06` y `07`) tienen índice + subpáginas | Para entender o cambiar un mecanismo concreto |
 | [`estructura.md`](estructura.md) | Organización física | Árbol real de `src/` (6 archivos), features, mapa de dónde vive cada dominio, tests y límites | Antes de crear, mover o dividir algo en este repo |
 | [`../LICENSE`](../LICENSE) y [`../NOTICE`](../NOTICE) | Licencia y atribución | doble licencia GPL-3.0-or-later/comercial y copyright | Distribución y cabeceras |
 
@@ -40,7 +40,7 @@ esos servicios; sus rutas lógicas `src/...` de servicio corresponden a
 | [`08-drivers-y-red.md`](08-drivers-y-red.md) | ACPI/DMAR, virtio-blk, NVMe, ext4 RO/RW, 9p RW, virtio-rng, virtio-net/e1000e, pila IPv4 y netlink `ROUTE`/uevents. |
 | [`09-consola-y-userland.md`](09-consola-y-userland.md) | Consola de framebuffer y fixture busybox. |
 | [`10-build-y-testing.md`](10-build-y-testing.md) | Comandos de build nativo/compat, KBI y smokes de QEMU; validación 2026-12-29. |
-| [`11-deuda-y-limites.md`](11-deuda-y-limites.md) | Limitaciones actuales y deuda transitoria del refactor ABI. |
+| [`11-deuda-y-limites.md`](11-deuda-y-limites.md) | Índice + subpáginas: deuda del refactor ABI, limitaciones actuales e histórico F6/login/red. |
 | [`12-licencia-y-referencias.md`](12-licencia-y-referencias.md) | Enlaces de documentación y licencia. |
 
 ## Estado verificado
@@ -127,12 +127,13 @@ esos servicios; sus rutas lógicas `src/...` de servicio corresponden a
   y no hay VM ni build corriendo. Deuda restante honesta: `TASK_SPAWN`,
   transferencia de handles IPC, VM shared/reserve/guard/parcial y timers con
   wait-queue pendientes de servicios nativos; `abi-linux.toml` `signed=false`;
-  tablas numéricas rtnetlink privadas en `kernel-net/src/netlink/route.rs`;
-  fallbacks mínimos en `kernel-fs/src/sysfs/fallback.rs` y `devfs/catalog.rs`;
-  comentarios en `services/src/fd/mount.rs`; `repos/tests/userland/compositor.rs`
+  tablas numéricas rtnetlink privadas en `repos/net/src/netlink/route.rs`;
+  fallbacks mínimos en `repos/fs/src/sysfs/fallback.rs` y `repos/fs/src/devfs/catalog.rs`;
+  comentarios en `repos/services/src/fd/mount.rs`; `repos/tests/userland/compositor.rs`
   con constantes DRM antiguas (fuera de workspace tests); wrapper
   `dynamic::plan_main(&Elf64Header)`/`ElfError` en services usado por
-  `abi-linux/dispatch/mm.rs`; default `AllowUser` en `core/policy.rs`;
+  `repos/abi-linux/src/dispatch/mm.rs`; default `AllowUser` en
+  `repos/core/src/policy.rs`;
   reloj/timers KNA con polling/yield; `kavrion-abi` aún conserva `Timespec`,
   escalares y `CLOCK_*`. Los servidores/servicios KNA-1 nativos completos, el
   userland ring3 nativo y ARM/microkernel quedan pendientes.
@@ -167,7 +168,7 @@ esos servicios; sus rutas lógicas `src/...` de servicio corresponden a
 | Necesito... | Documento y sección | Código | Verificación |
 |---|---|---|---|
 | Seguir el arranque UEFI, initramfs/KBI y entrada a ring 3 | [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md); [`estructura.md`](estructura.md) §2 | [`src/bin/uefi.rs`](../src/bin/uefi.rs), [`src/init.rs`](../src/init.rs), [`kernel_core`](../../core/src/user_space.rs), servicios en [`repos/services/src`](../../services/src/) | `boot-smoke.sh esp`, `build-kbi.sh` + `boot-smoke.sh`, `interactive-smoke.py esp` |
-| Cargar/ejecutar KMA-M0..M3 o depurar `kernel: kma` | [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md); [`core/docs/tecnica/06-kma-m3.md`](../../core/docs/tecnica/06-kma-m3.md) | [`repos/services/src/kma.rs`](../../services/src/kma.rs), [`core/src/kma/`](../../core/src/kma/mod.rs), [`repos/libs/kma`](../../libs/kma) | `cargo test -p kernel-core`; `kma-smoke.py esp`; `KMA=1` en la matriz |
+| Cargar/ejecutar KMA-M0..M3 o depurar `kernel: kma` | [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md); [`core/docs/tecnica/06-kma-m3.md`](../../core/docs/tecnica/06-kma-m3.md) | [`repos/services/src/kma.rs`](../../services/src/kma.rs), [`repos/core/src/kma/`](../../core/src/kma/mod.rs), [`repos/libs/kma`](../../libs/kma) | `cargo test -p kernel-core`; `kma-smoke.py esp`; `KMA=1` en la matriz |
 | Trabajar en ACPI/DMAR/VT-d | [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md); [`repos/drivers/docs/README.md`](../../drivers/docs/README.md) | [`repos/services/src/acpi.rs`](../../services/src/acpi.rs), [`repos/services/src/iommu.rs`](../../services/src/iommu.rs); parser en `repos/drivers/src/acpi.rs` | `cargo test -p kernel-drivers`; `iommu-smoke.py esp` |
 | Ver/cambiar consola de framebuffer | [`09-consola-y-userland.md`](09-consola-y-userland.md) | [`repos/services/src/gfx/fbcon.rs`](../../services/src/gfx/fbcon.rs), [`repos/services/src/console.rs`](../../services/src/console.rs), [`src/init.rs`](../src/init.rs) | `cargo test -p kernel-services`, `fbcon-smoke.py esp`, `cargo xtask screenshot` |
 | Añadir/cambiar una syscall Linux | [`04-arranque-y-abi.md`](04-arranque-y-abi.md) §Entrada y cobertura; [`estructura.md`](estructura.md) §3 | [`repos/abi-linux/src/dispatch/`](../../abi-linux/src/dispatch/) (más de 130 archivos `.rs`), contrato en [`repos/abi-linux/src/syscall.rs`](../../abi-linux/src/syscall.rs), motor en [`repos/abi-linux/src/seccomp/`](../../abi-linux/src/seccomp/), vistas en `linux_views/` y hooks/helpers en `kernel-services` (`user_mem`, `timer`, `poll_support`, `select`, `sysvipc`...) | `cargo test -p abi-linux` (773/50), `cargo test -p kernel-services`, smoke del dominio |
@@ -178,7 +179,7 @@ esos servicios; sus rutas lógicas `src/...` de servicio corresponden a
 | Tocar VFS, montajes, fds, pipes, FIFOs, `mknod`, `stat` o `getdents` | [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md), [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md); FS real en [`repos/fs`](../../fs/docs/README.md) | [`repos/services/src/vfs/`](../../services/src/vfs/), [`repos/services/src/fd/`](../../services/src/fd/), [`repos/services/src/process/pending/`](../../services/src/process/pending/) | `interactive-smoke.py esp`, `ash-smoke.py esp`, `overlay-smoke.py esp`, `fsmeta-smoke.py esp`, `mknod-smoke.py esp` |
 | Implementar/depurar xattrs y `flock` | [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md) | [`repos/abi-linux/src/dispatch/xattr.rs`](../../abi-linux/src/dispatch/xattr.rs), [`repos/abi-linux/src/dispatch/flock.rs`](../../abi-linux/src/dispatch/flock.rs), [`repos/services/src/fd/flock.rs`](../../services/src/fd/flock.rs) | `cargo test -p abi-linux`, `xattrflock-smoke.py esp`, `overlay-smoke.py esp` |
 | Trabajar en consola, `termios`, PTY, terminal de control o job control | [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md), [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md) | [`repos/services/src/console.rs`](../../services/src/console.rs), [`repos/services/src/console_io.rs`](../../services/src/console_io.rs), [`repos/services/src/pty.rs`](../../services/src/pty.rs), [`repos/services/src/process/tty.rs`](../../services/src/process/tty.rs) | `pty-smoke.py esp`, `ptyjob-smoke.py esp`, `job-smoke.py esp`, `interactive-smoke.py esp` |
-| Cambiar `/proc` o sus datos | [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md) | [`repos/services/src/proc_backend.rs`](../../services/src/proc_backend.rs), [`repos/fs/src/procfs.rs`](../../fs/src/procfs.rs) | `ash-smoke.py esp`; `cargo test -p kernel-services -p kernel-fs` |
+| Cambiar `/proc` o sus datos | [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md) | Vistas Linux en [`repos/abi-linux/src/linux_views/proc/`](../../abi-linux/src/linux_views/proc/mod.rs), contenedor neutral en [`repos/fs/src/procfs.rs`](../../fs/src/procfs.rs) y backend en [`repos/services/src/proc_backend.rs`](../../services/src/proc_backend.rs) | `ash-smoke.py esp`; `cargo test -p abi-linux -p kernel-services -p kernel-fs` |
 | Cambiar el loader ELF, `PT_INTERP`, auxv, static PIE o ld.so | [`tecnica/03-memoria-y-page-cache.md`](tecnica/03-memoria-y-page-cache.md) | [`repos/services/src/dynamic/`](../../services/src/dynamic/), [`repos/services/src/exec/`](../../services/src/exec/), [`repos/services/src/user/`](../../services/src/user/) | `dyn-smoke.py esp`, `bash-smoke.py esp`, `pty-smoke.py esp`, `pthread-smoke.py esp`; `cargo test -p kernel-services` |
 | Instalar paquetes locales con `xpm` o depurar un PIE grande | [`tecnica/03-memoria-y-page-cache.md`](tecnica/03-memoria-y-page-cache.md), [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md) | [`repos/services/src/user.rs`](../../services/src/user.rs), [`repos/services/src/dynamic/`](../../services/src/dynamic/), [`repos/abi-linux/src/dispatch/fs/`](../../abi-linux/src/dispatch/fs/), [`repos/services/src/vfs/`](../../services/src/vfs/) | `xpm-smoke.py esp`, `xpm-net-smoke.py esp`, `persist-smoke.py esp` |
 | Tocar virtio-blk/rng/net/9p, e1000e, ext4, particiones u overlay | [`tecnica/06-virtio.md`](tecnica/06-virtio.md) y [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md); docs de [`repos/fs`](../../fs/docs/README.md) y [`repos/drivers`](../../drivers/docs/README.md) | [`repos/services/src/virtio_*.rs`](../../services/src/), [`repos/services/src/e1000e.rs`](../../services/src/e1000e.rs), [`repos/services/src/loop_device.rs`](../../services/src/loop_device.rs); FS en `repos/fs/src/` | `virtio-smoke.py esp`, `net-smoke.py esp`, `tcp-smoke.py esp`, `e1000e-smoke.py esp`, `ext4-smoke.py esp`, `partition-smoke.py esp`, `9p-smoke.py esp`, `overlay-smoke.py esp` |
@@ -211,7 +212,7 @@ canónico de 22 palabras; `int 0x80` es un puente mínimo con
 `CURRENT_ABI` (`AbiId::NATIVE`/`AbiId::LINUX` con match directo):
 la personalidad Linux (`abi-linux`, `AbiId::LINUX`) solo existe con la feature
 `abi-linux` y conserva el contrato binario Linux (todos los layouts POSIX/Linux
-en `abi-linux/src/structs.rs`: `Timeval`, `Rlimit`, `Termios`, `WinSize`,
+en `repos/abi-linux/src/structs.rs`: `Timeval`, `Rlimit`, `Termios`, `WinSize`,
 `Itimerval`, `Itimerspec`, `UtsName`, `SockaddrIn`, `SigEvent`,
 `SignalfdSiginfo`, `Stat`, `Statx`, `LinuxDirent`; flags, `errno`, números de
 syscall, señales); el contrato neutral KNA-1 (`kavrion-abi`, `repos/abi`)
@@ -254,7 +255,7 @@ cargo clippy -p kernel --target x86_64-unknown-uefi --features uefi,abi-linux \
 
 No uses `--all-features` en el workspace: activaría el stub UEFI para el host.
 La matriz y los smokes de guest se ejecutan desde la raíz del workspace con una
-ESP preparada con `cargo xtask image` ([`../repos/tools/docs/README.md`](../../tools/docs/README.md));
+ESP preparada con `cargo xtask image` ([`repos/tools/docs/README.md`](../../tools/docs/README.md));
 los catálogos, requisitos y variables están en
 [`repos/tests/qemu/README.md`](../../tests/qemu/README.md). La validación
 vigente (2026-12-29) y los resultados históricos están en
@@ -273,12 +274,12 @@ vigente (2026-12-29) y los resultados históricos están en
   userland/servicios KNA-1 completos (spawn, transferencia de handles IPC, VM
   shared/reserve/guard/parcial, timers wait-queue).
 - **Deuda restante:** `TASK_SPAWN`/servicios KNA nativos completos;
-  `kernel-net/src/netlink/route.rs` con tablas numéricas rtnetlink privadas;
-  fallbacks mínimos en `kernel-fs/src/sysfs/fallback.rs` y `devfs/catalog.rs`;
-  comentarios en `services/src/fd/mount.rs`; `repos/tests/userland/compositor.rs`
+  `repos/net/src/netlink/route.rs` con tablas numéricas rtnetlink privadas;
+  fallbacks mínimos en `repos/fs/src/sysfs/fallback.rs` y `repos/fs/src/devfs/catalog.rs`;
+  comentarios en `repos/services/src/fd/mount.rs`; `repos/tests/userland/compositor.rs`
   con constantes DRM antiguas (fuera de workspace tests); wrapper
   `dynamic::plan_main(&Elf64Header)`/`ElfError` en services; default `AllowUser`
-  en `core/policy.rs` (nativo instala `Strict`); reloj/timers KNA con
+  en `repos/core/src/policy.rs` (nativo instala `Strict`); reloj/timers KNA con
   polling/yield; `kavrion-abi` aún conserva `Timespec`, escalares y `CLOCK_*`.
 - **Límites históricos del kernel** (scheduler sin deadline/EEVDF ni SMP por
   CPU, futex sin requeue, señales sin `sigaltstack`, red sin IPv6/SACK,

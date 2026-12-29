@@ -239,7 +239,7 @@ terminal de control de la sesión y `setsid` lo limpia; en consola el estado
 global guarda `pgrp` y `sid` (`TIOCGSID` los consulta) y `TIOCSCTTY` exige
 líder de sesión o `arg == 1` con `CAP_SYS_ADMIN`; `TIOCVHANGUP` (0x5437) es un
 no-op aceptado para `TTYVHangup=` de systemd. `/dev/tty` se resuelve por la
-tabla de terminal de control (`src/process/tty.rs`) y cae al nodo de consola si
+tabla de terminal de control (`repos/services/src/process/tty.rs`) y cae al nodo de consola si
 no hay PTY. En el esclavo, una lectura de fondo genera `SIGTTIN` y una escritura
 `SIGTTOU` solo con `TOSTOP`; con la señal bloqueada o ignorada la lectura
 devuelve `-EIO` y la escritura continúa. Un fd de fichero normal devuelve

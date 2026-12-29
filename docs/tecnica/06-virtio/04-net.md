@@ -100,12 +100,12 @@ Logs del arranque:
 Ningún fallo bloquea el boot.
 
 `net::init()` prueba virtio-net y, si devuelve `Ok(None)`, el fallback e1000e
-(`kernel/src/e1000e.rs`); envuelve el `Arc` en el enum `Nic` y construye una
+(`repos/services/src/e1000e.rs`); envuelve el `Arc` en el enum `Nic` y construye una
 única `NetStack<Nic>` con la configuración DHCP o el fallback estático
 `10.0.2.15/24`, gateway `10.0.2.2` y DNS `10.0.2.3`. Los logs son
 `kernel: e1000e mac=... link=...`/`none`/`error` cuando aplica,
 `kernel: net device=virtio|e1000e`, `kernel: net ok`, `kernel: net none` o
-`kernel: net error`. Sobre esa pila, `kernel/src/net.rs` (con `net/udp_socket.rs`) implementa
+`kernel: net error`. Sobre esa pila, `repos/services/src/net.rs` (con `net/udp_socket.rs`) implementa
 `UdpSocket`/`IcmpSocket`/`TcpSocket`/`NetSocket`/`UnixSocket`, las syscalls
 41-55, los flags de `socket` (`SOCK_CLOEXEC`/`SOCK_NONBLOCK`) e
 `IPPROTO_TCP`/`IPPROTO_UDP`/`IPPROTO_ICMP`; los sockets ICMP incluyen ping
@@ -153,4 +153,4 @@ La guía de la pila y los smokes están en
 el bloqueo y el wake de `Pending::NetRead`, en
 [04 — IPC, terminal y /proc](../04-ipc-terminal-proc.md#red-y-multiplexación);
 los sockets como descriptores, en
-[05 — VFS y descriptores](../05-vfs-y-descriptores.md#sockets-de-red-como-descriptores).
+[05 — VFS y descriptores](../05-vfs-y-descriptores/04-descriptores-sockets-fifos.md#sockets-de-red-como-descriptores).

@@ -49,7 +49,7 @@ los slots VMA van al heap), `SIG_ACTIONS` 512 KiB (256 × 64 × 32), `PENDING`
 perezosamente en el heap; 2048 slots e hilos comparten el límite y dejan margen
 para systemd, journald, udevd, NetworkManager, logind y una sesión Wayland con
 sus servicios auxiliares. El detalle está en
-[tecnica/02-procesos-scheduler-senales.md](tecnica/02-procesos-scheduler-senales.md#tabla-de-procesos).
+[tecnica/02-procesos-scheduler-senales/01-tabla-scheduler-fpu.md](tecnica/02-procesos-scheduler-senales/01-tabla-scheduler-fpu.md#tabla-de-procesos).
 
 El scheduler combina dos hooks. `on_syscall_exit`, registrado con
 `set_syscall_exit_hook`, se ejecuta al final de cada syscall nativa. Incluye un

@@ -104,13 +104,13 @@ nativa en [`repos/abi-native/docs/README.md`](../../abi-native/docs/README.md).
 - **Deuda restante honesta:** `TASK_SPAWN`, transferencia de handles IPC, VM
   shared/reserve/guard/parcial y timers con wait-queue pendientes de servicios
   nativos; `abi-linux.toml` `signed=false`; tablas numéricas rtnetlink privadas
-  en `kernel-net/src/netlink/route.rs` (API pública neutral `kernel_net::network`
-  separada); fallbacks mínimos en `kernel-fs/src/sysfs/fallback.rs` y
-  `devfs/catalog.rs`; comentarios en `services/src/fd/mount.rs`;
+  en `repos/net/src/netlink/route.rs` (API pública neutral `kernel_net::network`
+  separada); fallbacks mínimos en `repos/fs/src/sysfs/fallback.rs` y
+  `repos/fs/src/devfs/catalog.rs`; comentarios en `repos/services/src/fd/mount.rs`;
   `repos/tests/userland/compositor.rs` con constantes DRM antiguas (fuera de
   workspace tests); wrapper `dynamic::plan_main(&Elf64Header)`/`ElfError` en
-  services usado por `abi-linux/dispatch/mm.rs`; default `AllowUser` en
-  `core/policy.rs` (nativo instala `Strict`); reloj/timers KNA con polling/
+  services usado por `repos/abi-linux/src/dispatch/mm.rs`; default `AllowUser` en
+  `repos/core/src/policy.rs` (nativo instala `Strict`); reloj/timers KNA con polling/
   yield; `kavrion-abi` aún conserva `Timespec`, escalares y `CLOCK_*`. Las
   vistas Linux, DRM/input, red/netlink, proceso/exec/señales/file caps,
   consola/termios, poll/select, SysV IPC y klog ya están en `abi-linux`. El
@@ -153,7 +153,7 @@ NULL (el defecto anterior causaba `execve` rc=-14).
 
 El crate embebe `repos/libs/kma/fixtures/demo.kmod`,
 `demo-imports.kmod` y `demo-bad.kmod`, y usa `KmaManager` justo después de
-activar CR3 y aparcar las APs, antes de virtio-blk. `kernel-core::kma` parsea
+activar CR3 y aparcar las APs, antes de virtio-blk. `kernel_core::kma` parsea
 con `repos/libs/kma`, exige ABI 1.0 y `vermagic = 0x4b4d4130`, verifica
 firma Ed25519/keyring/revocación, planifica `.text`/`.rodata`/`.data`/`.bss`/
 `.kma.meta` con W^X en un slot PML4 288, aplica las relocaciones locales y
@@ -166,7 +166,7 @@ real ni exposición de stats por `/proc`/sysfs.
 Logs: `kernel: kma loaded name=kma-demo relocs=3`, `kernel: kma
 init=0x4b4d41`, `kernel: kma exit=ok`, `kernel: kma unload ok`; un fallo emite
 `kernel: kma error <motivo>` y el arranque continúa. Contrato completo en
-[`kernel-core/docs/tecnica/06-kma-m3.md`](../../core/docs/tecnica/06-kma-m3.md);
+[`repos/core/docs/tecnica/06-kma-m3.md`](../../core/docs/tecnica/06-kma-m3.md);
 smoke en `repos/tests/qemu/kma-smoke.py`.
 
 ## Entrada y cobertura de syscalls
@@ -395,7 +395,7 @@ con array de `gid_t` y timestamps OLD/NEW) y `SOL_NETLINK` (`NETLINK_LIST_MEMBER
 | `setgroups`/`getgroups` | 116/115 | `setgroups` exige `CAP_SETGID` o `euid == 0`, limita la lista a `MAX_GROUPS = 32` (`-EINVAL` si no cabe) y copia `u32` LE (`-EFAULT`); `getgroups` con `size == 0` devuelve la cuenta, `size < ngroups` `-EINVAL` y un buffer inválido `-EFAULT` |
 | `capget`/`capset` | 125/126 | versiones 1 (`0x1998_0330`, una entrada), 2 (`0x2007_1026`) y 3 (`0x2008_0522`, dos `CapUserData` de 12 bytes); `capget` resuelve PID 0/actual al slot llamante y otro PID con `credentials_of` (sin mediación de permisos, documentado), escribe tantas entradas como pida la versión (v1 no toca la segunda), no reescribe el header en éxito, devuelve 0 con `data == NULL`, y con versión desconocida escribe de vuelta `LINUX_CAPABILITY_VERSION_3` en `version` (preservando `pid`; `EFAULT` si falla) antes de `-EINVAL`; `capset` lee 1 o 2 entradas según versión (v1 deja la palabra alta a 0), exige effective ⊆ permitted, permitted ⊆ old.permitted y ⊆ bounding, restringe inheritable a `old.inheritable \| old.permitted` sin `CAP_SETPCAP` y a `old.inheritable \| old.bounding` siempre, permite activar effective desde permitted, escribe solo el llamante (`-EPERM`/`-ESRCH` para otro PID) y limpia el ambient fuera de permitted ∩ inheritable; puntero inválido `-EFAULT`, bits > `CAP_LAST_CAP` truncados |
 | `setfsuid`/`setfsgid` | 122/123 | devuelven siempre el `fsuid`/`fsgid` anterior; cambian solo con `euid == 0`/`CAP_SET*` o si el ID coincide con real/efectivo/salvado/fs actual; nunca fallan por permisos |
-| `uname` | 63 | rellena `struct utsname` con `abi_linux::identity` (identidad de producto reexportada de `kavrion-abi` más `SYSNAME="Linux"`): `SYSNAME="Linux"`, nodename/domainname del namespace UTS actual (por defecto `kavrion` y `(none)`), `RELEASE="0.1.0-kavrion"`, `VERSION="#1 Kavrion 0.1.0"` y `MACHINE="x86_64"`; puntero inválido `-EFAULT`. La identidad de `/proc` se instala desde `abi-linux/src/linux_views/` con `ProcIdentity`/`set_proc_identity` (`ostype` `Kavrion` en nativo y `Linux` en compat) |
+| `uname` | 63 | rellena `struct utsname` con `abi_linux::identity` (identidad de producto reexportada de `kavrion-abi` más `SYSNAME="Linux"`): `SYSNAME="Linux"`, nodename/domainname del namespace UTS actual (por defecto `kavrion` y `(none)`), `RELEASE="0.1.0-kavrion"`, `VERSION="#1 Kavrion 0.1.0"` y `MACHINE="x86_64"`; puntero inválido `-EFAULT`. La identidad de `/proc` se instala desde `repos/abi-linux/src/linux_views/` con `ProcIdentity`/`set_proc_identity` (`ostype` `Kavrion` en nativo y `Linux` en compat) |
 | `sysinfo` | 99 | `struct sysinfo` x86_64 de 112 bytes con offsets verificados: uptime en segundos del reloj monótono calibrado, `totalram`/`freeram` del frame allocator, `sharedram` de los bytes del page cache, `procs` del snapshot de procesos y `mem_unit = 1`; `loads`, swap, high y buffer quedan a 0; puntero nulo o corto `-EFAULT` |
 | `getrusage` | 98 | `(who, usage)`: acepta `RUSAGE_SELF` (0), `RUSAGE_CHILDREN` (-1) y `RUSAGE_THREAD` (1); el resto `-EINVAL`; escribe el `struct rusage` de 144 bytes con `ru_utime`/`ru_stime` (`timeval` en microsegundos) desde la contabilidad de CPU por proceso y el resto de contadores a cero; `RUSAGE_CHILDREN` queda a cero; puntero inválido `-EFAULT` |
 | `syslog` | 103 | `(type, bufp, len)`: `OPEN`/`CLOSE` no-op; `READ_ALL` copia el texto del ring del kernel, `READ` devuelve una línea con cursor global, `READ_CLEAR`/`CLEAR` vacían el ring con `CAP_SYSLOG`, `SIZE_UNREAD`/`SIZE_BUFFER` informan tamaños y `CONSOLE_OFF`/`ON`/`LEVEL` validan el nivel 1..=8 con `CAP_SYSLOG`; lectura permitida con `dmesg_restrict=0` por defecto; tipo desconocido `-EINVAL`, búfer inválido `-EFAULT` |
@@ -470,7 +470,7 @@ netlink/AF_UNIX con `SO_PASSCRED` y cmsgs de timestamp (`SO_TIMESTAMP(_NEW)`,
 `SO_TIMESTAMPNS(_NEW)`, `SO_TIMESTAMPING(_NEW)`). Los uevent del kernel salen
 del grupo 1 con pid 0 y credenciales 0/0/0, el grupo 2 es el multicast de udev
 usuario-usuario y los writes a `/sys/.../uevent` se reenvían por el hook de
-`repos/services/src/net/uevent.rs`. `setsockopt`/`getsockopt` cubren `SO_TIMESTAMP*`,
+`repos/abi-linux/src/dispatch/net/netlink/uevent.rs`. `setsockopt`/`getsockopt` cubren `SO_TIMESTAMP*`,
 `SO_TIMESTAMPING*`, `SO_PASSRIGHTS`, `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` y
 `SOL_NETLINK` ADD/DROP/LIST_MEMBERSHIPS y booleanas; `NETLINK_ROUTE` cubre rutas/vecinos con multicast y `NETLINK_GENERIC` un controlador mínimo. `sendmsg`/`recvmsg` AF_UNIX cubren
 datagramas y streams con `SCM_RIGHTS` (referencia compartida, instalación en el

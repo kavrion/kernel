@@ -8,12 +8,12 @@
 El detalle canónico de la consola de framebuffer está en
 [tecnica/01-arranque-y-abi.md](tecnica/01-arranque-y-abi.md) y en
 [estructura.md](estructura.md); los fixtures y los smokes, en
-[kernel-tests/qemu/README.md](../../tests/qemu/README.md) y en
+[repos/tests/qemu/README.md](../../tests/qemu/README.md) y en
 [tecnica/07-testing-y-panic.md](tecnica/07-testing-y-panic.md).
 
 ## Consola de framebuffer (F4.0 preview)
 
-`src/gfx/fbcon.rs` monta una consola de texto sobre toda la pantalla del
+`repos/services/src/gfx/fbcon.rs` monta una consola de texto sobre toda la pantalla del
 framebuffer GOP. `init(BootInfo.framebuffer, format)` valida 32 bpp RGB/BGR y
 la geometría (`stride >= width * 4`), reclama la ventana con `kernel_core::fb::FbMem`,
 calcula `cols = min(width / 8, MAX_COLS)` y `rows = min(height / 16, MAX_ROWS)`,

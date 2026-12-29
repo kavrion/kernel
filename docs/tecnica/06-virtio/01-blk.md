@@ -205,4 +205,4 @@ La guía por tareas, los logs y los smokes están en
 [08 — drivers y red](../../08-drivers-y-red.md#virtio-blk-legacy) y
 [ext4 read-only sobre virtio-blk](../../08-drivers-y-red.md#ext4-read-only-sobre-virtio-blk);
 el registro de nodos y el montaje por fuente, en
-[05 — VFS y descriptores](../05-vfs-y-descriptores.md#nodos-de-bloque-en-dev).
+[05 — VFS y descriptores](../05-vfs-y-descriptores/01-vfs-montajes-y-nodos.md#nodos-de-bloque-en-dev).
