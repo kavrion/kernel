@@ -3,7 +3,7 @@
 La cobertura detallada, la matriz de smokes y los criterios de aceptación están
 en [tecnica/07-testing-y-panic.md](tecnica/07-testing-y-panic.md); los
 requisitos de QEMU/OVMF y los fixtures, en
-[kernel-tests/qemu/README.md](../../kernel-tests/qemu/README.md).
+[kernel-tests/qemu/README.md](../../tests/qemu/README.md).
 
 ## Build y test
 
@@ -11,56 +11,94 @@ requisitos de QEMU/OVMF y los fixtures, en
 source scripts/env.sh
 
 # Host (lib + tests; el recuento vigente se obtiene con cargo test)
-cargo test -p kernel
+cargo test -p kernel                                  # native-only, 4 tests
+cargo test -p kernel --features abi-linux             # compat, 4 tests
 
-# Kernel bare-metal (librería)
+# Kernel bare-metal: native-only (default) y perfil Arch-compat
 cargo check -p kernel --target x86_64-unknown-none
 cargo clippy -p kernel --target x86_64-unknown-none -- -D warnings
+cargo check -p kernel --target x86_64-unknown-none --features abi-linux
+cargo clippy -p kernel --target x86_64-unknown-none --features abi-linux -- -D warnings
+cargo tree -p kernel                                  # sin abi-linux por defecto
+cargo tree -p kernel --features abi-linux             # incluye abi-linux
 
-# Stub UEFI + imagen + QEMU
-cargo xtask uefi
+# Stub UEFI (compat: kernel-services + abi-linux + kernel), imagen y QEMU
+cargo xtask uefi --release --offline
 cargo xtask image
 cargo xtask run
+# El stub native-only se comprueba con:
+cargo check -p kernel --target x86_64-unknown-uefi --features uefi --bin kernel-uefi --offline
 
 # KBI: initramfs embebido en la sección .kavrion del propio PE
-repos/kernel-tests/qemu/build-kbi.sh esp/EFI/BOOT/BOOTX64.EFI \
-  repos/kernel-tests/userland/build/initramfs.cpio /tmp/kbi.efi
+repos/tests/qemu/build-kbi.sh esp/EFI/BOOT/BOOTX64.EFI \
+  repos/tests/userland/build/initramfs.cpio /tmp/kbi.efi
 mkdir -p /tmp/kbi-esp/EFI/BOOT
 cp /tmp/kbi.efi /tmp/kbi-esp/EFI/BOOT/BOOTX64.EFI
-repos/kernel-tests/qemu/boot-smoke.sh /tmp/kbi-esp
+repos/tests/qemu/boot-smoke.sh /tmp/kbi-esp
 ```
+
+`cargo xtask uefi` construye con `--features uefi,abi-linux` (perfil
+Arch-compat; lo usan también `scripts/build-iso-online.sh` y
+`repos/packaging/PKGBUILD`). El build nativo por defecto de `kernel` no incluye
+`abi-linux` y ejecuta `src/native.rs`; sin `abi-linux`, `init.rs` no inicializa
+el userland Linux y muestra el init nativo KNA-1. El detalle de composición
+está en [03-arquitectura.md](03-arquitectura.md) y
+[04-arranque-y-abi.md](04-arranque-y-abi.md).
+
+## Validación local del corte (2026-12-29, extracción de semántica Linux residual y KNA-1 ampliada)
+
+`cargo test --workspace --offline --no-fail-fast -- --test-threads=1` =
+3006 passed, 0 failed, 1 ignored (`kavrion-abi` 33; `abi-native` 3;
+`abi-linux` 773 = 50 contrato + 723 adaptador y 50 standalone; `kernel-core`
+230 + 5 de arquitectura; `kernel-services` 705; `kernel-fs` 280; `kernel-net`
+166; `kernel-gfx` 59 unit + 28 integración; `kernel-drivers` 404; `kernel-user`
+22; `kernel-tools` 6; `kernel` 5 por defecto y 5 con `--features abi-linux`).
+`cargo fmt --check`, clippy host (`--workspace --all-targets`), clippy
+bare-metal (default y con `abi-linux`) y clippy UEFI (`--features uefi,abi-linux
+--bin kernel-uefi`) pasaron sin avisos; `cargo xtask uefi --release --offline`
+OK (compila abi-linux+services+kernel); UEFI native-only `--features uefi` OK.
+`repos/packaging/tests/run.sh` OK (`kernel-packaging: ok`);
+`mkxiso/tests/test.sh` no se re-ejecutó tras la última oleada (última ejecución:
+785 passed, 1 failed por el caso 629 preexistente, 0 skipped). No se ejecutaron
+smokes QEMU/libvirt/E2E, builds de ISO ni `xpm`/`xpkg`/`xpm-aur`; no hay VM ni
+build corriendo.
+
+Las páginas de este repo citan módulos de servicio por su ruta lógica
+(`process`, `fd`, `vfs`, etc.); tras el split su código físico vive en
+`repos/services/src/` y se reexporta desde `kernel`. Las ejecuciones de smokes
+y los conteos de las secciones siguientes son históricos de cortes anteriores.
 
 El arranque KBI no necesita `initramfs.cpio` en la ESP: el stub copia la
 sección `.kavrion` a su heap antes de `ExitBootServices` y el kernel registra
 `kernel: initrd len=<n>`. Sin sección embebida se mantiene el camino anterior
 (`EFI\BOOT\initramfs.cpio`, con `initrd: file size=<n>` en serie). El contrato
 completo y el comando `objcopy` con VMA ajustada están en
-[`kernel-libs/docs/tecnica.md`](../../kernel-libs/docs/tecnica.md) §6 y en
-[`kernel-tests/qemu/README.md`](../../kernel-tests/qemu/README.md).
+[`kernel-libs/docs/tecnica.md`](../../libs/docs/tecnica.md) §6 y en
+[`kernel-tests/qemu/README.md`](../../tests/qemu/README.md).
 
-El boot smoke está en `../../kernel-tests/qemu/boot-smoke.sh ../../../esp`; el de la
+El boot smoke está en `../../tests/qemu/boot-smoke.sh ../../../esp`; el de la
 consola de framebuffer, que exige `kernel: fbcon ok`, `kernel> ` y el eco de
 `clear` + `echo FBCON_PROBE_12345`, en
-`python3 ../../kernel-tests/qemu/fbcon-smoke.py ../../../esp` (la matriz lo ejecuta
+`python3 ../../tests/qemu/fbcon-smoke.py ../../../esp` (la matriz lo ejecuta
 por defecto con `FBCON=1` y lo omite con `FBCON=0`). La prueba interactiva
 (ls, cat, pid, fork/wait, fork/exec/wait y exit) en
-`python3 ../../kernel-tests/qemu/interactive-smoke.py ../../../esp`, el smoke ext4
-en `python3 ../../kernel-tests/qemu/ext4-smoke.py ../../../esp`, el de UDP sobre
-virtio-net en `python3 ../../kernel-tests/qemu/net-smoke.py ../../../esp`, el fallback
-e1000e sin virtio-net en `python3 ../../kernel-tests/qemu/e1000e-smoke.py
+`python3 ../../tests/qemu/interactive-smoke.py ../../../esp`, el smoke ext4
+en `python3 ../../tests/qemu/ext4-smoke.py ../../../esp`, el de UDP sobre
+virtio-net en `python3 ../../tests/qemu/net-smoke.py ../../../esp`, el fallback
+e1000e sin virtio-net en `python3 ../../tests/qemu/e1000e-smoke.py
 ../../../esp` (`E1000E=1` en la matriz), el de TCP
-cliente en `python3 ../../kernel-tests/qemu/tcp-smoke.py ../../../esp`, el de
-`poll`/`epoll` en `python3 ../../kernel-tests/qemu/poll-smoke.py ../../../esp`, el de
+cliente en `python3 ../../tests/qemu/tcp-smoke.py ../../../esp`, el de
+`poll`/`epoll` en `python3 ../../tests/qemu/poll-smoke.py ../../../esp`, el de
 overlay en
-`python3 ../../kernel-tests/qemu/overlay-smoke.py ../../../esp` (copy-up, symlinks y
+`python3 ../../tests/qemu/overlay-smoke.py ../../../esp` (copy-up, symlinks y
 metadatos, hard links/NLINK, rename de ficheros y setfattr/removexattr), el de
-metadatos y enlaces en `python3 ../../kernel-tests/qemu/fsmeta-smoke.py ../../../esp`,
-el de `dirfd` real en `python3 ../../kernel-tests/qemu/fsat-smoke.py ../../../esp`, el
-de xattrs y `flock` en `python3 ../../kernel-tests/qemu/xattrflock-smoke.py
+metadatos y enlaces en `python3 ../../tests/qemu/fsmeta-smoke.py ../../../esp`,
+el de `dirfd` real en `python3 ../../tests/qemu/fsat-smoke.py ../../../esp`, el
+de xattrs y `flock` en `python3 ../../tests/qemu/xattrflock-smoke.py
 ../../../esp`, el de `mknod`/FIFOs en
-`python3 ../../kernel-tests/qemu/mknod-smoke.py ../../../esp` y el de región alta en
-`python3 ../../kernel-tests/qemu/high-smoke.py ../../../esp`,
-el de ficheros mapeados en `python3 ../../kernel-tests/qemu/filemap-smoke.py
+`python3 ../../tests/qemu/mknod-smoke.py ../../../esp` y el de región alta en
+`python3 ../../tests/qemu/high-smoke.py ../../../esp`,
+el de ficheros mapeados en `python3 ../../tests/qemu/filemap-smoke.py
 ../../../esp` (exige `filemap: share ok` cuando el `CpioFs` está montado), el
 dinámico en `dyn-smoke.py`, bash en `bash-smoke.py`, PTY en `pty-smoke.py`, job
 control en `job-smoke.py` y `ptyjob-smoke.py`, pthread en `pthread-smoke.py`,

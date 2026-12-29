@@ -4,7 +4,104 @@ La hoja de ruta por dominio y el estado de la deuda están en
 [tecnica/08-proximos-pasos.md](tecnica/08-proximos-pasos.md); el resumen de
 estado verificado, en [docs/README.md](README.md).
 
+## Deuda del refactor ABI (Fase 2/3 y extracción de semántica Linux residual, 2026-12-29)
+
+- El dispatcher Linux ya no vive en `repos/kernel`: se movió a
+  `repos/abi-linux/src/dispatch/` (más de 130 archivos `.rs`, adaptador fino
+  sobre `kernel-services`), junto con el motor seccomp
+  (`src/seccomp/{mod,abi,engine,tests}.rs`), el codec Linux del frame de señal
+  (`src/signal_frame.rs`), `security_uapi/`, las vistas Linux `linux_views/`
+  (`proc`, `sysfs`, `cgroup2`, `devfs`, `devpts`, `kmsg`, `uapi`) y el runtime
+  Linux `user_runtime/` (feature `user-runtime`). Aloja también toda la uAPI
+  Linux extraída de red/netlink (`dispatch/net/`), DRM/input
+  (`dispatch/io/{drm,input}`), proceso/exec/rlimit
+  (`dispatch/process/{rlimit,exec}`), montajes (`dispatch/fs/{mount,mount_api}`),
+  consola/termios (`dispatch/io/console.rs`), poll/select
+  (`dispatch/{poll,select}.rs` con límite 1024 y rutas especiales), SysV IPC
+  (`dispatch/sysvipc/`) y klog (`linux_views/kmsg.rs`). Se activa con la feature
+  `kernel-adapter` del crate `abi-linux` y el `kernel` solo lo enlaza con su
+  feature opcional `abi-linux`. El build por defecto es native-only
+  (`default = ["abi-native"]`; `cargo tree -p kernel` no incluye `abi-linux`);
+  sin la feature, `src/native.rs` ejecuta el init nativo KNA-1 de línea y el
+  default de tareas en `kernel-services` es `AbiId::NATIVE`. El perfil
+  Arch-compat (systemd/Hyprland/xpm) activa `--features abi-linux`, llama a
+  `abi_linux::linux_entry::install()`,
+  `abi_linux::dispatch::install_kernel_hooks()`,
+  `abi_linux::linux_views::install()` y fija PID 1 a `AbiId::LINUX`; en nativo
+  se instalan `SyscallEntryLayout::NEUTRAL` y `WriteExecutePolicy::Strict`.
+- `kernel-services` (`repos/services`, 705 tests) contiene los servicios
+  neutrales extraídos de `repos/kernel/src`, con APIs/hooks neutrales de red
+  (`kernel_net::network`, `SocketOption*`, `AuxData`/`SocketRights`,
+  `ShutdownHow`, `MessageSocket`/`NetlinkOption`), DRM/input
+  (`InputDeviceOps`/`InputEventCodec`/`DrmIoctlHook`/`DrmEventCodec`), proceso/
+  exec/señales/file caps (`Resource`/`ResourceLimit`, `WaitSelector`/
+  `WaitOptions`/`Wait4Options`/`ProcessExitStatus`, `SignalOrigin`,
+  `ImageFormat`/`AuxvProfile`/`ScriptInvocationHook`, `ExecPolicyHook`/
+  `FilePrivilegeReader`), terminal (`TerminalConfig`/`ControlChar(s)`/
+  `WindowSize`/`FlushQueue`), poll/select (`Readiness`/`Interest`/`EpollOp`),
+  SysV IPC solo tipos/hooks y klog ring (`LogRecord`), más `process::result`,
+  `process::policy`, señales, `waitid`/`wait4`, signalfd/inotify, timerfd, cache
+  lock-free `CURRENT_ABI` y feature `test-support`; `kernel` reexporta sus
+  módulos y conserva solo `lib.rs`, `init.rs`, `abi.rs`, `native.rs`,
+  `panic.rs` y `bin/uefi.rs`. Los servicios no dependen de
+  `abi-linux`/`abi-native`/`kernel` (fijado por
+  `repos/core/tests/architecture.rs`, 5 tests, que incluye `kernel-services`
+  entre los 7 servicios y verifica que la dep `abi-linux` de `kernel` sea
+  opcional y que `default` contenga `abi-native` sin `abi-linux`).
+- `repos/user` (`kernel-user`, 22 tests) es ahora userland nativo KNA-1 mínimo
+  sobre `kavrion-abi` (sin `abi-linux` ni `kernel-services`), con wrappers KNA
+  y esqueletos `sh.rs`/`compositor.rs`; el runtime Linux se movió a
+  `abi_linux::user_runtime` (feature `user-runtime`).
+- El repo `repos/abi-linux` incluye el manifiesto `abi-linux.toml` (schema 1,
+  `default=false`, `kernel-adapter`, `user-runtime`, runtime
+  arch/systemd/hyprland/xpm, `contract_tests=50`, `adapter_tests=723`,
+  `signed=false`) y el `PKGBUILD` de `kavrion-abi-linux` (provides
+  `abi-linux`, depends `kavrion-kernel`, instala
+  `/usr/lib/kavrion/abis/abi-linux/manifest.toml`); la firma del adaptador y la
+  activación modular completa por perfiles quedan pendientes.
+- `kernel-core` (`repos/core`, 230 tests + 5 de arquitectura) tiene
+  `WriteExecutePolicy::{Strict,AllowUser}` con hooks
+  `set_write_execute_policy`/`write_execute_allowed`/`check_write_execute`
+  (default de librería `AllowUser` por compatibilidad de tests de servicios; el
+  kernel nativo instala `Strict`), `SyscallEntryLayout`/`RegisterSlot`/
+  `NEUTRAL_FMASK`/`set_entry_layout` y `int 0x80` neutral con
+  `set_int80_hook`/`clear_int80_hook`; `abi-linux/src/linux_entry.rs` instala
+  `LINUX_FMASK=0x257fd5`, `LINUX_ENTRY_LAYOUT`, hook int80 y `AllowUser`.
+- **Deuda restante honesta:** `TASK_SPAWN`, transferencia de handles IPC, VM
+  shared/reserve/guard/parcial y timers con wait-queue pendientes de servicios
+  nativos; `abi-linux.toml` `signed=false` (sin clave del propietario en el
+  workspace); tablas numéricas rtnetlink privadas en
+  `kernel-net/src/netlink/route.rs` (API pública neutral `kernel_net::network`
+  separada y `network/convert.rs` traduce); `kernel-fs/src/sysfs/fallback.rs` y
+  `devfs/catalog.rs` conservan catálogo mínimo neutral para tests nativos
+  (mientras las vistas Linux y sus 130+ tests están en `abi-linux`);
+  `services/src/fd/mount.rs`/comentarios residuales; `repos/tests/userland/
+  compositor.rs` usa constantes DRM antiguas (fuera de workspace tests); el
+  wrapper `dynamic::plan_main(&Elf64Header)`/`ElfError` en services lo usa
+  `abi-linux/dispatch/mm.rs`; reloj/timers KNA con polling/yield; `kavrion-abi`
+  aún conserva `Timespec`, escalares y `CLOCK_*`. Los servidores KNA-1 nativos
+  completos, el userland ring3 nativo y ARM/microkernel son el siguiente gran
+  bloque; el init nativo actual es una consola de línea en contexto kernel.
+- Validación de este corte: workspace 3006 passed, 0 failed y 1 ignored
+  (`kavrion-abi` 33; `abi-native` 3; `abi-linux` 773 = 50 contrato + 723
+  adaptador y 50 standalone; `kernel-core` 230 + 5 de arquitectura;
+  `kernel-services` 705; `kernel-fs` 280; `kernel-net` 166; `kernel-gfx` 59 unit
+  + 28 integración; `kernel-drivers` 404; `kernel-user` 22; `kernel-tools` 6;
+  `kernel` 5 por defecto y 5 con `abi-linux`).
+  `cargo fmt --check`, clippy host/bare-metal/UEFI (`--features uefi,abi-linux
+  --bin kernel-uefi`) OK; `cargo xtask uefi --release --offline` OK; UEFI
+  native-only `--features uefi` OK; `repos/packaging/tests/run.sh` OK
+  (`kernel-packaging: ok`); `mkxiso/tests/test.sh` no se re-ejecutó tras la
+  última oleada (última ejecución: 785 passed, 1 failed por caso 629
+  preexistente, 0 skipped). No se ejecutaron smokes QEMU/libvirt/E2E, builds de
+  ISO ni `xpm`/`xpkg`/`xpm-aur`; no hay VM ni build corriendo.
+
 ## Limitaciones actuales
+
+Las rutas `src/...` de servicios que aparecen en las limitaciones y notas
+históricas de este documento corresponden a módulos reexportados por `kernel`
+cuyo código físico vive ahora en `repos/services/src/`; el dispatcher Linux
+está en `repos/abi-linux/src/dispatch/`.
 
 - El quantum del timer no está calibrado y el scheduler es CFS-like sin
   deadline/EEVDF: usa `vruntime` y peso por nice, pero no hay syscall `nice`
@@ -69,7 +166,7 @@ estado verificado, en [docs/README.md](README.md).
   acepta como mucho un MSS. La pila descarta fragmentos IPv4 y no implementa checksum UDP de salida;
   `SCM_PIDFD`, filtros BPF reales y timestamps de hardware siguen pendientes.
 - El cierre masivo de descriptores (`fd_close_all`/`fd_close_cloexec` en
-  `repos/kernel/src/fd/ops/mod.rs`) ya llama a `wake_net_waiters` si había algún
+  `repos/services/src/fd/ops/mod.rs`) ya llama a `wake_net_waiters` si había algún
   `FdObject::Socket` y emite `IN_CLOSE_WRITE` para ficheros escribibles;
   `close_range` y `dup2`/`dup3` sobre un destino abierto siguen sin emitir
   `IN_CLOSE_WRITE` y `close_range` no despierta waiters de red por sí mismo.
@@ -134,7 +231,7 @@ estado verificado, en [docs/README.md](README.md).
 - Los zombies se cosechan con `wait4`/`waitid`, se auto-cosechan si el padre
   puso `SIGCHLD` a `SIG_IGN` o `SA_NOCLDWAIT`, y los hijos de un padre que muere
   se reparentan a PID 1. Si nadie espera ni aplica auto-reap, el slot queda
-  ocupado (256 procesos/hilos como máximo: PID 1 y 255 hijos; la tabla
+  ocupado (2048 procesos/hilos como máximo: PID 1 y 2047 hijos/hilos; la tabla
   llena devuelve `ENOMEM` y no se aplica `RLIMIT_NPROC`). El reaping y `execve`
   liberan el root y los frames privados; las hojas `SHARED` las posee el page
   cache y solo se desenlazan. El aviso de `SIGCHLD` actualiza la caché de
@@ -230,7 +327,7 @@ estado verificado, en [docs/README.md](README.md).
   entrada nativa `syscall`.
 - La pila de kernel por proceso es de 128 KiB y vive en el heap: se reserva
   perezosamente la primera vez que cada slot se usa (`try_reserve_exact`, hasta
-  32 MiB con 256 slots en la arena de 1 GiB) y se devuelve al heap al cosechar
+  256 MiB con 2048 slots en la arena de 1 GiB) y se devuelve al heap al cosechar
   el slot o liberar un hilo no actual (`release_kernel_stack`). El pool estático
   de `kernel-core` (pila de syscall de 16 KiB + 31 pilas hijas de 16 KiB =
   512 KiB de BSS) queda solo como respaldo temprano. El
@@ -249,7 +346,7 @@ Cerrado:
   iteración y los llamadores ejecutan `fence(SeqCst)` al ver el cambio o tras
   el bucle, mientras el camino byte a byte solo queda para offsets impares.
   Stress de 10 rondas por virtio (KVM) y NVMe limpios. virtio-blk admite
-  además peticiones de hasta 1 MiB mediante un búfer bulk opcional (layout de
+  además peticiones de hasta 16 MiB mediante un búfer bulk opcional (layout de
   anillos intacto) y el adaptador ext4 cachea bloques de 4 KiB con read-ahead,
   inodos con `Weak<InodeSlot>` y directorios por montaje (`dir_cache.rs`, LRU de
   16384 entradas invalidada en mutaciones); las lecturas regulares por descriptor usan el page cache read-through si son
@@ -327,7 +424,7 @@ Validado en las oleadas posteriores (release KVM, logs en `cache/f6/logs/`):
   ruta. El shim de laboratorio ya no es necesario (`F6_SYSTEMD_SHIM=0` y
   `WAYLAND_SMOKE_SHIM=0` por defecto).
 - **Netlink:** `NETLINK_ROUTE` tiene provider conectado en
-  `kernel/src/net/route.rs` con inventario `lo` (ifindex 1, `ARPHRD_LOOPBACK`) +
+  `repos/services/src/net/route.rs` con inventario `lo` (ifindex 1, `ARPHRD_LOOPBACK`) +
   la NIC activa (`eth0`, ifindex 2), direcciones, rutas derivadas de la
   configuración de arranque y vecinos ARP; GETLINK/GETADDR/GETROUTE/GETNEIGH
   con filtros, ACK/DONE y ACK con el `nlmsg_pid` del emisor; NEW/SET/DEL de
@@ -381,19 +478,19 @@ Preparación del camino de login serie con el drop-in
 `serial-getty@ttyS0.service.d/autologin.conf` (`agetty --autologin root
 --noreset --noclear --keep-baud ... - ${TERM}`). El inventario del rootfs, el
 mapa de PAM/NSS y la verificación planificada están en
-`repos/kernel-tests/docs/login-serie.md`.
+`repos/tests/docs/login-serie.md`.
 
 Cubierto en este cambio (archivos permitidos):
 
-- `kernel/src/console.rs` + `kernel/src/syscall/io.rs`: la consola guarda
+- `repos/services/src/console.rs` + `repos/abi-linux/src/dispatch/io.rs`: la consola guarda
   `pgrp` y `sid`, implementa `TIOCSCTTY` (líder de sesión o `arg == 1` con
   `CAP_SYS_ADMIN`), `TIOCGSID`, `TIOCNOTTY` condicionado a la sesión dueña y
   `TCFLSH` validado; `TIOCVHANGUP` se acepta como no-op para
   `TTYVHangup=yes` de systemd.
-- `kernel/src/pty.rs` + `kernel/src/syscall/io.rs`: `flush_output`, `TCFLSH`
+- `repos/services/src/pty.rs` + `repos/abi-linux/src/dispatch/io.rs`: `flush_output`, `TCFLSH`
   (entrada/salida/ambas), `TIOCGSID`, `TIOCVHANGUP` y robo de `TIOCSCTTY` con
   `arg == 1` y `CAP_SYS_ADMIN`.
-- `kernel/src/syscall/io.rs`: `fcntl(F_GETLK/F_SETLK/F_SETLKW)` valida fd y
+- `repos/abi-linux/src/dispatch/io.rs`: `fcntl(F_GETLK/F_SETLK/F_SETLKW)` valida fd y
   `struct flock` de 32 bytes (`l_type`/`l_whence`), y `F_GETLK` responde
   `F_UNLCK`; libc utmp/wtmp y `lckpwdf` dejan de fallar con `-EINVAL`. No hay
   tabla de conflictos POSIX; es una aproximación documentada.
@@ -466,7 +563,7 @@ Pendiente para login serie (no bloqueante para autologin root):
   edición de línea y eco.
 
 Verificación: `cargo test -p kernel --offline`, `cargo test -p kernel-fs
---offline` y `repos/kernel-tests/docs/login-serie.md` (comandos exactos de
+--offline` y `repos/tests/docs/login-serie.md` (comandos exactos de
 `f6-rootfs-smoke.py` y smoke planificado de login).
 
 ## Oleada de red/arranque/integración: límites y pendientes (2026-12-17)
@@ -532,7 +629,9 @@ Límites vigentes:
 
 Pendientes obligatorios del propietario:
 
-1. Identidad del kernel: cerrada el 2026-12-17 (`kernel-abi/src/identity.rs`).
+1. Identidad del kernel: cerrada el 2026-12-17 (entonces en
+   `kernel-abi/src/identity.rs`; hoy identidad de producto en `kavrion-abi` y
+   `SYSNAME="Linux"` en `abi-linux`).
 2. Reducir el tiempo de arranque del kernel: cerrado el 2026-12-17 con la caché
    de directorios de ext4 (`kernel-fs/src/ext4_fs/dir_cache.rs`, 16384 entradas
    LRU, invalidación en mutaciones; `Weak<InodeSlot>` y `readdir_inode`); QEMU

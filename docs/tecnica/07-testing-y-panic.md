@@ -51,9 +51,9 @@ crate.
   y `set_fs_base` (slot actual, tabla vacía), fallback 1/0 y FS base 0 antes de
   `init`, rechazo de `init` inválido sin crear procesos, `wait_child`
   (zombie exacto/`-1`, hijos vivos, hijos de otro padre, `ECHILD`), llenado de
-  la tabla de 256 slots con `ENOMEM` y reutilización de huecos, alineación y
-  unicidad de las 256 pilas perezosas de 128 KiB y huella estática documentada
-  (1 490 944 B) de proceso/índice de FD/VMA/pending/señales/stacks, además de
+  la tabla de 2048 slots con `ENOMEM` y reutilización de huecos, alineación y
+  unicidad de las 2048 pilas perezosas de 128 KiB y huella estática documentada
+  de proceso/índice de FD/VMA/pending/señales/stacks, además de
   la actualización de readiness del signalfd al avisar `SIGCHLD`. `Cwd` cubre
   default `/`, `set`/`as_str`, ruta relativa y
   NUL (`-EINVAL`) y `CWD_MAX + 1` (`-ENAMETOOLONG`); helpers de cwd, máscara de
@@ -586,7 +586,7 @@ La matriz completa de scripts, variables (`NET`, `TCP`, `EXT4`, `PARTITION`,
 `DYN`, `BASH`, `PTY`, `PTYJOB`, `PTHREAD`, `FSMETA`, `FSAT`, `XATTRFLOCK`,
 `MKNOD`, `NINEP`, `XPM`, `XPMNET`, `PERSIST`, etc.), fixtures y requisitos de
 QEMU/OVMF vive en
-[`kernel-tests/qemu/README.md`](../../../kernel-tests/qemu/README.md).
+[`kernel-tests/qemu/README.md`](../../../tests/qemu/README.md).
 
 ## Criterios de aceptación
 

@@ -2,33 +2,159 @@
 
 El detalle canónico del arranque, del stub UEFI y de la entrada de syscalls
 está en [tecnica/01-arranque-y-abi.md](tecnica/01-arranque-y-abi.md); el
-contrato binario, en [kernel-abi/docs/README.md](../../kernel-abi/docs/README.md).
+contrato neutral KNA-1 está en
+[`repos/abi/docs/README.md`](../../abi/docs/README.md), la personalidad Linux
+en [`repos/abi-linux/docs/README.md`](../../abi-linux/docs/README.md) y la
+nativa en [`repos/abi-native/docs/README.md`](../../abi-native/docs/README.md).
+
+## ABI neutral y personalidades (Fase 2/3)
+
+- **`kavrion-abi` (`repos/abi`)** es el contrato neutral KNA-1 sin
+  dependencias: `KvError`/`KvResult` con 60 variantes semánticas y códigos
+  propios `-0x1000_0000-code` (distintos del `errno` Linux), tipos neutrales
+  (`Timespec`, escalares, `CLOCK_*`, módulo `time`, `USEC_PER_SEC`,
+  `NSEC_PER_SEC_U64`, `PeerCredentials`, `FileKind`/`FileMetadata`/`FsDirEntry`),
+  flags, capacidades neutrales (sin prefijo `CAP_`), atributos de montaje,
+  identidad de producto (sin `SYSNAME`), handles (`Handle`/`Rights`/`ObjectKind`/
+  `HandleInfo`), `IpcHub`/colas/timers/VM/FS handles, `AbiId`/`AbiDescriptor`/
+  `AbiPersonality`, tabla KNA-1 (`KNA_VERSION_MAJOR=1`, `MINOR=0`, números
+  `0..=25`, `NEXT=26`), memoria W^X (`VmMapRequest`), IPC (`TimerSpec`) y
+  features `HANDLES|IPC|EVENT_QUEUE|HANDLE_FS|TIMERS|VM|CONSOLE|TIME`; 33
+  tests. Todos los layouts POSIX/Linux (`Timeval`, `Itimerval`, `Itimerspec`,
+  `Termios`, `WinSize`, `Rlimit`, `UtsName`, `SockaddrIn`, `SigEvent`,
+  `SignalfdSiginfo`) están en `repos/abi-linux/src/structs.rs`.
+- **`kernel-services` (`repos/services`)** contiene los servicios neutrales
+  (procesos, fd, VFS, consola, red, DRM, input, almacenamiento, drivers,
+  `user_mem`, `console_io`, `timer`, `poll_support`, `select`, `sysvipc`,
+  `init`, APIs/hooks neutrales de red/DRM/input/proceso/terminal/poll/SysV/
+  klog y cache `CURRENT_ABI`), con errores neutrales
+  `KernelError`/`KernelResult`, sin dependencia de `abi-linux`, `abi-native` ni
+  `kernel`; 705 tests. `kernel` los reexporta. La feature
+  `test-support = []` expone helpers de prueba para `abi-linux`.
+- **`abi-linux` (`repos/abi-linux`)** es la personalidad Linux opcional no
+  default: errno, números de syscall, structs (todos los layouts POSIX/Linux,
+  incluidos `Timeval`/`Rlimit`/`Termios`/`WinSize`/`Itimerval`/`Itimerspec`,
+  locales en `structs.rs`), flags Linux-only, `CAP_*`, montaje Linux, señal,
+  socket, `statfs`, cuota, `seccomp`, tiempo e identidad `SYSNAME="Linux"`;
+  `Ucred` es alias de `PeerCredentials` y `Timespec` se reexporta del contrato
+  neutral. Aporta `convert.rs` (`From<KvError> for Errno`, conversión inversa
+  para variantes usadas, `ErrnoExt::as_errno` y `result`), `personality.rs`
+  (`LinuxPersonality`, descriptor `LINUX`, nombre `"linux"`, capacidades
+  `LINUX_COMPAT|HANDLE_TRANSFER|COEXISTENT`, `error_value=-errno`), el motor
+  `src/seccomp/{mod,abi,engine,tests}.rs`, el codec `src/signal_frame.rs`,
+  `src/security_uapi/`, las vistas `src/linux_views/` (`proc`, `sysfs`,
+  `cgroup2`, `devfs`, `devpts`, `kmsg`, `uapi`), el runtime
+  `src/user_runtime/` (`user-runtime`) y el dispatcher Linux `src/dispatch/`
+  (más de 130 archivos `.rs`, adaptador fino sobre `kernel-services` con uAPI
+  de red/netlink, DRM/input, proceso/exec/rlimit, montajes, consola, poll/
+  select, SysV IPC y klog). La feature `kernel-adapter` (default del crate)
+  añade `kernel-core` y `kernel-services` (`pub use kernel_services`) y
+  compila `dispatch/`, `signal_frame.rs`, `security_uapi/`, `linux_views/` y el
+  motor seccomp; `--no-default-features` deja el contrato standalone (50 tests)
+  y con adaptador suma 773 tests (50 contrato + 723 adaptador).
+  `dispatch::install_kernel_hooks()` y `linux_views::install()` registran hooks
+  y vistas; `linux_entry.rs` instala layout Linux/`LINUX_FMASK=0x257fd5`/hook
+  int80/`AllowUser`. Incluye manifiesto `abi-linux.toml` (`contract_tests=50`,
+  `adapter_tests=723`, `signed=false`) y `PKGBUILD` de `kavrion-abi-linux`.
+- **`abi-native` (`repos/abi-native`)** es la personalidad KNA-1 default (3 tests):
+  `NativePersonality` con descriptor `AbiDescriptor::NATIVE` (`id=NATIVE`,
+  nombre `"kna-1"`, capacidades `NATIVE|HANDLE_TRANSFER|COEXISTENT`) y
+  `error_value = KvError::as_status()`.
+- **Registro y enrutado en `repos/kernel/src/abi.rs`:** tabla estática sin
+  locks ni allocations con `NATIVE_PERSONALITY` siempre y `LINUX_PERSONALITY`
+  solo bajo `#[cfg(feature = "abi-linux")]`; la Linux apunta a
+  `abi_linux::dispatch::dispatch`. Cada tarea lleva su `AbiId` en
+  `Process.abi_id` (herencia en `fork`/`clone`; `current_abi_id` cacheado en
+  `CURRENT_ABI` por `publish_current_abi`/`set_current_abi_id`) y
+  `dispatch_for`/`dispatch_current` enrutan por personalidad (match directo
+  `NATIVE`/`LINUX` sin trait object); `init.rs` instala
+  `crate::abi::dispatch_current` como handler de syscall de `kernel-core` y
+  `set_result_encoder(crate::abi::encode_result)` para traducir estados
+  neutrales a `-errno` solo en `AbiId::LINUX` con feature `abi-linux`.
+  `init.rs` llama en compat a `abi_linux::linux_entry::install()`,
+  `abi_linux::dispatch::install_kernel_hooks()` y
+  `abi_linux::linux_views::install()`; en nativo instala
+  `SyscallEntryLayout::NEUTRAL` y `WriteExecutePolicy::Strict`.
+- **Dispatcher nativo KNA-1:** implementa `VERSION`, `TASK_SELF`, `YIELD`,
+  `EXIT`, `CONSOLE_WRITE`, `TIME_MONOTONIC/REALTIME`, handles
+  (`HANDLE_CLOSE/DUP/INFO`), canales (`CHANNEL_*`), `EVENT_WAIT`, VM
+  (`VM_CREATE/MAP/UNMAP/PROTECT` con `VmProtection::validate`/W^X estricto y
+  mappings exactos), FS por handles (`FS_OPEN/READ/WRITE/STAT/READDIR` sobre
+  FDs internos de servicios nunca expuestos) y timers (`TIMER_CREATE/SET`,
+  expiración en `EVENT_WAIT`). `TASK_SPAWN` sigue reservado y devuelve
+  `KvError::NotSupported`: falta un loader nativo validado y bootstrap de
+  handles; nunca cae a numeración Linux. Los punteros se validan con
+  `kernel_services::user_mem`.
+- **Matriz native-only / compat:** las features de `kernel` son
+  `default = ["abi-native"]`, `abi-native = []`, `abi-linux = ["dep:abi-linux"]`
+  y `uefi = ["dep:uefi", "dep:free-list-alloc"]`. El build por defecto es
+  native-only: `cargo tree -p kernel` no incluye `abi-linux`; sin la feature,
+  `init.rs` ejecuta `crate::native::run(console)` (banner `X (Kavrion): KNA-1
+  native init`, info KNA 1.0 y consola de línea `help/version/info/echo` sobre
+  `console_io`, en contexto kernel) y el default de tareas en
+  `kernel-services` es `AbiId::NATIVE`. El perfil Arch-compat activa la feature
+  `abi-linux` (`cargo xtask uefi` compila con `--features uefi,abi-linux`); en
+  `init.rs`, el bloque `#[cfg(feature = "abi-linux")]` inicializa procesos,
+  llama `abi_linux::linux_entry::install()`,
+  `abi_linux::dispatch::install_kernel_hooks()`,
+  `abi_linux::linux_views::install()`, fija PID 1 a `AbiId::LINUX` y entra en
+  ring 3 con el userland Linux/Arch. `repos/user` (`kernel-user`, 22 tests) es
+  userland nativo KNA-1 sobre `kavrion-abi`; el runtime Linux vive en
+  `abi_linux::user_runtime`.
+- **Deuda restante honesta:** `TASK_SPAWN`, transferencia de handles IPC, VM
+  shared/reserve/guard/parcial y timers con wait-queue pendientes de servicios
+  nativos; `abi-linux.toml` `signed=false`; tablas numéricas rtnetlink privadas
+  en `kernel-net/src/netlink/route.rs` (API pública neutral `kernel_net::network`
+  separada); fallbacks mínimos en `kernel-fs/src/sysfs/fallback.rs` y
+  `devfs/catalog.rs`; comentarios en `services/src/fd/mount.rs`;
+  `repos/tests/userland/compositor.rs` con constantes DRM antiguas (fuera de
+  workspace tests); wrapper `dynamic::plan_main(&Elf64Header)`/`ElfError` en
+  services usado por `abi-linux/dispatch/mm.rs`; default `AllowUser` en
+  `core/policy.rs` (nativo instala `Strict`); reloj/timers KNA con polling/
+  yield; `kavrion-abi` aún conserva `Timespec`, escalares y `CLOCK_*`. Las
+  vistas Linux, DRM/input, red/netlink, proceso/exec/señales/file caps,
+  consola/termios, poll/select, SysV IPC y klog ya están en `abi-linux`. El
+  userland/servicios KNA-1 completos, el userland ring3 nativo y
+  ARM/microkernel son trabajo posterior.
 
 ## Flujo de arranque
 
-`kernel_main` valida el `BootInfo`, carga GDT/TSS/IDT, programa la entrada de
-syscalls, dibuja el framebuffer, inicializa el frame allocator, construye page
-tables con permisos por sección PE (`.text` RX, `.data/.bss` RW),
+`kernel_main` valida el `BootInfo`, inicializa GDT/TSS/IDT y la entrada de
+syscalls (`crate::abi::dispatch_current`), dibuja el framebuffer, inicializa
+frame allocator/initramfs/espacios con `kernel_services::init::with_frames`,
+construye page tables con permisos por sección PE (`.text` RX, `.data/.bss` RW),
 stack/framebuffer RW, direct map, parsea FADT/MADT/MCFG y el inventario
-ACPI/DMAR (`AcpiTables` + `Dmar`), activa CR3, inicializa
-el LAPIC/timer, monta el tmpfs raíz, inicializa virtio-blk, registra `vda` y
-`vdaN` en `/dev` y, si hay imagen ext4, la monta read-only en `/mnt`, inicializa
-virtio-rng, prueba virtio-net, publica la pila de red si hay NIC, monta el share
-9p en `/host` y el overlay persistente en `/persist` si existe, crea PID 1 en la
-tabla de 256 procesos con pilas de kernel de 128 KiB asignadas en el heap y entra en
-ring 3 a una shell interactiva. Antes de la primera sonda de driver, `kma` usa
-`KmaManager` (KMA-M0..M3) para cargar, inicializar y descargar los módulos de
-demostración con firma Ed25519 verificada, imports y rechazo de manipulado. La
-DNS activa se escribe en `/etc/resolv.conf`; el initramfs (`init.c` de
-`kernel-packaging`) copia `/etc/resolv.conf` a `/mnt/etc/resolv.conf` y construye
-`argv` con terminador NULL (el defecto anterior causaba `execve` rc=-14).
+ACPI/DMAR (`AcpiTables` + `Dmar`), activa CR3, inicializa el LAPIC/timer, monta
+el tmpfs raíz, inicializa virtio-blk, registra `vda`/`vdaN` y `sr0`, monta
+ext4/9p/overlay, inicializa virtio-rng, prueba virtio-net/e1000e, publica la
+pila de red si hay NIC, registra DRM/input y RTC, y después bifurca por feature:
+
+- **Con `#[cfg(feature = "abi-linux")]` (perfil Arch-compat):** inicializa la
+  tabla de procesos con `kernel_services::process::init`, instala layout/hooks/
+  vistas con `abi_linux::linux_entry::install()`,
+  `abi_linux::dispatch::install_kernel_hooks()` y
+  `abi_linux::linux_views::install()` (esta última fija la identidad de
+  `/proc`), fija PID 1 a `AbiId::LINUX` y entra en ring 3 con el userland
+  Linux/Arch (systemd, initramfs oficial).
+- **Sin `abi-linux` (native-only, default):** ejecuta
+  `crate::native::run(console)`, que imprime `kernel: abi=native`, el banner
+  `X (Kavrion): KNA-1 native init`, versión KNA 1.0 y atiende la consola de
+  línea `help`/`version`/`info`/`echo` en contexto kernel. El userland KNA-1
+  ring 3 completo queda como trabajo posterior.
+
+Antes de la primera sonda de driver, `kma` usa `KmaManager` (KMA-M0..M3) para
+cargar, inicializar y descargar los módulos de demostración con firma Ed25519
+verificada, imports y rechazo de manipulado. La DNS activa se escribe en
+`/etc/resolv.conf`; el initramfs (`init.c` de `repos/packaging`) copia
+`/etc/resolv.conf` a `/mnt/etc/resolv.conf` y construye `argv` con terminador
+NULL (el defecto anterior causaba `execve` rc=-14).
 
 ## KMA-M0..M3 en el arranque
 
-El crate embebe `repos/kernel-libs/kma/fixtures/demo.kmod`,
+El crate embebe `repos/libs/kma/fixtures/demo.kmod`,
 `demo-imports.kmod` y `demo-bad.kmod`, y usa `KmaManager` justo después de
 activar CR3 y aparcar las APs, antes de virtio-blk. `kernel-core::kma` parsea
-con `repos/kernel-libs/kma`, exige ABI 1.0 y `vermagic = 0x4b4d4130`, verifica
+con `repos/libs/kma`, exige ABI 1.0 y `vermagic = 0x4b4d4130`, verifica
 firma Ed25519/keyring/revocación, planifica `.text`/`.rodata`/`.data`/`.bss`/
 `.kma.meta` con W^X en un slot PML4 288, aplica las relocaciones locales y
 mapea la imagen. El demo se carga, inicializa (`0x4b4d41`), se referencia para
@@ -40,15 +166,24 @@ real ni exposición de stats por `/proc`/sysfs.
 Logs: `kernel: kma loaded name=kma-demo relocs=3`, `kernel: kma
 init=0x4b4d41`, `kernel: kma exit=ok`, `kernel: kma unload ok`; un fallo emite
 `kernel: kma error <motivo>` y el arranque continúa. Contrato completo en
-[`kernel-core/docs/tecnica/06-kma-m3.md`](../../kernel-core/docs/tecnica/06-kma-m3.md);
-smoke en `repos/kernel-tests/qemu/kma-smoke.py`.
+[`kernel-core/docs/tecnica/06-kma-m3.md`](../../core/docs/tecnica/06-kma-m3.md);
+smoke en `repos/tests/qemu/kma-smoke.py`.
 
 ## Entrada y cobertura de syscalls
 
 La entrada nativa `syscall` con retorno por `iretq` está activa (`EFER.SCE`,
-`STAR`, `LSTAR`, `FMASK` y área GS) y `int 0x80` se mantiene como puente de
-compatibilidad; ambas llaman al mismo dispatcher y
-comparten el frame canónico `InterruptFrame` de 22 palabras. Implementadas: `read`
+`STAR`, `LSTAR`, `FMASK` y área GS) y `int 0x80` se mantiene como puente
+mínimo neutral: `set_int80_hook`/`clear_int80_hook` (`Int80Hook = fn(&mut
+InterruptFrame)`) delegan en la personalidad y, sin hook ni handler, devuelven
+`KernelError::NotSupported.as_status()`. Ambas llaman a `abi::dispatch_current`,
+que enruta por el `AbiId` cacheado en `CURRENT_ABI` y comparte el frame canónico
+`InterruptFrame` de 22 palabras. La tabla siguiente describe la personalidad Linux (`AbiId::LINUX`),
+disponible solo cuando `kernel` se compila con la feature `abi-linux`: el
+dispatcher vive en `repos/abi-linux/src/dispatch/` (más de 130 archivos `.rs`) y se enlaza a
+través de `LinuxPersonality` en `src/abi.rs`. En el build native-only por
+defecto, las tareas usan `AbiId::NATIVE` y el dispatcher nativo KNA-1 (`VERSION`,
+`TASK_SELF`, `YIELD`, `EXIT`; resto `KvError::NotSupported`), sin numeración
+Linux. Implementadas en el perfil compat: `read`
 (0, consola, fichero o pipe; un pipe vacío con writers bloquea con
 `Pending::PipeRead`), `write` (1, consola, fichero o pipe; un pipe lleno bloquea
 con `Pending::PipeWrite`, y sin readers devuelve `-EPIPE` y encola `SIGPIPE`),
@@ -260,7 +395,7 @@ con array de `gid_t` y timestamps OLD/NEW) y `SOL_NETLINK` (`NETLINK_LIST_MEMBER
 | `setgroups`/`getgroups` | 116/115 | `setgroups` exige `CAP_SETGID` o `euid == 0`, limita la lista a `MAX_GROUPS = 32` (`-EINVAL` si no cabe) y copia `u32` LE (`-EFAULT`); `getgroups` con `size == 0` devuelve la cuenta, `size < ngroups` `-EINVAL` y un buffer inválido `-EFAULT` |
 | `capget`/`capset` | 125/126 | versiones 1 (`0x1998_0330`, una entrada), 2 (`0x2007_1026`) y 3 (`0x2008_0522`, dos `CapUserData` de 12 bytes); `capget` resuelve PID 0/actual al slot llamante y otro PID con `credentials_of` (sin mediación de permisos, documentado), escribe tantas entradas como pida la versión (v1 no toca la segunda), no reescribe el header en éxito, devuelve 0 con `data == NULL`, y con versión desconocida escribe de vuelta `LINUX_CAPABILITY_VERSION_3` en `version` (preservando `pid`; `EFAULT` si falla) antes de `-EINVAL`; `capset` lee 1 o 2 entradas según versión (v1 deja la palabra alta a 0), exige effective ⊆ permitted, permitted ⊆ old.permitted y ⊆ bounding, restringe inheritable a `old.inheritable \| old.permitted` sin `CAP_SETPCAP` y a `old.inheritable \| old.bounding` siempre, permite activar effective desde permitted, escribe solo el llamante (`-EPERM`/`-ESRCH` para otro PID) y limpia el ambient fuera de permitted ∩ inheritable; puntero inválido `-EFAULT`, bits > `CAP_LAST_CAP` truncados |
 | `setfsuid`/`setfsgid` | 122/123 | devuelven siempre el `fsuid`/`fsgid` anterior; cambian solo con `euid == 0`/`CAP_SET*` o si el ID coincide con real/efectivo/salvado/fs actual; nunca fallan por permisos |
-| `uname` | 63 | rellena `struct utsname` con `kernel_abi::identity`: `SYSNAME="Linux"`, nodename/domainname del namespace UTS actual (por defecto `kavrion` y `(none)`), `RELEASE="0.1.0-kavrion"`, `VERSION="#1 Kavrion 0.1.0"` y `MACHINE="x86_64"`; puntero inválido `-EFAULT` |
+| `uname` | 63 | rellena `struct utsname` con `abi_linux::identity` (identidad de producto reexportada de `kavrion-abi` más `SYSNAME="Linux"`): `SYSNAME="Linux"`, nodename/domainname del namespace UTS actual (por defecto `kavrion` y `(none)`), `RELEASE="0.1.0-kavrion"`, `VERSION="#1 Kavrion 0.1.0"` y `MACHINE="x86_64"`; puntero inválido `-EFAULT`. La identidad de `/proc` se instala desde `abi-linux/src/linux_views/` con `ProcIdentity`/`set_proc_identity` (`ostype` `Kavrion` en nativo y `Linux` en compat) |
 | `sysinfo` | 99 | `struct sysinfo` x86_64 de 112 bytes con offsets verificados: uptime en segundos del reloj monótono calibrado, `totalram`/`freeram` del frame allocator, `sharedram` de los bytes del page cache, `procs` del snapshot de procesos y `mem_unit = 1`; `loads`, swap, high y buffer quedan a 0; puntero nulo o corto `-EFAULT` |
 | `getrusage` | 98 | `(who, usage)`: acepta `RUSAGE_SELF` (0), `RUSAGE_CHILDREN` (-1) y `RUSAGE_THREAD` (1); el resto `-EINVAL`; escribe el `struct rusage` de 144 bytes con `ru_utime`/`ru_stime` (`timeval` en microsegundos) desde la contabilidad de CPU por proceso y el resto de contadores a cero; `RUSAGE_CHILDREN` queda a cero; puntero inválido `-EFAULT` |
 | `syslog` | 103 | `(type, bufp, len)`: `OPEN`/`CLOSE` no-op; `READ_ALL` copia el texto del ring del kernel, `READ` devuelve una línea con cursor global, `READ_CLEAR`/`CLEAR` vacían el ring con `CAP_SYSLOG`, `SIZE_UNREAD`/`SIZE_BUFFER` informan tamaños y `CONSOLE_OFF`/`ON`/`LEVEL` validan el nivel 1..=8 con `CAP_SYSLOG`; lectura permitida con `dmesg_restrict=0` por defecto; tipo desconocido `-EINVAL`, búfer inválido `-EFAULT` |
@@ -298,7 +433,7 @@ con array de `gid_t` y timestamps OLD/NEW) y `SOL_NETLINK` (`NETLINK_LIST_MEMBER
 
 ## Log del kernel y /proc nuevos
 
-`kernel/src/console/klog.rs` captura las líneas completas con prefijo `kernel:` que
+`repos/services/src/console/klog.rs` captura las líneas completas con prefijo `kernel:` que
 pasan por `KernelConsole` en un ring fijo de 256 registros de hasta 256 bytes
 (sin asignaciones en la ruta de consola) con timestamp monótono y secuencia.
 Expone el formato Linux `priority,seq,usec,flags;mensaje` en `/dev/kmsg`
@@ -316,8 +451,7 @@ configurable.
 ## Syscalls de F6
 
 Añadidos a la tabla: 77 `ftruncate`, 247 `waitid`, 253 `inotify_init`,
-443 `quotactl_fd` (`kernel-abi` ya define `nr::QUOTACTL_FD` y el módulo
-`quota`),
+443 `quotactl_fd` (`abi-linux` define `nr::QUOTACTL_FD` y el módulo `quota`),
 254 `inotify_add_watch`, 255 `inotify_rm_watch`, 294 `inotify_init1`,
 319 `memfd_create`, y 1033/1034 `F_ADD_SEALS`/`F_GET_SEALS` en `fcntl`.
 El bloque wave-1 añade 25 `mremap`, 81 `fchdir`, 251/252 `ioprio_set`/
@@ -336,7 +470,7 @@ netlink/AF_UNIX con `SO_PASSCRED` y cmsgs de timestamp (`SO_TIMESTAMP(_NEW)`,
 `SO_TIMESTAMPNS(_NEW)`, `SO_TIMESTAMPING(_NEW)`). Los uevent del kernel salen
 del grupo 1 con pid 0 y credenciales 0/0/0, el grupo 2 es el multicast de udev
 usuario-usuario y los writes a `/sys/.../uevent` se reenvían por el hook de
-`kernel/src/net/uevent.rs`. `setsockopt`/`getsockopt` cubren `SO_TIMESTAMP*`,
+`repos/services/src/net/uevent.rs`. `setsockopt`/`getsockopt` cubren `SO_TIMESTAMP*`,
 `SO_TIMESTAMPING*`, `SO_PASSRIGHTS`, `SO_ATTACH_FILTER`/`SO_DETACH_FILTER` y
 `SOL_NETLINK` ADD/DROP/LIST_MEMBERSHIPS y booleanas; `NETLINK_ROUTE` cubre rutas/vecinos con multicast y `NETLINK_GENERIC` un controlador mínimo. `sendmsg`/`recvmsg` AF_UNIX cubren
 datagramas y streams con `SCM_RIGHTS` (referencia compartida, instalación en el

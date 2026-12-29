@@ -10,10 +10,11 @@ red/arranque/integración (2026-12-17) cerró además netlink con ACK/DONE y
 `poll`/`epoll` en hilos con `resource_slot_for`, la copia de `resolv.conf` y el
 `argv` con NULL en `init.c`, la consola canónica con `/dev/tty0`/`getty@tty1`,
 `getrusage`(98), `openat2` con `RESOLVE_*`, `fsopen` de `sysfs` y el branding
-Kavrion. El cierre del 2026-12-17 añadió la identidad propia
-(`kernel-abi/src/identity.rs`: `SYSNAME="Linux"`, `PRODUCT="Kavrion"`, release
-`0.1.0-kavrion`, `VERSION_LINE` de Kavrion, usada por `uname`, `lib.rs` y
-procfs) y la caché de directorios por montaje de ext4
+Kavrion. El cierre del 2026-12-17 añadió la identidad propia (entonces en
+`kernel-abi/src/identity.rs`; hoy identidad de producto en
+`repos/abi/src/identity.rs` y `SYSNAME="Linux"` en `repos/abi-linux`:
+`PRODUCT="Kavrion"`, release `0.1.0-kavrion`, `VERSION_LINE` de Kavrion,
+usada por `uname`, `lib.rs` y procfs) y la caché de directorios por montaje de ext4
 (`kernel-fs/src/ext4_fs/dir_cache.rs`, LRU de 16384 entradas, invalidación en
 mutaciones, tabla de inodos con `Weak<InodeSlot>`, `readdir_inode`), que baja el
 arranque QEMU/OVMF/KVM de ~41 s a ~28 s de pared (kernel ~0.25 s, userspace
@@ -26,9 +27,11 @@ del 2026-12-20. Quedan virtio-fs, journal replay/consistencia de ext4 RW, el AUR
 real/builds en chroot, la deuda de red (checksum UDP de salida, reensamblado de
 fragmentos IPv4, FIB mutable, TLVs de ACK extendido, DNS/TLS/HTTP en userland,
 IPv6 y varias interfaces), hardware físico, scheduler SMP real, aislamiento DMA
-estricto, ISO9660/SquashFS/loop para la live Kavrion completa (la ISO live actual
-usa el kernel de compatibilidad Arch enmascarado con `quiet`; el sistema
-instalado arranca con Kavrion) y CI local/remota. Límites vigentes: los sockets
+estricto, la firma del release de producción y CI local/remota. El live Kavrion
+real (ISO9660 + SquashFS + loop + overlay, initramfs live y KBI UEFI) y el
+sistema instalado con Kavrion quedaron cerrados y validados en libvirt
+(`live`, `auto`, `installed`) con la ISO reproducible `final69`/`final70`;
+sigue pendiente la validación en hardware físico. Límites vigentes: los sockets
 ICMP `SOCK_DGRAM`/`SOCK_RAW` funcionan y `ping_group_range` se expone en
 `/proc/sys/net/ipv4/ping_group_range`; faltan los errores ICMP completos, el DNS
 externo no se puede verificar en el entorno, LUKS/btrfs quedan fuera del MVP,
@@ -324,12 +327,16 @@ Estado posterior (2026-12-15):
 
 ## Pendientes obligatorios del propietario
 
-1. Identidad del kernel: **cerrada** el 2026-12-17 con
-   `repos/kernel-abi/src/identity.rs` (`SYSNAME="Linux"`,
-   `PRODUCT="Kavrion"`, `PRODUCT_VERSION="0.1.0"`, `RELEASE="0.1.0-kavrion"`,
-   `VERSION="#1 Kavrion 0.1.0"`, `MACHINE="x86_64"`, `VERSION_LINE="Kavrion
-   version 0.1.0-kavrion (Kavrion) #1 Kavrion 0.1.0"`, `OS_RELEASE=RELEASE`,
-   `VERSION_SYSCTL=VERSION`). Verificado en VM: `uname -a` ->
+1. Identidad del kernel: **cerrada** el 2026-12-17. Tras el split, la
+   identidad de producto vive en `repos/abi/src/identity.rs` (`PRODUCT="Kavrion"`,
+   `PRODUCT_VERSION="0.1.0"`, `RELEASE="0.1.0-kavrion"`, `VERSION="#1 Kavrion
+   0.1.0"`, `MACHINE="x86_64"`, `VERSION_LINE="Kavrion version 0.1.0-kavrion
+   (Kavrion) #1 Kavrion 0.1.0"`, `OS_RELEASE=RELEASE`,
+   `VERSION_SYSCTL=VERSION`) y `SYSNAME="Linux"` en
+   `repos/abi-linux/src/identity.rs`; la identidad de la vista `/proc` se
+   instala desde `abi-linux/src/linux_views/` con `ProcIdentity`/
+   `set_proc_identity` (`ostype` `Kavrion` en nativo y `Linux` en compat).
+   Verificado en VM: `uname -a` ->
    `Linux kavrion 0.1.0-kavrion #1 Kavrion 0.1.0 x86_64 GNU/Linux`;
    `hostnamectl` -> `Operating System: Kavrion`, `Kernel: Linux 0.1.0-kavrion`;
    `/proc/sys/kernel/osrelease` -> `0.1.0-kavrion`. El Warning/taint old-kernel
@@ -345,8 +352,8 @@ Estado posterior (2026-12-15):
 3. Instalación completa de `xinstall`: **cerrada** el 2026-12-17 con
    validación post-instalación, fallos fatales, NetworkManager por defecto y
    E2E `core` + autoinstalación `cidata` superadas, confirmada en la ISO online
-   final del 2026-12-20. Próximo hito: live Kavrion completa con
-   ISO9660/SquashFS/dispositivos loop (la ISO live actual usa el kernel de
-   compatibilidad Arch enmascarado con `quiet`; el sistema instalado arranca con
-   Kavrion). Siguen abiertos hardware físico, scheduler SMP por CPU,
-   aislamiento DMA estricto y CI local/remota.
+   final del 2026-12-20. El live Kavrion real (ISO9660/SquashFS/loop/overlay,
+   initramfs live, KBI UEFI) está cerrado y validado en libvirt con la ISO
+   reproducible `final69`/`final70`; el sistema instalado arranca con Kavrion.
+   Siguen abiertos hardware físico, scheduler SMP por CPU, aislamiento DMA
+   estricto, release firmado y CI local/remota.

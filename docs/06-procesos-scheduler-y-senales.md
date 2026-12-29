@@ -1,5 +1,10 @@
 # 06 — Procesos, scheduler y señales
 
+> Tras el split (2026-12-28), `process`, `signals`, `sched`, `exec`, `dynamic`
+> y `user` viven en `repos/services/src/` (`kernel-services`, reexportado por
+> `kernel`); el dispatcher Linux de procesos/señales está en
+> `repos/abi-linux/src/dispatch/`.
+
 El detalle canónico de la tabla de procesos, la planificación, las señales y
 `wait4` está en
 [tecnica/02-procesos-scheduler-senales.md](tecnica/02-procesos-scheduler-senales.md);
@@ -8,8 +13,8 @@ el estado de las esperas y de los grupos, en
 
 ## Procesos y scheduler con preempción por timer
 
-`process` mantiene una tabla global `SpinLock<ProcessTable>` con 256 slots
-(`MAX_PROCESSES`, PID 1 en el slot 0 y 255 hijos; los hilos consumen slots).
+`process` mantiene una tabla global `SpinLock<ProcessTable>` con 2048 slots
+(`MAX_PROCESSES`, PID 1 en el slot 0 y 2047 hijos/hilos; los hilos consumen slots).
 Cada `Process` guarda `pid`, `ppid`, el estado
 (`kernel_core::task::TaskState`), el `Frame` raíz de sus page tables, el tope de
 su pila de kernel, el `InterruptFrame` guardado **por valor** (`Process::user`),
@@ -27,7 +32,7 @@ las comparten `fork` (copia), `execve` (handlers capturados a `SIG_DFL`,
 PID 1 se crea en `process::init` con el root de arranque y una pila de kernel
 de 128 KiB asignada en el heap; cada slot reserva su pila de 128 KiB de forma
 perezosa la primera vez que la usa (`KERNEL_STACKS` guarda la caja; hasta
-32 MiB en la arena de 1 GiB) y la devuelve al heap al cosechar el slot. Las
+256 MiB en la arena de 1 GiB) y la devuelve al heap al cosechar el slot. Las
 pilas estáticas de 16 KiB de `kernel-core`
 (una pila de syscall y un pool fijo de 31 pilas hijas,
 `CHILD_STACK_PROCESS_LIMIT = 256`) quedan como respaldo de la entrada
@@ -41,7 +46,7 @@ tablas de 8 KiB van al heap bajo demanda), `VMA_TABLES` 6 144 B (cabeceras;
 los slots VMA van al heap), `SIG_ACTIONS` 512 KiB (256 × 64 × 32), `PENDING`
 12 288 B (256 × 48) y `KERNEL_STACKS` 4 096 B, más 512 KiB del pool estático de
 `kernel-core` (31 × 16 KiB + pila de syscall). Las pilas de 128 KiB se asignan
-perezosamente en el heap; 256 slots e hilos comparten el límite y dejan margen
+perezosamente en el heap; 2048 slots e hilos comparten el límite y dejan margen
 para systemd, journald, udevd, NetworkManager, logind y una sesión Wayland con
 sus servicios auxiliares. El detalle está en
 [tecnica/02-procesos-scheduler-senales.md](tecnica/02-procesos-scheduler-senales.md#tabla-de-procesos).

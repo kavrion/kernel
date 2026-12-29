@@ -85,7 +85,7 @@ tipados (`NvmeError`) y se convierten a `KernelError` para el bloque.
 ## 4. Límites y deuda
 
 - MSI-X (vector 0x51) con IRQ real cuando la función lo expone y polling de respaldo;
-- DMA traducido por el IOMMU del kernel (`kernel/src/iommu.rs`); el controlador usa direcciones físicas/direct map como backend;
+- DMA traducido por el IOMMU del kernel (`repos/services/src/iommu.rs`); el controlador usa direcciones físicas/direct map como backend;
 - sin SGL ni listas PRP de varias páginas;
 - un solo namespace (`NSID=1`) y solo bloques de 512 bytes;
 - una petición en vuelo, máximo 64 KiB por comando;
@@ -115,8 +115,8 @@ QEMU/OVMF:
 
 ```bash
 cargo xtask image
-python3 repos/kernel-tests/qemu/nvme-smoke.py esp
-SMP=1 KMA=1 NVME=1 TIMEOUT=90 bash repos/kernel-tests/qemu/matrix-smoke.sh esp
+python3 repos/tests/qemu/nvme-smoke.py esp
+SMP=1 KMA=1 NVME=1 TIMEOUT=90 bash repos/tests/qemu/matrix-smoke.sh esp
 ```
 
 El smoke crea una imagen ext4 real con `mkfs.ext4 -d`, la adjunta como

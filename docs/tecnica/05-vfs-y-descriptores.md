@@ -4,6 +4,13 @@ Registro de montajes, tabla de descriptores por proceso, metadatos, enlaces,
 mutaciones locales, `stat` desde descriptor, `getdents`, límites del VFS y deuda
 de modularización.
 
+> **Ubicación tras el split (2026-12-28):** `vfs/`, `fd/`, `page_cache` y
+> `process/pending` viven en `repos/services/src/` (`kernel-services`,
+> reexportado por `kernel`); los filesystems están en `repos/fs/src/`. El
+> dispatcher Linux de VFS/FS/xattrs/`flock`/`stat` está en
+> `repos/abi-linux/src/dispatch/{fs,fs_extra,xattr,flock,user}.rs` y solo se
+> enlaza en `kernel` con la feature `abi-linux`.
+
 ## Estado del VFS
 
 El módulo `vfs` mantiene el registro de mounts y delega los descriptores en
@@ -827,7 +834,7 @@ El heap es una arena estática de 1 GiB gestionada por el crate
 sobrante y coalescing con los vecinos; `dealloc` devuelve los bloques a la
 lista. Está dimensionado para leer el initramfs completo con el fixture opcional
 de busybox (~1.2 MB), las pilas de kernel asignadas perezosamente y liberadas
-al cosechar (128 KiB por slot vivo, hasta 32 MiB con 256 slots), las tablas de
+al cosechar (128 KiB por slot vivo, hasta 256 MiB con 2048 slots), las tablas de
 descriptores (8 KiB por slot con tabla) y las estructuras del VFS.
 `getdents` (78) empaqueta el mismo listado con la cabecera clásica de 18 bytes
 (`d_ino`, `d_off`, `d_reclen`, nombre desde 18, sin `d_type`).
