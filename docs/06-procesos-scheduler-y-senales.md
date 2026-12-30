@@ -21,11 +21,12 @@ su pila de kernel, el `InterruptFrame` guardado **por valor** (`Process::user`),
 el `fs_base` (base del segmento FS, puntero TLS), el estado FPU/SSE por tarea
 (`FpuState`, 512 bytes FXSAVE), el `vruntime` (`u64`, inicia en 0), la
 contabilidad de CPU `utime_ns`/`stime_ns` (`u64`, inician en 0) y el peso
-(`weight: u32`, inicia en `NICE_0_LOAD`), el cwd inline (`Cwd`), la máscara
+(`weight: u32`, inicia en `DEFAULT_WEIGHT = 1024`), el cwd inline (`Cwd`), la máscara
 de señales bloqueadas (`sig_blocked: u64`), la máscara de pendientes
 (`sig_pending: u64`, señal `n` = bit `n-1`), el estado de `rt_sigsuspend`
-(`in_sigsuspend` y `sigsuspend_old_mask`), el `umask` (inicial `0o022`) y el
-wait status crudo. Las acciones (`SigAction`) viven en una tabla global por
+(`in_sigsuspend` y `sigsuspend_old_mask`), el `umask` (servicio neutral
+`DEFAULT_UMASK = 0`; el perfil Linux instala `0o022`) y el estado de salida
+neutral (`ProcessExitStatus`, sin máscaras POSIX). Las acciones (`SigAction`) viven en una tabla global por
 slot (`SpinLock<[[SigAction; 64]; MAX_PROCESSES]>`) para no inflar `Process` y
 las comparten `fork` (copia), `execve` (handlers capturados a `SIG_DFL`,
 `SIG_IGN` se conserva, pending a 0) y `exit` (limpia).
@@ -40,13 +41,13 @@ temprana, pero el planificador ya no las
 usa: `clone_address_space` es demasiado profundo para ellas y desbordaba la
 zona GS adyacente.
 
-El coste estático de las tablas por proceso es de unos 1.42 MiB de BSS:
-`PROCESSES` 421 888 B (256 × 1 648 B), `FD_TABLES` 2 048 B de índice (las
-tablas de 8 KiB van al heap bajo demanda), `VMA_TABLES` 6 144 B (cabeceras;
-los slots VMA van al heap), `SIG_ACTIONS` 512 KiB (256 × 64 × 32), `PENDING`
-12 288 B (256 × 48) y `KERNEL_STACKS` 4 096 B, más 512 KiB del pool estático de
-`kernel-core` (31 × 16 KiB + pila de syscall). Las pilas de 128 KiB se asignan
-perezosamente en el heap; 2048 slots e hilos comparten el límite y dejan margen
+El coste estático de las tablas por proceso es de unos 7.88 MiB de BSS con
+`MAX_PROCESSES = 2048`: `PROCESSES` 3 342 336 B (2048 × 1 632 B), `FD_TABLES`
+16 384 B de índice (las tablas de 64 KiB van al heap bajo demanda),
+`VMA_TABLES` 49 152 B (cabeceras; los slots VMA van al heap), `SIG_ACTIONS`
+4 MiB (2048 × 64 × 32), `PENDING` 98 304 B (2048 × 48) y `KERNEL_STACKS`
+32 768 B, más 512 KiB del pool estático de `kernel-core` (31 × 16 KiB + pila de
+syscall). Las pilas de 128 KiB se asignan perezosamente en el heap; 2048 slots e hilos comparten el límite y dejan margen
 para systemd, journald, udevd, NetworkManager, logind y una sesión Wayland con
 sus servicios auxiliares. El detalle está en
 [tecnica/02-procesos-scheduler-senales/01-tabla-scheduler-fpu.md](tecnica/02-procesos-scheduler-senales/01-tabla-scheduler-fpu.md#tabla-de-procesos).
@@ -88,16 +89,22 @@ comprueba que
 
 ### CFS-like por `vruntime`
 
-`sched` define `NICE_0_LOAD = 1024` y la tabla Linux `prio_to_weight` para nice
--20..=19; `weight_for_nice(nice)` la consulta con clamp y devuelve 1024 para
-nice 0. El coste virtual de un tick es:
+`services/src/sched.rs` define los niveles/pesos neutrales `DEFAULT_WEIGHT =
+1024`, `PRIORITY_LEVELS = 40`, `DEFAULT_PRIORITY_LEVEL = 20`,
+`default_weight_for_priority`/`weight_for_priority` y el hook
+`PriorityWeightHook`/`set_priority_weight_hook`/`clear_priority_weight_hook`;
+`process/priority.rs` guarda el nivel neutral por PID. La tabla CFS Linux
+(`CFS_WEIGHTS`, nice -20..=19), la traducción `nice_for_pid`/`set_nice_for_pid`
+y la instalación del hook viven en
+`abi-linux/src/dispatch/process/priority.rs` (el perfil Linux la instala; en
+nativo rige el mapeo neutral por defecto). El coste virtual de un tick es:
 
 ```text
-delta = ticks * NICE_0_LOAD / max(weight, 1)   // en u128, satura a u64
+delta = ticks * DEFAULT_WEIGHT / max(weight, 1)   // en u128, satura a u64
 vruntime = vruntime.saturating_add(max(delta, 1))  // si ticks > 0 y weight > 0
 ```
 
-Así un peso mayor (nice menor) avanza más despacio y recibe más CPU. El tick
+Así un peso mayor (prioridad menor) avanza más despacio y recibe más CPU. El tick
 del timer carga exactamente 1 unidad (`on_timer`); la salida de syscall no
 carga nada (el coste de las syscalls no se mide) y `sched_yield` carga 1 unidad
 antes de planificar. `sched::pick_next` considera solo `Runnable`, incluye al
@@ -188,8 +195,11 @@ mueve los `Stopped` a `Runnable`, marca `continue_pending` y notifica al padre.
 
 La entrega se hace al volver a ring 3, después de activar CR3/TSS/FS/GS del
 destino, en `on_syscall_exit` y `on_timer`, y también cuando el destino sigue
-siendo el proceso actual. Una acción `SIG_IGN` o un `SIG_DFL` que ignora limpia
-el bit; un handler real escribe este frame en la pila de usuario y deja que
+siendo el proceso actual. Los servicios exponen señales neutrales y hooks de
+frame (`set_signal_frame_hooks`, `SignalDelivery`); el codec Linux del frame
+(`rt_sigframe`/`ucontext`/`siginfo`) vive en `abi-linux/src/signal_frame.rs`.
+Una acción `SIG_IGN` o un `SIG_DFL` que ignora limpia
+el bit; un handler real escribe el frame Linux en la pila de usuario y deja que
 `rt_sigreturn` restaure el contexto:
 
 ```text
@@ -215,8 +225,9 @@ bloqueado, recuerda la máscara anterior en `sigsuspend_old_mask` y bloquea el
 proceso si no hay ninguno.
 
 Si la disposición efectiva termina el proceso, el hook marca el destino
-`Zombie`, guarda el wait status POSIX (`señal` en los 7 bits bajos, `+0x80` si
-la acción es core), despierta al padre con `SIGCHLD` y vuelve a elegir otro
+`Zombie`, guarda el estado neutral (`ProcessExitStatus::Signaled { signal,
+core }`; el código POSIX de 7 bits y `+0x80` lo codifica el adaptador
+`abi-linux/src/dispatch/process.rs`), despierta al padre con `SIGCHLD` y vuelve a elegir otro
 `Runnable` antes de devolver el frame; nunca devuelve el contexto del muerto.
 Si no queda nadie runnable, la CPU se detiene en `hlt`. El padre recibe
 `SIGCHLD` pendiente tanto con handler como con `SIG_IGN`; solo se despierta de
@@ -243,9 +254,10 @@ bloqueado se cancela con `-EINTR` cuando llega una señal entregable (no
 bloqueada y con acción distinta de `SIG_IGN`), antes de ejecutar el handler o
 terminar; no hay `SA_RESTART`.
 
-`exit` marca el proceso como `Zombie`, guarda el wait status POSIX
-`(status & 0xff) << 8` y publica `SIGCHLD` pendiente en el padre. La muerte por
-señal guarda directamente `señal` (`+0x80` si la acción es core). PID 1 escribe
+`exit` marca el proceso como `Zombie`, guarda el estado neutral
+`ProcessExitStatus::Exited { code }` y publica `SIGCHLD` pendiente en el padre;
+el truncado POSIX `(status & 0xff) << 8` y la codificación de muerte por señal
+(`señal`/`+0x80` core) viven en `abi-linux/src/dispatch/process.rs`. PID 1 escribe
 una sola vez `kernel: userland exit status=<status>` con el código original.
 `wait4(pid, status, options, rusage)` busca hijos del proceso actual:
 `pid > 0` el exacto, `pid == -1` cualquiera, `pid == 0` el process group del
@@ -266,7 +278,7 @@ El despertar del padre lo hace `exit`/la muerte por señal: además de poner
 acepta al hijo que salió, lo marca `Runnable`. Si el padre no espera, el zombie
 permanece en la tabla hasta `wait4`. Una señal entregable cancela la espera con
 `-EINTR` (sin `SA_RESTART`); `SIGKILL` termina el proceso y limpia el pending.
-La tabla `Pending` está indexada por slot (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`, 256 × 48 B) y
+La tabla `Pending` está indexada por slot (`SpinLock<[Option<Pending>; MAX_PROCESSES]>`, `MAX_PROCESSES` = 2048) y
 contiene `Wait`, `WaitId`, `Vfork`, `ConsoleRead`, `SignalWait`, `PipeRead`,
 `PipeWrite`, `EventfdRead`, `SignalfdRead`, `InotifyRead`, `TimerfdRead`,
 `PtyRead`, `PtyWrite`, `NetRead`, `NetAccept`, `Poll`, `Epoll`, `Futex` y

@@ -70,39 +70,57 @@ principales: release firmado de producción, hardware físico UEFI (Secure
 Boot/TPM 2.0 reales), scheduler SMP por CPU con runqueues, aislamiento DMA
 estricto, userland KNA-1 ring 3 completo (shell/servicios nativos, spawn de
 tareas, transferencia de handles IPC y red asíncrona) y portabilidad
-ARM/microkernel. Deuda restante honesta del refactor: `TASK_SPAWN`, transferencia
-de handles IPC, VM shared/reserve/guard/parcial y timers con wait-queue
-pendientes de servicios nativos; `abi-linux.toml` `signed=false`; tablas
-numéricas rtnetlink privadas en `repos/net/src/netlink/route.rs` (API pública
-neutral `kernel_net::network` separada); fallbacks mínimos en
-`repos/fs/src/sysfs/fallback.rs` y `repos/fs/src/devfs/catalog.rs`; comentarios en
-`repos/services/src/fd/mount.rs`; `repos/tests/userland/compositor.rs` con constantes
-DRM antiguas (fuera de workspace tests); wrapper
-`dynamic::plan_main(&Elf64Header)`/`ElfError` en services usado por
-`repos/abi-linux/src/dispatch/mm.rs`; default `AllowUser` en
-`repos/core/src/policy.rs` (el kernel
-nativo instala `Strict`); reloj/timers KNA con polling/yield; `kavrion-abi`
-aún conserva `Timespec`, escalares y `CLOCK_*`. Las vistas Linux (`/proc`,
-`/sys`, cgroup2, `/dev`, `/dev/pts`, `/dev/kmsg`), DRM/input, red/netlink,
-proceso/exec/señales/file caps, consola/termios, SysV IPC, poll/select y klog
-ya viven en `abi-linux`. Ver
+ARM/microkernel. Deuda restante honesta tras la extracción/neutralización:
+modelo POSIX de proceso en services (`process/{session,tty,fork}.rs`), DAC
+chmod/chown en `vfs/permissions.rs`, nombres de opciones tmpfs en
+`fd/mount.rs`, rutas/sysfs DRM en services, `ping_group_range` en
+`net/icmp_socket.rs`, comentarios/nombres `CLONE_NEWUTS` en `process/uts.rs` y
+catálogo de nodos Linux solo de test en `vfs/state/test_support.rs` (producción
+usa catálogo vacío); `abi-linux.toml` `signed=false`; `TASK_SPAWN` reservado,
+transferencia de handles IPC, VM shared/reserve/guard/parcial y timers con
+wait-queue pendientes de servicios nativos; reloj/timers KNA con polling/yield;
+`kavrion-abi` conserva `Timespec`, escalares y `CLOCK_*`; ARM/aarch64,
+microkernel, release firmado y hardware físico siguen fuera de esta pasada.
+`repos/core/src/policy.rs` usa `WriteExecutePolicy::Strict` por defecto y
+`AllowUser` solo lo instala `abi-linux/src/linux_entry.rs`; la política W+X de
+VMA es el hook neutral `process::vma::set_exec_map_policy` instalado por
+`abi-linux`. `kernel-net` conserva solo el modelo neutral
+(`kernel_net::network`/`netlink::route` sin wire ni `network/convert.rs`); la
+traducción rtnetlink/Linux está en
+`abi-linux/src/dispatch/net/netlink/route/linux.rs`. Los fallbacks
+`fs/src/sysfs/fallback.rs` y `fs/src/devfs/catalog.rs` son neutrales vacíos;
+las vistas Linux (`/proc`, `/sys`, cgroup2, `/dev`, `/dev/pts`, `/dev/kmsg`)
+viven en `abi-linux/src/linux_views/`. El ELF64 se parsea en
+`abi-linux/src/dispatch/process/exec/linux_elf.rs`, el scheduler CFS y
+nice/prioridad en `abi-linux/src/dispatch/process/priority.rs` (services solo
+tiene niveles/pesos neutrales y `set_priority_weight_hook`), las transiciones
+de credenciales en `abi-linux/src/dispatch/cred.rs`, master/auth DRM en
+`abi-linux/src/dispatch/io/drm/master.rs`, el keymap de consola en
+`services/src/console/keymap.rs` y los fixtures Linux en
+`repos/tests/userland/linux/` con `build.sh` gateado (por defecto rc=2). No
+quedan `plan_main(&Elf64Header)` ni `image_info_from_elf` en producción
+(permanece `dynamic::plan_main_image(&ImageInfo)`). Ver
 [`docs/11-deuda-y-limites.md`](docs/11-deuda-y-limites.md).
 
-**Validación del corte (2026-12-29, local, sin CI remota; cambios ya commiteados y mergeados a `main` y `dev`, árbol de trabajo limpio):**
+**Validación del corte (2026-12-29, local, sin CI remota; cambios de código commiteados y pusheados a `dev` (sin merge a `main`) en abi-linux, core, drivers, fs, gfx, net, services y tests):**
 `cargo test --workspace --offline --no-fail-fast -- --test-threads=1` =
-3006 passed, 0 failed, 1 ignored (`kavrion-abi` 33; `abi-native` 3;
-`abi-linux` 773 = 50 contrato + 723 adaptador y 50 standalone;
-`kernel-core` 230 + 5 de arquitectura; `kernel-services` 705; `kernel-fs` 280;
-`kernel-net` 166; `kernel-gfx` 59 unit + 28 integración; `kernel-drivers` 404;
-`kernel-user` 22; `kernel-tools` 6; `kernel` 5 por defecto y 5 con
-`--features abi-linux`). `cargo fmt --check`, clippy host/bare-metal/UEFI
-(`--features uefi,abi-linux --bin kernel-uefi`) OK; `cargo xtask uefi --release
---offline` OK; UEFI native-only `--features uefi` OK;
-`repos/packaging/tests/run.sh` OK (`kernel-packaging: ok`);
-`mkxiso/tests/test.sh` no se re-ejecutó tras la última oleada y su última
-ejecución dio 785 passed, 1 failed (caso 629 preexistente), 0 skipped. No se
-ejecutaron smokes QEMU/libvirt/E2E, builds de ISO ni `xpm`/`xpkg`/`xpm-aur`;
-no hay VM ni build corriendo.
+3067 passed, 0 failed, 1 ignored (`kavrion-abi` 33; `abi-native` 3;
+`abi-linux` 811 = 50 contrato + 761 adaptador y 50 standalone;
+`kernel-core` 231 lib + 25 de arquitectura; `kernel-services` 703;
+`kernel-fs` 285; `kernel-net` 168 = 82 unit + 86 integración; `kernel-gfx` 84 =
+59 unit + 25 integración; `kernel-drivers` 404; `kernel-user` 22;
+`kernel-tools` 6; `kernel` 5 por defecto y 5 con `--features abi-linux`;
+`kernel-boot` 3; `kernel-libs` 61; `ext4-ro` 120; `free-list-alloc` 14; `kna`
+88 + 1 doctest). `cargo fmt --check`, clippy host (`--workspace --all-targets`)
+y clippy bare-metal (default y con `abi-linux`) OK; clippy UEFI
+(`--features uefi,abi-linux --bin kernel-uefi`) OK; build release del kernel
+para `x86_64-unknown-none` OK y para `x86_64-unknown-uefi` con
+`--features uefi,abi-linux` OK; `cargo tree -p kernel` no incluye `abi-linux`
+por defecto y sí con `--features abi-linux`; `repos/packaging/tests/run.sh` OK
+(`kernel-packaging: ok`); `repos/tests/userland/build.sh` por defecto sale
+rc=2 (gate) y con `KAVRION_ABI=linux` compila y empaqueta correctamente. No se
+ejecutaron smokes QEMU/libvirt/E2E, `xtask image`/builds de ISO, `mkxiso`,
+`xpm`/`xpkg`/`xpm-aur`; no hay VM ni build corriendo.
 
 ## Documentación
 

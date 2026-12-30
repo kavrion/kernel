@@ -123,9 +123,11 @@ funcionan en TCP. La pila TCP es fiable (retransmisión SYN/datos/FIN, RTO/RTT,
 reensamblado fuera de orden, ventana del peer y `window scale` del peer,
 congestión mínima, keepalive, `TIME_WAIT`, errores ICMP a sockets y cola de
 envío de 128 KiB/`SO_SNDBUF`); `net/dhcp_runtime.rs` renueva/rebindea el lease
-y aplica IP/máscara/gateway/DNS a `NetConfig`; `net/route.rs` aplica las
-mutaciones rtnetlink (`ip link/addr/route/neigh`) a la pila viva y a la caché
-ARP. El bloqueo es `Pending::NetRead`/`NetAccept` (ver
+y aplica IP/máscara/gateway/DNS a `NetConfig`; el modelo neutral de inventario
+y rutas vive en `kernel_net::network`/`netlink::route` (sin wire rtnetlink ni
+`network/convert.rs`), `abi-linux/src/dispatch/net/netlink/route/linux.rs`
+traduce el protocolo Linux y `services/net/route.rs` aplica semánticamente las
+mutaciones (`link/addr/route/neigh`) a la pila viva y a la caché ARP. El bloqueo es `Pending::NetRead`/`NetAccept` (ver
 `04-ipc-terminal-proc.md` y `05-vfs-y-descriptores.md`). El smoke
 `net-smoke.py` valida UDP echo, `tcp-smoke.py` el cliente TCP,
 `e1000e-smoke.py` el fallback sin virtio-net y `xpm-net-smoke.py` la

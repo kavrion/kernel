@@ -19,23 +19,31 @@ composición delgada: el código de los servicios vive en `repos/services`
 
 ## Servicios compuestos (`kernel-services`)
 
-El crate `kernel-services` (`repos/services`, 705 tests) concentra los
+El crate `kernel-services` (`repos/services`, 703 tests) concentra los
 servicios neutrales que antes vivían en `repos/kernel/src`, con API
 `KernelError`/`KernelResult` (`KvError`/`KvResult` de `kavrion-abi`), sin
 dependencias de personalidades ABI y sin semántica Linux de red/netlink,
 DRM/input, proceso/exec/señales/file caps, VFS/montajes/vistas, consola/termios,
-poll/select, SysV IPC ni klog (toda esa uAPI está en `abi-linux`). Queda deuda
-residual honesta en fallbacks/comentarios mínimos documentada en
-`repos/services/docs/tecnica.md`. Se reexportan desde `kernel` para que los
-adaptadores y los smokes mantengan las rutas de módulo:
+poll/select, SysV IPC, klog, ELF64 ni master/auth DRM (toda esa uAPI y sus
+codecs están en `abi-linux`). Los servicios exponen hooks neutrales
+(`set_priority_weight_hook`, `set_exec_map_policy`, `set_default_umask`,
+`set_root_layout_hook`, `set_virtual_mount_hook`, `set_unmount_hook`,
+`set_mount_authorization_hook`, `set_mknod_authorization_hook`,
+`set_capability_gate_hook`, `set_socket_node_mode_hook`, `SealCodec`,
+`set_seal_codec`, `set_pending_address_writer`, hooks de DRM lifecycle/VT y
+números de nodo). Queda deuda residual honesta (modelo POSIX de proceso, DAC
+chmod/chown, opciones tmpfs, rutas/sysfs DRM, `ping_group_range`, catálogo de
+test y KNA nativa pendiente) documentada en `repos/services/docs/tecnica.md`.
+Se reexportan desde `kernel` para que los adaptadores y los smokes mantengan
+las rutas de módulo:
 
 | Dominio | Módulos en `kernel-services` | Detalle |
 |---|---|---|
 | Arranque e init | `init`, `acpi`, `iommu`, `smp`, `tpm`, `kma` | `init` guarda frame allocator/initramfs/kernel image y helpers de address space (`with_frames`, clone/fresh/destroy); ACPI/AML, VT-d, parking SMP, TPM 2.0 CRB y KMA-M0..M3 |
-| Procesos y ejecución | `process` (`table`, `sched`, `fork`, `exit`, `wait`, `waitid`, `signal`, `tty`, `session`, `pending/`, `vma`, `mm`, `futex`, `cred`, `limits`, `prctl`, `priority`, `policy`, `result`, `file_caps`, `uts`), `signals`, `sched`, `exec`, `dynamic`, `user`, `user_mem` | Tabla de 2048 slots, scheduler (`NICE_TO_WEIGHT`), señales neutrales y hooks de frame, `wait4`/`waitid` neutrales (`WaitSelector`/`WaitOptions`/`Wait4Options`/`ProcessExitStatus`), VMAs/mmap/page cache, política (`no_new_privs`/hooks), result encoder, file caps neutrales (`FilePrivilege`/`ExecImage`/`ExecPolicy`/`ExecPolicyHook`/`FilePrivilegeReader`), loader ELF/cpio con hooks `ImageFormat`/`AuxvProfile`/`ScriptInvocationHook` y validación/copia de memoria de usuario; seccomp, frame de señal, `security_uapi/` y exec Linux viven en `abi-linux` |
-| Descriptores y VFS | `fd` (`table`, `dup`, `ops/`, `pipe`, `fifo`, `poll`, `epoll`, `eventfd`, `timerfd`, `inotify`, `notify_mask`, `signalfd`, `flock`, `socket`, `mount`, `namespace`, `pidfd`, `dma_buf`, `range`), `vfs`, `page_cache`, `proc_backend` | Tabla de 512 fds por proceso, pipes/FIFOs, epoll/poll (`Readiness`/`Interest`/`EpollOp`), eventfd/timerfd/inotify con `NotifyMask` propio y codecs por hook, `flock`, `SCM_RIGHTS`, VFS global con montajes/namespace/DAC/xattrs gestionados por nombre/hook, page cache y backend neutral de `/proc` |
-| Red y almacenamiento | `net` (`udp_socket`, `tcp_socket`, `icmp_socket`, `unix_socket`, `net_socket`, `sockopt`, `route`, `rights`, `cmsg`, `dhcp_runtime`, `boot_dhcp`, `netlink_socket`), `loop_device`, `virtio_blk`, `nvme`, `ahci`, `e1000e`, `virtio_9p`, `virtio_net`, `virtio_rng`, `pci`, `mmio_mapper` | Pila IPv4/sockets neutral (`kernel_net::network`, `SocketOption*`, `AuxData`/`SocketRights`, `ShutdownHow`, `MessageSocket`/`NetlinkOption`), block devices virtio/NVMe/AHCI/loop y NICs virtio-net/e1000e; `NetSocket::take_error` neutral |
-| Gráficos, entrada y drivers | `drm`, `virtio_gpu`, `virtio_modern`, `gfx`, `input` (`probe`, `queue`, `xhci`, `ps2`, `evdev`, `clients`), `console`, `console/terminal`, `console/klog`, `console_io` | DRM/KMS `card0`/`renderD128` con hooks (`DrmIoctlHook`/`DrmEventCodec`), virtio-gpu 2D, entrada neutral (`InputDeviceOps`/`InputEventCodec`), virtio-input/PS2/xHCI, consola serie/fbcon, terminal neutral (`TerminalConfig`/`ControlChar(s)`/`WindowSize`/`FlushQueue`), klog ring neutral y disciplina de línea (`ConsoleReadOutcome`) |
+| Procesos y ejecución | `process` (`table`, `sched`, `fork`, `exit`, `wait`, `waitid`, `signal`, `tty`, `session`, `pending/`, `vma`, `mm`, `futex`, `cred`, `limits`, `prctl`, `priority`, `policy`, `result`, `file_caps`, `uts`), `signals`, `sched`, `exec`, `dynamic`, `user`, `user_mem` | Tabla de 2048 slots, scheduler neutral (`DEFAULT_WEIGHT`/`weight_for_priority`/`set_priority_weight_hook`), señales neutrales y hooks de frame, `wait4`/`waitid` neutrales (`WaitSelector`/`WaitOptions`/`Wait4Options`/`ProcessExitStatus` sin máscaras POSIX), VMAs/mmap/page cache (hook `set_exec_map_policy`), política (`no_new_privs`/hooks), result encoder, umask neutral 0 (`set_default_umask`), file caps neutrales (`FilePrivilege`/`ExecImage`/`ExecPolicy`/`ExecPolicyHook`/`FilePrivilegeReader`), loader ELF/cpio con hooks `ImageFormat`/`AuxvProfile`/`ScriptInvocationHook` (`plan_main_image`) y validación/copia de memoria de usuario; seccomp, frame de señal, `security_uapi/`, credenciales/transiciones, ELF64, CFS/nice y exec Linux viven en `abi-linux` |
+| Descriptores y VFS | `fd` (`table`, `char`, `dup`, `ops/`, `pipe`, `fifo`, `poll`, `epoll`, `eventfd`, `timerfd`, `inotify`, `notify_mask`, `signalfd`, `flock`, `socket`, `mount`, `namespace`, `pidfd`, `dma_buf`, `range`), `vfs` (estado con `set_root_layout_hook` y catálogo `test_support` solo de test), `page_cache`, `proc_backend` | Tabla de fds por proceso, pipes/FIFOs, epoll/poll (`Readiness`/`Interest`/`EpollOp`), eventfd/timerfd/inotify con `NotifyMask` propio y codecs por hook (`EventfdFlags`, `SealSet`/`SealCodec`, `NamespaceKind`, `fd_block_device`), `flock`, `SCM_RIGHTS`, VFS global con montajes/namespace/DAC/xattrs gestionados por nombre/hook y hooks de montaje/autorización/socket node, `Inode::is_terminal`, page cache y backend neutral de `/proc`; wire `getdents` y codecs Linux en `abi-linux` |
+| Red y almacenamiento | `net` (`udp_socket`, `tcp_socket`, `icmp_socket`, `unix_socket`, `net_socket`, `sockopt`, `route`, `rights`, `cmsg`, `dhcp_runtime`, `boot_dhcp`, `netlink_socket`), `loop_device`, `virtio_blk`, `nvme`, `ahci`, `e1000e`, `virtio_9p`, `virtio_net`, `virtio_rng`, `pci`, `mmio_mapper` | Pila IPv4/sockets neutral (`kernel_net::network`, `SocketOption*`, `AuxData`/`SocketRights`, `ShutdownHow`, `MessageSocket`/`NetlinkOption`), direcciones pendientes por hook, block devices virtio/NVMe/AHCI/loop y NICs virtio-net/e1000e; `NetSocket::take_error` neutral; rtnetlink/wire Linux en `abi-linux` |
+| Gráficos, entrada y drivers | `drm`, `virtio_gpu`, `virtio_modern`, `gfx`, `input` (`probe`, `queue`, `xhci`, `ps2`, `evdev`, `clients`), `console`, `console/terminal`, `console/keymap`, `console/klog`, `console_io` | DRM/KMS `card0`/`renderD128` con hooks (`DrmIoctlHook`/`DrmEventCodec`, lifecycle/VT y números de nodo), virtio-gpu 2D, entrada neutral (`InputDeviceOps`/`InputEventCodec`), virtio-input/PS2/xHCI, consola serie/fbcon, terminal neutral (`TerminalConfig`/`ControlChar(s)`/`WindowSize`/`FlushQueue`) y keymap en `console/keymap.rs`, klog ring neutral y disciplina de línea (`ConsoleReadOutcome`); master/auth DRM y uAPI Linux en `abi-linux` |
 | Soporte del dispatcher | `user_mem`, `console_io`, `timer`/`timer::posix` (ns/`Timespec`), `poll_support`, `select` (`SelectState`), `sysvipc` (tipos/hooks neutrales `Caller`/`MessageReceive*`/`SemaphoreOp*`), hooks neutrales (`process::result`, `process::policy`, `signals`, `waitid`/`wait4`, signalfd/inotify, red, DRM/input, terminal, poll/select, SysV, klog, exec/file caps), cache `CURRENT_ABI` y feature `test-support` | APIs y hooks para que `abi-linux::dispatch` sea un adaptador fino; la traducción Linux vive en `abi-linux` (`dispatch/`, `seccomp/`, `signal_frame.rs`, `security_uapi/`, `linux_views/`) |
 
 El detalle de cada dominio está en
@@ -48,7 +56,7 @@ servicios.
 | Feature de `kernel` | Qué incluye | Uso |
 |---|---|---|
 | `default = ["abi-native"]` | `abi-native` siempre, `kernel-services`, `kavrion-abi`, `kernel-boot`, `kernel-core`, `abi-native`, `kernel-gfx`/`kernel-libs` transitivos | Build nativo por defecto (`native-only`): `cargo tree -p kernel` no muestra `abi-linux`; `init.rs` ejecuta `src/native.rs`; el default de tareas en `kernel-services` es `AbiId::NATIVE` |
-| `abi-linux` (`dep:abi-linux`) | Añade `abi-linux` con su feature `kernel-adapter` (contrato Linux + `dispatch/` de más de 130 archivos `.rs` + `src/seccomp/` + `src/signal_frame.rs` + `src/security_uapi/` + `src/linux_views/` sobre `kernel-services`) y `user-runtime` (`src/user_runtime/`), registra `LINUX_PERSONALITY` en `src/abi.rs` e instala layout/hooks/vistas con `linux_entry::install()`, `install_kernel_hooks()` y `linux_views::install()` | Perfil Arch-compat (systemd 263, NetworkManager, Wayland/Hyprland, `xpm`/`xpkg`); `init.rs` inicializa procesos, llama a los instaladores y fija PID 1 a `AbiId::LINUX`. El `xtask uefi` compila con `--features uefi,abi-linux` |
+| `abi-linux` (`dep:abi-linux`) | Añade `abi-linux` con su feature `kernel-adapter` (contrato Linux + `dispatch/` de más de 130 archivos `.rs` + `src/seccomp/` + `src/signal_frame.rs` + `src/security_uapi/` + `src/linux_views/` sobre `kernel-services`) y `user-runtime` (`src/user_runtime/`), registra `LINUX_PERSONALITY` en `src/abi.rs` e instala layout/hooks/vistas con `linux_entry::install()`, `install_kernel_hooks()` (incluye `io::install_device_policy()` para nodos/master-auth/firmware y hooks de red/exec/FS) y `linux_views::install()` | Perfil Arch-compat (systemd 263, NetworkManager, Wayland/Hyprland, `xpm`/`xpkg`); `init.rs` inicializa procesos, llama a los instaladores y fija PID 1 a `AbiId::LINUX`. El `xtask uefi` compila con `--features uefi,abi-linux` |
 | `uefi` (`dep:uefi`, `dep:free-list-alloc`) | Habilita el binario `kernel-uefi` (`src/bin/uefi.rs`, target `x86_64-unknown-uefi`) | Stub UEFI/KBI; se combina con `abi-linux` en el perfil compat (`--features uefi,abi-linux`) o sin ella para el stub native-only |
 
 ## Dependencias
@@ -63,7 +71,11 @@ servicios.
 (`kavrion-abi` siempre; `kernel-core`/`kernel-services` con `kernel-adapter`).
 `repos/user` (`kernel-user`) es userland nativo KNA-1 sobre `kavrion-abi`; el
 runtime Linux vive en `abi_linux::user_runtime` (feature `user-runtime`).
-`repos/core/tests/architecture.rs` (5 tests) fija este grafo, comprueba los 7
-servicios (incluido `kernel-services`), exige que la dependencia `abi-linux` de
-`kernel` sea opcional y que `default` contenga `abi-native` pero no
-`abi-linux`, y que la feature `abi-linux` active `dep:abi-linux`.
+`repos/core/tests/architecture.rs` (25 tests) fija este grafo, comprueba los 7
+servicios (incluido `kernel-services`, que además escanea), exige que la
+dependencia `abi-linux` de `kernel` sea opcional y que `default` contenga
+`abi-native` pero no `abi-linux`, que la feature `abi-linux` active
+`dep:abi-linux`, y valida imports reales y los restos extraídos (scheduler CFS,
+fachada arch, ELF64, DRM master/auth, VFS/mount, net wire/`IFF_`,
+sysfs/devfs/uevent, ext4 dev_t, tmpfs mode, 9P, gfx input/DRM, firmware, HID,
+fixtures gateadas y default `Strict`).

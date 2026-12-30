@@ -205,7 +205,9 @@ registrada. El overlay es un driver aparte (`repos/fs/src/overlay.rs` y
 publica una cola split de 7 páginas DMA con dos descriptores (request y
 response) en polling. `kernel_fs::NinePFs` implementa el cliente 9P2000.L
 read-write en `ninep.rs` (fachada), `ninep/proto.rs` (mensajes, reader/writer y
-fids temporales) y `ninep/inode.rs` (`NinePInode`). Cubre
+fids temporales), `ninep/wire.rs` (constantes 9P2000.L y tabla `wire_error`
+aisladas como codec de protocolo documentado) y `ninep/inode.rs`
+(`NinePInode`). Cubre
 `Tversion`/`Tattach`/`Twalk`/`Tlopen`/`Tread`/`Treaddir`/`Tgetattr`/`Tclunk` y
 las mutaciones `Tlcreate`, `Tsymlink`, `Tmknod`, `Treadlink`, `Tsetattr`,
 `Tfsync`, `Tlink`, `Tmkdir`, `Trenameat`, `Tunlinkat` y `Twrite`, con `msize`
@@ -335,7 +337,12 @@ resuelve ARP, responde ICMP echo y ofrece sockets ICMP ping/raw (id/checksum
 en ping, cabecera IP en raw, loopback local), mantiene colas UDP de 16 datagramas/64 KiB y
 conexiones TCP activas y pasivas; `repos/services/src/net.rs` añade `UdpSocket`/
 `TcpSocket`/`NetSocket`, puerto efímero, peer, listeners, handles aceptados y
-`Drop` que libera el puerto/handle.
+`Drop` que libera el puerto/handle. La pila de `kernel-net` usa el modelo
+neutral `kernel_net::network` (flags `LinkFlags`/`NetdevFlags` con bits
+internos propios, `RouteTable`/`RouteScope`/etc. semánticos) y
+`netlink::route` solo conserva estado y proveedor; los números wire rtnetlink
+viven en `abi-linux/src/dispatch/net/netlink/route/linux.rs` y se conserva la
+semántica de protocolo hardware/IANA (`IPPROTO`, Ethernet/ARP/IP/TCP/UDP).
 
 Las syscalls 41-55 y 307 cubren `socket`, `socketpair`, `bind`, `connect`,
 `listen`, `accept`/`accept4`, `sendto`, `recvfrom`, `sendmsg`/`sendmmsg`/`recvmsg`,
@@ -374,8 +381,10 @@ datos en la cola TCP (128 KiB o `SO_SNDBUF`) y aplican backpressure. El TCP de
 `kernel-net` es fiable (retransmisión SYN/datos/FIN, RTT/RTO, reensamblado
 fuera de orden, ventana dinámica y `window scale` del peer, congestión mínima,
 keepalive, `TIME_WAIT`, errores ICMP a sockets); `net/dhcp_runtime.rs` renueva
-y aplica leases (IP/máscara/gateway/DNS) y `net/route.rs` aplica mutaciones
-rtnetlink a la pila/FIB/ARP viva. `setsockopt`/`getsockopt` aplican además
+y aplica leases (IP/máscara/gateway/DNS) y `services/net/route.rs` aplica
+semánticamente las mutaciones de enlace/address/route/neighbor del wire
+rtnetlink traducido en `abi-linux/src/dispatch/net/netlink/route/linux.rs`
+sobre la pila/FIB/ARP viva. `setsockopt`/`getsockopt` aplican además
 `SO_KEEPALIVE`/`TCP_KEEP*`, `SO_RCVBUF`/`SO_SNDBUF`, `SO_BINDTODEVICE`,
 `SO_PRIORITY`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `IP_TOS`,
 `IP_RECVTTL`/`IP_RETOPTS`/`IP_PKTINFO` y `SO_ERROR`. `kernel::net::poll` drena
@@ -396,7 +405,8 @@ el rango efectivo vía `icmp_socket`); `ping` funciona con `SOCK_DGRAM` (usuario
 `x` y root) y `SOCK_RAW` (root), y un rango `low > high` deniega con `EACCES`
 sin `CAP_NET_RAW`; el DNS externo no se puede verificar en el entorno. `SCM_PIDFD`, los
 filtros BPF reales siguen pendientes; `SCM_RIGHTS` comparte el mismo
-open-file-description también entre slots; `getsockopt` cubre
+open-file-description también entre slots; `ping_group_range` sigue en
+`services/src/net/icmp_socket.rs` (residual neutral documentado); `getsockopt` cubre
 `SOL_SOCKET` y `SOL_NETLINK`. e1000e usa MSI-X (vector 0x50) con contador de
 IRQ; sin VLAN, offloads, EEPROM/PHY avanzado, jumbo ni varias colas, y su DMA
 pasa por el IOMMU. El `DmaBuffer` de 17 frames no se libera. La deuda detallada
@@ -436,10 +446,14 @@ misma referencia compartida del `FdObject` (también cross-slot) con
 `CAP_NET_ADMIN` y `SOL_NETLINK` ADD/DROP/LIST_MEMBERSHIPS, con `IFINDEX` también en el snapshot
 `KOBJECT_UEVENT` y en `/sys/class/net/*/uevent`.
 `ROUTE` comparte bind/cola/entrega usuario-usuario y el kernel instala un
-`RouteProvider` (`repos/services/src/net/route.rs`) con inventario de `lo` (ifindex 1,
-`ARPHRD_LOOPBACK`), la interfaz activa (`eth0`, ifindex 2), direcciones, rutas
+`RouteProvider` neutral (`kernel_net::network`, con estado en
+`kernel_net::netlink::route` y adaptador semántico en
+`repos/services/src/net/route.rs`) con inventario de `lo` (ifindex 1, tipo
+loopback), la interfaz activa (`eth0`, ifindex 2), direcciones, rutas
 derivadas de la configuración de arranque (subred y default) y vecinos de la
-caché ARP: `RTM_GETLINK`/`GETADDR`/`GETROUTE`/`GETNEIGH` responden con
+caché ARP; la conversión wire/números rtnetlink (`ARPHRD_*`, `RT_SCOPE_*`,
+`RTPROT_*`, `RTN_*`, `RT_TABLE_*`, `AF_*`, `IF_OPER_*`) está en
+`abi-linux/src/dispatch/net/netlink/route/linux.rs`. `RTM_GETLINK`/`GETADDR`/`GETROUTE`/`GETNEIGH` responden con
 `NLM_F_MULTI` y `NLMSG_DONE` (los dumps no emiten ACK adicional),
 `RTM_NEWLINK`/`SETLINK`/`NEWADDR`/`DELADDR`/`NEWROUTE`/`DELROUTE`/`NEWNEIGH`/
 `DELNEIGH` se validan con ACK/errores (`ENODEV`/`EINVAL`/`EEXIST`/`ESRCH`/
@@ -459,9 +473,13 @@ soporte mínimo de controlador (dump vacío con `NLMSG_DONE`, `ENOENT` al buscar
 familias y `EOPNOTSUPP` para el resto) para que NetworkManager no falle al
 abrir sus sockets. Límites: sin FIB mutable, rutas multipath/`RTA_VIA`/
 `RTA_SRC`, TLVs de ACK extendido, rings RX/TX ni familias nl80211/ethtool.
-En sysfs, `/sys/class/net/lo` y `/sys/class/net/eth0` publican `INTERFACE` e
-`IFINDEX` (`1` y `2`) en su `uevent`; el snapshot `NETLINK_KOBJECT_UEVENT`
-incluye también `IFINDEX` para `lo` y la interfaz activa.
+En sysfs (vistas Linux en `abi-linux/src/linux_views/sysfs/`), `/sys/class/net/lo`
+y `/sys/class/net/eth0` publican `INTERFACE` e `IFINDEX` (`1` y `2`) en su
+`uevent`; el snapshot `NETLINK_KOBJECT_UEVENT` incluye también `IFINDEX` para
+`lo` y la interfaz activa. `abi-linux/src/dispatch/net/netlink/uevent.rs`
+reproduce el inventario de devfs al unir el grupo 1; el parser de escrituras
+`uevent` Linux está en `abi-linux/src/linux_views/sysfs/uevent.rs` y
+`fs/src/sysfs/uevent.rs` solo conserva el modelo neutral con hook `emit`.
 
 La lectura de `used.idx` del virtqueue legacy pasó a ser una carga de 16 bits
 alineada en `kernel_core::dma`; la lectura byte a byte se conserva solo para

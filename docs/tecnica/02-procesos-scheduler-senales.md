@@ -6,20 +6,25 @@ Tabla de procesos, planificación fair, FPU por tarea, `fork`/`clone`, señales,
 > **Ubicación tras el split y la extracción de semántica Linux residual
 > (2026-12-29):** este comportamiento vive en `repos/services/src/process/` y
 > `repos/services/src/{signals,sched,exec,dynamic,user}.rs` (`kernel-services`,
-> 705 tests), reexportado por `kernel`; los servicios exponen APIs/hooks ABI
+> 703 tests), reexportado por `kernel`; los servicios exponen APIs/hooks ABI
 > neutrales (`process::result`, `process::policy`, señales `SignalOrigin`/
 > `MaskOperation`, wait `WaitSelector`/`WaitOptions`/`Wait4Options`/
-> `ProcessExitStatus`, RLIMIT `Resource`/`ResourceLimit`, file caps
-> `FilePrivilege`/`ExecImage`/`ExecPolicy`/`ExecPolicyHook`/`FilePrivilegeReader`,
-> exec `ImageFormat`/`AuxvProfile`/`ScriptInvocationHook`, cache `CURRENT_ABI`)
-> y feature `test-support`. El ABI de syscalls Linux, el motor seccomp
+> `ProcessExitStatus` sin máscaras POSIX, RLIMIT `Resource`/`ResourceLimit`,
+> file caps `FilePrivilege`/`ExecImage`/`ExecPolicy`/`ExecPolicyHook`/
+> `FilePrivilegeReader`, exec `ImageFormat`/`AuxvProfile`/`ScriptInvocationHook`,
+> scheduler `DEFAULT_WEIGHT`/`weight_for_priority`/`set_priority_weight_hook`,
+> VMA `set_exec_map_policy`, umask neutral `set_default_umask`, fachada
+> `kernel_core::arch::TaskFrame`, cache `CURRENT_ABI`) y feature
+> `test-support`. El ABI de syscalls Linux, el motor seccomp
 > (`src/seccomp/`), el codec de frame de señal (`src/signal_frame.rs`),
-> `security_uapi/`, el formato de ejecución Linux (`dispatch/process/exec/`),
-> `dispatch/process/rlimit.rs` y el dispatcher (`src/dispatch/`) están en
-> `repos/abi-linux` (feature `kernel-adapter`) y solo se enlazan en
-> `kernel --features abi-linux`. El build por defecto es native-only
-> (`AbiId::NATIVE` en `kernel-services`). El scheduler usa `NICE_TO_WEIGHT` como
-> política neutral.
+> `security_uapi/`, el formato de ejecución Linux y ELF64
+> (`dispatch/process/exec/{linux_elf.rs,auxv.rs}`), la tabla CFS/nice y
+> prioridad (`dispatch/process/priority.rs`), las transiciones de credenciales
+> (`dispatch/cred.rs`), `dispatch/process/rlimit.rs` y el dispatcher
+> (`src/dispatch/`) están en `repos/abi-linux` (feature `kernel-adapter`) y
+> solo se enlazan en `kernel --features abi-linux`. El build por defecto es
+> native-only (`AbiId::NATIVE` en `kernel-services`). El scheduler usa niveles y
+> pesos neutrales con hook; el perfil Linux instala la tabla CFS.
 
 ## Subpáginas
 

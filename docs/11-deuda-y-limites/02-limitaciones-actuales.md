@@ -10,12 +10,14 @@ cuyo código físico vive ahora en `repos/services/src/`; el dispatcher Linux
 está en `repos/abi-linux/src/dispatch/`.
 
 - El quantum del timer no está calibrado y el scheduler es CFS-like sin
-  deadline/EEVDF: usa `vruntime` y peso por nice, pero no hay syscall `nice`
-  todavía (todos los procesos pesan `NICE_0_LOAD`), no mide el tiempo real de
-  CPU (1 tick = 1 unidad), el quantum es fijo y SMP/runqueues por CPU siguen
-  pendientes; `wait4`, los pipes, los PTY, eventfd, la red y el futex privado
-  usan `Pending` y el hook de salida. La inanición está acotada por `vruntime`,
-  no por una cota de latencia.
+  deadline/EEVDF: services guarda niveles/pesos neutrales
+  (`DEFAULT_WEIGHT`/`weight_for_priority` y `set_priority_weight_hook`) y
+  `abi-linux/src/dispatch/process/priority.rs` instala la tabla CFS Linux y
+  traduce `getpriority`/`setpriority` al nivel neutral por PID; no mide el
+  tiempo real de CPU (1 tick = 1 unidad), el quantum es fijo y
+  SMP/runqueues por CPU siguen pendientes; `wait4`, los pipes, los PTY,
+  eventfd, la red y el futex privado usan `Pending` y el hook de salida. La
+  inanición está acotada por `vruntime`, no por una cota de latencia.
 - `futex` cubre `WAIT`/`WAKE`, bitsets dentro del mismo tgid, con timeouts
   (`WAIT` relativo y `WAIT_BITSET` absoluto monótono/realtime) y PI
   `LOCK_PI`/`LOCK_PI2`/`TRYLOCK_PI`/`UNLOCK_PI`; sin requeue PI para condvar
@@ -47,8 +49,13 @@ está en `repos/abi-linux/src/dispatch/`.
   `epoll_create1`, `epoll_ctl` y `epoll_wait`/`epoll_pwait`/`epoll_pwait2`.
 - La red usa una sola interfaz (virtio-net legacy o el fallback e1000e) con
   configuración de QEMU user-mode (`10.0.2.15/24`, gw `10.0.2.2`, DNS
-  `10.0.2.3`). El DHCP solo se ejecuta en el arranque y no hay renovación, DNS
-  resuelto en kernel, IPv6 ni rutas múltiples. `setsockopt`/`getsockopt` cubren
+  `10.0.2.3`); el DHCP runtime renueva/rebindea el lease, pero no hay DNS
+  resuelto en kernel, IPv6 ni rutas múltiples. `kernel-net` expone el modelo
+  neutral (`kernel_net::network`/`netlink::route`, sin wire rtnetlink ni
+  `network/convert.rs`) y `abi-linux/src/dispatch/net/netlink/route/linux.rs`
+  traduce el contrato Linux; `services/net/route.rs` convierte semánticamente.
+  `ping_group_range` sigue en `services/src/net/icmp_socket.rs` como residual.
+  `setsockopt`/`getsockopt` cubren
   `SOL_SOCKET` (timestamps OLD/NEW, `SO_PASSRIGHTS`, `SO_PASSPIDFD`,
   `SO_PEERCRED`, `SO_PEERGROUPS`, `SO_RCVBUF`/`SO_SNDBUF` duplicados con topes, `*BUFFORCE` con
   `CAP_NET_ADMIN` y `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`) y `SOL_NETLINK`
@@ -94,10 +101,10 @@ está en `repos/abi-linux/src/dispatch/`.
   dinámicos y static PIE; un frame que no cabe devuelve `E2BIG`. La shell pasa
   `NULL`, pero systemd/udev pueden pasar entornos grandes sin desbordar la pila
   del kernel.
-- Cada proceso tiene 512 descriptores como máximo (`FD_MAX`); no hay fds
-  >= 512. `FD_TABLES` guarda solo un índice de 2 KiB en BSS y asigna en el
-  heap cada tabla de 8 KiB (`512 * 16`) la primera vez que el slot la usa;
-  `RLIMIT_NOFILE` informa el mismo límite. Los pidfd identifican al proceso por PID numérico: no hay generación
+- Cada proceso tiene 4096 descriptores como máximo (`FD_MAX`); no hay fds
+  >= 4096. `FD_TABLES` guarda solo un índice en BSS y asigna en el heap cada
+  tabla (`FD_MAX * 16` B) la primera vez que el slot la usa; `RLIMIT_NOFILE`
+  informa el mismo límite y puede rebajarse por proceso. Los pidfd identifican al proceso por PID numérico: no hay generación
   de identidad, aunque el reciclado de PIDs es poco probable en esta fase.
   Los pipes usan un buffer circular (`VecDeque`) de 4 KiB, extremos con
   contadores de readers/writers y `Pending::PipeRead`/`PipeWrite` para el
@@ -159,16 +166,18 @@ está en `repos/abi-linux/src/dispatch/`.
 - Las APs están online con IPIs y TLB shootdown, pero el scheduler y las
   runqueues siguen en el BSP, sin timer ni TSS/GS por CPU y con el root clonado
   de arranque (los mapeos nuevos no se propagan a las APs).
-- Política W^X de usuario: `mmap` y `mprotect` aceptan
+- Política W^X de usuario: `core/src/policy.rs` usa
+  `WriteExecutePolicy::Strict` por defecto (nativo estricto); el perfil Linux
+  instala `AllowUser` en `abi-linux/src/linux_entry.rs` y la regla de VMA en
+  `process::vma::set_exec_map_policy` (instalada por
+  `abi-linux/src/dispatch/process/exec/mod.rs`), que acepta
   `PROT_WRITE|PROT_EXEC` únicamente en mapeos/VMAs anónimos privados
   (`MAP_PRIVATE|MAP_ANONYMOUS`), como Linux, para no romper libffi, CPython
   `_ctypes`, `ctypes.CDLL`, Python y JITs. Los mapeos de fichero (privados o
   `MAP_SHARED`) y los de dispositivo rechazan W+X con `EINVAL`; las páginas de
   kernel (`PageFlags::is_wx()` sin `USER`), MMIO y el cargador ELF mantienen su
   W^X. `MAP_SHARED|MAP_ANONYMOUS` sigue devolviendo `EINVAL` (limitación previa,
-  Linux lo permitiría). W^X estricto para procesos de usuario queda como
-  hardening opcional del usuario/runtime, no como rechazo del kernel. Detalle
-  en `tecnica/03-memoria-y-page-cache.md`.
+  Linux lo permitiría). Detalle en `tecnica/03-memoria-y-page-cache.md`.
 - `munmap`/`mprotect` son reales en la región alta y `brk` al decrecer
   desmapea y libera las páginas completamente por encima del nuevo break. La
   ventana baja es de 1 GiB (~8 MiB para la colocación de `ET_DYN`), la región
@@ -205,6 +214,17 @@ está en `repos/abi-linux/src/dispatch/`.
   `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`,
   `rt_sigreturn`, `kill`, `tgkill`, `fsync`/`fdatasync` y la forma `futimens`
   de `utimensat` ya están cubiertos.
+- `stat`/`statx` de Linux codifican `st_dev`/`st_rdev` desde el empaquetado
+  neutral `kernel_fs::vfs::device_number` (`(major << 32) | minor`) en
+  `abi-linux/src/dispatch/fs/meta.rs`; tmpfs usa modo raíz neutral `0o755` y
+  `sys_mount` de abi-linux inyecta `mode=1777` cuando falta. Las vistas Linux
+  (`/proc`, `/sys`, cgroup2, `/dev`, `/dev/pts`, `/dev/kmsg`) viven en
+  `abi-linux/src/linux_views/`; los fallbacks `sysfs/fallback.rs` y
+  `devfs/catalog.rs` de `kernel-fs` son neutrales vacíos y el catálogo de nodos
+  Linux de host de services está solo en `vfs/state/test_support.rs` (test).
+  Los fixtures Linux están en `repos/tests/userland/linux/` con `build.sh`
+  gateado (por defecto rc=2; requiere `KAVRION_ABI=linux` o
+  `KAVRION_BUILD_LINUX_FIXTURES=1`).
 - tmpfs, overlay y 9p reportan uid/gid/nlink/atime/mtime/ctime reales (overlay
   delega en upper o lower; 9p los lee con `Tgetattr`); cpio, ext4, devfs y
   procfs conservan los defaults (`0/0/1/cero`). Los timestamps de tmpfs se
@@ -219,10 +239,11 @@ está en `repos/abi-linux/src/dispatch/`.
   xattrs lower; el copy-up falla si el backing no los soporta). ext4, cpio,
   devfs, procfs y 9p devuelven `-EOPNOTSUPP`/`-ENOSYS`. Los permisos POSIX DAC
   se aplican con las credenciales del proceso (`vfs/permissions.rs`), igual que
-  sticky/rename/open; el `umask` del proceso se aplica a
-  `open(O_CREAT)`/`creat`, `mkdir`/`mkdirat`, `mknod`/`mknodat` y al inodo
-  `S_IFSOCK` de `AF_UNIX`, y faltan `mknod` de char/block/socket (tmpfs los
-  rechaza con `EOPNOTSUPP`) y la tabla de conflictos de los locks POSIX de
+  sticky/rename/open; el `umask` se aplica en el adaptador Linux
+  (`abi-linux/src/dispatch/fs/mod.rs` y `set_socket_node_mode_hook` para el
+  inodo `S_IFSOCK` de `AF_UNIX`; servicios parte de `DEFAULT_UMASK = 0` y el
+  perfil Linux instala `0o022`), y faltan `mknod` de char/block/socket (tmpfs
+  los rechaza con `EOPNOTSUPP`) y la tabla de conflictos de los locks POSIX de
   `fcntl`.
 - `wait4` bloquea sin `WNOHANG` con `Pending::Wait`, acepta `WUNTRACED` y
   `WCONTINUED`; `waitid` añade `Pending::WaitId` y `P_ALL`/`P_PID`/`P_PGID`/

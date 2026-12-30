@@ -7,15 +7,15 @@
 | Rango | Uso |
 |---|---|
 | 0..=2 | consola inicial (0 lectura, 1/2 escritura); cerrables y duplicables |
-| 3..=511 | ficheros, pipes, sockets, pidfds y duplicados; se asigna el menor fd libre, incluidos 0..=2 |
-| >= 512 | inválido (`-EBADF`) |
+| 3..=4095 | ficheros, pipes, sockets, pidfds y duplicados; se asigna el menor fd libre, incluidos 0..=2 |
+| >= 4096 | inválido (`-EBADF`) |
 
-La tabla creció de 64 a 512 entradas porque servicios de systemd agotan 64
-descriptores al mantener abiertos unit files, sockets de journal, timers y
-pidfds. Las tablas son dinámicas: `FD_TABLES` guarda en BSS un array de
-`MAX_PROCESSES` punteros opcionales (256 × 8 B = 2 KiB) y `table_mut` asigna
-en el heap la tabla de `FD_MAX * 16` = 8 KiB la primera vez que el slot
-instala o clona descriptores; los slots sin usar no cuestan tabla. Cada
+La tabla creció de 512 a `FD_MAX = 4096` entradas porque servicios de systemd
+y cargas con muchos sockets/eventfds agotan límites menores. Las tablas son
+dinámicas: `FD_TABLES` guarda en BSS un array de `MAX_PROCESSES` (2048)
+punteros opcionales y `table_mut` asigna en el heap la tabla de
+`FD_MAX * 16` = 64 KiB la primera vez que el slot instala o clona
+descriptores; los slots sin usar no cuestan tabla. Cada
 `FdSlot`
 ocupa 16 bytes: `Arc`, flags CLOEXEC y un token `u32` de vida del slot
 (`next_slot_token`); `fd_slot_token` lo consulta y `fd_copy` copia el token de
@@ -162,8 +162,9 @@ rutas, `Metadata` y `statx` se detallan en `01-arranque-y-abi.md`.
 empaqueta los registros que caben, actualiza el offset con `seek` y devuelve
 los bytes escritos, o 0 cuando ya no quedan entradas. Si el buffer no admite ni
 el primer registro devuelve `-EINVAL`. `GETDENTS` (78) usa el mismo cursor y
-las mismas reglas con la cabecera clásica de 18 bytes. El camino de syscall
-(`syscall/fs/io.rs`) lee el snapshot compartido de `Inode::readdir_cached()`
+las mismas reglas con la cabecera clásica de 18 bytes. El empaquetado wire Linux
+está en `repos/abi-linux/src/dispatch/fs/io.rs` (no queda `fd/dirent.rs` en
+services); el camino de syscall lee el snapshot compartido de `Inode::readdir_cached()`
 (ext4 mantiene el `Arc<Vec<DirEntry>>` en su `DirCache` y lo invalida en cada
 mutación; tmpfs usa generación + snapshot; el default envuelve `readdir`) y
 empaqueta directamente desde el índice actual sin reconstruir ni clonar el

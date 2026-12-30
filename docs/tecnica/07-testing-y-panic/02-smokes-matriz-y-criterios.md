@@ -231,7 +231,13 @@ La matriz completa de scripts, variables (`NET`, `TCP`, `EXT4`, `PARTITION`,
 `DYN`, `BASH`, `PTY`, `PTYJOB`, `PTHREAD`, `FSMETA`, `FSAT`, `XATTRFLOCK`,
 `MKNOD`, `NINEP`, `XPM`, `XPMNET`, `PERSIST`, etc.), fixtures y requisitos de
 QEMU/OVMF vive en
-[`repos/tests/qemu/README.md`](../../../../tests/qemu/README.md).
+[`repos/tests/qemu/README.md`](../../../../tests/qemu/README.md). Los fixtures
+fuente Linux x86_64 están en `repos/tests/userland/linux/`;
+`repos/tests/userland/build.sh` está gateado: por defecto sale con rc=2 y solo
+compila/empaqueta con `KAVRION_ABI=linux` o
+`KAVRION_BUILD_LINUX_FIXTURES=1`. En la última pasada (2026-12-29) no se
+re-ejecutaron smokes QEMU/libvirt/E2E, ISO, `mkxiso` ni `xpm`/`xpkg`/`xpm-aur`;
+sí se verificó el gate rc=2 y el build explícito con `KAVRION_ABI=linux`.
 
 ## Criterios de aceptación
 

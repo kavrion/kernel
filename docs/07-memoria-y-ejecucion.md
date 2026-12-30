@@ -38,8 +38,10 @@ Flujo de una ejecución con éxito:
 3. `PageTableBuilder::with_root` reutiliza el root clonado. Un `ET_EXEC` sin
    intérprete usa `user::load_elf` (valida el ELF, carga los segmentos con W^X,
    mapea cuatro páginas de pila baja y escribe el stack inicial). Un `ET_DYN`
-   (dinámico con `PT_INTERP` o static PIE sin él) usa `dynamic::plan_main` y
-   `dynamic::load`: aplica bias, mapea W^X, carga el intérprete opcional, monta
+   (dinámico con `PT_INTERP` o static PIE sin él) usa
+   `dynamic::plan_main_image(&ImageInfo)` y `dynamic::load` (el parseo ELF64
+   Linux vive en `repos/abi-linux/src/dispatch/process/exec/linux_elf.rs`):
+   aplica bias, mapea W^X, carga el intérprete opcional, monta
    el stack alto de 8 MiB con auxv completo y para un static PIE entra por
    `bias + e_entry` con `AT_BASE = 0` para que glibc se auto-relocalice.
 4. Solo si todo lo anterior funciona: `process::set_current_root(new_root)`,
@@ -116,11 +118,15 @@ zeroed RW|USER|NX, decrecer desmapea y libera las páginas por encima del nuevo
 break y una petición que no cabe
 devuelve el break actual. `mmap(9)` admite anónimo privado y fichero en la
 región alta, con `MAP_FIXED` y offset alineado; `munmap` y `mprotect` son reales
-allí y los rangos bajos siguen siendo no-op. La política W^X de usuario
-permite `PROT_WRITE|PROT_EXEC` en mapeos anónimos privados tanto en `mmap`
-como en `mprotect` (compatibilidad Linux con libffi/`ctypes`/JITs), pero lo
-rechaza con `-EINVAL` en mapeos de fichero y de dispositivo (y los mapeos de
-kernel siguen siendo W^X). La colocación top-down y la inserción de la VMA ocurren bajo el
+allí y los rangos bajos siguen siendo no-op. La política W^X de usuario es
+configurable: `core/src/policy.rs` usa `WriteExecutePolicy::Strict` por
+defecto y `abi-linux/src/linux_entry.rs` instala `AllowUser`; la regla de VMA
+es el hook neutral `process::vma::set_exec_map_policy` (por defecto rechaza
+W+X) que `abi-linux/src/dispatch/process/exec/mod.rs` configura para permitir
+`PROT_WRITE|PROT_EXEC` en mapeos anónimos privados tanto en `mmap` como en
+`mprotect` (compatibilidad Linux con libffi/`ctypes`/JITs), rechazándolo con
+`-EINVAL` en mapeos de fichero y de dispositivo (y los mapeos de kernel siguen
+siendo W^X). La colocación top-down y la inserción de la VMA ocurren bajo el
 mismo lock de la tabla (`with_table`), así que dos `mmap` concurrentes no
 reservan el mismo hueco; la materialización posterior queda fuera del lock y
 revierte la VMA si falla. Las VMAs adyacentes compatibles (anónimas con la misma

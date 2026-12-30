@@ -61,9 +61,9 @@ kernel/
 | Dominio | Repo/crate | Módulos |
 |---|---|---|
 | Contrato neutral KNA-1 | `repos/abi` (`kavrion-abi`) | `abi`, `caps`, `error`, `flags`, `handle`, `identity`, `ipc`, `memory`, `mount`, `syscall`, `time`, `types` |
-| Servicios neutrales | `repos/services` (`kernel-services`) | `process` (incl. `policy`, `result`, `wait`/`waitid` neutrales, `file_caps`, `limits`), `fd` (incl. `notify_mask`, codecs signalfd/inotify/timerfd, `Readiness`/`Interest`/`EpollOp`), `vfs` (mount neutral, xattrs por nombre/hook), `console`/`console/terminal`/`console/klog`/`console_io`, `net` (sockets neutrales, `MessageSocket`), `drm`, `input`, `page_cache`, `pci`, `iommu`, `smp`, `tpm`, `kma`, `loop_device`, `virtio_*`, `e1000e`, `ahci`, `nvme`, `acpi`, `crypto`, `exec`, `dynamic`, `user`/`user_mem`, `proc_backend`, `signals`, `sched`, `init`, `timer`/`timer::posix`, `poll_support`, `select`, `sysvipc`; feature `test-support`; 705 tests |
+| Servicios neutrales | `repos/services` (`kernel-services`) | `process` (incl. `policy`, `result`, `wait`/`waitid` neutrales, `file_caps`, `limits`, `priority`, hooks `set_exec_map_policy`/`set_default_umask`), `fd` (incl. `SealSet`/`SealCodec`, `EventfdFlags`, `NamespaceKind`, `fd_block_device`, `notify_mask`, codecs signalfd/inotify/timerfd, `Readiness`/`Interest`/`EpollOp`, `Inode::is_terminal`), `vfs` (mount neutral, hooks de layout/virtuales/unmount/authorization/capability/socket node, xattrs por nombre/hook, `test_support` solo de test), `console`/`console/terminal`/`console/keymap`/`console/klog`/`console_io`, `net` (sockets neutrales, `MessageSocket`, direcciones pendientes por hook), `drm`, `input`, `page_cache`, `pci`, `iommu`, `smp`, `tpm`, `kma`, `loop_device`, `virtio_*`, `e1000e`, `ahci`, `nvme`, `acpi`, `crypto`, `exec`, `dynamic` (`plan_main_image`), `user`/`user_mem`, `proc_backend`, `signals`, `sched` (pesos/niveles neutrales + `set_priority_weight_hook`), `init`, `timer`/`timer::posix`, `poll_support`, `select`, `sysvipc`; feature `test-support`; 703 tests |
 | Personalidad nativa | `repos/abi-native` (`abi-native`) | `NativePersonality` (`AbiId::NATIVE`, `kna-1`), 3 tests |
-| Personalidad Linux + dispatcher | `repos/abi-linux` (`abi-linux`) | contrato Linux (`errno`, syscall nr, todos los layouts POSIX/Linux locales en `structs.rs` incluidos `Timeval`/`Rlimit`/`Termios`/`WinSize`/`Itimerval`/`Itimerspec`/`SignalfdSiginfo`/`UtsName`/`SigEvent`/`SockaddrIn`, flags, caps, señales, sockets, `statfs`, quota, time, identity), `convert`, `personality`, `seccomp/`, `signal_frame.rs`, `security_uapi/`, `linux_views/` (`proc`, `sysfs`, `cgroup2`, `devfs`, `devpts`, `kmsg`, `uapi`), `user_runtime/` (feature `user-runtime`) y `dispatch/` (más de 130 archivos `.rs` con red/netlink, DRM/input, proceso/exec, montajes, consola, poll/select, SysV IPC y klog) tras feature `kernel-adapter` (default del crate); `install_kernel_hooks()`/`linux_views::install()`; 773 tests (50 contrato + 723 adaptador; 50 standalone) |
+| Personalidad Linux + dispatcher | `repos/abi-linux` (`abi-linux`) | contrato Linux (`errno`, syscall nr, todos los layouts POSIX/Linux locales en `structs.rs` incluidos `Timeval`/`Rlimit`/`Termios`/`WinSize`/`Itimerval`/`Itimerspec`/`SignalfdSiginfo`/`UtsName`/`SigEvent`/`SockaddrIn`, flags, caps, señales, sockets, `statfs`, quota, time, identity), `convert`, `personality`, `seccomp/`, `signal_frame.rs`, `security_uapi/`, `linux_views/` (`proc`, `sysfs`, `cgroup2`, `devfs`, `devpts`, `kmsg`, `uapi`), `user_runtime/` (feature `user-runtime`) y `dispatch/` (más de 130 archivos `.rs` con red/netlink/rtnetlink, DRM/input/master-auth, proceso/exec/ELF64/CFS/cred, montajes, consola, poll/select, SysV IPC y klog) tras feature `kernel-adapter` (default del crate); `install_kernel_hooks()`/`linux_views::install()`; 811 tests (50 contrato + 761 adaptador; 50 standalone) |
 | TCB, FS, red, drivers, gfx, libs | `repos/core`, `repos/fs`, `repos/net`, `repos/drivers`, `repos/gfx`, `repos/libs` | crates `kernel-core`, `kernel-fs`, `kernel-net`, `kernel-drivers`, `kernel-gfx`, `kernel-libs` |
 | Boot, stub y herramientas | `repos/boot`, `repos/tools`, `repos/packaging`, `repos/tests`, `repos/user` | `kernel-boot`, `kernel-tools` (`xtask`), packaging/initramfs/instalador, smokes, `kernel-user` |
 
@@ -116,10 +116,14 @@ Reglas:
   `kernel-services`); `abi-native` solo de `kavrion-abi`; `repos/user`
   (`kernel-user`) es userland nativo KNA-1 sobre `kavrion-abi`; el runtime
   Linux está en `abi_linux::user_runtime` (feature `user-runtime`).
-- `repos/core/tests/architecture.rs` (5 tests) fija el grafo, incluye
-  `kernel-services` entre los 7 servicios, comprueba que la dep `abi-linux` de
-  `kernel` es `optional = true`, que `default` contiene `abi-native` y no
-  `abi-linux`, y que la feature `abi-linux` activa `dep:abi-linux`.
+- `repos/core/tests/architecture.rs` (25 tests) fija el grafo, incluye
+  `kernel-services` entre los 7 servicios (escaneándolo también), comprueba que
+  la dep `abi-linux` de `kernel` es `optional = true`, que `default` contiene
+  `abi-native` y no `abi-linux`, que la feature `abi-linux` activa
+  `dep:abi-linux`, valida imports reales y comprueba los restos extraídos
+  (scheduler CFS, fachada arch, ELF64, master/auth DRM, VFS/mount, net wire,
+  sysfs/devfs/uevent, ext4 dev_t, tmpfs mode, 9P, gfx input/DRM, firmware, HID,
+  fixtures gateadas y default `Strict`).
 - `unsafe` nuevo solo se admite en `kernel-core`/`arch`; las excepciones
   restantes de `kernel` (`init.rs`, `bin/uefi.rs`) están marcadas con
   `// SAFETY:` y son deuda documentada.
@@ -129,9 +133,13 @@ Reglas:
 - Tests de host: `cargo test -p kernel --offline` da 5 tests en
   `src/native.rs`/`src/abi.rs`; con `--features abi-linux` también da 5
   (incluye el registro de `LINUX_PERSONALITY` y el result encoder). Los tests
-  masivos de servicios viven en `kernel-services` (705) y los de `abi-linux`
-  en `repos/abi-linux` (773 = 50 contrato + 723 adaptador; 50 standalone). El
-  workspace suma 3006 passed, 0 failed, 1 ignored (validación 2026-12-29).
+  masivos de servicios viven en `kernel-services` (703) y los de `abi-linux`
+  en `repos/abi-linux` (811 = 50 contrato + 761 adaptador; 50 standalone). El
+  workspace suma 3067 passed, 0 failed, 1 ignored (validación 2026-12-29);
+  `kernel-core` suma 231 lib + 25 de arquitectura, `kernel-fs` 285,
+  `kernel-net` 168 (82 unit + 86 integración), `kernel-gfx` 84 (59 unit + 25
+  integración), `kernel-boot` 3, `kernel-libs` 61, `ext4-ro` 120,
+  `free-list-alloc` 14 y `kna` 88 + 1 doctest.
 - Smokes de guest: en `repos/tests` (boot TCG/KVM, fbcon, virtio, net, tcp,
   ext4, partition, 9p, overlay, fsmeta, fsat, xattrflock, mknod, xpm, xpm-net,
   persist, interactive, ash, signal, poll, preempt, fpu, filemap, job, ptyjob,

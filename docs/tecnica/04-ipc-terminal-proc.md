@@ -9,6 +9,14 @@ PTY con job control, `/dev/tty` y `/proc` dinámico.
 > (`kernel-services`, reexportado por `kernel`); su ABI Linux
 > (`poll`/`epoll`/`select`, `ioctl` de terminal, `read`/`write` de fds) vive en
 > `repos/abi-linux/src/dispatch/` y se enlaza con `--features abi-linux`.
+> Las vistas Linux de `/proc`, `/sys`, cgroup2, devfs, devpts y `/dev/kmsg`
+> viven en `abi-linux/src/linux_views/` y se instalan con
+> `linux_views::install()`; `kernel-fs` conserva contenedores/hooks neutrales
+> con fallbacks vacíos (`sysfs/fallback.rs`) y `services/src/vfs/state/test_support.rs`
+> aporta el catálogo de nodos Linux solo en tests. El keymap ASCII/terminal
+> está en `services/src/console/keymap.rs`; `Inode::is_terminal()` clasifica
+> consola y los layouts Linux `pollfd`/`epoll_event`/`fd_set` están en
+> `abi-linux/src/dispatch/{poll,select}.rs`.
 
 ## poll, ppoll y epoll
 
@@ -353,11 +361,14 @@ pueda abrir su nodo.
 
 ## /proc dinámico
 
-`ProcFs` consulta un `ProcBackend` registrado por el kernel para uptime
+La vista Linux de `/proc` y sus formatos viven en
+`abi-linux/src/linux_views/proc/` (instalada por `linux_views::install()`); el
+contenedor neutral `kernel-fs::procfs` y el `ProcBackend` de services solo
+aportan metadatos/snapshots y hooks, sin árbol Linux estático en producción.
+La vista consulta uptime
 (reloj monótono calibrado en nanosegundos con frecuencia 1e9), meminfo, mounts,
 procesos, VMA, fds, `fdinfo`, cmdline, `exe` y `fd/N`;
-`/proc/self` es un alias de directorio al pid actual. Sin backend mantiene el
-árbol estático de fallback. `/proc/<pid>/status` emite `CapInh`, `CapPrm`,
+`/proc/self` es un alias de directorio al pid actual. `/proc/<pid>/status` emite `CapInh`, `CapPrm`,
 `CapEff`, `CapBnd` y `CapAmb` (16 dígitos hex) desde las credenciales del PID;
 sin credenciales usa root para el PID 1 sintético y ceros para el resto, nunca
 `u64::MAX`. `/proc/<pid>/exe` (y `fd/N`) devuelve la ruta del
@@ -375,8 +386,9 @@ El árbol raíz incluye `/proc/loadavg` (`0.00 0.00 0.00 running/total last_pid`
 calculado del snapshot de procesos: `R`/`D` cuentan como running, el total y el
 mayor PID; con tabla vacía `1/1 <self_pid>`) y `/proc/kmsg` (0400 root) con el
 texto plano del ring del kernel (`ProcBackend::kmsg`). Las líneas
-`kernel: ...` del boot se capturan en `console/klog.rs` y se exponen también en
-`/dev/kmsg` con formato Linux `priority,seq,usec,flags;mensaje`; journald
+`kernel: ...` del boot se capturan en `console/klog.rs` (ring neutral) y se
+exponen también en `/dev/kmsg` con formato Linux `priority,seq,usec,flags;mensaje`
+implementado en `abi-linux/src/linux_views/kmsg.rs`; journald
 escucha el nodo con `epoll` y `O_NONBLOCK`, y `dmesg` usa `/dev/kmsg` o
 `syslog(2)` (103). `/proc/<pid>/stat` publica `utime`/`stime` en ticks
 `USER_HZ=100` desde la contabilidad del scheduler/dispatcher.
@@ -474,8 +486,8 @@ externo modifica el framebuffer.
   para `pipe <-> fichero` y `pipe <-> pipe` (4 KiB, offsets y flags) pero sin
   `Pending` propio: sin progreso devuelve `EAGAIN`; `tee`, `vmsplice` y
   `F_SETPIPE_SZ` siguen fuera. Los FIFOs con nombre reutilizan el mismo `Pipe` por inodo
-  y admiten `O_RDWR` mediante `PipeDual` sin bloquear en `open`. La tabla de 512 descriptores
-  (`FD_MAX`, sin fds >= 512) y los objetos de descriptor se detallan en
+  y admiten `O_RDWR` mediante `PipeDual` sin bloquear en `open`. La tabla de 4096 descriptores
+  (`FD_MAX`, sin fds >= 4096) y los objetos de descriptor se detallan en
   `05-vfs-y-descriptores.md`.
 - La consola y cada PTY tienen `winsize`, `termios`/`termios2`, `ISIG` y pgrp
   de primer plano reales, y la sesión tiene terminal de control
@@ -519,13 +531,16 @@ externo modifica el framebuffer.
   `/sys/bus/{pci,usb}/{devices,drivers}` y `/sys/devices/system/cpu/`
   (`possible/present/online/kernel_max`, `cpu0/online`). `/sys/class/drm`
   publica conectores con `status/modes/edid/enabled/dpms`; `/sys/class/input`
-  admite hasta 32 nodos y añade `capabilities/ff`.
+  admite hasta 32 nodos y añade `capabilities/ff`. La vista Linux de `/sys`
+  (incluido el parser `uevent`) vive en `abi-linux/src/linux_views/sysfs/`;
+  `kernel-fs/src/sysfs` solo conserva el contenedor neutral con hooks y
+  `sysfs/fallback.rs` es una raíz neutral vacía.
 - **O_NONBLOCK al abrir:** `fd_open` conserva el bit `O_NONBLOCK` en el
   `FileObject` también para nodos de consola de devtmpfs; `/dev/tty1` abierto
   con `O_NONBLOCK` responde `EAGAIN` en vez de bloquear (systemd 263 consulta
   el terminal por un descriptor así).
 - **Teclado local a consola:** `repos/services/src/input` traduce EV_KEY con
-  `terminal_key` (keymap US, CR/DEL, Ctrl y secuencias de escape en modo raw;
-  `ICRNL` pasa CR a NL en modo canónico) y encola la secuencia completa de forma
-  atómica en `console.rs` (`push_keyboard_bytes`/`pop_keyboard_input`) para el
-  lector de `syscall/io.rs`.
+  `terminal_key` de `repos/services/src/console/keymap.rs` (keymap US, CR/DEL,
+  Ctrl y secuencias de escape en modo raw; `ICRNL` pasa CR a NL en modo
+  canónico) y encola la secuencia completa de forma atómica en `console.rs`
+  (`push_keyboard_bytes`/`pop_keyboard_input`) para el lector de `syscall/io.rs`.

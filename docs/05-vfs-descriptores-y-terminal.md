@@ -31,7 +31,10 @@ offset  campo       tipo          offset  campo       tipo
 ```
 
 `vfs::Metadata` es el subconjunto portable que produce `kernel-fs`:
-`{ ino, mode, size, uid, gid, nlink, atime, mtime, ctime }`. `metadata_for`
+`{ dev, rdev, ino, mode, size, uid, gid, nlink, atime, mtime, ctime }`.
+`kernel_fs::vfs::device_number`/`device_parts` empaquetan `(major << 32) |
+minor` y el perfil Linux convierte a `st_dev`/`st_rdev` con `encode_linux_dev`
+en `abi-linux/src/dispatch/fs/meta.rs`. `metadata_for`
 consulta los getters del `Inode`; tmpfs guarda los valores reales con
 timestamps de reloj de pared (`realtime_epoch` + uptime) actualizados en
 creación, `write`, `truncate`, `set_times` y mutaciones de directorio/enlaces, y
@@ -41,9 +44,10 @@ los defaults del trait (`uid = gid = 0`, `nlink = 1`, timestamps a cero).
 `stat_to_abi` rellena `st_ino` y `st_mode` desde el inodo (el modo incluye los
 bits de tipo `S_IF*`), `st_nlink`/`st_uid`/`st_gid` y los tres timestamps desde
 `Metadata`, `st_blksize = 4096` y `st_blocks = (size + 511) / 512`.
-`st_dev` se codifica desde `Metadata::dev` (major sintético `0xfe` y minor del
-filesystem/montaje; 0 si el driver no aporta identidad) y `st_rdev` desde
-`Metadata::rdev` para nodos de dispositivo. `statx_to_abi` aplica el mismo criterio a `stx_nlink`, `stx_uid`,
+`st_dev` se decodifica desde `Metadata::dev` con `device_parts` (major/minor
+neutros) y `st_rdev` desde `Metadata::rdev` para nodos de dispositivo, ambos
+con `encode_linux_dev` de `abi-linux/src/dispatch/fs/meta.rs` (`makedev` Linux).
+`statx_to_abi` aplica el mismo criterio a `stx_nlink`, `stx_uid`,
 `stx_gid`, `stx_atime`, `stx_mtime` y `stx_ctime`; `fstat` sobre consola, PTY,
 pipe y epoll mantiene la metadata sintética con esos defaults.
 
@@ -115,12 +119,24 @@ con un deadline monótono sobre `Pending::Poll` vacío (sin busy-wait).
 | `/etc`, `/tmp`, `/bin` | directorio | 0o755 | `/bin` expone metadatos ejecutables vacíos de los applets; el ELF real se carga del initramfs |
 | `/usr`, `/lib`, `/lib64` | cpio | 0o755 | initramfs read-only (`CpioFs`); con `cache/rootfs` incluye `hello-dyn`, `ld-linux` y `libc` |
 | `/dev` | devtmpfs | 0o755 | `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `tty0`, `tty1`, `ttyS0`, `ptmx`, `pts/`, `shm`; `ttyS0`/`tty0`/`tty1` son alias de consola (`4:64`, `4:0`, `4:1`) con los mismos callbacks |
-| `/proc` | directorio | 0o555 | target de montaje; el procfs estático se adjunta con `mount` |
+| `/proc` | directorio | 0o555 | target de montaje; el `procfs`/vistas Linux se adjuntan con `mount` o `linux_views::install()` |
 | `/overlay` | overlay | 0o755 | demo read/write: lower tmpfs con `hello.txt` y `dir/a`, upper y work tmpfs; los logs son `kernel: overlay ok` o `kernel: overlay error` |
 
+El catálogo de nodos Linux de host de `/dev` que usa el árbol de test vive
+solo en `repos/services/src/vfs/state/test_support.rs` (bajo
+`cfg(test)`/`test-support`); en producción el catálogo neutral de `kernel-fs`
+queda vacío y el perfil Linux instala el suyo desde
+`abi-linux/src/linux_views/devfs/`. Las vistas `/proc`, `/sys`, cgroup2,
+`/dev`, `/dev/pts` y `/dev/kmsg` se implementan en `abi-linux/src/linux_views/`
+y se instalan con `linux_views::install()`.
+
 `mkdir`/`mkdirat`, `mknod`/`mknodat` y la creación por `open(O_CREAT)`/`creat`
-aplican el `umask` del proceso en `syscall/fs` (solo se enmascaran los bits rwx;
-tipo y setuid/setgid/sticky se conservan, y `chmod` no se ve afectado).
+aplican el `umask` en el adaptador Linux (`abi-linux/src/dispatch/fs/mod.rs`;
+solo bits rwx; tipo y setuid/setgid/sticky se conservan, y `chmod` no se ve
+afectado). El servicio neutral arranca con `DEFAULT_UMASK = 0` y el perfil
+Linux instala `0o022` con `set_default_umask`; el modo del inodo socket lo fija
+el hook neutral `vfs::set_socket_node_mode_hook` implementado en
+`abi-linux/src/dispatch/fs/mount.rs`.
 `mkdir("/")` responde `-EEXIST` para que `mkdir -p /` de busybox funcione. tmpfs guarda
 uid/gid/nlink/timestamps, crea ficheros regulares y FIFOs con `mknod`, crea
 symlinks y hard links, renombra con `take_child`/`put_child`, aplica
@@ -133,7 +149,7 @@ delegando en el driver. El `flock` es independiente del filesystem y usa una
 clave estable por inodo: `cache_id` cuando existe, `filesystem_id + ino` en 9P
 y un dominio sintético por montaje para devtmpfs, procfs, sysfs y overlay.
 
-Cada proceso tiene su propia tabla de `FD_MAX = 512` descriptores; los hilos
+Cada proceso tiene su propia tabla de `FD_MAX = 4096` descriptores; los hilos
 usan la tabla del líder del grupo (`current_resource_slot`), igual que sus VMAs
 y su root. El completion de `poll`/`epoll` en hilos usa
 `resource_slot_for(table, slot)` (`process/table.rs`, también en
@@ -144,8 +160,8 @@ GLib/NetworkManager:
 | Rango | Uso |
 |---|---|
 | 0..=2 | consola inicial (0 lectura, 1/2 escritura), cerrables y duplicables |
-| 3..=511 | primer hueco libre para `open`/`dup`; el menor fd libre, incluidos 0..=2 |
-| >= 512 | inválido (`-EBADF`) |
+| 3..=4095 | primer hueco libre para `open`/`dup`; el menor fd libre, incluidos 0..=2 |
+| >= 4096 | inválido (`-EBADF`) |
 
 `FdSlot` guarda un `Arc<SpinLock<FdObject>>`, el bit close-on-exec y un token
 `u32` de vida del slot (`next_slot_token`/`fd_slot_token`); `fd_copy` conserva
@@ -163,8 +179,9 @@ ruta, offset y lock; `fd_dup_from` instala el mismo `FdObject` compartido en
 otro slot para `SCM_RIGHTS` cross-slot (sockets, pipes y ficheros conservan
 opciones, `accept`/`listen`, cursor y flags). El pipe usa un buffer de 4 KiB y
 extremos con contadores, `EpollState` guarda la lista de intereses compartida
-por los duplicados, `Eventfd` conserva el contador y los flags
-`EFD_SEMAPHORE`/`O_NONBLOCK` a través de `dup`/`fork`, el pidfd comparte su
+por los duplicados, `Eventfd` conserva el contador y los flags neutrales
+`EventfdFlags` (`semaphore`/`nonblock`/`cloexec`, traducidos desde `EFD_*` en
+`abi-linux/src/dispatch/misc.rs`) a través de `dup`/`fork`, el pidfd comparte su
 identidad por `dup`/`fork` y `NetSocket` (UDP o TCP)
 conserva puerto y peer; su `Drop` libera el puerto cuando cae el último
 duplicado. `fork` clona los Arcs (padre e hijo comparten ficheros y offsets, no
@@ -223,7 +240,10 @@ una llamada aparte con su propia tabla.
 
 `ioctl` atiende los descriptores de consola (aunque 1/2 se hayan redirigido a
 un fichero, el objeto manda), los nodos devtmpfs `console`/`tty`/`tty0`/`tty1`/
-`ttyS0` y los PTY. El estado de la consola es global y usa la disciplina
+`ttyS0` (clasificados con `Inode::is_terminal()`) y los PTY; el estado neutral
+de terminal (`TerminalConfig`, `WindowSize`, `ControlChar(s)`) vive en
+`services/src/console/terminal.rs` y la traducción `termios`/`termios2`/ioctls
+Linux en `abi-linux/src/dispatch/io/console.rs`. El estado de la consola es global y usa la disciplina
 canónica (`ICANON`/`ECHO`/`ICRNL`/`ISIG`, con edición de línea y
 `Pending::ConsoleRead` al no haber bytes); cada par PTY tiene su propio `termios`,
 `winsize`, pgrp y sesión. `TIOCGWINSZ`/`TIOCSWINSZ` leen o fijan el `winsize`

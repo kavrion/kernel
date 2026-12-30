@@ -45,42 +45,55 @@ esos servicios; sus rutas lógicas `src/...` de servicio corresponden a
 
 ## Estado verificado
 
-- **Refactor ABI Fase 2/3, extracción de semántica Linux residual y KNA-1
-  (2026-12-29):** `repos/abi` (`kavrion-abi`, 33 tests) es el contrato neutral
-  KNA-1 con `Timespec`, escalares, `CLOCK_*`, `PeerCredentials`, `FileKind`/
-  `FileMetadata`/`FsDirEntry`, `seek`, flags/mount/caps/identidad/error/handles
-  (`Handle`/`Rights`/`ObjectKind`/`HandleInfo`)/IPC (`IpcHub`, canales, timers,
-  VM, FS handles)/syscall y `VmMapRequest`/`TimerSpec`; todos los layouts
-  POSIX/Linux (`Timeval`, `Itimerval`, `Itimerspec`, `Termios`, `WinSize`,
-  `Rlimit`, `UtsName`, `SockaddrIn`, `SigEvent`, `SignalfdSiginfo`) viven en
-  `repos/abi-linux/src/structs.rs`. `repos/services` (`kernel-services`, 705
-  tests) contiene los servicios neutrales (procesos, fd, VFS, consola, red,
-  DRM, input, almacenamiento, drivers, `user_mem`, `console_io`, `timer`,
-  `poll_support`, `select`, `sysvipc`, `init`) con APIs neutrales de red
-  (`kernel_net::network`, `SocketOption*`, `AuxData`/`SocketRights`,
-  `ShutdownHow`, `MessageSocket`/`NetlinkOption`), input/DRM con hooks
-  (`InputDeviceOps`/`InputEventCodec`/`DrmIoctlHook`/`DrmEventCodec`), RLIMIT/
-  wait/señales/exec neutrales (`Resource`/`ResourceLimit`, `WaitSelector`/
-  `WaitOptions`/`Wait4Options`/`ProcessExitStatus`, `SignalOrigin`,
-  `MaskOperation`, hooks `ImageFormat`/`AuxvProfile`/`ScriptInvocationHook`,
-  `ExecPolicyHook`/`FilePrivilegeReader`), terminal neutral
-  (`TerminalConfig`/`ControlChar(s)`/`WindowSize`/`FlushQueue`), poll/select
-  (`Readiness`/`Interest`/`EpollOp`), SysV IPC solo tipos/hooks y klog ring
-  (`LogRecord`); hooks ABI neutrales (`process::result`, `process::policy`,
-  señales, `waitid`/`wait4`, signalfd/inotify, timerfd, `CURRENT_ABI`) y
-  feature `test-support`, sin depender de capas ABI ni contener constantes/
-  structs Linux en los dominios extraídos. `repos/abi-native` (`abi-native`, 3
-  tests) es la personalidad nativa default; `repos/abi-linux` (`abi-linux`, 773
-  tests = 50 contrato + 723 adaptador, 50 standalone) contiene el contrato
-  Linux opcional, `src/dispatch/` (más de 130 archivos: red/netlink, DRM/input,
-  proceso/exec/rlimit, montajes, consola, poll/select, SysV IPC, klog),
-  `src/seccomp/`, `src/signal_frame.rs`, `src/security_uapi/`,
+- **Refactor ABI Fase 2/3, extracción/neutralización de semántica Linux residual
+  y KNA-1 (2026-12-29):** `repos/abi` (`kavrion-abi`, 33 tests) es el contrato
+  neutral KNA-1 con `Timespec`, escalares, `CLOCK_*`, `PeerCredentials`,
+  `FileKind`/`FileMetadata`/`FsDirEntry`, `seek`, flags/mount/caps/identidad/
+  error/handles (`Handle`/`Rights`/`ObjectKind`/`HandleInfo`)/IPC (`IpcHub`,
+  canales, timers, VM, FS handles)/syscall y `VmMapRequest`/`TimerSpec`; todos
+  los layouts POSIX/Linux (`Timeval`, `Itimerval`, `Itimerspec`, `Termios`,
+  `WinSize`, `Rlimit`, `UtsName`, `SockaddrIn`, `SigEvent`,
+  `SignalfdSiginfo`) viven en `repos/abi-linux/src/structs.rs`. `repos/services`
+  (`kernel-services`, 703 tests) contiene los servicios neutrales (procesos,
+  fd, VFS, consola, red, DRM, input, almacenamiento, drivers, `user_mem`,
+  `console_io`, `timer`, `poll_support`, `select`, `sysvipc`, `init`) con APIs
+  y hooks neutrales de red (`kernel_net::network` sin wire ni `convert.rs`,
+  `SocketOption*`, `AuxData`/`SocketRights`, `ShutdownHow`, `MessageSocket`/
+  `NetlinkOption`), input/DRM (`InputDeviceOps`/`InputEventCodec`/
+  `DrmIoctlHook`/`DrmEventCodec`, hooks de lifecycle/VT y números de nodo
+  configurables), RLIMIT/wait/señales/exec neutrales (`Resource`/
+  `ResourceLimit`, `WaitSelector`/`WaitOptions`/`Wait4Options`/
+  `ProcessExitStatus` sin máscaras POSIX, `SignalOrigin`, `MaskOperation`,
+  hooks `ImageFormat`/`AuxvProfile`/`ScriptInvocationHook`, `ExecPolicyHook`/
+  `FilePrivilegeReader`), scheduler neutral (`DEFAULT_WEIGHT`, `PRIORITY_LEVELS`,
+  `DEFAULT_PRIORITY_LEVEL`, `weight_for_priority`, `set_priority_weight_hook`),
+  hook W+X de VMA (`process::vma::set_exec_map_policy`), fachada neutral
+  `kernel_core::arch` (`TaskFrame`, `USER_BASE`, `USER_LIMIT`), umask neutral 0
+  (`set_default_umask`), hooks de VFS (`set_root_layout_hook`,
+  `set_virtual_mount_hook`, `set_unmount_hook`, `set_mount_authorization_hook`,
+  `set_mknod_authorization_hook`, `set_capability_gate_hook`,
+  `set_socket_node_mode_hook`), FD neutral (`SealSet`/`SealCodec`,
+  `EventfdFlags`, `NamespaceKind`, `fd_block_device`, `PendingPeerAddress`/
+  `PendingAddressWriter`/`set_pending_address_writer`, `Inode::is_terminal()`),
+  terminal neutral (`TerminalConfig`/`ControlChar(s)`/`WindowSize`/`FlushQueue`,
+  keymap en `console/keymap.rs`), poll/select (`Readiness`/`Interest`/
+  `EpollOp`), SysV IPC solo tipos/hooks y klog ring (`LogRecord`); hooks ABI
+  neutrales (`process::result`, `process::policy`, señales, `waitid`/`wait4`,
+  signalfd/inotify, timerfd, `CURRENT_ABI`) y feature `test-support`, sin
+  depender de capas ABI. `repos/abi-native` (`abi-native`, 3 tests) es la
+  personalidad nativa default; `repos/abi-linux` (`abi-linux`, 811 tests = 50
+  contrato + 761 adaptador, 50 standalone) contiene el contrato Linux opcional,
+  `src/dispatch/` (más de 130 archivos: red/netlink/rtnetlink, DRM/input,
+  proceso/exec/rlimit/priority/cred, montajes, consola, poll/select, SysV IPC,
+  klog), `src/seccomp/`, `src/signal_frame.rs`, `src/security_uapi/`,
   `src/linux_views/` (`proc`, `sysfs`, `cgroup2`, `devfs`, `devpts`, `kmsg`,
   `uapi`) y `src/user_runtime/` (`user-runtime`). `install_kernel_hooks()`
   registra result encoder, política seccomp, exec-formato, `security_uapi`,
-  `waitid`/`wait4`, signal-wait, signalfd, inotify, poll/select, SysV IPC y
-  signal-frame; `linux_views::install()` instala las vistas; `src/init.rs` los
-  llama en el bloque compat, y `abi_linux::linux_entry::install()` instala
+  `waitid`/`wait4`, signal-wait, signalfd, inotify, poll/select, SysV IPC,
+  signal-frame, hooks de red (direcciones pendientes), `io::install_device_policy()`
+  y hooks de montaje/exec (layout Linux, virtuales, umask 0o022, VFS/socket,
+  CFS/nice, file caps); `linux_views::install()` instala las vistas; `src/init.rs`
+  los llama en el bloque compat, y `abi_linux::linux_entry::install()` instala
   layout Linux/`LINUX_FMASK=0x257fd5`/hook int80/`AllowUser` (en nativo se
   instalan `SyscallEntryLayout::NEUTRAL` y `WriteExecutePolicy::Strict`).
   `repos/kernel/src/abi.rs` registra `NATIVE_PERSONALITY` siempre y
@@ -108,35 +121,40 @@ esos servicios; sus rutas lógicas `src/...` de servicio corresponden a
   `repos/user` (`kernel-user`, 22 tests) es userland nativo KNA-1 sobre
   `kavrion-abi`; el runtime Linux está en `abi_linux::user_runtime`.
   `repos/abi-linux` incluye manifiesto `abi-linux.toml` (`contract_tests=50`,
-  `adapter_tests=723`, `signed=false`) y `PKGBUILD` de `kavrion-abi-linux`.
-  `repos/core` (`kernel-core`, 230 tests + 5 de arquitectura) tiene
+  `adapter_tests=761`, `signed=false`) y `PKGBUILD` de `kavrion-abi-linux`.
+  `repos/core` (`kernel-core`, 231 tests lib + 25 de arquitectura) tiene
   `WriteExecutePolicy::{Strict,AllowUser}` con hooks (default de librería
-  `AllowUser`; nativo instala `Strict`), `SyscallEntryLayout`/`RegisterSlot`/
-  `NEUTRAL_FMASK`/`set_entry_layout` y `int 0x80` neutral con
-  `set_int80_hook`/`clear_int80_hook` (fallback
+  `Strict`; `AllowUser` solo lo instala `abi-linux/src/linux_entry.rs`),
+  `SyscallEntryLayout`/`RegisterSlot`/`NEUTRAL_FMASK`/`set_entry_layout` y
+  `int 0x80` neutral con `set_int80_hook`/`clear_int80_hook` (fallback
   `KernelError::NotSupported.as_status()`). `repos/core/tests/architecture.rs`
-  (5 tests) fija grafo, features y aislamiento ABI. Validación del corte:
-  workspace 3006 passed, 0 failed, 1 ignored; `kernel` 5 tests por defecto y 5
-  con `abi-linux`; `cargo fmt --check`, clippy host/bare-metal/UEFI
-  (`--features uefi,abi-linux --bin kernel-uefi`) OK; `cargo xtask uefi
-  --release --offline` OK (compila abi-linux+services+kernel); UEFI native-only
-  `--features uefi` OK; `repos/packaging/tests/run.sh` OK (`kernel-packaging:
-  ok`); `mkxiso/tests/test.sh` no re-ejecutado tras la última oleada (última
-  ejecución: 785 passed, 1 failed por caso 629 preexistente, 0 skipped); no se
-  ejecutaron smokes QEMU/libvirt/E2E, builds de ISO ni `xpm`/`xpkg`/`xpm-aur`
-  y no hay VM ni build corriendo. Deuda restante honesta: `TASK_SPAWN`,
-  transferencia de handles IPC, VM shared/reserve/guard/parcial y timers con
-  wait-queue pendientes de servicios nativos; `abi-linux.toml` `signed=false`;
-  tablas numéricas rtnetlink privadas en `repos/net/src/netlink/route.rs`;
-  fallbacks mínimos en `repos/fs/src/sysfs/fallback.rs` y `repos/fs/src/devfs/catalog.rs`;
-  comentarios en `repos/services/src/fd/mount.rs`; `repos/tests/userland/compositor.rs`
-  con constantes DRM antiguas (fuera de workspace tests); wrapper
-  `dynamic::plan_main(&Elf64Header)`/`ElfError` en services usado por
-  `repos/abi-linux/src/dispatch/mm.rs`; default `AllowUser` en
-  `repos/core/src/policy.rs`;
-  reloj/timers KNA con polling/yield; `kavrion-abi` aún conserva `Timespec`,
-  escalares y `CLOCK_*`. Los servidores/servicios KNA-1 nativos completos, el
-  userland ring3 nativo y ARM/microkernel quedan pendientes.
+  (25 tests) fija grafo, features y aislamiento ABI, escanea también
+  `kernel-services`, elimina comentarios/`#[cfg(test)]`/tests y valida imports
+  reales más los restos extraídos. Validación del corte: workspace 3067 passed,
+  0 failed, 1 ignored; `kernel` 5 tests por defecto y 5 con `abi-linux`;
+  `kernel-boot` 3; `kernel-libs` 61; `ext4-ro` 120; `free-list-alloc` 14;
+  `kna` 88 + 1 doctest; `cargo fmt --check`, clippy host
+  (`--workspace --all-targets`), clippy bare-metal default/`abi-linux` y clippy
+  UEFI (`--features uefi,abi-linux --bin kernel-uefi`) OK; builds release del
+  kernel para `x86_64-unknown-none` y para `x86_64-unknown-uefi` con
+  `--features uefi,abi-linux` OK; `cargo tree -p kernel` sin `abi-linux` por
+  defecto y con `--features abi-linux` lo incluye; `repos/packaging/tests/run.sh`
+  OK (`kernel-packaging: ok`); `repos/tests/userland/build.sh` por defecto sale
+  rc=2 (gate) y con `KAVRION_ABI=linux` compila y empaqueta OK; no se
+  ejecutaron smokes QEMU/libvirt/E2E, `xtask image`/builds de ISO, `mkxiso`,
+  `xpm`/`xpkg`/`xpm-aur` y no hay VM ni build corriendo. Hay cambios de código commiteados y pusheados a `dev` (sin merge a `main`) en abi-linux, core, drivers, fs, gfx,
+  net, services y tests. Deuda restante honesta: modelo POSIX de proceso en
+  services (`process/{session,tty,fork}.rs`), DAC chmod/chown en
+  `vfs/permissions.rs`, nombres de opciones tmpfs en `fd/mount.rs`,
+  rutas/sysfs DRM, `ping_group_range` en `net/icmp_socket.rs`, comentarios
+  `CLONE_NEWUTS`, catálogo de nodos Linux solo de test en
+  `vfs/state/test_support.rs` (producción vacía), `abi-linux.toml`
+  `signed=false`, `TASK_SPAWN`/transferencia de handles IPC/VM
+  shared/reserve/guard/parcial/timers con wait-queue pendientes de servicios
+  nativos, reloj/timers KNA con polling/yield, `kavrion-abi` con `Timespec`,
+  escalares y `CLOCK_*`, ARM/aarch64/microkernel y release firmado/hardware
+  físico. Los servidores/servicios KNA-1 nativos completos, el userland ring3
+  nativo y la revalidación E2E quedan pendientes.
 - **F0 completo**: stub UEFI PE, `BootInfo`, GDT/TSS/IDT, excepciones, page
   tables propias, frame allocator, ACPI, LAPIC/timer y entrada nativa
   `syscall`/`iretq`; `int 0x80` sigue como puente. El initramfs puede venir
@@ -171,7 +189,7 @@ esos servicios; sus rutas lógicas `src/...` de servicio corresponden a
 | Cargar/ejecutar KMA-M0..M3 o depurar `kernel: kma` | [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md); [`core/docs/tecnica/06-kma-m3.md`](../../core/docs/tecnica/06-kma-m3.md) | [`repos/services/src/kma.rs`](../../services/src/kma.rs), [`repos/core/src/kma/`](../../core/src/kma/mod.rs), [`repos/libs/kma`](../../libs/kma) | `cargo test -p kernel-core`; `kma-smoke.py esp`; `KMA=1` en la matriz |
 | Trabajar en ACPI/DMAR/VT-d | [`tecnica/01-arranque-y-abi.md`](tecnica/01-arranque-y-abi.md); [`repos/drivers/docs/README.md`](../../drivers/docs/README.md) | [`repos/services/src/acpi.rs`](../../services/src/acpi.rs), [`repos/services/src/iommu.rs`](../../services/src/iommu.rs); parser en `repos/drivers/src/acpi.rs` | `cargo test -p kernel-drivers`; `iommu-smoke.py esp` |
 | Ver/cambiar consola de framebuffer | [`09-consola-y-userland.md`](09-consola-y-userland.md) | [`repos/services/src/gfx/fbcon.rs`](../../services/src/gfx/fbcon.rs), [`repos/services/src/console.rs`](../../services/src/console.rs), [`src/init.rs`](../src/init.rs) | `cargo test -p kernel-services`, `fbcon-smoke.py esp`, `cargo xtask screenshot` |
-| Añadir/cambiar una syscall Linux | [`04-arranque-y-abi.md`](04-arranque-y-abi.md) §Entrada y cobertura; [`estructura.md`](estructura.md) §3 | [`repos/abi-linux/src/dispatch/`](../../abi-linux/src/dispatch/) (más de 130 archivos `.rs`), contrato en [`repos/abi-linux/src/syscall.rs`](../../abi-linux/src/syscall.rs), motor en [`repos/abi-linux/src/seccomp/`](../../abi-linux/src/seccomp/), vistas en `linux_views/` y hooks/helpers en `kernel-services` (`user_mem`, `timer`, `poll_support`, `select`, `sysvipc`...) | `cargo test -p abi-linux` (773/50), `cargo test -p kernel-services`, smoke del dominio |
+| Añadir/cambiar una syscall Linux | [`04-arranque-y-abi.md`](04-arranque-y-abi.md) §Entrada y cobertura; [`estructura.md`](estructura.md) §3 | [`repos/abi-linux/src/dispatch/`](../../abi-linux/src/dispatch/) (más de 130 archivos `.rs`), contrato en [`repos/abi-linux/src/syscall.rs`](../../abi-linux/src/syscall.rs), motor en [`repos/abi-linux/src/seccomp/`](../../abi-linux/src/seccomp/), vistas en `linux_views/` y hooks/helpers en `kernel-services` (`user_mem`, `timer`, `poll_support`, `select`, `sysvipc`...) | `cargo test -p abi-linux` (811/50), `cargo test -p kernel-services`, smoke del dominio |
 | Añadir una syscall o personalidad KNA-1 | [`04-arranque-y-abi.md`](04-arranque-y-abi.md) §ABI neutral y personalidades | [`src/abi.rs`](../src/abi.rs), [`repos/abi/src/syscall.rs`](../../abi/src/syscall.rs), [`repos/abi-native`](../../abi-native/docs/README.md) | `cargo test -p kernel`, `cargo test -p kavrion-abi`, `cargo test -p abi-native` |
 | Depurar el init nativo KNA-1 (build sin `abi-linux`) | [`04-arranque-y-abi.md`](04-arranque-y-abi.md) §Flujo de arranque; [`03-arquitectura.md`](03-arquitectura.md) | [`src/native.rs`](../src/native.rs), [`repos/services/src/console_io.rs`](../../services/src/console_io.rs) | `cargo build -p kernel --target x86_64-unknown-none --release` (native-only), `cargo test -p kernel` |
 | Entender procesos, `fork`, `clone`, `execve`, `wait4`, señales | [`tecnica/02-procesos-scheduler-senales.md`](tecnica/02-procesos-scheduler-senales.md) | [`repos/services/src/process/`](../../services/src/process/), [`repos/services/src/exec/`](../../services/src/exec/) | `ash-smoke.py esp`, `pthread-smoke.py esp`, `dyn-smoke.py esp`, `bash-smoke.py esp`, `job-smoke.py esp`; `cargo test -p kernel-services` |
@@ -183,7 +201,7 @@ esos servicios; sus rutas lógicas `src/...` de servicio corresponden a
 | Cambiar el loader ELF, `PT_INTERP`, auxv, static PIE o ld.so | [`tecnica/03-memoria-y-page-cache.md`](tecnica/03-memoria-y-page-cache.md) | [`repos/services/src/dynamic/`](../../services/src/dynamic/), [`repos/services/src/exec/`](../../services/src/exec/), [`repos/services/src/user/`](../../services/src/user/) | `dyn-smoke.py esp`, `bash-smoke.py esp`, `pty-smoke.py esp`, `pthread-smoke.py esp`; `cargo test -p kernel-services` |
 | Instalar paquetes locales con `xpm` o depurar un PIE grande | [`tecnica/03-memoria-y-page-cache.md`](tecnica/03-memoria-y-page-cache.md), [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md) | [`repos/services/src/user.rs`](../../services/src/user.rs), [`repos/services/src/dynamic/`](../../services/src/dynamic/), [`repos/abi-linux/src/dispatch/fs/`](../../abi-linux/src/dispatch/fs/), [`repos/services/src/vfs/`](../../services/src/vfs/) | `xpm-smoke.py esp`, `xpm-net-smoke.py esp`, `persist-smoke.py esp` |
 | Tocar virtio-blk/rng/net/9p, e1000e, ext4, particiones u overlay | [`tecnica/06-virtio.md`](tecnica/06-virtio.md) y [`tecnica/05-vfs-y-descriptores.md`](tecnica/05-vfs-y-descriptores.md); docs de [`repos/fs`](../../fs/docs/README.md) y [`repos/drivers`](../../drivers/docs/README.md) | [`repos/services/src/virtio_*.rs`](../../services/src/), [`repos/services/src/e1000e.rs`](../../services/src/e1000e.rs), [`repos/services/src/loop_device.rs`](../../services/src/loop_device.rs); FS en `repos/fs/src/` | `virtio-smoke.py esp`, `net-smoke.py esp`, `tcp-smoke.py esp`, `e1000e-smoke.py esp`, `ext4-smoke.py esp`, `partition-smoke.py esp`, `9p-smoke.py esp`, `overlay-smoke.py esp` |
-| Trabajar en la pila de red o sockets | [`tecnica/06-virtio/04-net.md`](tecnica/06-virtio/04-net.md), [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md); docs de [`repos/net`](../../net/docs/README.md) y [`repos/drivers`](../../drivers/docs/README.md) | [`repos/services/src/net.rs`](../../services/src/net.rs), [`repos/services/src/net/`](../../services/src/net/) (API neutral `SocketOption*`/`AuxData`/`SocketRights`/`MessageSocket`), pila en `repos/net/src/{network,stack,stack/tcp}.rs`, uAPI y dispatcher en [`repos/abi-linux/src/dispatch/net/`](../../abi-linux/src/dispatch/net/) | `net-smoke.py esp`, `tcp-smoke.py esp`, `e1000e-smoke.py esp`; `cargo test -p kernel-net` (166), `cargo test -p kernel-services` |
+| Trabajar en la pila de red o sockets | [`tecnica/06-virtio/04-net.md`](tecnica/06-virtio/04-net.md), [`tecnica/04-ipc-terminal-proc.md`](tecnica/04-ipc-terminal-proc.md); docs de [`repos/net`](../../net/docs/README.md) y [`repos/drivers`](../../drivers/docs/README.md) | [`repos/services/src/net.rs`](../../services/src/net.rs), [`repos/services/src/net/`](../../services/src/net/) (API neutral `SocketOption*`/`AuxData`/`SocketRights`/`MessageSocket`), pila en `repos/net/src/{network,stack,stack/tcp}.rs`, uAPI y dispatcher en [`repos/abi-linux/src/dispatch/net/`](../../abi-linux/src/dispatch/net/) | `net-smoke.py esp`, `tcp-smoke.py esp`, `e1000e-smoke.py esp`; `cargo test -p kernel-net` (168), `cargo test -p kernel-services` |
 | Cambiar scheduler, preempción o FPU | [`tecnica/02-procesos-scheduler-senales.md`](tecnica/02-procesos-scheduler-senales.md) | [`repos/services/src/sched.rs`](../../services/src/sched.rs), [`repos/services/src/process/sched.rs`](../../services/src/process/sched.rs), [`repos/services/src/process/fpu.rs`](../../services/src/process/fpu.rs) | `preempt-smoke.py esp`, `fpu-smoke.py esp`; `cargo test -p kernel-services` |
 | Añadir o depurar tests | [`tecnica/07-testing-y-panic.md`](tecnica/07-testing-y-panic.md); [`repos/tests/qemu/README.md`](../../tests/qemu/README.md) | Tests de host en `kernel-services`/`abi-linux`/`abi`/`kernel`; smokes en `repos/tests` | `cargo test -p kernel`, `-p kernel-services`, `-p abi-linux`, `-p abi`; matriz de QEMU |
 
@@ -196,11 +214,11 @@ y el contrato Linux/dispatcher en [`repos/abi-linux/docs/README.md`](../../abi-l
 | Dominio | Dónde vive | Responsabilidad | Límite o nota |
 |---|---|---|---|
 | Raíz, ABI y arranque | [`src/lib.rs`](../src/lib.rs), [`src/abi.rs`](../src/abi.rs), [`src/init.rs`](../src/init.rs), [`src/native.rs`](../src/native.rs), [`src/panic.rs`](../src/panic.rs), [`src/bin/uefi.rs`](../src/bin/uefi.rs) | Reexports de servicios, registro/enrutado de personalidades, `kernel_main`, init nativo KNA-1, panic y stub UEFI | `abi-linux` opcional por feature; native-only por defecto; `init.rs` usa `kernel_services::init` sin statics duplicados |
-| Procesos y ejecución | [`repos/services/src/process/`](../../services/src/process/), `signals.rs`, `sched.rs`, `exec/`, `dynamic/`, `user/`, `user_mem.rs` | Tabla de 2048 slots, scheduler (`NICE_TO_WEIGHT`), señales neutrales (`SignalOrigin`, `MaskOperation`) y hooks de frame, `wait4`/`waitid` neutrales (`WaitSelector`/`WaitOptions`/`Wait4Options`/`ProcessExitStatus`), VMAs/mmap/page cache, política (`no_new_privs`/hooks), result encoder, file caps neutrales (`FilePrivilege`/`ExecImage`/`ExecPolicy`, `ExecPolicyHook`/`FilePrivilegeReader`), loader ELF/cpio (`ImageFormat`/`AuxvProfile`/`ScriptInvocationHook`) y copias de usuario | 705 tests de `kernel-services`; seccomp, frame de señal, `security_uapi/`, exec Linux y dispatcher en `repos/abi-linux/` (`seccomp/`, `signal_frame.rs`, `security_uapi/`, `dispatch/process/`) |
-| VFS, descriptores y terminal | [`repos/services/src/vfs/`](../../services/src/vfs/), `fd/`, `page_cache.rs`, `pty.rs`, `console.rs`, `console_io.rs`, `proc_backend/` | VFS global/montajes/namespaces/DAC, fds 512, pipes/FIFOs, epoll/poll, eventfd/timerfd/inotify, `flock`, consola y PTY | `fd/ops/` y `vfs/` son los dominios mayores; `console_io` extraído para `abi-linux` y `native.rs` |
-| Red y almacenamiento | [`repos/services/src/net.rs`](../../services/src/net.rs), `net/`, `virtio_net.rs`, `e1000e.rs`, `virtio_blk.rs`, `nvme.rs`, `ahci.rs`, `loop_device.rs`, `virtio_9p.rs` | Pila IPv4/sockets UDP/TCP/ICMP/UNIX/netlink neutral, DHCP runtime, NICs virtio/e1000e, block devices virtio/NVMe/AHCI/loop y 9p | Pila neutral en `repos/net` (166 tests); uAPI y dispatcher en `repos/abi-linux/src/dispatch/net/` |
+| Procesos y ejecución | [`repos/services/src/process/`](../../services/src/process/), `signals.rs`, `sched.rs`, `exec/`, `dynamic/`, `user/`, `user_mem.rs` | Tabla de 2048 slots, scheduler neutral (`DEFAULT_WEIGHT`/`weight_for_priority`/`set_priority_weight_hook`), señales neutrales (`SignalOrigin`, `MaskOperation`) y hooks de frame, `wait4`/`waitid` neutrales (`WaitSelector`/`WaitOptions`/`Wait4Options`/`ProcessExitStatus` sin máscaras POSIX), VMAs/mmap/page cache (hook `set_exec_map_policy` para W+X), política (`no_new_privs`/hooks), result encoder, credenciales neutrales (transiciones en `abi-linux/dispatch/cred.rs`), umask neutral 0, file caps neutrales (`FilePrivilege`/`ExecImage`/`ExecPolicy`, `ExecPolicyHook`/`FilePrivilegeReader`), loader ELF/cpio (`ImageFormat`/`AuxvProfile`/`ScriptInvocationHook`, `plan_main_image`) y copias de usuario | 703 tests de `kernel-services`; seccomp, frame de señal, `security_uapi/`, exec Linux (`linux_elf.rs`), tabla CFS/nice (`dispatch/process/priority.rs`) y dispatcher en `repos/abi-linux/` |
+| VFS, descriptores y terminal | [`repos/services/src/vfs/`](../../services/src/vfs/), `fd/`, `page_cache.rs`, `pty.rs`, `console.rs`, `console_io.rs`, `proc_backend/` | VFS global/montajes/namespaces/DAC con hooks, fds 4096, pipes/FIFOs, epoll/poll, eventfd/timerfd/inotify, `flock`, consola (keymap en `console/keymap.rs`) y PTY; wire `getdents` y codecs Linux en `abi-linux` | `fd/ops/` y `vfs/` son los dominios mayores; `console_io` extraído para `abi-linux` y `native.rs` |
+| Red y almacenamiento | [`repos/services/src/net.rs`](../../services/src/net.rs), `net/`, `virtio_net.rs`, `e1000e.rs`, `virtio_blk.rs`, `nvme.rs`, `ahci.rs`, `loop_device.rs`, `virtio_9p.rs` | Pila IPv4/sockets UDP/TCP/ICMP/UNIX/netlink neutral, DHCP runtime, NICs virtio/e1000e, block devices virtio/NVMe/AHCI/loop y 9p | Pila neutral en `repos/net` (168 tests); modelo neutral `kernel_net::network` sin wire/`convert.rs` y traducción rtnetlink en `repos/abi-linux/src/dispatch/net/netlink/route/linux.rs` |
 | Gráficos, entrada y drivers | [`repos/services/src/drm/`](../../services/src/drm/), `virtio_gpu/`, `input/`, `gfx/`, `acpi.rs`, `iommu.rs`, `smp.rs`, `tpm/`, `pci.rs`, `kma.rs` | DRM/KMS `card0`/`renderD128`, virtio-gpu, evdev/PS2/xHCI, fbcon, ACPI/AML, VT-d, parking SMP, TPM 2.0 CRB, KMA y PCI | `kernel-drivers`/`kernel-fs`/`kernel-net`/`kernel-gfx` aportan los parsers y protocolos puros |
-| Dispatcher Linux | [`repos/abi-linux/src/dispatch/`](../../abi-linux/src/dispatch/) (más de 130 archivos `.rs`), `src/seccomp/`, `src/signal_frame.rs`, `src/security_uapi/`, `src/linux_views/` y `src/user_runtime/` | Handlers Linux sobre `kernel-services` (`user_mem`, `console_io`, `timer`/`posix`, `poll_support`, `select`, `sysvipc`, `process::{limits,prctl,priority}`, `init`, result/policy), wrappers `Errno`, completions de sleep/pending, uAPI Linux de red/netlink, DRM/input, proceso/exec, montajes, consola, poll/select, SysV IPC y klog, vistas Linux, file caps y hooks neutrales (`install_kernel_hooks`, `linux_views::install`) | Feature `kernel-adapter` (default del crate); 773 tests (50 contrato + 723 adaptador); `kernel` lo enlaza solo con `--features abi-linux` |
+| Dispatcher Linux | [`repos/abi-linux/src/dispatch/`](../../abi-linux/src/dispatch/) (más de 130 archivos `.rs`), `src/seccomp/`, `src/signal_frame.rs`, `src/security_uapi/`, `src/linux_views/` y `src/user_runtime/` | Handlers Linux sobre `kernel-services` (`user_mem`, `console_io`, `timer`/`posix`, `poll_support`, `select`, `sysvipc`, `process::{limits,prctl,priority}`, `init`, result/policy), wrappers `Errno`, completions de sleep/pending, uAPI Linux de red/netlink, DRM/input (master/auth en `dispatch/io/drm/master.rs`), proceso/exec/ELF64, montajes, consola, poll/select, SysV IPC y klog, vistas Linux, file caps y hooks neutrales (`install_kernel_hooks`, `linux_views::install`) | Feature `kernel-adapter` (default del crate); 811 tests (50 contrato + 761 adaptador); `kernel` lo enlaza solo con `--features abi-linux` |
 
 ## Contratos ABI y syscalls
 
@@ -242,8 +260,8 @@ source scripts/env.sh
 
 cargo test -p kernel                                  # native-only (5 tests)
 cargo test -p kernel --features abi-linux             # compat (5 tests)
-cargo test -p kernel-services --lib                   # 705 tests
-cargo test -p abi-linux                               # 773 tests (50 + 723)
+cargo test -p kernel-services --lib                   # 703 tests
+cargo test -p abi-linux                               # 811 tests (50 + 761)
 cargo test -p abi-linux --no-default-features         # 50 tests
 cargo test -p kavrion-abi                             # 33 tests
 cargo check -p kernel --target x86_64-unknown-none
@@ -273,14 +291,19 @@ vigente (2026-12-29) y los resultados históricos están en
   (`signed=false`), la activación modular completa por perfiles y el
   userland/servicios KNA-1 completos (spawn, transferencia de handles IPC, VM
   shared/reserve/guard/parcial, timers wait-queue).
-- **Deuda restante:** `TASK_SPAWN`/servicios KNA nativos completos;
-  `repos/net/src/netlink/route.rs` con tablas numéricas rtnetlink privadas;
-  fallbacks mínimos en `repos/fs/src/sysfs/fallback.rs` y `repos/fs/src/devfs/catalog.rs`;
-  comentarios en `repos/services/src/fd/mount.rs`; `repos/tests/userland/compositor.rs`
-  con constantes DRM antiguas (fuera de workspace tests); wrapper
-  `dynamic::plan_main(&Elf64Header)`/`ElfError` en services; default `AllowUser`
-  en `repos/core/src/policy.rs` (nativo instala `Strict`); reloj/timers KNA con
-  polling/yield; `kavrion-abi` aún conserva `Timespec`, escalares y `CLOCK_*`.
+- **Deuda restante:** `TASK_SPAWN`/transferencia de handles IPC/VM shared/
+  reserve/guard/parcial/timers wait-queue en servicios KNA nativos; modelo
+  POSIX de proceso en services (`process/{session,tty,fork}.rs`), DAC
+  chmod/chown en `vfs/permissions.rs`, opciones tmpfs en `fd/mount.rs`,
+  rutas/sysfs DRM en services, `ping_group_range` en `net/icmp_socket.rs`,
+  comentarios `CLONE_NEWUTS` y catálogo de nodos Linux solo de test en
+  `vfs/state/test_support.rs`; `abi-linux.toml` `signed=false`, reloj/timers
+  KNA con polling/yield y `kavrion-abi` con `Timespec`, escalares y `CLOCK_*`.
+  `repos/core/src/policy.rs` usa `Strict` por defecto (`AllowUser` solo lo
+  instala `abi-linux`); `kernel-net` conserva el modelo neutral sin wire
+  rtnetlink ni `network/convert.rs`; los fallbacks `fs/src/sysfs/fallback.rs`
+  y `fs/src/devfs/catalog.rs` son neutrales vacíos; los fixtures Linux viven
+  en `repos/tests/userland/linux/` con `build.sh` gateado (por defecto rc=2).
 - **Límites históricos del kernel** (scheduler sin deadline/EEVDF ni SMP por
   CPU, futex sin requeue, señales sin `sigaltstack`, red sin IPv6/SACK,
   `fcntl` locks POSIX sin tabla de conflictos, overlay sin rename de

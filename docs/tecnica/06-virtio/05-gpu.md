@@ -106,12 +106,20 @@ Sobre el contrato de F4.1 se añadieron los ioctls y la validación que usan
 libdrm/wlroots/Mesa (ver `repos/services/src/drm/{events,props}.rs`,
 `repos/services/src/drm/backend/{gem,props,atomic}.rs`,
 `repos/services/src/drm/file/{handles,modeset}.rs` y el dispatcher Linux en
-`repos/abi-linux/src/dispatch/io/drm/`):
+`repos/abi-linux/src/dispatch/io/drm/`). El servicio DRM es neutral: master,
+auth, permisos de render y revocación por VT viven en
+`repos/abi-linux/src/dispatch/io/drm/master.rs`; `services/src/drm/mod.rs`
+expone hooks de open/close/VT y números de nodo configurables
+(`set_node_numbers`), instalados por `abi-linux/src/dispatch/io/drm/mod.rs`
+desde `install_kernel_hooks()`/`io::install_device_policy()`. Las rutas
+`dri/card0`/`dri/renderD128` y el formateo sysfs de conectores/DPMS siguen en
+services como residual documentado.
 
-- **Nodos:** `/dev/dri/card0` (226:0, master posible) y `/dev/dri/renderD128`
-  (226:128, nunca master). Ambos comparten el backend; el render node solo
-  admite core/GEM/dumb/ADDFB y devuelve `EACCES` para modeset, master y auth.
-  Varios fds (y `dup`/`fork`) comparten el mismo backend.
+- **Nodos:** `/dev/dri/card0` (226:0 por defecto, master posible) y
+  `/dev/dri/renderD128` (226:128 por defecto, nunca master). Ambos comparten
+  el backend; el render node solo admite core/GEM/dumb/ADDFB y devuelve
+  `EACCES` para modeset, master y auth. Varios fds (y `dup`/`fork`) comparten
+  el mismo backend.
 - **Core y GEM:** `VERSION`, `GET_CAP` (`DRM_CAP_DUMB_BUFFER=1`,
   `DRM_CAP_PRIME=IMPORT|EXPORT`, `DRM_CAP_TIMESTAMP_MONOTONIC=1`,
   `DRM_CAP_CRTC_IN_VBLANK_EVENT=1`), `GET_UNIQUE`, `SET_UNIQUE`/`DROP_UNIQUE`
@@ -199,11 +207,13 @@ la tabla de módulos del crate, en
 - **DIRTYFB parcial:** los clips se decodifican en los ioctls y el backend
   virtio-gpu hace `TRANSFER_TO_HOST_2D`+`RESOURCE_FLUSH` por rectángulo; el
   backend GOP copia solo los clips.
-- **VT y master:** `console::set_console_vt_active` notifica a un hook
-  registrado por DRM que revoca el master (`revoke_master`) y vacía la cola de
-  teclado pendiente. El compositor antiguo pierde los ioctls privilegiados y
-  puede volver a adquirir master con `SET_MASTER` al retomar su VT; un nuevo
-  abridor de `card0` también puede ser master mientras no haya otro.
+- **VT y master:** `console::set_console_vt_active` notifica al hook de VT de
+  `services::drm` (`set_vt_switch_hook`), que el adaptador Linux conecta a
+  `revoke_master` de `abi-linux/src/dispatch/io/drm/master.rs`; también vacía
+  la cola de teclado pendiente. El compositor antiguo pierde los ioctls
+  privilegiados y puede volver a adquirir master con `SET_MASTER` al retomar su
+  VT; un nuevo abridor de `card0` también puede ser master mientras no haya
+  otro.
 - **Sysfs/DRM:** el hook de `sysfs` publica el conector como
   `card0-<Tipo>-<id>` con `status`, `modes`, `edid` binario, `enabled`,
   `dpms`, `uevent` (`HOTPLUG=1`) y enlace de clase; `/sys/class/tty/tty0/active`

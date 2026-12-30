@@ -22,6 +22,7 @@ const PAGE_BYTES: u64 = PAGE_SIZE as u64;
 /// Boot the kernel from a validated boot block.
 pub fn kernel_main(boot: &BootInfo) -> ! {
     let console = &crate::console::EARLY_CONSOLE;
+    kernel_services::mmio_mapper::install_frame_hook();
 
     if boot.validate().is_err() {
         console.write_str("kernel: boot error\n");
@@ -43,6 +44,18 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
 
     kernel_core::arch::init();
     console.write_str("kernel: cpu ok\n");
+    let protections = kernel_core::arch::x86_64::hardening::active_protections();
+    console.write_str("kernel: hardening nx=");
+    console.write_u64(protections.nx as u64);
+    console.write_str(" wp=");
+    console.write_u64(protections.wp as u64);
+    console.write_str(" smep=");
+    console.write_u64(protections.smep as u64);
+    console.write_str(" smap=");
+    console.write_u64(protections.smap as u64);
+    console.write_str(" ac=");
+    console.write_u64(kernel_core::arch::x86_64::hardening::ac_enabled() as u64);
+    console.write_str("\n");
 
     // Select the neutral entry/memory policy of the active profile before
     // programming the hardware entry MSRs. The native profile keeps strict
@@ -70,6 +83,10 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     // after the GDT/TSS and before any transition to ring 3.
     kernel_core::arch::init_syscall();
     kernel_core::arch::set_syscall_handler(crate::abi::dispatch_current);
+    // The compat personality installs its Linux result encoder inside
+    // `install_kernel_hooks()`; only the native-only build needs the neutral
+    // composition encoder here.
+    #[cfg(not(feature = "abi-linux"))]
     kernel_services::process::set_result_encoder(crate::abi::encode_result);
     console.write_str("kernel: syscall ok\n");
 
@@ -141,8 +158,7 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
 
     let initramfs = boot.initrd.and_then(|range| {
         let len = usize::try_from(range.len).ok()?;
-        // SAFETY: the initrd range comes from the loader and is identity-mapped.
-        unsafe { phys_slice(range.start, len) }
+        phys_slice(range.start, len)
     });
     if let Some(bytes) = initramfs {
         // Keep the image reachable after boot: `execve` resolves programs from
@@ -156,12 +172,14 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     {
         // Capture the loaded kernel image for boot measurement (SHA-256 into
         // TPM PCR 16) when no initramfs is present.
-        // SAFETY: the image range comes from UEFI LoadedImage and is
-        // identity-mapped for the kernel lifetime.
-        if let Some(bytes) = unsafe { phys_slice(range.start, len) } {
+        if let Some(bytes) = phys_slice(range.start, len) {
             kernel_services::init::set_kernel_image(bytes);
         }
     }
+
+    // Weak boot metadata (zero credit) precedes the boot init image so static
+    // AT_RANDOM has a per-boot key even without RDRAND; RTC is mixed later.
+    seed_boot_entropy(boot, regions, None);
 
     // Build page tables, load `init` from the initramfs and prepare user pages.
     let (paging, free_before, free_after) = kernel_services::init::with_frames(|allocator| {
@@ -354,7 +372,7 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
         // disk or a non-ext4 image is logged and never blocks the boot path.
         mount_ext4(console);
         // Legacy virtio-rng: feeds getrandom when present. A missing or failed
-        // device is logged and getrandom falls back to the in-kernel PRNG.
+        // device is logged; getrandom then reports the DRBG credit honestly.
         match crate::virtio_rng::init() {
             Ok(()) => {
                 console.write_str("kernel: virtio-rng ok\n");
@@ -476,16 +494,14 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
             }
             Err(_) => console.write_str("kernel: rtc error fallback epoch\n"),
         }
-        // Last-resort boot entropy before entering userland. Hardware RNG or
-        // virtio-rng normally already credited the DRBG; without either device
-        // boot metadata, RTC time and TSC samples are mixed so getrandom() and
-        // AT_RANDOM still have a per-boot key.
-        let fallback_credit = if kernel_core::rand::is_ready() {
-            0
-        } else {
-            kernel_core::rand::READY_BITS
-        };
-        seed_boot_entropy(boot, regions, rtc_epoch, fallback_credit);
+        // Weak boot metadata and RTC time are mixed with zero credit and never
+        // mark the DRBG ready; report the real hardware/device credit.
+        seed_boot_entropy(boot, regions, rtc_epoch);
+        console.write_str("kernel: rng ready=");
+        console.write_u64(kernel_core::rand::is_ready() as u64);
+        console.write_str(" bits=");
+        console.write_u64(kernel_core::rand::entropy_bits() as u64);
+        console.write_str("\n");
         #[cfg(feature = "abi-linux")]
         if let Some(user) = setup.user {
             match crate::process::init(setup.root, kernel_core::arch::syscall_stack_top(), user.brk)
@@ -515,13 +531,12 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     idle();
 }
 
-/// Mix boot metadata, RTC time and timing samples into the CSPRNG.
-fn seed_boot_entropy(
-    boot: &BootInfo,
-    regions: &[kernel_boot::MemoryRegion],
-    rtc: Option<u64>,
-    credit_bits: u32,
-) {
+/// Mix weak boot metadata, RTC time and timing samples with zero credit.
+///
+/// Memory map, image, framebuffer, RTC and TSC/RSP values are not trusted
+/// randomness: they only vary the per-boot DRBG stream and never mark it
+/// ready. Hardware RNG and virtio-rng are the only credited sources.
+fn seed_boot_entropy(boot: &BootInfo, regions: &[kernel_boot::MemoryRegion], rtc: Option<u64>) {
     let mut sample = [0u8; 128];
     let mut cursor = 0usize;
     let mut push_u64 = |value: u64| {
@@ -551,11 +566,14 @@ fn seed_boot_entropy(
     for region in regions.iter().take(4) {
         push_u64(region.start ^ region.len.rotate_left(17));
     }
-    for slot in sample.chunks_mut(8).take(6) {
-        slot.copy_from_slice(&kernel_core::cpu::rdtsc().to_le_bytes());
-    }
-    crate::crypto::random::mix_entropy(&sample, credit_bits);
+    crate::crypto::random::mix_entropy(&sample[..cursor], 0);
     sample.fill(0);
+    let mut timing = [0u8; 48];
+    for chunk in timing.chunks_mut(8) {
+        chunk.copy_from_slice(&kernel_core::cpu::rdtsc().to_le_bytes());
+    }
+    crate::crypto::random::mix_entropy(&timing, 0);
+    timing.fill(0);
 }
 
 #[derive(Clone, Copy)]
@@ -574,8 +592,7 @@ fn build_page_tables(
     let image = boot.kernel_image?;
 
     let header_len = image.len.min(64 * 1024) as usize;
-    // SAFETY: the image range comes from UEFI LoadedImage and is identity-mapped.
-    let header_bytes = unsafe { phys_slice(image.start, header_len) }?;
+    let header_bytes = phys_slice(image.start, header_len)?;
     let headers = PeHeaders::parse(header_bytes).ok()?;
 
     let stack_start = (rsp.saturating_sub(1024 * 1024)) & !(PAGE_BYTES - 1);

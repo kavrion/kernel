@@ -37,7 +37,7 @@ Huella estática con `MAX_PROCESSES = 2048` (medida con Rust 1.100.0, x86_64):
 | Tabla | Tamaño por slot | Total |
 |---|---|---|
 | `PROCESSES` (`Option<Process>` = 1 632 B) | 1 632 B | 3 342 336 B en BSS |
-| `FD_TABLES` (`FD_MAX = 512`, `Option<FdSlot>` = 16 B) | índice de 8 B apuntando a una tabla de 8 192 B en heap | 16 384 B en BSS; 8 KiB de heap por slot con tabla asignada |
+| `FD_TABLES` (`FD_MAX = 4096`, `Option<FdSlot>` = 16 B) | índice de 8 B apuntando a una tabla de 65 536 B en heap | 16 384 B en BSS; 64 KiB de heap por slot con tabla asignada |
 | `VMA_TABLES` (`MAX_VMAS = 65536`, cabecera `Option<VmaTable>` = 24 B) | 24 B en BSS + heap perezoso | 49 152 B en BSS |
 | `PENDING` (`Option<Pending>` = 48 B) | 48 B | 98 304 B en BSS |
 | `SIG_ACTIONS` (`64 × SigAction` de 32 B) | 2 048 B | 4 194 304 B = 4 MiB en BSS |
@@ -56,7 +56,7 @@ VMAs se asignan bajo demanda.
 
 - PID 1 se crea en `process::init(root, bootstrap_stack, brk)` con el root de
   arranque y el break del loader; `mmap_base` arranca en `USER_STACK_BOTTOM`,
-  `vruntime` en 0 y `weight` en `NICE_0_LOAD`. `KERNEL_STACKS` guarda un
+  `vruntime` en 0 y `weight` en `DEFAULT_WEIGHT` (1024). `KERNEL_STACKS` guarda un
   `Option<Box<[u128]>>` por slot; `kernel_stack_top(slot)` reserva la pila de
   128 KiB alineada a 16 bytes en el heap la primera vez que el slot la necesita
   y la guarda en la caja. Si `try_reserve_exact` falla, `fork`/`clone`
@@ -103,8 +103,9 @@ VMAs se asignan bajo demanda.
   conservando `SIG_IGN`; `fork` copia las acciones y deja el pending del hijo a
   0; `exit` limpia la tabla del slot.
 - `current_umask()`/`set_current_umask(mask)` devuelven o reemplazan el
-  `umask`; el valor inicial de PID 1 y el fallback antes de `init` es
-  `DEFAULT_UMASK = 0o022`. `set_current_umask` devuelve la máscara anterior.
+  `umask`; el valor inicial de PID 1 y el fallback antes de `init` es el
+  neutral `DEFAULT_UMASK = 0`; el perfil Linux instala `0o022` con
+  `set_default_umask`. `set_current_umask` devuelve la máscara anterior.
 - `pid_exists(pid)` responde a `kill(pid, 0)`: `pid > 0` busca el PID,
   `pid == 0` el pgrp del actual y `pid < 0` el grupo `-pid`; `send_signal`
   implementa `kill` (pending, wake de `Blocked` y stop/continue de grupos) y
@@ -221,12 +222,16 @@ ticks nominales del LAPIC.
 `sched` es puro y no toca la tabla de procesos:
 
 ```text
-NICE_0_LOAD = 1024
-PRIO_TO_WEIGHT[-20..=19] = tabla Linux prio_to_weight (1024 en nice 0)
-weight_for_nice(nice) = PRIO_TO_WEIGHT[clamp(nice, -20, 19) + 20]
+DEFAULT_WEIGHT = 1024
+PRIORITY_LEVELS = 40
+DEFAULT_PRIORITY_LEVEL = 20
+default_weight_for_priority(level) = mapeo neutral por tramos (0..39)
+weight_for_priority(level) = hook instalado o default_weight_for_priority
+// El perfil Linux instala en abi-linux/src/dispatch/process/priority.rs:
+// CFS_WEIGHTS[-20..=19] (tabla Linux, 1024 en nice 0) y nice <-> nivel
 
 vruntime_delta(ticks, weight) =
-    min((ticks * NICE_0_LOAD) / max(weight, 1), u64::MAX)
+    min((ticks * DEFAULT_WEIGHT) / max(weight, 1), u64::MAX)
     y, si ticks > 0 y weight > 0, como mínimo 1
 advance(vruntime, ticks, weight) =
     vruntime.saturating_add(vruntime_delta(ticks, weight))
@@ -254,14 +259,14 @@ en `sched`/`process` porque necesita los `InterruptFrame`, la tabla, el FPU y
 el cambio de CR3.
 
 Limitaciones de esta versión: no hay EEVDF (sin deadline, slice objetivo ni
-`min_vruntime` global), `getpriority`/`setpriority` (140/141) aceptan y guardan
-un nice por PID (con herencia en `fork`/`clone_thread`) pero todavía no lo
-aplican al peso del scheduler (todos los pesos son `NICE_0_LOAD`), el tiempo de
-CPU no se mide con precisión (1 tick = 1 unidad y
-las syscalls no cargan), el quantum es fijo (un tick del LAPIC), no hay
-runqueue por CPU ni balanceo SMP, y la inanición solo está acotada por
-`vruntime`, no por una garantía de latencia. Las propuestas de evolución están
-en `08-proximos-pasos.md`.
+`min_vruntime` global); `getpriority`/`setpriority` (140/141) traducen el nice
+a nivel neutral por PID en `abi-linux/src/dispatch/process/priority.rs` y el
+hook `set_priority_weight_hook` instala la tabla CFS Linux, pero no hay
+medición precisa del tiempo de CPU (1 tick = 1 unidad y las syscalls no
+cargan), el quantum es fijo (un tick del LAPIC), no hay runqueue por CPU ni
+balanceo SMP, y la inanición solo está acotada por `vruntime`, no por una
+garantía de latencia. Las propuestas de evolución están en
+`08-proximos-pasos.md`.
 
 ## FPU/SSE por tarea
 

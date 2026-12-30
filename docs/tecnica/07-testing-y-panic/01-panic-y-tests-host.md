@@ -15,16 +15,26 @@ En host no se compila el handler (evita conflicto con `std`).
 ## Tests de host
 
 **El recuento exacto cambia con cada bloque**: ejecuta `cargo test -p kernel`
-para el número vigente de este crate. Tras el split ABI y la extracción de
-semántica Linux residual (validación 2026-12-29) `kernel` tiene 5 tests de host
-por defecto y 5 con `--features abi-linux`; el workspace suma 3006 passed,
-0 failed, 1 ignored (desglose en
+para el número vigente de este crate. Tras el split ABI y la extracción/
+neutralización de semántica Linux residual (validación 2026-12-29) `kernel`
+tiene 5 tests de host por defecto y 5 con `--features abi-linux`; el workspace
+suma 3067 passed, 0 failed, 1 ignored (desglose en
 [`10-build-y-testing.md`](../../10-build-y-testing.md) y
-[`README.md`](../../README.md)). El corte 2026-12-19 (histórico, antes del
-split) tenía 1050 tests lib en este crate (`kernel-fs` 372, `kernel-abi` 47,
-`kernel-gfx` 106 y `ext4-ro` 112; el total del workspace se obtenía con
-`cargo test --workspace --offline`). Unit tests de scheduler, dispatcher, procesos, page cache, VFS,
-eventfd, red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
+[`README.md`](../../README.md)): `kavrion-abi` 33, `abi-native` 3, `abi-linux`
+811 (50 contrato + 761 adaptador; 50 standalone), `kernel-core` 231 lib + 25 de
+arquitectura (`repos/core/tests/architecture.rs`), `kernel-services` 703,
+`kernel-fs` 285, `kernel-net` 168 (82 unit + 86 integración), `kernel-gfx` 84
+(59 unit + 25 integración), `kernel-drivers` 404, `kernel-user` 22,
+`kernel-tools` 6, `kernel-boot` 3, `kernel-libs` 61, `ext4-ro` 120,
+`free-list-alloc` 14 y `kna` 88 + 1 doctest. Los tests de uAPI/syscall Linux,
+CFS/nice, ELF64, master/auth DRM, rtnetlink wire, vistas Linux, `seccomp/`,
+frame de señal y `security_uapi/` viven en `repos/abi-linux`; los tests de
+servicios usan hooks/codecs neutrales (fixtures sintéticos ELF de
+`exec::test_support` solo con feature `test-support`). El corte 2026-12-19
+(histórico, antes del split) tenía 1050 tests lib en este crate (`kernel-fs`
+372, `kernel-abi` 47, `kernel-gfx` 106 y `ext4-ro` 112; el total del workspace
+se obtenía con `cargo test --workspace --offline`). Unit tests de scheduler,
+dispatcher, procesos, page cache, VFS, eventfd, red y drivers en host. El dispatcher cubre ids, `sched_yield`, fd inválido (`-EBADF`),
 `openat` con `dirfd` real y con rutas absolutas, flags de acceso inválidos,
 punteros inválidos (`-EFAULT`, sin escribir), longitud cero, `wait4` sin hijos
 (`-ECHILD`), `wait4` bloqueante/espurio/EINTR/SIGKILL y la tabla `Pending`,
@@ -39,11 +49,14 @@ crate.
 
 ### Scheduler y procesos
 
-- Tests de `sched`: tabla de pesos (valores Linux clave, monotonía y clamp),
+- Tests de `sched` (neutrales en services) y de la tabla CFS/nice en
+  `abi-linux/src/dispatch/process/priority.rs`: monotonía/clamp de
+  `default_weight_for_priority`, `weight_for_priority` con hook,
   `vruntime_delta` (escala inversa al peso, mínimo 1, peso 0 sin división por
   cero, saturación a `u64::MAX`), `advance` saturante y `pick_next` (mínimo
   `(vruntime, índice)`, empate estable, `Blocked`/`Zombie` fuera, vacío
-  `None`, alternancia con pesos iguales).
+  `None`, alternancia con pesos iguales); la tabla CFS Linux se prueba en
+  `abi-linux`.
 - Tests de `process` que no dependen de CR3: `next_runnable` (mínimo
   `vruntime`, empate por índice, slots vacíos/no `Runnable`), herencia de
   `vruntime`/`weight` en `fork` (`child_scheduling`), `sched_yield` antes de
@@ -62,7 +75,8 @@ crate.
   default `/`, `set`/`as_str`, ruta relativa y
   NUL (`-EINVAL`) y `CWD_MAX + 1` (`-ENAMETOOLONG`); helpers de cwd, máscara de
   señales (`signal_mask_after` BLOCK/UNBLOCK/SETMASK) y `umask` (roundtrip
-  `0o022 -> 0o077 -> 0o022`) sobre una tabla fake; `pid_exists` y `kill` con
+  neutral y `set_default_umask`; el perfil Linux instala `0o022`) sobre una
+  tabla fake; `pid_exists` y `kill` con
   PID, `pid == 0` (pgrp actual), grupo negativo, señal 0 y `-ESRCH`, wake de un
   `Blocked` con la señal libre, acciones por slot (set/copy/clear y reset de
   `exec` conservando `SIG_IGN`), `SIGKILL` no capturable, entrega de acciones
@@ -332,7 +346,8 @@ crate.
   todas las familias, cmsgs `SCM_CREDENTIALS` y timestamps OLD/NEW,
   `SO_TIMESTAMP*`/`SO_TIMESTAMPING*`, `SO_PASSRIGHTS`,
   `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`, `SOL_NETLINK` ADD/DROP/LIST y hook de
-  uevent de sysfs (`uevent::tests`), `sendmsg` AF_UNIX a pathname/abstract y
+  uevent de sysfs (hook neutral `uevent::tests`; parser/validación Linux en
+  `abi-linux/src/linux_views/sysfs/uevent.rs`), `sendmsg` AF_UNIX a pathname/abstract y
   errores, `SCM_RIGHTS` en datagramas/streams con fds de pipe/memfd, cierre del
   original, `MSG_CMSG_CLOEXEC`, truncado con cierre de no entregados y cmsgs
   malformados, buffers duplicados/`*BUFFORCE`, `SO_PASSPIDFD`, `SO_PEERCRED`

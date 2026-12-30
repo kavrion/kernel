@@ -30,6 +30,7 @@ cargo xtask run
 cargo check -p kernel --target x86_64-unknown-uefi --features uefi --bin kernel-uefi --offline
 
 # KBI: initramfs embebido en la sección .kavrion del propio PE
+# (construir antes los fixtures Linux con KAVRION_ABI=linux bash repos/tests/userland/build.sh)
 repos/tests/qemu/build-kbi.sh esp/EFI/BOOT/BOOTX64.EFI \
   repos/tests/userland/build/initramfs.cpio /tmp/kbi.efi
 mkdir -p /tmp/kbi-esp/EFI/BOOT
@@ -41,27 +42,37 @@ repos/tests/qemu/boot-smoke.sh /tmp/kbi-esp
 Arch-compat; lo usan también `scripts/build-iso-online.sh` y
 `repos/packaging/PKGBUILD`). El build nativo por defecto de `kernel` no incluye
 `abi-linux` y ejecuta `src/native.rs`; sin `abi-linux`, `init.rs` no inicializa
-el userland Linux y muestra el init nativo KNA-1. El detalle de composición
-está en [03-arquitectura.md](03-arquitectura.md) y
+el userland Linux y muestra el init nativo KNA-1. Los fixtures Linux x86_64 de
+`repos/tests/userland/linux/` están gateados: `build.sh` sin
+`KAVRION_ABI=linux` o `KAVRION_BUILD_LINUX_FIXTURES=1` sale con rc=2 (por
+defecto); con `KAVRION_ABI=linux` compila/empaqueta el initramfs. El detalle
+de composición está en [03-arquitectura.md](03-arquitectura.md) y
 [04-arranque-y-abi.md](04-arranque-y-abi.md).
 
-## Validación local del corte (2026-12-29, extracción de semántica Linux residual y KNA-1 ampliada)
+## Validación local del corte (2026-12-29, extracción/neutralización de semántica Linux residual y KNA-1 ampliada)
 
 `cargo test --workspace --offline --no-fail-fast -- --test-threads=1` =
-3006 passed, 0 failed, 1 ignored (`kavrion-abi` 33; `abi-native` 3;
-`abi-linux` 773 = 50 contrato + 723 adaptador y 50 standalone; `kernel-core`
-230 + 5 de arquitectura; `kernel-services` 705; `kernel-fs` 280; `kernel-net`
-166; `kernel-gfx` 59 unit + 28 integración; `kernel-drivers` 404; `kernel-user`
-22; `kernel-tools` 6; `kernel` 5 por defecto y 5 con `--features abi-linux`).
+3067 passed, 0 failed, 1 ignored (`kavrion-abi` 33; `abi-native` 3;
+`abi-linux` 811 = 50 contrato + 761 adaptador y 50 standalone; `kernel-core`
+231 lib + 25 de arquitectura; `kernel-services` 703; `kernel-fs` 285;
+`kernel-net` 168 = 82 unit + 86 integración; `kernel-gfx` 84 = 59 unit + 25
+integración; `kernel-drivers` 404; `kernel-user` 22; `kernel-tools` 6;
+`kernel` 5 por defecto y 5 con `--features abi-linux`; `kernel-boot` 3;
+`kernel-libs` 61; `ext4-ro` 120; `free-list-alloc` 14; `kna` 88 + 1 doctest).
 `cargo fmt --check`, clippy host (`--workspace --all-targets`), clippy
 bare-metal (default y con `abi-linux`) y clippy UEFI (`--features uefi,abi-linux
---bin kernel-uefi`) pasaron sin avisos; `cargo xtask uefi --release --offline`
-OK (compila abi-linux+services+kernel); UEFI native-only `--features uefi` OK.
+--bin kernel-uefi`) pasaron sin avisos; build release del kernel para
+`x86_64-unknown-none` OK y para `x86_64-unknown-uefi` con
+`--features uefi,abi-linux` OK; `cargo tree -p kernel` no incluye `abi-linux`
+por defecto y sí con `--features abi-linux`;
 `repos/packaging/tests/run.sh` OK (`kernel-packaging: ok`);
-`mkxiso/tests/test.sh` no se re-ejecutó tras la última oleada (última ejecución:
-785 passed, 1 failed por el caso 629 preexistente, 0 skipped). No se ejecutaron
-smokes QEMU/libvirt/E2E, builds de ISO ni `xpm`/`xpkg`/`xpm-aur`; no hay VM ni
-build corriendo.
+`repos/tests/userland/build.sh` por defecto sale rc=2 (gate) y con
+`KAVRION_ABI=linux` build+cpio OK. No se ejecutaron smokes QEMU/libvirt/E2E,
+`xtask image`/builds de ISO, `mkxiso`, `xpm`/`xpkg`/`xpm-aur`; no hay VM ni
+build corriendo. Los cambios de código de esta pasada están commiteados y pusheados a `dev` (sin merge a `main`) en abi-linux, core, drivers, fs, gfx, net, services y tests.
+`repos/core/tests/architecture.rs` tiene 25/25 tests en verde y
+`repos/core/src/policy.rs` usa `WriteExecutePolicy::Strict` por defecto
+(`AllowUser` solo lo instala `abi-linux`).
 
 Las páginas de este repo citan módulos de servicio por su ruta lógica
 (`process`, `fd`, `vfs`, etc.); tras el split su código físico vive en
