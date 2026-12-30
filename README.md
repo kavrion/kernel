@@ -14,7 +14,7 @@ nombre del package sigue siendo `kernel` en `repos/kernel`. El detalle está en
 [docs/03-arquitectura.md](docs/03-arquitectura.md) y
 [docs/estructura.md](docs/estructura.md).
 
-**Composición ABI y features (2026-12-29):** `default = ["abi-native"]`,
+**Composición ABI y features (2026-12-30):** `default = ["abi-native"]`,
 `abi-native = []`, `abi-linux = ["dep:abi-linux"]`,
 `uefi = ["dep:uefi", "dep:free-list-alloc"]`. `src/abi.rs` registra
 `NATIVE_PERSONALITY` siempre y `LINUX_PERSONALITY` solo con
@@ -62,19 +62,22 @@ KNA-1 sobre `kavrion-abi`; el runtime Linux está en `abi_linux::user_runtime`.
 **Estado:** F0-F6 y las oleadas de red/arranque/integración cerradas; el live
 Kavrion real (KBI UEFI, initramfs live, ISO9660 + SquashFS + loop + overlay,
 systemd-boot sin `quiet`) está validado en libvirt (`live`, `auto`, `installed`)
-con la ISO reproducible `out/kavrion-live-final69/` y `out/kavrion-live-final70/`
+con la ISO reproducible `out/kavrion-online-final5/` y `out/kavrion-online-final6/`
 (mismo SHA-256). El kernel por defecto ya no enlaza `abi-linux`; el perfil
 compat lo activa por feature. La documentación histórica de subsistemas (fases
 F1-F6, smokes, límites) sigue en [`docs/`](docs/README.md). Pendientes
-principales: release firmado de producción, hardware físico UEFI (Secure
-Boot/TPM 2.0 reales), scheduler SMP por CPU con runqueues, aislamiento DMA
-estricto, userland KNA-1 ring 3 completo (shell/servicios nativos, spawn de
-tareas, transferencia de handles IPC y red asíncrona) y portabilidad
-ARM/microkernel. Deuda restante honesta tras la extracción/neutralización:
+principales: KASLR fuerte, release firmado de producción (claves del
+propietario), hardware físico UEFI (Secure Boot/TPM 2.0 reales), scheduler SMP
+por CPU con runqueues, userland KNA-1 ring 3 completo (shell/servicios nativos,
+spawn de tareas, transferencia de handles IPC y red asíncrona) y portabilidad
+ARM/microkernel. H7/H8/M2 (entropía/AT_RANDOM), IOMMU/DMA estricto, ASLR usuario
+y fuzz determinista de parsers están cerrados en 2026-12-30. Deuda restante
+honesta tras la extracción/neutralización:
 modelo POSIX de proceso en services (`process/{session,tty,fork}.rs`), DAC
 chmod/chown en `vfs/permissions.rs`, nombres de opciones tmpfs en
 `fd/mount.rs`, rutas/sysfs DRM en services, `ping_group_range` en
-`net/icmp_socket.rs`, comentarios/nombres `CLONE_NEWUTS` en `process/uts.rs` y
+`abi-linux/src/dispatch/net/ping_group_range.rs`, comentarios/nombres
+`CLONE_NEWUTS` en `process/uts.rs` y
 catálogo de nodos Linux solo de test en `vfs/state/test_support.rs` (producción
 usa catálogo vacío); `abi-linux.toml` `signed=false`; `TASK_SPAWN` reservado,
 transferencia de handles IPC, VM shared/reserve/guard/parcial y timers con
@@ -102,15 +105,15 @@ quedan `plan_main(&Elf64Header)` ni `image_info_from_elf` en producción
 (permanece `dynamic::plan_main_image(&ImageInfo)`). Ver
 [`docs/11-deuda-y-limites.md`](docs/11-deuda-y-limites.md).
 
-**Validación del corte (2026-12-29, local, sin CI remota; cambios de código commiteados y pusheados a `dev` (sin merge a `main`) en abi-linux, core, drivers, fs, gfx, net, services y tests):**
+**Validación del corte (2026-12-29, local, sin CI remota; cambios de código commiteados y pusheados a `dev` (mergeado a `main` mediante PR) en abi-linux, core, drivers, fs, gfx, net, services y tests):**
 `cargo test --workspace --offline --no-fail-fast -- --test-threads=1` =
-3067 passed, 0 failed, 1 ignored (`kavrion-abi` 33; `abi-native` 3;
-`abi-linux` 811 = 50 contrato + 761 adaptador y 50 standalone;
-`kernel-core` 231 lib + 25 de arquitectura; `kernel-services` 703;
-`kernel-fs` 285; `kernel-net` 168 = 82 unit + 86 integración; `kernel-gfx` 84 =
-59 unit + 25 integración; `kernel-drivers` 404; `kernel-user` 22;
+3251 passed, 0 failed, 7 ignored (`kavrion-abi` 37; `abi-native` 3;
+`abi-linux` 880 = 60 contrato + 820 adaptador y 60 standalone;
+`kernel-core` 252 lib + 29 de arquitectura; `kernel-services` 773;
+`kernel-fs` 289; `kernel-net` 169 = 82 unit + 87 integración; `kernel-gfx` 91 =
+65 unit + 26 integración; `kernel-drivers` 406; `kernel-user` 22;
 `kernel-tools` 6; `kernel` 5 por defecto y 5 con `--features abi-linux`;
-`kernel-boot` 3; `kernel-libs` 61; `ext4-ro` 120; `free-list-alloc` 14; `kna`
+`kernel-boot` 3; `kernel-libs` 62; `ext4-ro` 120; `free-list-alloc` 15; `kna`
 88 + 1 doctest). `cargo fmt --check`, clippy host (`--workspace --all-targets`)
 y clippy bare-metal (default y con `abi-linux`) OK; clippy UEFI
 (`--features uefi,abi-linux --bin kernel-uefi`) OK; build release del kernel

@@ -6,7 +6,7 @@ Tabla de procesos, planificación fair, FPU por tarea, `fork`/`clone`, señales,
 > **Ubicación tras el split y la extracción de semántica Linux residual
 > (2026-12-29):** este comportamiento vive en `repos/services/src/process/` y
 > `repos/services/src/{signals,sched,exec,dynamic,user}.rs` (`kernel-services`,
-> 703 tests), reexportado por `kernel`; los servicios exponen APIs/hooks ABI
+> 773 tests), reexportado por `kernel`; los servicios exponen APIs/hooks ABI
 > neutrales (`process::result`, `process::policy`, señales `SignalOrigin`/
 > `MaskOperation`, wait `WaitSelector`/`WaitOptions`/`Wait4Options`/
 > `ProcessExitStatus` sin máscaras POSIX, RLIMIT `Resource`/`ResourceLimit`,

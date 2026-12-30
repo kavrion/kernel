@@ -84,7 +84,7 @@ simulada en `tests_ioctl.rs`).
   atómica en `console.rs` (`push_keyboard_bytes`) para el lector de consola/VT
   (`abi-linux/src/dispatch/io.rs`). La uAPI Linux (`input_event`, `EVIOC*`,
   `EV_*`, HID→evdev) vive en `abi-linux/src/dispatch/io/input/`; el
-  `services/src/input/evdev.rs` es solo un modelo interno neutral de
+  `services/src/input/model.rs` es solo un modelo interno neutral de
   metadatos/capacidades y los drivers HID/virtio/PS2 emiten
   `kernel_gfx::input::InputEvent` neutral.
 - La cola de entrada es la `EventQueue` de `kernel-gfx` (capacidad 256, overflow

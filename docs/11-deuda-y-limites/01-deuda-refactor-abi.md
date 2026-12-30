@@ -37,7 +37,7 @@
   `abi_linux::linux_views::install()` (con `io::install_device_policy()` y
   hooks de red/exec/FS) y fija PID 1 a `AbiId::LINUX`; en nativo se instalan
   `SyscallEntryLayout::NEUTRAL` y `WriteExecutePolicy::Strict`.
-- `kernel-services` (`repos/services`, 703 tests) contiene los servicios
+- `kernel-services` (`repos/services`, 773 tests) contiene los servicios
   neutrales extraídos de `repos/kernel/src`, con APIs/hooks neutrales de red
   (`kernel_net::network`, `SocketOption*`, `AuxData`/`SocketRights`,
   `ShutdownHow`, `MessageSocket`/`NetlinkOption`), DRM/input
@@ -64,7 +64,7 @@
   módulos y conserva solo `lib.rs`, `init.rs`, `abi.rs`, `native.rs`,
   `panic.rs` y `bin/uefi.rs`. Los servicios no dependen de
   `abi-linux`/`abi-native`/`kernel` (fijado por
-  `repos/core/tests/architecture.rs`, 25 tests, que escanea también
+  `repos/core/tests/architecture.rs`, 29 tests, que escanea también
   `kernel-services`, valida imports reales y comprueba que la dep `abi-linux`
   de `kernel` sea opcional y que `default` contenga `abi-native` sin
   `abi-linux`).
@@ -74,12 +74,12 @@
   `abi_linux::user_runtime` (feature `user-runtime`).
 - El repo `repos/abi-linux` incluye el manifiesto `abi-linux.toml` (schema 1,
   `default=false`, `kernel-adapter`, `user-runtime`, runtime
-  arch/systemd/hyprland/xpm, `contract_tests=50`, `adapter_tests=761`,
+  arch/systemd/hyprland/xpm, `contract_tests=60`, `adapter_tests=820`,
   `signed=false`) y el `PKGBUILD` de `kavrion-abi-linux` (provides
   `abi-linux`, depends `kavrion-kernel`, instala
   `/usr/lib/kavrion/abis/abi-linux/manifest.toml`); la firma del adaptador y la
   activación modular completa por perfiles quedan pendientes.
-- `kernel-core` (`repos/core`, 231 tests lib + 25 de arquitectura) tiene
+- `kernel-core` (`repos/core`, 252 tests lib + 29 de arquitectura) tiene
   `WriteExecutePolicy::{Strict,AllowUser}` con hooks
   `set_write_execute_policy`/`write_execute_allowed`/`check_write_execute`
   (default de librería `Strict`; `AllowUser` solo lo instala
@@ -94,8 +94,7 @@
   (`process/session.rs`, `tty.rs`, `fork.rs`, nombres `CLONE_NEWUTS` en
   `uts.rs`), DAC chmod/chown en `vfs/permissions.rs`, nombres de opciones tmpfs
   en `fd/mount.rs` (`is_tmpfs_option`), rutas/sysfs DRM en services
-  (`drm/mod.rs`, `drm/sysfs_hooks.rs`), `ping_group_range` en
-  `net/icmp_socket.rs`, `evdev` como nombre interno de metadatos y catálogo de
+  (`drm/mod.rs`, `drm/sysfs_hooks.rs`), `ping_group_range` movido a `abi-linux`, `input/model.rs` como modelo neutral y catálogo de
   nodos Linux solo de test en `vfs/state/test_support.rs` (producción vacía);
   `abi-linux.toml` `signed=false` (sin clave del propietario en el workspace);
   `TASK_SPAWN` reservado, transferencia de handles IPC, VM
@@ -120,20 +119,19 @@
   ARM/aarch64/microkernel, el release firmado de producción y el hardware físico
   siguen pendientes; el init nativo actual es una consola de línea en contexto
   kernel.
-- Validación de este corte: workspace 3067 passed, 0 failed y 1 ignored
-  (`kavrion-abi` 33; `abi-native` 3; `abi-linux` 811 = 50 contrato + 761
-  adaptador y 50 standalone; `kernel-core` 231 lib + 25 de arquitectura;
-  `kernel-services` 703; `kernel-fs` 285; `kernel-net` 168 = 82 unit + 86
-  integración; `kernel-gfx` 84 = 59 unit + 25 integración; `kernel-drivers`
+- Validación de este corte: workspace 3251 passed, 0 failed y 7 ignored
+  (`kavrion-abi` 37; `abi-native` 3; `abi-linux` 880 = 60 contrato + 820
+  adaptador y 60 standalone; `kernel-core` 252 lib + 29 de arquitectura;
+  `kernel-services` 773; `kernel-fs` 289; `kernel-net` 169 = 82 unit + 87
+  integración; `kernel-gfx` 91 = 65 unit + 26 integración; `kernel-drivers`
   404; `kernel-user` 22; `kernel-tools` 6; `kernel` 5 por defecto y 5 con
-  `abi-linux`; `kernel-boot` 3; `kernel-libs` 61; `ext4-ro` 120;
-  `free-list-alloc` 14; `kna` 88 + 1 doctest). `cargo fmt --check`, clippy host
+  `abi-linux`; `kernel-boot` 3; `kernel-libs` 62; `ext4-ro` 120;
+  `free-list-alloc` 15; `kna` 88 + 1 doctest). `cargo fmt --check`, clippy host
   (`--workspace --all-targets`), clippy bare-metal default/`abi-linux` y clippy
   UEFI (`--features uefi,abi-linux --bin kernel-uefi`) OK; builds release
   `x86_64-unknown-none` y `x86_64-unknown-uefi` con `--features uefi,abi-linux`
   OK; `cargo tree -p kernel` sin `abi-linux` por defecto y con la feature lo
   incluye; `repos/packaging/tests/run.sh` OK (`kernel-packaging: ok`);
   `repos/tests/userland/build.sh` por defecto rc=2 y con `KAVRION_ABI=linux`
-  build+cpio OK. No se ejecutaron smokes QEMU/libvirt/E2E, `xtask image`/builds
-  de ISO, `mkxiso`, `xpm`/`xpkg`/`xpm-aur`; no hay VM ni build corriendo. Los
-  cambios de código de esta pasada están commiteados y pusheados a `dev` (sin merge a `main`) en abi-linux, core, drivers, fs, gfx, net, services y tests.
+  build+cpio OK. En el cierre 2026-12-30 se ejecutaron smokes QEMU/libvirt/E2E y se construyó la ISO reproducible `out/kavrion-online-final5/`/`final6` (ver HANDOFF). Los
+  cambios de código de esta pasada están commiteados y pusheados a `dev` (mergeado a `main` mediante PR) en abi-linux, core, drivers, fs, gfx, net, services y tests.

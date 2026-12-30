@@ -44,8 +44,11 @@ según la revisión y valida cada tabla con `read_table` (cabecera, longitud
   `repos/drivers/src/vtd.rs` expone además fault records, `disable`,
   invalidación IOTLB por QI e interrupt remapping (IRTE/IRTA/IRE) cuando
   `CAP.CM` está activo (QEMU `caching-mode=on`); `iommu-ir-smoke.py` lo valida.
-  e1000e/NVMe/xHCI reciben dominios por BDF con SLPT identidad; el aislamiento
-  estricto de rangos DMA, ATS y RMRR siguen pendientes.
+  e1000e/NVMe/xHCI reciben dominios por BDF; desde el cierre 2026-12-30
+  `services::iommu::restrict_device_dma_areas` instala dominios estrictos con
+  SLPT limitado a sus buffers DMA antes de habilitar bus master, con context
+  tables clonadas por bus, polling de faults, log de RMRR/ATSR y prueba manual
+  xHCI/NVMe; ATS sigue pendiente.
 
 Un fallo de parseo se registra como `kernel: acpi error tables <tag>` (más
 `kernel: iommu error dmar` si había una entrada DMAR) y nunca detiene el
@@ -405,8 +408,8 @@ el rango efectivo vía `icmp_socket`); `ping` funciona con `SOCK_DGRAM` (usuario
 `x` y root) y `SOCK_RAW` (root), y un rango `low > high` deniega con `EACCES`
 sin `CAP_NET_RAW`; el DNS externo no se puede verificar en el entorno. `SCM_PIDFD`, los
 filtros BPF reales siguen pendientes; `SCM_RIGHTS` comparte el mismo
-open-file-description también entre slots; `ping_group_range` sigue en
-`services/src/net/icmp_socket.rs` (residual neutral documentado); `getsockopt` cubre
+open-file-description también entre slots; `ping_group_range` se movió a
+`abi-linux/src/dispatch/net/ping_group_range.rs` (services conserva el estado neutral); `getsockopt` cubre
 `SOL_SOCKET` y `SOL_NETLINK`. e1000e usa MSI-X (vector 0x50) con contador de
 IRQ; sin VLAN, offloads, EEPROM/PHY avanzado, jumbo ni varias colas, y su DMA
 pasa por el IOMMU. El `DmaBuffer` de 17 frames no se libera. La deuda detallada

@@ -19,7 +19,7 @@ composición delgada: el código de los servicios vive en `repos/services`
 
 ## Servicios compuestos (`kernel-services`)
 
-El crate `kernel-services` (`repos/services`, 703 tests) concentra los
+El crate `kernel-services` (`repos/services`, 773 tests) concentra los
 servicios neutrales que antes vivían en `repos/kernel/src`, con API
 `KernelError`/`KernelResult` (`KvError`/`KvResult` de `kavrion-abi`), sin
 dependencias de personalidades ABI y sin semántica Linux de red/netlink,
@@ -71,7 +71,7 @@ servicios.
 (`kavrion-abi` siempre; `kernel-core`/`kernel-services` con `kernel-adapter`).
 `repos/user` (`kernel-user`) es userland nativo KNA-1 sobre `kavrion-abi`; el
 runtime Linux vive en `abi_linux::user_runtime` (feature `user-runtime`).
-`repos/core/tests/architecture.rs` (25 tests) fija este grafo, comprueba los 7
+`repos/core/tests/architecture.rs` (29 tests) fija este grafo, comprueba los 7
 servicios (incluido `kernel-services`, que además escanea), exige que la
 dependencia `abi-linux` de `kernel` sea opcional y que `default` contenga
 `abi-native` pero no `abi-linux`, que la feature `abi-linux` active

@@ -31,7 +31,7 @@ IPv6 y varias interfaces), hardware físico, scheduler SMP real, aislamiento DMA
 estricto, la firma del release de producción y CI local/remota. El live Kavrion
 real (ISO9660 + SquashFS + loop + overlay, initramfs live y KBI UEFI) y el
 sistema instalado con Kavrion quedaron cerrados y validados en libvirt
-(`live`, `auto`, `installed`) con la ISO reproducible `final69`/`final70`;
+(`live`, `auto`, `installed`) con la ISO reproducible `final5`/`final6`;
 sigue pendiente la validación en hardware físico. Límites vigentes: los sockets
 ICMP `SOCK_DGRAM`/`SOCK_RAW` funcionan y `ping_group_range` se expone en
 `/proc/sys/net/ipv4/ping_group_range`; faltan los errores ICMP completos, el DNS
@@ -213,7 +213,7 @@ resuelve `\_S5`/`_CRS`/`_PRT`/`_DSM`. Límites y siguiente trabajo:
 
 1. Ampliar el intérprete AML: Embedded Controller, power resources, `_PRT`
    completo, métodos arbitrarios y reserva de regiones desde `_CRS`.
-2. ATS/PRI, aislamiento DMA estricto por dispositivo (hoy passthrough
+2. ATS/PRI y RMRR efectivo (el aislamiento DMA estricto por dispositivo ya se implementó en 2026-12-30; antes passthrough
    traducido), reserva efectiva de RMRR y liberación dinámica de dominios.
 3. Los device scopes se usan para dominios de interrupción por BDF; falta
    validar `include_pci_all`, `IOMMU_FLAG`/passthrough selectivo y hotplug.
@@ -328,7 +328,7 @@ Estado posterior (2026-12-15):
 4. **Cierre:** KMA-M3 está integrado en el arranque y TPM 2.0 CRB tiene driver
    (`ACPI TPM2`, PCR 16, `/dev/tpm0`, `/sys/class/tpm/tpm0`); Secure Boot/TPM
    tienen smokes verdes y Mesa/Wayland pasan sin shim (no cableados en la
-   matriz). Quedan hardware real, scheduler SMP real, aislamiento DMA estricto,
+   matriz). Quedan hardware real, scheduler SMP real, ATS/RMRR efectivo,
    TPM 1.2/TIS/`/dev/tpmrm0`/log de eventos/sellado y CI del workspace.
 
 ## Pendientes obligatorios del propietario
@@ -360,6 +360,6 @@ Estado posterior (2026-12-15):
    E2E `core` + autoinstalación `cidata` superadas, confirmada en la ISO online
    final del 2026-12-20. El live Kavrion real (ISO9660/SquashFS/loop/overlay,
    initramfs live, KBI UEFI) está cerrado y validado en libvirt con la ISO
-   reproducible `final69`/`final70`; el sistema instalado arranca con Kavrion.
+   reproducible `final5`/`final6`; el sistema instalado arranca con Kavrion.
    Siguen abiertos hardware físico, scheduler SMP por CPU, aislamiento DMA
    estricto, release firmado y CI local/remota.
