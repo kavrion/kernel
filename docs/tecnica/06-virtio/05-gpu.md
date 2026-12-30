@@ -12,7 +12,7 @@ virtio-gpu y los ioctls, `mmap` y el ciclo de vida de `DrmFile` no cambian.
 
 Piezas nuevas:
 
-- `repos/services/src/mmio_mapper.rs`: implementación de `MmioMapper` sobre las tablas
+- `repos/core/src/mmio_mapper.rs`: implementación de `MmioMapper` sobre las tablas
   de páginas activas.
 - `repos/services/src/virtio_gpu.rs`: sondeo PCI/capabilities, layout DMA, adaptador
   `GpuQueue` y transporte moderno.

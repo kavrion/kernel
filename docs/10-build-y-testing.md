@@ -49,16 +49,21 @@ defecto); con `KAVRION_ABI=linux` compila/empaqueta el initramfs. El detalle
 de composición está en [03-arquitectura.md](03-arquitectura.md) y
 [04-arranque-y-abi.md](04-arranque-y-abi.md).
 
-## Validación local del corte (2026-12-29, extracción/neutralización de semántica Linux residual y KNA-1 ampliada)
+## Validación local vigente (2026-12-30, cierre A–E)
+
+- 3251 tests host (0 failed, 7 ignored); `abi-linux` 880 (60 contrato + 820 adaptador), `kernel-core` 252 lib + 29 arquitectura, `kernel-services` 773, `kernel-fs` 289, `kernel-net` 169, `kernel-gfx` 91, `kernel-drivers` 406, `kernel-libs` 62.
+- fmt/clippy host/bare-metal/UEFI, builds release native-only/`abi-linux`/UEFI, cargo tree y packaging/userland OK; QEMU boot 8G/compositor/IOMMU-IR/IOMMU y libvirt `live`/`auto`/`installed` verdes con ISO `out/kavrion-online-final5/` (SHA-256 `d25cac3d...`, reproducible `final6`, SBOM 203 packages).
+
+## Validación histórica del corte (2026-12-29, extracción/neutralización de semántica Linux residual y KNA-1 ampliada)
 
 `cargo test --workspace --offline --no-fail-fast -- --test-threads=1` =
-3067 passed, 0 failed, 1 ignored (`kavrion-abi` 33; `abi-native` 3;
-`abi-linux` 811 = 50 contrato + 761 adaptador y 50 standalone; `kernel-core`
-231 lib + 25 de arquitectura; `kernel-services` 703; `kernel-fs` 285;
-`kernel-net` 168 = 82 unit + 86 integración; `kernel-gfx` 84 = 59 unit + 25
-integración; `kernel-drivers` 404; `kernel-user` 22; `kernel-tools` 6;
+3251 passed, 0 failed, 7 ignored (`kavrion-abi` 37; `abi-native` 3;
+`abi-linux` 880 = 60 contrato + 820 adaptador y 60 standalone; `kernel-core`
+252 lib + 29 de arquitectura; `kernel-services` 773; `kernel-fs` 289;
+`kernel-net` 169 = 82 unit + 87 integración; `kernel-gfx` 91 = 65 unit + 26
+integración; `kernel-drivers` 406; `kernel-user` 22; `kernel-tools` 6;
 `kernel` 5 por defecto y 5 con `--features abi-linux`; `kernel-boot` 3;
-`kernel-libs` 61; `ext4-ro` 120; `free-list-alloc` 14; `kna` 88 + 1 doctest).
+`kernel-libs` 62; `ext4-ro` 120; `free-list-alloc` 15; `kna` 88 + 1 doctest).
 `cargo fmt --check`, clippy host (`--workspace --all-targets`), clippy
 bare-metal (default y con `abi-linux`) y clippy UEFI (`--features uefi,abi-linux
 --bin kernel-uefi`) pasaron sin avisos; build release del kernel para
@@ -67,10 +72,8 @@ bare-metal (default y con `abi-linux`) y clippy UEFI (`--features uefi,abi-linux
 por defecto y sí con `--features abi-linux`;
 `repos/packaging/tests/run.sh` OK (`kernel-packaging: ok`);
 `repos/tests/userland/build.sh` por defecto sale rc=2 (gate) y con
-`KAVRION_ABI=linux` build+cpio OK. No se ejecutaron smokes QEMU/libvirt/E2E,
-`xtask image`/builds de ISO, `mkxiso`, `xpm`/`xpkg`/`xpm-aur`; no hay VM ni
-build corriendo. Los cambios de código de esta pasada están commiteados y pusheados a `dev` (sin merge a `main`) en abi-linux, core, drivers, fs, gfx, net, services y tests.
-`repos/core/tests/architecture.rs` tiene 25/25 tests en verde y
+`KAVRION_ABI=linux` build+cpio OK. En el cierre 2026-12-30 se ejecutaron smokes QEMU/libvirt/E2E y se construyó la ISO reproducible `out/kavrion-online-final5/`/`final6` (ver HANDOFF). Los cambios de código de esta pasada están commiteados y pusheados a `dev` (mergeado a `main` mediante PR) en abi-linux, core, drivers, fs, gfx, net, services y tests.
+`repos/core/tests/architecture.rs` tiene 29/29 tests en verde y
 `repos/core/src/policy.rs` usa `WriteExecutePolicy::Strict` por defecto
 (`AllowUser` solo lo instala `abi-linux`).
 

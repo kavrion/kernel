@@ -3,17 +3,28 @@
 El detalle canónico por fase está en [docs/README.md](README.md) (Estado verificado)
 y la deuda viva en [tecnica/08-proximos-pasos.md](tecnica/08-proximos-pasos.md).
 
+## Actualización 2026-12-30
+
+Cierre A–E: H7/H8/M2, IOMMU/DMA estricto (e1000e/NVMe/xHCI + faults +
+RMRR/ATSR), ASLR usuario, fuzz determinista y correcciones proc-fd/xattr están
+aplicados; `mmio_mapper` está en `repos/core`; `systemd-tmpfiles --create`
+devuelve rc=0. Validación: 3251 tests host (0 failed, 7 ignored), fmt/clippy
+host/bare-metal/UEFI, builds release, QEMU boot/compositor/IOMMU y libvirt
+`live`/`auto`/`installed` con ISO reproducible
+`out/kavrion-online-final5/` (SHA-256 `d25cac3d...`). Los párrafos fechados
+2026-12-29 y anteriores se conservan como registro histórico.
+
 ## Estado
 
 **Refactor ABI Fase 2/3, extracción/neutralización de semántica Linux residual
 y KNA-1 (2026-12-29).** El contrato neutral KNA-1 vive en `repos/abi`
-(`kavrion-abi`, 33 tests) con `Timespec`, escalares, `CLOCK_*`,
+(`kavrion-abi`, 37 tests) con `Timespec`, escalares, `CLOCK_*`,
 `PeerCredentials`, metadata FS (`FileKind`/`FileMetadata`/`FsDirEntry`),
 `seek`, flags/handles/IPC/syscall/VM (`IpcHub`, `VmMapRequest`, `TimerSpec`);
 todos los layouts POSIX/Linux (`Timeval`, `Itimerval`, `Itimerspec`, `Termios`,
 `WinSize`, `Rlimit`, `UtsName`, `SockaddrIn`, `SigEvent`, `SignalfdSiginfo`)
 están en `repos/abi-linux/src/structs.rs`. Los servicios neutrales se extrajeron
-a `repos/services` (`kernel-services`, 703 tests), con APIs/hooks neutrales de
+a `repos/services` (`kernel-services`, 773 tests), con APIs/hooks neutrales de
 red (`kernel_net::network`, `SocketOption*`, `AuxData`/`SocketRights`,
 `MessageSocket`), DRM/input (`InputDeviceOps`/`InputEventCodec`/`DrmIoctlHook`/
 `DrmEventCodec`, lifecycle/VT y nodos configurables), proceso/exec/señales/file
@@ -35,7 +46,7 @@ solo tipos/hooks y klog ring (`LogRecord`), más `process::result`,
 `process::policy`, `signals`, signalfd/inotify, timerfd, `CURRENT_ABI` y feature
 `test-support` (y catálogo de nodos Linux de host solo de test en
 `vfs/state/test_support.rs`). La personalidad Linux opcional en
-`repos/abi-linux` (811 tests = 50 contrato + 761 adaptador, 50 standalone)
+`repos/abi-linux` (880 tests = 60 contrato + 820 adaptador, 60 standalone)
 aloja contrato, `dispatch/` (más de 130 archivos `.rs` con uAPI de
 red/netlink/rtnetlink, DRM/input/master-auth, proceso/exec/ELF64/CFS/cred,
 montajes, consola, poll/select, SysV IPC y klog), `seccomp/`, `signal_frame.rs`,
@@ -55,29 +66,28 @@ CONSOLE_WRITE/TIME_*/HANDLE_*/CHANNEL_*/EVENT_WAIT/VM_*/FS_*/TIMER_* (solo
 nativo de línea; el perfil Arch-compat activa `--features abi-linux` y fija
 PID 1 a `AbiId::LINUX`. `repos/user` (`kernel-user`, 22 tests) es userland
 nativo KNA-1 sobre `kavrion-abi`; el runtime Linux se movió a
-`abi_linux::user_runtime`. `kernel-core` (231 tests lib + 25 de arquitectura)
+`abi_linux::user_runtime`. `kernel-core` (252 tests lib + 29 de arquitectura)
 tiene `WriteExecutePolicy::{Strict,AllowUser}` (default de librería `Strict`;
 `AllowUser` solo lo instala `abi-linux/src/linux_entry.rs`),
 `SyscallEntryLayout` configurable, `int 0x80` neutral y
-`repos/core/tests/architecture.rs` ampliado a 25 tests que escanea también
-`kernel-services` e imports reales. Validación del corte: workspace 3067
-passed, 0 failed, 1 ignored (`kernel` 5 por defecto y 5 con `abi-linux`;
-`kavrion-abi` 33; `abi-native` 3; `abi-linux` 811 = 50 contrato + 761
-adaptador; `kernel-core` 231 lib + 25 arquitectura; `kernel-services` 703;
-`kernel-fs` 285; `kernel-net` 168 = 82 unit + 86 integración; `kernel-gfx` 84 =
-59 unit + 25 integración; `kernel-drivers` 404; `kernel-user` 22;
-`kernel-tools` 6; `kernel-boot` 3; `kernel-libs` 61; `ext4-ro` 120;
-`free-list-alloc` 14; `kna` 88 + 1 doctest); `cargo fmt --check`, clippy host
+`repos/core/tests/architecture.rs` ampliado a 29 tests que escanea también
+`kernel-services` e imports reales. Validación del corte: workspace 3251
+passed, 0 failed, 7 ignored (`kernel` 5 por defecto y 5 con `abi-linux`;
+`kavrion-abi` 37; `abi-native` 3; `abi-linux` 880 = 60 contrato + 820
+adaptador; `kernel-core` 252 lib + 29 arquitectura; `kernel-services` 773;
+`kernel-fs` 289; `kernel-net` 169 = 82 unit + 87 integración; `kernel-gfx` 91 =
+65 unit + 26 integración; `kernel-drivers` 406; `kernel-user` 22;
+`kernel-tools` 6; `kernel-boot` 3; `kernel-libs` 62; `ext4-ro` 120;
+`free-list-alloc` 15; `kna` 88 + 1 doctest); `cargo fmt --check`, clippy host
 (`--workspace --all-targets`), clippy bare-metal default/`abi-linux` y clippy
 UEFI (`--features uefi,abi-linux --bin kernel-uefi`) OK; builds release
 `x86_64-unknown-none` y UEFI Arch-compat OK; `cargo tree -p kernel` sin
 `abi-linux` por defecto y con la feature lo incluye; `repos/packaging/tests/run.sh`
 OK; `repos/tests/userland/build.sh` por defecto rc=2 y con `KAVRION_ABI=linux`
-build+cpio OK. No se ejecutaron smokes QEMU/libvirt/E2E, `xtask image`/ISO,
-`mkxiso`, `xpm`/`xpkg`/`xpm-aur`; hay cambios de código commiteados y pusheados a `dev` (sin merge a `main`) en abi-linux, core, drivers, fs, gfx, net, services y tests.
+build+cpio OK. En el cierre 2026-12-30 se ejecutaron smokes QEMU/libvirt/E2E y se construyó la ISO reproducible `out/kavrion-online-final5/`/`final6` (ver HANDOFF).
 Deuda restante: modelo POSIX de proceso en services (`session`/`tty`/`fork`),
 DAC chmod/chown en `vfs/permissions.rs`, opciones tmpfs en `fd/mount.rs`,
-rutas/sysfs DRM, `ping_group_range`, comentarios `CLONE_NEWUTS`, catálogo de
+rutas/sysfs DRM, `ping_group_range` (movido a `abi-linux`), comentarios `CLONE_NEWUTS`, catálogo de
 test, `abi-linux.toml signed=false`, `TASK_SPAWN`/KNA nativa pendiente,
 reloj/timers KNA con polling/yield, `kavrion-abi` con `Timespec`/`CLOCK_*`,
 ARM/aarch64/microkernel y release firmado/hardware físico. Los hitos y conteos
@@ -405,7 +415,7 @@ opcional). La deuda detallada está en
   `os-release`/`issue`/systemd y login x/kavrion con `zsh`. El live Kavrion
   real (ISO9660 + SquashFS + loop + overlay, initramfs live y KBI UEFI) quedó
   cerrado y validado en libvirt (`live`, `auto`, `installed`) con la ISO
-  reproducible `final69`/`final70`; el sistema instalado arranca con Kavrion
+  reproducible `final5`/`final6`; el sistema instalado arranca con Kavrion
   sobre ext4.
 
 **Identidad del kernel (2026-12-17; ubicación tras el split 2026-12-28).**
@@ -469,7 +479,7 @@ Kavrion y `sysname` sigue `Linux` por compatibilidad; polkit y las ACL de
 journal tienen limitaciones. En este corte histórico la ISO live usaba el kernel
 de compatibilidad Arch con `quiet` y Kavrion aún no tenía ISO9660, SquashFS ni
 loop devices; el live Kavrion real (KBI UEFI, ISO9660 + SquashFS + loop +
-overlay) se cerró y validó después con las ISO reproducibles `final69`/`final70`.
+overlay) se cerró y validó después con las ISO reproducibles `final5`/`final6`.
 
 **Pendientes obligatorios del propietario.**
 
@@ -484,5 +494,6 @@ overlay) se cerró y validó después con las ISO reproducibles `final69`/`final
    (paquetes, servicios, bootloader, usuario, NetworkManager y perfiles sin
    fallos silenciosos). En ese corte el siguiente hito era el live Kavrion
    completo con ISO9660/SquashFS/dispositivos loop, después cerrado y validado
-   con `final69`/`final70`; siguen abiertos hardware físico, scheduler SMP por
-   CPU, aislamiento DMA estricto y CI local/remota.
+   con `final5`/`final6`; siguen abiertos hardware físico, scheduler SMP por
+   CPU, ATS/RMRR efectivo, hardware físico y CI local; el aislamiento DMA
+   estricto quedó implementado en 2026-12-30.

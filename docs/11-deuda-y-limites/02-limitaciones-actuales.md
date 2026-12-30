@@ -54,7 +54,7 @@ está en `repos/abi-linux/src/dispatch/`.
   neutral (`kernel_net::network`/`netlink::route`, sin wire rtnetlink ni
   `network/convert.rs`) y `abi-linux/src/dispatch/net/netlink/route/linux.rs`
   traduce el contrato Linux; `services/net/route.rs` convierte semánticamente.
-  `ping_group_range` sigue en `services/src/net/icmp_socket.rs` como residual.
+  `ping_group_range` está en `abi-linux/src/dispatch/net/ping_group_range.rs`.
   `setsockopt`/`getsockopt` cubren
   `SOL_SOCKET` (timestamps OLD/NEW, `SO_PASSRIGHTS`, `SO_PASSPIDFD`,
   `SO_PEERCRED`, `SO_PEERGROUPS`, `SO_RCVBUF`/`SO_SNDBUF` duplicados con topes, `*BUFFORCE` con
@@ -155,7 +155,8 @@ está en `repos/abi-linux/src/dispatch/`.
   arbitrarios. `_S5` y `_CRS` de QEMU/OVMF funcionan.
 - VT-d programa un dominio identidad global y remapping de interrupciones:
   root/context tables, SLPT de 48 bits, fault records, IOTLB por QI y dominios
-  por BDF para MSI (`iommu-ir-smoke.py`). Faltan ATS, aislamiento DMA estricto
+  por BDF para MSI (`iommu-ir-smoke.py`). El aislamiento DMA estricto está
+  implementado en services (e1000e/NVMe/xHCI); faltan ATS y RMRR efectivo
   por dispositivo, reserva efectiva de RMRR y liberación dinámica de dominios.
   Los drivers (virtio, NVMe, e1000e, xHCI) usan direcciones físicas que el
   IOMMU traduce en passthrough; `IOMMU=1` valida remapping real y

@@ -18,15 +18,15 @@ En host no se compila el handler (evita conflicto con `std`).
 para el número vigente de este crate. Tras el split ABI y la extracción/
 neutralización de semántica Linux residual (validación 2026-12-29) `kernel`
 tiene 5 tests de host por defecto y 5 con `--features abi-linux`; el workspace
-suma 3067 passed, 0 failed, 1 ignored (desglose en
+suma 3251 passed, 0 failed, 7 ignored (desglose en
 [`10-build-y-testing.md`](../../10-build-y-testing.md) y
-[`README.md`](../../README.md)): `kavrion-abi` 33, `abi-native` 3, `abi-linux`
-811 (50 contrato + 761 adaptador; 50 standalone), `kernel-core` 231 lib + 25 de
-arquitectura (`repos/core/tests/architecture.rs`), `kernel-services` 703,
-`kernel-fs` 285, `kernel-net` 168 (82 unit + 86 integración), `kernel-gfx` 84
-(59 unit + 25 integración), `kernel-drivers` 404, `kernel-user` 22,
-`kernel-tools` 6, `kernel-boot` 3, `kernel-libs` 61, `ext4-ro` 120,
-`free-list-alloc` 14 y `kna` 88 + 1 doctest. Los tests de uAPI/syscall Linux,
+[`README.md`](../../README.md)): `kavrion-abi` 37, `abi-native` 3, `abi-linux`
+880 (60 contrato + 820 adaptador; 60 standalone), `kernel-core` 252 lib + 29 de
+arquitectura (`repos/core/tests/architecture.rs`), `kernel-services` 773,
+`kernel-fs` 289, `kernel-net` 169 (82 unit + 87 integración), `kernel-gfx` 91
+(65 unit + 26 integración), `kernel-drivers` 406, `kernel-user` 22,
+`kernel-tools` 6, `kernel-boot` 3, `kernel-libs` 62, `ext4-ro` 120,
+`free-list-alloc` 15 y `kna` 88 + 1 doctest. Los tests de uAPI/syscall Linux,
 CFS/nice, ELF64, master/auth DRM, rtnetlink wire, vistas Linux, `seccomp/`,
 frame de señal y `security_uapi/` viven en `repos/abi-linux`; los tests de
 servicios usan hooks/codecs neutrales (fixtures sintéticos ELF de

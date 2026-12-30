@@ -29,7 +29,7 @@ nativa en [`repos/abi-native/docs/README.md`](../../abi-native/docs/README.md).
   `init`, APIs/hooks neutrales de red/DRM/input/proceso/terminal/poll/SysV/
   klog y cache `CURRENT_ABI`), con errores neutrales
   `KernelError`/`KernelResult`, sin dependencia de `abi-linux`, `abi-native` ni
-  `kernel`; 703 tests. `kernel` los reexporta. La feature
+  `kernel`; 773 tests. `kernel` los reexporta. La feature
   `test-support = []` expone helpers de prueba para `abi-linux`; los servicios
   exponen hooks neutrales de scheduler/VMA/umask, VFS/montaje y FD
   (`set_priority_weight_hook`, `set_exec_map_policy`, `set_default_umask`,
@@ -58,12 +58,12 @@ nativa en [`repos/abi-native/docs/README.md`](../../abi-native/docs/README.md).
   añade `kernel-core` y `kernel-services` (`pub use kernel_services`) y
   compila   `dispatch/`, `signal_frame.rs`, `security_uapi/`, `linux_views/` y el
   motor seccomp; `--no-default-features` deja el contrato standalone (50 tests)
-  y con adaptador suma 811 tests (50 contrato + 761 adaptador).
+  y con adaptador suma 880 tests (60 contrato + 820 adaptador).
   `dispatch::install_kernel_hooks()` y `linux_views::install()` registran hooks
   y vistas; `linux_entry.rs` instala layout Linux/`LINUX_FMASK=0x257fd5`/hook
   int80/`AllowUser` (incluida la política W^X de VMA de servicios, instalada
   desde `dispatch/process/exec/mod.rs`). Incluye manifiesto `abi-linux.toml`
-  (`contract_tests=50`, `adapter_tests=761`, `signed=false`) y `PKGBUILD` de
+  (`contract_tests=60`, `adapter_tests=820`, `signed=false`) y `PKGBUILD` de
   `kavrion-abi-linux`.
 - **`abi-native` (`repos/abi-native`)** es la personalidad KNA-1 default (3 tests):
   `NativePersonality` con descriptor `AbiDescriptor::NATIVE` (`id=NATIVE`,
