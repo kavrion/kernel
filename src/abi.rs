@@ -161,11 +161,6 @@ fn status(result: KvResult<u64>) -> i64 {
 
 /// Maximum bytes copied by one `CONSOLE_WRITE` call.
 const MAX_CONSOLE_WRITE: usize = 16 * 1024;
-/// Internal kernel-services anonymous mmap flag bits (see
-/// `kernel_services::process::mmap`); never exposed through KNA.
-const SVC_MAP_PRIVATE: u64 = 0x02;
-const SVC_MAP_FIXED: u64 = 0x10;
-const SVC_MAP_ANONYMOUS: u64 = 0x20;
 /// Largest `FS_READDIR` record: fixed header plus `FS_NAME_MAX` name bytes.
 const MAX_FS_RECORD: usize = size_of::<FsDirEntry>() + kavrion_abi::types::FS_NAME_MAX;
 
@@ -191,7 +186,7 @@ fn sys_console_write(ptr: u64, len: u64, flags: u64) -> KvResult<u64> {
     }
     let len = usize::try_from(len).map_err(|_| KvError::InvalidArgument)?;
     let bytes = kernel_services::user_mem::user_slice(ptr, len).ok_or(KvError::Fault)?;
-    kernel_services::console::EARLY_CONSOLE.write(bytes);
+    kernel_services::console::EARLY_CONSOLE.write(&bytes);
     Ok(len as u64)
 }
 
@@ -243,7 +238,7 @@ fn sys_handle_close(handle_raw: u64) -> KvResult<u64> {
 }
 
 fn sys_handle_dup(handle_raw: u64, rights_raw: u64, out_ptr: u64) -> KvResult<u64> {
-    if kernel_services::user_mem::user_slice_mut(out_ptr, size_of::<Handle>()).is_none() {
+    if !kernel_services::user_mem::validate_user_write(out_ptr, size_of::<Handle>()) {
         return Err(KvError::Fault);
     }
     let owner = current_owner();
@@ -255,7 +250,7 @@ fn sys_handle_dup(handle_raw: u64, rights_raw: u64, out_ptr: u64) -> KvResult<u6
 }
 
 fn sys_handle_info(handle_raw: u64, out_ptr: u64) -> KvResult<u64> {
-    if kernel_services::user_mem::user_slice_mut(out_ptr, size_of::<HandleInfo>()).is_none() {
+    if !kernel_services::user_mem::validate_user_write(out_ptr, size_of::<HandleInfo>()) {
         return Err(KvError::Fault);
     }
     let owner = current_owner();
@@ -268,7 +263,7 @@ fn sys_channel_create(out_ptr: u64, limits_ptr: u64, flags: u64) -> KvResult<u64
     if flags != 0 {
         return Err(KvError::InvalidArgument);
     }
-    if kernel_services::user_mem::user_slice_mut(out_ptr, 2 * size_of::<Handle>()).is_none() {
+    if !kernel_services::user_mem::validate_user_write(out_ptr, 2 * size_of::<Handle>()) {
         return Err(KvError::Fault);
     }
     let limits = if limits_ptr == 0 {
@@ -278,10 +273,11 @@ fn sys_channel_create(out_ptr: u64, limits_ptr: u64, flags: u64) -> KvResult<u64
     };
     let owner = current_owner();
     let (first, second) = IPC.lock().create_channel(owner, limits)?;
-    let out = kernel_services::user_mem::user_slice_mut(out_ptr, 2 * size_of::<Handle>())
+    let mut out = kernel_services::user_mem::user_slice_mut(out_ptr, 2 * size_of::<Handle>())
         .ok_or(KvError::Fault)?;
     out[..8].copy_from_slice(&first.raw().to_le_bytes());
     out[8..16].copy_from_slice(&second.raw().to_le_bytes());
+    out.commit()?;
     Ok(0)
 }
 
@@ -298,7 +294,7 @@ fn sys_channel_send(handle_raw: u64, ptr: u64, len: u64, flags_raw: u64) -> KvRe
     let mut payload = [0u8; MAX_MESSAGE_BYTES];
     if len > 0 {
         let bytes = kernel_services::user_mem::user_slice(ptr, len).ok_or(KvError::Fault)?;
-        payload[..len].copy_from_slice(bytes);
+        payload[..len].copy_from_slice(&bytes);
     }
     let owner = current_owner();
     IPC.lock()
@@ -314,7 +310,7 @@ fn sys_channel_recv(handle_raw: u64, ptr: u64, capacity: u64, flags_raw: u64) ->
     validate_channel_flags(flags)?;
     let capacity = usize::try_from(capacity).map_err(|_| KvError::InvalidArgument)?;
     let probe_len = capacity.min(MAX_MESSAGE_BYTES);
-    if probe_len > 0 && kernel_services::user_mem::user_slice_mut(ptr, probe_len).is_none() {
+    if probe_len > 0 && !kernel_services::user_mem::validate_user_write(ptr, probe_len) {
         return Err(KvError::Fault);
     }
     let owner = current_owner();
@@ -323,8 +319,9 @@ fn sys_channel_recv(handle_raw: u64, ptr: u64, capacity: u64, flags_raw: u64) ->
         .recv(owner, Handle::from_raw(handle_raw), capacity, flags)?;
     let len = message.len();
     if len > 0 {
-        let out = kernel_services::user_mem::user_slice_mut(ptr, len).ok_or(KvError::Fault)?;
+        let mut out = kernel_services::user_mem::user_slice_mut(ptr, len).ok_or(KvError::Fault)?;
         out[..len].copy_from_slice(message.bytes());
+        out.commit()?;
     }
     Ok(len as u64)
 }
@@ -335,7 +332,7 @@ fn sys_event_wait(
     deadline_raw: u64,
     out_ptr: u64,
 ) -> KvResult<u64> {
-    if kernel_services::user_mem::user_slice_mut(out_ptr, size_of::<EventRecord>()).is_none() {
+    if !kernel_services::user_mem::validate_user_write(out_ptr, size_of::<EventRecord>()) {
         return Err(KvError::Fault);
     }
     let mask = EventMask(mask_raw);
@@ -368,6 +365,30 @@ fn vm_map_flags(raw: u64) -> KvResult<VmMapFlags> {
     VmMapFlags(raw).validate()
 }
 
+fn neutral_protection(protection: VmProtection) -> kernel_services::process::Protection {
+    let mut neutral = kernel_services::process::Protection::NONE;
+    if protection.contains(VmProtection::READ) {
+        neutral = neutral.union(kernel_services::process::Protection::READ);
+    }
+    if protection.contains(VmProtection::WRITE) {
+        neutral = neutral.union(kernel_services::process::Protection::WRITE);
+    }
+    if protection.contains(VmProtection::EXEC) {
+        neutral = neutral.union(kernel_services::process::Protection::EXEC);
+    }
+    neutral
+}
+
+fn neutral_map_flags(flags: VmMapFlags, fixed: bool) -> kernel_services::process::MapFlags {
+    kernel_services::process::MapFlags {
+        anonymous: true,
+        shared: false,
+        private: true,
+        fixed,
+        lazy: flags.contains(VmMapFlags::LAZY),
+    }
+}
+
 fn sys_vm_create(size: u64, flags_raw: u64, out_ptr: u64) -> KvResult<u64> {
     let flags = vm_map_flags(flags_raw)?;
     if flags.bits() & !VmMapFlags::CREATE_ALLOWED.bits() != 0 {
@@ -376,7 +397,7 @@ fn sys_vm_create(size: u64, flags_raw: u64, out_ptr: u64) -> KvResult<u64> {
     if size == 0 || !size.is_multiple_of(VM_PAGE_SIZE) || size > MAX_VM_OBJECT_SIZE {
         return Err(KvError::InvalidArgument);
     }
-    if kernel_services::user_mem::user_slice_mut(out_ptr, size_of::<Handle>()).is_none() {
+    if !kernel_services::user_mem::validate_user_write(out_ptr, size_of::<Handle>()) {
         return Err(KvError::Fault);
     }
     let owner = current_owner();
@@ -405,17 +426,15 @@ fn sys_vm_map(
         flags,
     )?;
     if out_mapping_ptr != 0
-        && kernel_services::user_mem::user_slice_mut(out_mapping_ptr, size_of::<Handle>()).is_none()
+        && !kernel_services::user_mem::validate_user_write(out_mapping_ptr, size_of::<Handle>())
     {
         return Err(KvError::Fault);
     }
-    let service_flags =
-        SVC_MAP_PRIVATE | SVC_MAP_ANONYMOUS | if request.fixed() { SVC_MAP_FIXED } else { 0 };
     let mapped = kernel_services::process::mmap(
         request.address,
         request.length,
-        u64::from(request.protection.bits()),
-        service_flags,
+        neutral_protection(request.protection),
+        neutral_map_flags(request.flags, request.fixed()),
         -1,
         0,
     )?;
@@ -454,7 +473,7 @@ fn sys_vm_protect(address: u64, length: u64, prot_raw: u64) -> KvResult<u64> {
     let owner = current_owner();
     IPC.lock()
         .validate_vm_protect(owner, address, length, protection)?;
-    kernel_services::process::mprotect(address, length, u64::from(protection.bits()))?;
+    kernel_services::process::mprotect(address, length, neutral_protection(protection))?;
     IPC.lock()
         .finish_vm_protect(owner, address, length, protection)?;
     Ok(0)
@@ -464,7 +483,7 @@ fn sys_timer_create(out_ptr: u64, flags: u64, reserved: u64) -> KvResult<u64> {
     if flags != 0 || reserved != 0 {
         return Err(KvError::InvalidArgument);
     }
-    if kernel_services::user_mem::user_slice_mut(out_ptr, size_of::<Handle>()).is_none() {
+    if !kernel_services::user_mem::validate_user_write(out_ptr, size_of::<Handle>()) {
         return Err(KvError::Fault);
     }
     let handle = IPC.lock().create_timer(current_owner())?;
@@ -549,7 +568,7 @@ fn sys_fs_open(
         kernel_services::fd::fd_dir_path(usize::from(target.slot), u64::from(target.fd))?
             .ok_or(KvError::InvalidArgument)?
     };
-    if kernel_services::user_mem::user_slice_mut(out_ptr, size_of::<Handle>()).is_none() {
+    if !kernel_services::user_mem::validate_user_write(out_ptr, size_of::<Handle>()) {
         return Err(KvError::Fault);
     }
     let path = kernel_services::user_mem::user_cstr(path_ptr, FS_PATH_MAX)?;
@@ -631,9 +650,13 @@ fn sys_fs_read(handle_raw: u64, ptr: u64, len: u64, flags_raw: u64) -> KvResult<
     if len == 0 {
         return Ok(0);
     }
-    let buffer = kernel_services::user_mem::user_slice_mut(ptr, len).ok_or(KvError::Fault)?;
-    let read =
-        kernel_services::vfs::fd_read(usize::from(target.slot), u64::from(target.fd), buffer)?;
+    let mut buffer = kernel_services::user_mem::user_slice_mut(ptr, len).ok_or(KvError::Fault)?;
+    let read = kernel_services::vfs::fd_read(
+        usize::from(target.slot),
+        u64::from(target.fd),
+        buffer.as_mut_slice(),
+    )?;
+    buffer.commit()?;
     Ok(read as u64)
 }
 
@@ -658,8 +681,11 @@ fn sys_fs_write(handle_raw: u64, ptr: u64, len: u64, flags_raw: u64) -> KvResult
         return Ok(0);
     }
     let data = kernel_services::user_mem::user_slice(ptr, len).ok_or(KvError::Fault)?;
-    let written =
-        kernel_services::vfs::fd_write(usize::from(target.slot), u64::from(target.fd), data)?;
+    let written = kernel_services::vfs::fd_write(
+        usize::from(target.slot),
+        u64::from(target.fd),
+        data.as_slice(),
+    )?;
     Ok(written as u64)
 }
 
@@ -667,7 +693,7 @@ fn sys_fs_stat(handle_raw: u64, out_ptr: u64, flags_raw: u64) -> KvResult<u64> {
     if flags_raw != 0 {
         return Err(KvError::InvalidArgument);
     }
-    if kernel_services::user_mem::user_slice_mut(out_ptr, size_of::<FileMetadata>()).is_none() {
+    if !kernel_services::user_mem::validate_user_write(out_ptr, size_of::<FileMetadata>()) {
         return Err(KvError::Fault);
     }
     let target = IPC
@@ -725,8 +751,10 @@ fn sys_fs_readdir(handle_raw: u64, out_ptr: u64, capacity: u64, flags_raw: u64) 
     let mut record = [0u8; MAX_FS_RECORD];
     let header_len = header.encode(&mut record)?;
     record[header_len..total].copy_from_slice(name);
-    let out = kernel_services::user_mem::user_slice_mut(out_ptr, total).ok_or(KvError::Fault)?;
+    let mut out =
+        kernel_services::user_mem::user_slice_mut(out_ptr, total).ok_or(KvError::Fault)?;
     out.copy_from_slice(&record[..total]);
+    out.commit()?;
     kernel_services::vfs::fd_lseek(
         slot,
         fd,
